@@ -1,0 +1,46 @@
+"""Run the Horizon server or its CLI."""
+
+import os
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+
+@contextmanager
+def single_server(database):
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    if str(database) == ":memory:":
+        yield
+        return
+    database = database.expanduser().resolve()
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with database.with_name(database.name + ".lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Horizon is already serving this database.") from None
+        yield
+
+
+def serve(port=8787):
+    import uvicorn
+    from .api import create_app, state_root
+    database = Path(os.environ.get("HORIZON_DB", state_root() / "dev-v1.sqlite3"))
+    with single_server(database):
+        uvicorn.run(create_app(db_path=database), host="127.0.0.1", port=port)
+
+
+def main():
+    if len(sys.argv) == 1:
+        serve()
+        return 0
+    from .cli import main as cli
+    return cli()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

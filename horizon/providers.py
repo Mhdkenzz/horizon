@@ -1,0 +1,330 @@
+"""Dependency-free adapters for Ollama and OpenAI-compatible chat APIs."""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Mapping
+
+import httpx
+
+
+DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
+DEFAULT_TIMEOUT = 90
+MAX_RESPONSE_BYTES = 2_000_000
+MAX_CONTENT_CHARS = 100_000
+
+
+class ProviderError(RuntimeError):
+    """A safe, user-facing provider failure."""
+
+
+class ProviderLimit(ProviderError):
+    """The model reached a completion limit before producing output."""
+
+
+def _clean_base_url(value: str) -> str:
+    return value.rstrip("/")
+
+
+async def _json_request(url: str, *, method: str = "GET", body: dict | None = None,
+                       headers: dict[str, str] | None = None, timeout: int = DEFAULT_TIMEOUT,
+                       transport: httpx.AsyncBaseTransport | None = None) -> Any:
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
+                                     transport=transport) as client:
+            async with client.stream(method, url, json=body, headers=headers or {}) as response:
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > MAX_RESPONSE_BYTES:
+                        raise ProviderError("Provider response exceeded the configured size limit")
+                    chunks.append(chunk)
+                payload = b"".join(chunks)
+                status_code = response.status_code
+        if status_code >= 400:
+            raise ProviderError(f"Provider returned HTTP {status_code}")
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ProviderError("Provider returned invalid JSON") from None
+    except httpx.TimeoutException:
+        raise ProviderError("Provider request timed out") from None
+    except httpx.HTTPError:
+        raise ProviderError("Could not connect to provider") from None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise ProviderError("Provider returned invalid JSON") from None
+
+
+class Provider:
+    """One configured provider profile. API keys are never included in config output."""
+
+    def __init__(self, provider_id: str | None = None, *, model: str | None = None,
+                 env: Mapping[str, str] | None = None, timeout: int = DEFAULT_TIMEOUT,
+                 transport: httpx.AsyncBaseTransport | None = None):
+        self._env = dict(os.environ if env is None else env)
+        self.provider_id = provider_id or _default_provider_id(self._env)
+        self.timeout = timeout
+        self._transport = transport
+        if self.provider_id not in ("ollama", "openai"):
+            raise ValueError(f"Unknown provider: {self.provider_id}")
+        if self.provider_id == "ollama":
+            self.endpoint = _clean_base_url(self._env.get("OLLAMA_ENDPOINT", DEFAULT_OLLAMA_ENDPOINT))
+            self.model = model or self._env.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+            self.api_key = ""
+        else:
+            self.endpoint = _clean_base_url(
+                self._env.get("OPENAI_COMPATIBLE_ENDPOINT")
+                or self._env.get("OPENAI_BASE_URL")
+                or "https://api.openai.com/v1"
+            )
+            self.model = model or self._env.get("OPENAI_COMPATIBLE_MODEL") or self._env.get("OPENAI_MODEL", "")
+            self.api_key = self._env.get("OPENAI_API_KEY", "")
+            if not self.model:
+                raise ValueError("OPENAI_COMPATIBLE_MODEL or OPENAI_MODEL must be set")
+            if not self.api_key and _is_openai_cloud(self.endpoint):
+                raise ValueError("OPENAI_API_KEY is required for the OpenAI cloud endpoint")
+
+    def get_profile(self) -> dict[str, Any]:
+        return {
+            "id": self.provider_id,
+            "endpoint": self.endpoint,
+            "model": self.model,
+            "configured": self.provider_id == "ollama" or bool(self.model),
+        }
+
+    def get_config(self) -> dict[str, Any]:
+        profile = self.get_profile()
+        profile["api_key"] = "********" if self.api_key else ""
+        profile["api_key_configured"] = bool(self.api_key)
+        return profile
+
+    async def complete(self, messages: list[dict[str, Any]], tools: list[dict] | None = None,
+                       model: str | None = None) -> dict[str, Any]:
+        """Return an OpenAI-style assistant message, issuing one bounded chat request."""
+        request: dict[str, Any] = {
+            "model": model or self.model,
+            "messages": messages,
+            "stream": False,
+        }
+        if tools:
+            request["tools"] = tools
+            request["tool_choice"] = "auto"
+        if self.provider_id == "ollama":
+            # Ollama's OpenAI-compatible route supports this option on current versions.
+            request["think"] = False
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.provider_id == "ollama":
+            # The native route avoids an incorrect missing /v1 prefix and supports bounded context.
+            request["think"] = False
+            request["options"] = {"num_ctx": 8192, "num_predict": 1024}
+            request["messages"] = _ollama_messages(messages)
+            url = f"{self.endpoint}/api/chat"
+            native = await _json_request(url, method="POST", body=request,
+                                         headers=headers, timeout=self.timeout, transport=self._transport)
+            return _normalize_ollama(native)
+        request["messages"] = [{key: value for key, value in item.items() if key != "name"}
+                               if item.get("role") == "tool" else item for item in messages]
+        token_field = self._env.get("OPENAI_TOKEN_FIELD", "max_tokens")
+        if token_field not in ("max_tokens", "max_completion_tokens"):
+            token_field = "max_tokens"
+        try:
+            max_tokens = int(self._env.get("OPENAI_MAX_TOKENS", "1024"))
+        except ValueError:
+            max_tokens = 1024
+        request[token_field] = max(1, min(max_tokens, 8192))
+        url = self.endpoint if self.endpoint.endswith("/chat/completions") else f"{self.endpoint}/chat/completions"
+        result = await _json_request(url, method="POST", body=request,
+                                     headers=headers, timeout=self.timeout, transport=self._transport)
+        if not isinstance(result, dict):
+            raise ProviderError("Provider response did not contain an assistant message")
+        try:
+            choice = result["choices"][0]
+            message = choice["message"]
+        except (TypeError, KeyError, IndexError):
+            raise ProviderError("Provider response did not contain an assistant message") from None
+        if not isinstance(choice, dict) or not isinstance(message, dict):
+            raise ProviderError("Provider response did not contain an assistant message")
+        finish_reason = choice.get("finish_reason")
+        content = message.get("content")
+        refusal = message.get("refusal")
+        calls = message.get("tool_calls")
+        if calls is not None and not isinstance(calls, list):
+            raise ProviderError("Provider returned invalid tool calls")
+        if (not isinstance(content, str) or not content.strip()) and isinstance(refusal, str) and refusal.strip():
+            content = refusal
+        if finish_reason == "length" and (not isinstance(content, str) or not content.strip()) and not calls:
+            raise ProviderLimit("Provider reached its output limit without producing a final answer")
+        if isinstance(content, str):
+            content = content[:MAX_CONTENT_CHARS]
+        elif content is None:
+            content = ""
+        else:
+            raise ProviderError("Provider returned invalid assistant content")
+        if not content.strip() and not calls:
+            raise ProviderError("Provider returned an empty assistant response")
+        # Return only the protocol fields consumed by the runtime.
+        result_message = {"role": "assistant", "content": content, "finish_reason": finish_reason,
+                          "usage": _usage(result.get("usage")), "refused": bool(refusal)}
+        if calls:
+            result_message["tool_calls"] = [_normalize_openai_call(call, index)
+                                            for index, call in enumerate(calls)]
+        return result_message
+
+    async def discover_models(self) -> list[str]:
+        """Return model identifiers exposed by this provider, or [] on discovery failure."""
+        try:
+            if self.provider_id == "ollama":
+                data = await _json_request(f"{self.endpoint}/api/tags", timeout=min(self.timeout, 10),
+                                           transport=self._transport)
+                return sorted({item["name"] for item in data.get("models", []) if item.get("name")})
+            headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+            endpoint = self.endpoint if self.endpoint.endswith("/models") else f"{self.endpoint}/models"
+            data = await _json_request(endpoint, headers=headers, timeout=min(self.timeout, 10),
+                                       transport=self._transport)
+            return sorted({item["id"] for item in data.get("data", []) if item.get("id")})
+        except (ProviderError, AttributeError, TypeError):
+            return []
+
+    # Convenient aliases for callers that prefer explicit operation names.
+    async def list_models(self) -> list[str]:
+        return await self.discover_models()
+
+
+def _usage(data: Any) -> dict[str, int]:
+    if not isinstance(data, dict):
+        return {}
+    usage = {key: value for key, value in data.items()
+             if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and type(value) is int and value >= 0}
+    if "total_tokens" not in usage and {"prompt_tokens", "completion_tokens"} <= usage.keys():
+        usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    return usage
+
+
+def _is_openai_cloud(endpoint: str) -> bool:
+    return endpoint.lower().startswith(("https://api.openai.com", "http://api.openai.com"))
+
+
+def _normalize_ollama(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
+        raise ProviderError("Provider response did not contain an assistant message")
+    message = data["message"]
+    content = message.get("content")
+    if not isinstance(content, str):
+        content = ""
+    refusal = message.get("refusal")
+    if not content.strip() and isinstance(refusal, str):
+        content = refusal
+    calls = message.get("tool_calls") or []
+    normalized = []
+    for index, item in enumerate(calls):
+        if not isinstance(item, dict):
+            continue
+        function = item.get("function") or {}
+        if not isinstance(function, dict):
+            continue
+        arguments = function.get("arguments", {})
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        elif not isinstance(arguments, str):
+            arguments = ""
+        normalized.append({
+            "id": item.get("id") or f"ollama-call-{index}",
+            "type": "function",
+            "function": {"name": function.get("name", ""), "arguments": arguments},
+        })
+    if data.get("done_reason") == "length" and not content.strip() and not normalized:
+        raise ProviderLimit("Provider reached its output limit without producing a final answer")
+    if not content.strip() and not normalized:
+        raise ProviderError("Provider returned an empty assistant response")
+    result = {"role": "assistant", "content": content[:MAX_CONTENT_CHARS],
+              "finish_reason": data.get("done_reason"), "refused": bool(refusal),
+              "usage": _usage({"prompt_tokens": data.get("prompt_eval_count"),
+                               "completion_tokens": data.get("eval_count")})}
+    if normalized:
+        result["tool_calls"] = normalized
+    return result
+
+
+def _normalize_openai_call(call: Any, index: int) -> dict[str, Any]:
+    if not isinstance(call, dict):
+        return {"id": f"invalid-call-{index}", "type": "function",
+                "function": {"name": "", "arguments": ""}}
+    function = call.get("function")
+    if not isinstance(function, dict):
+        function = {}
+    arguments = function.get("arguments", "")
+    if isinstance(arguments, dict):
+        arguments = json.dumps(arguments, ensure_ascii=False)
+    elif not isinstance(arguments, str):
+        arguments = ""
+    return {"id": str(call.get("id") or f"missing-call-{index}"), "type": "function",
+            "function": {"name": function.get("name", ""), "arguments": arguments}}
+
+
+def _ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    native = []
+    for original in messages:
+        item = dict(original)
+        if item.get("tool_calls"):
+            calls = []
+            for call in item["tool_calls"]:
+                normalized = _normalize_openai_call(call, len(calls))
+                args = normalized["function"]["arguments"]
+                try:
+                    normalized["function"]["arguments"] = json.loads(args)
+                except (json.JSONDecodeError, TypeError):
+                    normalized["function"]["arguments"] = {}
+                calls.append(normalized)
+            item["tool_calls"] = calls
+        elif item.get("role") == "tool" and item.get("name"):
+            item["tool_name"] = item.pop("name")
+        native.append(item)
+    return native
+
+
+def _default_provider_id(env: Mapping[str, str]) -> str:
+    configured = env.get("HORIZON_PROVIDER", "").strip().lower()
+    if configured:
+        return configured
+    has_openai_model = env.get("OPENAI_COMPATIBLE_MODEL") or env.get("OPENAI_MODEL")
+    has_openai_endpoint = env.get("OPENAI_COMPATIBLE_ENDPOINT") or env.get("OPENAI_BASE_URL")
+    if has_openai_model and (env.get("OPENAI_API_KEY") or has_openai_endpoint):
+        return "openai"
+    return "ollama"
+
+
+class ProviderRegistry:
+    """Resolve named provider profiles from environment without persisting credentials."""
+
+    def __init__(self, env: Mapping[str, str] | None = None, *, timeout: int = DEFAULT_TIMEOUT):
+        self._env = dict(os.environ if env is None else env)
+        self.timeout = timeout
+
+    def resolve(self, provider_id: str | None = None, model: str | None = None) -> Provider:
+        return Provider(provider_id, model=model, env=self._env, timeout=self.timeout)
+
+    def get_profile(self, provider_id: str | None = None) -> dict[str, Any]:
+        return self.resolve(provider_id).get_profile()
+
+    def get_config(self, provider_id: str | None = None) -> dict[str, Any]:
+        return self.resolve(provider_id).get_config()
+
+    async def discover_models(self, provider_id: str | None = None) -> list[str]:
+        return await self.resolve(provider_id).discover_models()
+
+    async def list_models(self, provider_id: str | None = None) -> list[str]:
+        return await self.discover_models(provider_id)
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        profiles = []
+        for provider_id in ("ollama", "openai"):
+            try:
+                profiles.append(self.get_config(provider_id))
+            except ValueError:
+                continue
+        return profiles

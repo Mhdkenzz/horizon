@@ -1,0 +1,251 @@
+"""Durable inputs, tool receipts and acceptance criteria for a run."""
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+
+from .store import Store, _now
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS run_inputs (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL, goal TEXT NOT NULL, config TEXT NOT NULL,
+    parent_id TEXT REFERENCES runs(id), task_id TEXT
+);
+CREATE TABLE IF NOT EXISTS run_steps (
+    id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, name TEXT NOT NULL, agent TEXT, status TEXT NOT NULL,
+    mutates INTEGER NOT NULL, input TEXT NOT NULL, result TEXT, started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS run_steps_run ON run_steps(run_id);
+CREATE TABLE IF NOT EXISTS run_artifacts (
+    step_id TEXT PRIMARY KEY REFERENCES run_steps(id) ON DELETE CASCADE, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS criteria (
+    id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    evidence TEXT, note TEXT
+);
+CREATE INDEX IF NOT EXISTS criteria_run ON criteria(run_id);
+CREATE TABLE IF NOT EXISTS agent_profiles (
+    name TEXT PRIMARY KEY, config TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS archived_conversations (
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS app_preferences (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repositories (
+    id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS coding_tasks (
+    id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id),
+    path TEXT NOT NULL, base TEXT NOT NULL, branch TEXT NOT NULL,
+    status TEXT NOT NULL, commit_id TEXT
+);
+"""
+
+MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory"}
+TERMINAL = {
+    "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
+    "cancelled": "run_cancelled", "interrupted": "run_failed",
+}
+DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+                   "verification_seconds": 60}
+CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
+BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
+                 "context_chars": (8000, 24000), "verification_seconds": (1, 600)}
+
+
+def budgets_for(mode, overrides):
+    if not isinstance(overrides, dict) or overrides.keys() - BUDGET_LIMITS.keys():
+        raise ValueError("Unknown execution budget")
+    budget = dict(CODING_BUDGETS if mode == "coding" else DEFAULT_BUDGETS)
+    for name, value in overrides.items():
+        low, high = BUDGET_LIMITS[name]
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{name} must be between {low} and {high}")
+        budget[name] = value
+    return budget
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def event(conn, run_id, kind, data, now):
+    conn.execute("INSERT INTO events(run_id, kind, data, created_at) VALUES (?, ?, ?, ?)",
+                 (run_id, kind, encode(data), now))
+
+
+class Ledger:
+    def __init__(self, store: Store):
+        self.store = store
+        with store._connection() as conn:
+            conn.executescript(SCHEMA)
+
+    def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None):
+        run_id, now = str(uuid.uuid4()), _now()
+        def insert(conn):
+            if conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
+                            (conversation_id,)).fetchone():
+                raise ValueError("Restore the archived thread before starting a run")
+            occupied = conn.execute(
+                "SELECT 1 FROM runs r LEFT JOIN run_inputs i ON r.id=i.run_id WHERE r.status='running' "
+                "AND (r.conversation_id=? OR i.task_id=?)", (conversation_id, task_id)
+            ).fetchone()
+            if occupied:
+                raise RuntimeError("A run is already active")
+            if task_id:
+                task = conn.execute("SELECT status FROM coding_tasks WHERE id=?", (task_id,)).fetchone()
+                if not task or task["status"] != "open":
+                    raise ValueError("Coding workspace is closed")
+                last = conn.execute(
+                    "SELECT run_id FROM run_inputs WHERE task_id=? ORDER BY rowid DESC LIMIT 1", (task_id,)
+                ).fetchone()
+                if last and last["run_id"] != parent_id:
+                    raise ValueError("Resume from this workspace's latest run")
+            conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?, 'running', NULL, ?, ?)",
+                         (run_id, conversation_id, model, mode, now, now))
+            conn.execute("INSERT INTO run_inputs VALUES (?, ?, ?, ?, ?, ?)",
+                         (run_id, provider, goal, encode(config), parent_id, task_id))
+            if not parent_id:
+                conn.execute("INSERT INTO messages VALUES (?, ?, 'user', ?, NULL, ?)",
+                             (str(uuid.uuid4()), conversation_id, goal, now))
+            else:
+                conn.execute(
+                    "INSERT INTO criteria(id,run_id,description,status,evidence,note) "
+                    "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL "
+                    "FROM criteria WHERE run_id=? ORDER BY rowid", (run_id, parent_id)
+                )
+            conn.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
+            event(conn, run_id, "run_started", {"conversation_id": conversation_id, "mode": mode,
+                                                "provider": provider, "model": model, "parent_id": parent_id}, now)
+        self.store._transaction(insert)
+        return self.store.get_run(run_id)
+
+    def finish(self, run_id, status, *, error=None, episode=None):
+        now = _now()
+        def finish(conn):
+            run = conn.execute("SELECT * FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone()
+            if not run:
+                return
+            conn.execute("UPDATE runs SET status=?,error=?,updated_at=? WHERE id=?", (status, error, now, run_id))
+            conn.execute("UPDATE run_steps SET status='unknown',finished_at=? WHERE run_id=? AND status='running'",
+                         (now, run_id))
+            if episode is not None and status == "completed":
+                conn.execute(
+                    "INSERT INTO episodes VALUES (?, ?, ?, ?, ?, 'unrated', ?, ?)",
+                    (str(uuid.uuid4()), run_id, run["conversation_id"], *episode, now, now)
+                )
+            event(conn, run_id, TERMINAL[status], {"status": status, **({"error": error} if error else {})}, now)
+        self.store._transaction(finish)
+
+    def recover(self):
+        ids = []
+        with self.store._connection() as conn:
+            ids = [row["id"] for row in conn.execute("SELECT id FROM runs WHERE status='running'")]
+        for run_id in ids:
+            self.finish(run_id, "interrupted", error="Process restarted")
+        return len(ids)
+
+    def inputs(self, run_id):
+        with self.store._connection() as conn:
+            row = conn.execute("SELECT * FROM run_inputs WHERE run_id=?", (run_id,)).fetchone()
+        return {**dict(row), "config": json.loads(row["config"])} if row else None
+
+    def lineage(self, run_id):
+        lineage = []
+        while run_id:
+            lineage.append(run_id)
+            inputs = self.inputs(run_id)
+            run_id = inputs["parent_id"] if inputs else None
+        return list(reversed(lineage))
+
+    def begin_step(self, run_id, kind, name, agent, data, *, mutates=False):
+        step_id, now = str(uuid.uuid4()), _now()
+        self.store._transaction(lambda c: c.execute(
+            "INSERT INTO run_steps VALUES (?, ?, ?, ?, ?, 'running', ?, ?, NULL, ?, NULL)",
+            (step_id, run_id, kind, name, agent, int(mutates), encode(data), now)))
+        return step_id
+
+    def finish_step(self, step_id, status, result, *, artifact=None):
+        def finish(conn):
+            if artifact is not None:
+                conn.execute("INSERT INTO run_artifacts VALUES (?, ?)", (step_id, encode(artifact)))
+            conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=?",
+                         (status, encode(result), _now(), step_id))
+            if status == "succeeded":
+                conn.execute("UPDATE criteria SET status='pending', evidence=NULL,note='Workspace changed; verify again' "
+                             "WHERE status='verified' AND run_id=(SELECT run_id FROM run_steps WHERE id=? "
+                             "AND name IN ('apply_patch','replace_text','write_file'))", (step_id,))
+            step = conn.execute("SELECT run_id,name,input FROM run_steps WHERE id=?", (step_id,)).fetchone()
+            if step["name"] == "run_verification":
+                note = "New verification available; link the evidence" if status == "succeeded" else "Verification failed"
+                for criterion in json.loads(step["input"]).get("criteria", []):
+                    conn.execute("UPDATE criteria SET status='pending',evidence=NULL,note=? WHERE run_id=? AND id=?",
+                                 (note, step["run_id"], criterion))
+        self.store._transaction(finish)
+
+    def steps(self, run_id):
+        with self.store._connection() as conn:
+            rows = conn.execute("SELECT * FROM run_steps WHERE run_id=? ORDER BY rowid", (run_id,))
+            return [{**dict(row), "input": json.loads(row["input"]),
+                     "result": json.loads(row["result"]) if row["result"] else None} for row in rows]
+
+    def artifact(self, run_id, step_id):
+        with self.store._connection() as conn:
+            row = conn.execute("SELECT a.payload FROM run_artifacts a JOIN run_steps s ON s.id=a.step_id "
+                               "WHERE s.run_id=? AND a.step_id=?", (run_id, step_id)).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def criteria(self, run_id):
+        with self.store._connection() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
+
+    def set_plan(self, run_id, descriptions):
+        def write(conn):
+            if conn.execute("SELECT 1 FROM criteria WHERE run_id=?", (run_id,)).fetchone():
+                return
+            conn.executemany("INSERT INTO criteria(id,run_id,description) VALUES (?,?,?)",
+                             [(uuid.uuid4().hex, run_id, text) for text in descriptions])
+        self.store._transaction(write)
+
+    def check(self, run_id, criterion_id, step_id, note):
+        def update(conn):
+            criterion = conn.execute("SELECT * FROM criteria WHERE id=? AND run_id=?",
+                                     (criterion_id, run_id)).fetchone()
+            if not criterion:
+                return {"error": "Unknown criterion"}
+            step = conn.execute(
+                "SELECT rowid AS seq,* FROM run_steps WHERE id=? AND run_id=? AND status='succeeded'",
+                (step_id, run_id)
+            ).fetchone()
+            inputs = conn.execute("SELECT r.mode FROM runs r WHERE r.id=?", (run_id,)).fetchone()
+            coding = inputs["mode"] == "coding"
+            if not step or step["kind"] != "tool" or (coding and step["name"] != "run_verification"):
+                return {"error": "Provide a successful verification step from this run" if coding
+                        else "Provide a successful tool step from this run"}
+            if coding and criterion_id not in json.loads(step["input"]).get("criteria", []):
+                return {"error": "The verification step did not name this criterion"}
+            if coding and any(criterion_id in json.loads(row["input"]).get("criteria", []) for row in conn.execute(
+                    "SELECT input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification'",
+                    (run_id, step["seq"]))):
+                return {"error": "Use the most recent verification for this criterion"}
+            if conn.execute("SELECT 1 FROM run_steps WHERE run_id=? AND rowid>? AND status='succeeded' "
+                            "AND name IN ('apply_patch','replace_text','write_file')", (run_id, step["seq"])).fetchone():
+                return {"error": "Workspace changed after this verification; run it again"}
+            conn.execute("UPDATE criteria SET status='verified',evidence=?,note=? WHERE id=?",
+                         (step_id, note, criterion_id))
+            return {"verified": criterion_id, "evidence": step_id}
+        return self.store._transaction(update)
+
+    def detail(self, run_id):
+        run = self.store.get_run(run_id)
+        if not run:
+            return None
+        return {"run": run, "inputs": self.inputs(run_id), "criteria": self.criteria(run_id),
+                "steps": self.steps(run_id)}

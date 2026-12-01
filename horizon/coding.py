@@ -1,0 +1,260 @@
+"""Git workspaces and user-selected verification commands for coding runs."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+
+from .tools import Toolbox
+
+ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+MAX_DIFF = 1_000_000
+
+
+def git(path, *args, text=None, allowed=(0,), index=None):
+    reply = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args],
+        input=text, capture_output=True, encoding="utf-8", errors="replace",
+        env={**ENV, **({"GIT_INDEX_FILE": str(index)} if index else {})}, timeout=20
+    )
+    if reply.returncode not in allowed:
+        raise ValueError(reply.stderr.strip()[:700] or "Git operation failed")
+    return reply.stdout
+
+
+def command_args(value):
+    if (not isinstance(value, list) or not 1 <= len(value) <= 40
+            or any(not isinstance(arg, str) or not arg or "\0" in arg or len(arg) > 2000 for arg in value)):
+        raise ValueError("Verification command must be a nonempty array of arguments")
+    return value
+
+
+class Workspaces:
+    def __init__(self, store, root):
+        self.store = store
+        self.root = Path(root).resolve()
+
+    def _rows(self, query, args=()):
+        with self.store._connection() as conn:
+            return [dict(row) for row in conn.execute(query, args)]
+
+    def repositories(self):
+        return self._rows("SELECT * FROM repositories ORDER BY path")
+
+    def register(self, directory):
+        path = Path(directory).expanduser().resolve(strict=True)
+        root = Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve(strict=True)
+        if root.is_relative_to(self.root):
+            raise ValueError("Select a source repository outside Horizon worktrees")
+        git(root, "rev-parse", "--verify", "HEAD")
+        def register(conn):
+            conn.execute("INSERT OR IGNORE INTO repositories VALUES (?,?)", (str(uuid.uuid4()), str(root)))
+            return dict(conn.execute("SELECT * FROM repositories WHERE path=?", (str(root),)).fetchone())
+        return self.store._transaction(register)
+
+    def task(self, task_id):
+        rows = self._rows("SELECT t.*, r.path AS repository FROM coding_tasks t JOIN repositories r "
+                          "ON r.id=t.repository_id WHERE t.id=?", (task_id,))
+        return rows[0] if rows else None
+
+    def tasks(self):
+        return self._rows("SELECT t.*, r.path AS repository FROM coding_tasks t JOIN repositories r "
+                          "ON r.id=t.repository_id ORDER BY t.rowid DESC")
+
+    def create(self, repository_id):
+        repos = self._rows("SELECT * FROM repositories WHERE id=?", (repository_id,))
+        if not repos:
+            raise ValueError("Repository not found")
+        source = repos[0]["path"]
+        base = git(source, "rev-parse", "--verify", "HEAD").strip()
+        task_id = str(uuid.uuid4())
+        path = self.root / task_id
+        branch = f"horizon/task-{task_id}"
+        self.root.mkdir(parents=True, exist_ok=True)
+        git(source, "worktree", "add", "--detach", str(path), base)
+        try:
+            self.store._transaction(lambda c: c.execute("INSERT INTO coding_tasks VALUES (?,?,?,?,?,'open',NULL)",
+                                                      (task_id, repository_id, str(path), base, branch)))
+        except BaseException:
+            git(source, "worktree", "remove", str(path))
+            raise
+        return self.task(task_id)
+
+    def _diff(self, task):
+        if task["status"] == "discarded":
+            raise ValueError("Workspace was discarded")
+        if task["status"] == "accepted":
+            return git(task["repository"], "diff", "--no-ext-diff", "--binary", task["base"], task["commit_id"], "--")
+        return self._snapshot(task)[0]
+
+    def _snapshot(self, task):
+        path = task["path"]
+        if git(path, "rev-parse", "--verify", "HEAD").strip() != task["base"]:
+            raise ValueError("Workspace HEAD changed outside Horizon")
+        with tempfile.TemporaryDirectory(prefix="horizon-index-") as directory:
+            index = Path(directory) / "index"
+            git(path, "read-tree", task["base"], index=index)
+            git(path, "add", "--all", "--", ".", index=index)
+            tree = git(path, "write-tree", index=index).strip()
+        return git(path, "diff", "--no-ext-diff", "--binary", task["base"], tree, "--"), tree
+
+    def _idle(self, conn, task_id):
+        row = conn.execute("SELECT 1 FROM runs r JOIN run_inputs i ON r.id=i.run_id "
+                           "WHERE i.task_id=? AND r.status='running'", (task_id,)).fetchone()
+        if row:
+            raise ValueError("Wait for the active run to stop before reviewing the workspace")
+
+    def review(self, task_id):
+        def review(conn):
+            self._idle(conn, task_id)
+            task = self.task(task_id)
+            return self._review(task) if task else None
+        return self.store._transaction(review)
+
+    def _review(self, task):
+        diff = self._diff(task)
+        raw = diff.encode("utf-8")
+        if len(raw) > MAX_DIFF:
+            raise ValueError("Diff is too large to review")
+        return {"task": task, "diff": diff, "digest": hashlib.sha256(raw).hexdigest()}
+
+    def decide(self, task_id, decision, digest=None):
+        def decide(conn):
+            self._idle(conn, task_id)
+            task = self.task(task_id)
+            if not task:
+                return None
+            if task["status"] != "open":
+                if task["status"] == decision:
+                    return task
+                raise ValueError("Workspace already closed")
+            commit = None
+            if decision == "accepted":
+                diff, tree = self._snapshot(task)
+                raw = diff.encode("utf-8")
+                if not raw or len(raw) > MAX_DIFF or hashlib.sha256(raw).hexdigest() != digest:
+                    raise ValueError("The diff is empty or has changed; review it before accepting")
+                path = task["path"]
+                commit = git(path, "-c", "user.name=Horizon", "-c", "user.email=horizon@localhost",
+                             "commit-tree", tree, "-p", task["base"], "-m", f"Horizon task {task_id}").strip()
+                existing = git(task["repository"], "for-each-ref", "--format=%(objectname)",
+                               f"refs/heads/{task['branch']}").strip()
+                if existing:
+                    prior = git(task["repository"], "rev-parse", f"{existing}^{{tree}}").strip()
+                    parent = git(task["repository"], "rev-parse", f"{existing}^").strip()
+                    if prior != tree or parent != task["base"]:
+                        raise ValueError("Horizon branch already exists with different contents")
+                    commit = existing
+                else:
+                    git(task["repository"], "update-ref", f"refs/heads/{task['branch']}", commit, "0" * len(commit))
+            elif Path(task["path"]).exists():
+                git(task["repository"], "worktree", "remove", "--force", task["path"])
+            conn.execute("UPDATE coding_tasks SET status=?,commit_id=? WHERE id=?", (decision, commit, task_id))
+            return {**task, "status": decision, "commit_id": commit}
+        result = self.store._transaction(decide)
+        if result and decision == "accepted" and Path(result["path"]).exists():
+            try:
+                git(result["repository"], "worktree", "remove", "--force", result["path"])
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                return {**result, "cleanup_pending": True}
+        return result
+
+
+def schema(name, description, properties, required):
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": properties, "required": required, "additionalProperties": False}}}
+
+
+class CodingTools(Toolbox):
+    def __init__(self, path, verification, verification_seconds=60):
+        super().__init__(path)
+        self.verification = verification
+        self.verification_seconds = verification_seconds
+
+    def schemas(self):
+        tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
+        tools.append(schema("replace_text", "Replace one exact, unique text excerpt in an existing file",
+                            {key: {"type": "string"} for key in ("path", "before", "after")}, ["path", "before", "after"]))
+        tools.append(schema("apply_patch", "Apply a unified git diff to this task workspace",
+                            {"patch": {"type": "string"}}, ["patch"]))
+        if self.verification:
+            tools.append(schema("run_verification", "Run the user-configured check against named acceptance criteria",
+                                {"criteria": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
+                                ["criteria"]))
+        return tools
+
+    async def execute(self, name, arguments):
+        try:
+            if name == "replace_text":
+                return self._replace(arguments["path"], arguments["before"], arguments["after"])
+            if name == "apply_patch":
+                task = asyncio.create_task(asyncio.to_thread(self._apply, arguments["patch"]))
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+            if name == "run_verification" and self.verification:
+                bubblewrap = shutil.which("bwrap")
+                if not bubblewrap:
+                    return {"error": "Bubblewrap is required for repository verification"}
+                argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+                        "--ro-bind", "/usr", "/usr",
+                        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                        "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
+                        "--tmpfs", "/tmp", "--ro-bind", str(self.workspace), "/workspace", "--chdir", "/workspace",
+                        "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--", *self.verification]
+                result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                                                            "PYTHONDONTWRITEBYTECODE": "1"},
+                                                 timeout=self.verification_seconds)
+                result["argv"] = self.verification
+                return result
+            return await super().execute(name, arguments) if name in {"list_files", "read_file", "search_code"} else {
+                "error": "Tool is disabled in the coding workspace"}
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            return {"error": str(exc)}
+
+    def _replace(self, path, before, after):
+        target = self._path(path)
+        if target != self.workspace / path or not target.is_file():
+            raise ValueError("Edit path must point to a regular file")
+        if not before or before == after:
+            raise ValueError("Provide a nonempty existing excerpt and different replacement")
+        with target.open("r", encoding="utf-8", newline="") as handle:
+            content = handle.read(1_000_001)
+        if len(content.encode("utf-8")) > 1_000_000:
+            raise ValueError("File exceeds the allowed size for targeted replacement")
+        if content.count(before) != 1:
+            raise ValueError("Read the file again and supply an exact excerpt that occurs once")
+        return self._write_file(path, content.replace(before, after, 1))
+
+    def _apply(self, patch):
+        if len(patch.encode("utf-8")) > 65_536 or "\0" in patch:
+            raise ValueError("Patch must be a text diff of at most 65536 bytes")
+        if any(line.startswith(("old mode ", "new mode ", "rename ", "copy ", "GIT binary patch"))
+               or line.startswith("new file mode ") and line != "new file mode 100644"
+               for line in patch.splitlines()):
+            raise ValueError("Patch must contain regular text file edits")
+        entries = git(self.workspace, "apply", "--numstat", "-z", "-", text=patch).split("\0")
+        paths = []
+        for entry in filter(None, entries):
+            added, deleted, path = entry.split("\t", 2)
+            if not added.isdecimal() or not deleted.isdecimal() or not path:
+                raise ValueError("Patch must contain regular text file edits")
+            target = self._path(path, allow_missing=True)
+            if target != self.workspace / path or (target.exists() and not target.is_file()):
+                raise ValueError("Patch paths must point to regular files")
+            if git(self.workspace, "check-ignore", "--", path, allowed=(0, 1)).strip():
+                raise ValueError("Patch cannot target ignored paths")
+            paths.append(path)
+        if not paths:
+            raise ValueError("No patch changes")
+        git(self.workspace, "apply", "--check", "-", text=patch)
+        git(self.workspace, "apply", "-", text=patch)
+        return {"applied": True, "paths": paths}

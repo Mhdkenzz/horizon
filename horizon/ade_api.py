@@ -1,0 +1,222 @@
+"""HTTP entry points shared by the browser workspace and the Horizon CLI."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import subprocess
+
+from fastapi import HTTPException, Request
+
+from .coding import command_args
+from .ledger import budgets_for, encode
+
+
+def profile_config(body):
+    if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes"}:
+        raise ValueError("Unknown agent profile field")
+    for name, maximum in (("provider", 100), ("model", 300), ("instructions", 4000)):
+        if name in body and (not isinstance(body[name], str) or not 1 <= len(body[name].strip()) <= maximum):
+            raise ValueError(f"Invalid {name}")
+    budgets_for("chat", body.get("budgets", {}))
+    if "allow_writes" in body and type(body["allow_writes"]) is not bool:
+        raise ValueError("allow_writes must be a boolean")
+    return body
+
+
+def load_agent(store, name):
+    with store._connection() as conn:
+        row = conn.execute("SELECT config FROM agent_profiles WHERE name=?", (name,)).fetchone()
+    return json.loads(row["config"]) if row else None
+
+
+def run_config(body, store):
+    profile_name = body.get("agent")
+    profile = {}
+    if profile_name is not None:
+        if not isinstance(profile_name, str):
+            raise ValueError("Invalid agent profile")
+        profile = load_agent(store, profile_name)
+        if profile is None:
+            raise ValueError("Agent profile not found")
+    config = {
+        **profile, "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
+        "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
+    }
+    if type(body.get("allow_writes", True)) is not bool:
+        raise ValueError("allow_writes must be a boolean")
+    if "criteria" in body:
+        criteria = body["criteria"]
+        if (not isinstance(criteria, list) or not 1 <= len(criteria) <= 6
+                or any(not isinstance(item, str) or not item.strip() or len(item) > 350 for item in criteria)):
+            raise ValueError("Provide one to six acceptance criteria, up to 350 characters each")
+        config["criteria"] = list(dict.fromkeys(item.strip() for item in criteria))
+    if "verification" in body:
+        config["verification"] = command_args(body["verification"])
+    return config
+
+
+def validated_budgets(overrides):
+    budgets_for("chat", overrides)
+    return overrides
+
+
+def install(app, store, ledger, workspaces, runtime, guard, body, valid_id):
+    def rows(sql, arguments=()):
+        with store._connection() as conn:
+            return [dict(row) for row in conn.execute(sql, arguments)]
+
+    @app.get("/api/selection")
+    async def selection():
+        value = rows("SELECT value FROM app_preferences WHERE key='conversation'")
+        return {"conversation_id": value[0]["value"] if value else None}
+
+    @app.put("/api/selection")
+    async def select(request: Request):
+        guard(request)
+        data = await body(request)
+        ident = valid_id(data.get("conversation_id"))
+        def select(conn):
+            if not conn.execute("SELECT 1 FROM conversations WHERE id=? AND id NOT IN "
+                                "(SELECT conversation_id FROM archived_conversations)", (ident,)).fetchone():
+                raise HTTPException(404, "Open thread not found")
+            conn.execute("INSERT INTO app_preferences VALUES ('conversation',?) ON CONFLICT(key) "
+                         "DO UPDATE SET value=excluded.value", (ident,))
+        store._transaction(select)
+        return {"conversation_id": ident}
+
+    @app.patch("/api/conversations/{conversation_id}")
+    async def update_thread(conversation_id: str, request: Request):
+        guard(request)
+        ident = valid_id(conversation_id)
+        data = await body(request)
+        if not data or data.keys() - {"title", "archived"}:
+            raise HTTPException(422, "Supply a thread title or archive status")
+        title = data.get("title")
+        if "title" in data and (not isinstance(title, str) or not 1 <= len(title.strip()) <= 300):
+            raise HTTPException(422, "Invalid thread title")
+        if "archived" in data and type(data["archived"]) is not bool:
+            raise HTTPException(422, "archived must be a boolean")
+        def update(conn):
+            if not conn.execute("SELECT 1 FROM conversations WHERE id=?", (ident,)).fetchone():
+                raise HTTPException(404, "Thread not found")
+            if title:
+                conn.execute("UPDATE conversations SET title=? WHERE id=?", (title.strip(), ident))
+            if data.get("archived"):
+                if conn.execute("SELECT 1 FROM runs WHERE conversation_id=? AND status='running'", (ident,)).fetchone():
+                    raise HTTPException(409, "Stop the active run before archiving")
+                conn.execute("INSERT OR IGNORE INTO archived_conversations VALUES (?)", (ident,))
+                conn.execute("DELETE FROM app_preferences WHERE key='conversation' AND value=?", (ident,))
+            elif "archived" in data:
+                conn.execute("DELETE FROM archived_conversations WHERE conversation_id=?", (ident,))
+        store._transaction(update)
+        return {"conversation": store.get_conversation(ident), "archived": bool(rows(
+            "SELECT 1 FROM archived_conversations WHERE conversation_id=?", (ident,)))}
+
+    @app.get("/api/agents")
+    async def agents():
+        from .runtime import AGENT_ROLES
+        return {"agents": [{**row, "config": json.loads(row["config"])} for row in rows(
+            "SELECT * FROM agent_profiles ORDER BY name")],
+            "room_roles": [{"name": name, "instructions": text} for name, text in AGENT_ROLES]}
+
+    @app.put("/api/agents/{name}")
+    async def save_agent(name: str, request: Request):
+        guard(request)
+        if not re.fullmatch("[a-zA-Z0-9_-]{1,60}", name):
+            raise HTTPException(422, "Use letters, numbers, underscore or dash in agent names")
+        data = await body(request)
+        try:
+            config = profile_config(data)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        store._transaction(lambda c: c.execute(
+            "INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
+            (name, encode(config))))
+        return {"name": name, "config": config}
+
+    @app.delete("/api/agents/{name}")
+    async def delete_agent(name: str, request: Request):
+        guard(request)
+        if not store._transaction(lambda c: c.execute("DELETE FROM agent_profiles WHERE name=?", (name,)).rowcount):
+            raise HTTPException(404, "Agent profile not found")
+        return {"deleted": True}
+
+    @app.get("/api/runs/{run_id}")
+    async def run_detail(run_id: str):
+        detail = ledger.detail(valid_id(run_id))
+        if detail is None:
+            raise HTTPException(404, "Run not found")
+        return detail
+
+    @app.get("/api/runs/{run_id}/artifacts/{step_id}")
+    async def artifact(run_id: str, step_id: str):
+        result = ledger.artifact(valid_id(run_id), valid_id(step_id))
+        if result is None:
+            raise HTTPException(404, "Artifact not found")
+        return {"artifact": result}
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def resume(run_id: str, request: Request):
+        guard(request)
+        try:
+            return {"run": runtime.resume(valid_id(run_id))}
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @app.get("/api/repositories")
+    async def repositories():
+        return {"repositories": workspaces.repositories()}
+
+    @app.post("/api/repositories")
+    async def register(request: Request):
+        guard(request)
+        data = await body(request)
+        path = data.get("path")
+        if not isinstance(path, str) or not path or len(path) > 4096:
+            raise HTTPException(422, "Provide a local Git repository path")
+        return {"repository": await git_action(workspaces.register, path)}
+
+    @app.get("/api/coding/tasks")
+    async def tasks():
+        return {"tasks": workspaces.tasks()}
+
+    @app.post("/api/coding/tasks")
+    async def create_task(request: Request):
+        guard(request)
+        data = await body(request)
+        return {"task": await git_action(workspaces.create, valid_id(data.get("repository_id")))}
+
+    @app.get("/api/coding/tasks/{task_id}")
+    async def get_task(task_id: str):
+        task = workspaces.task(valid_id(task_id))
+        if task is None:
+            raise HTTPException(404, "Coding workspace not found")
+        return {"task": task}
+
+    @app.get("/api/coding/tasks/{task_id}/review")
+    async def review(task_id: str, request: Request):
+        guard(request)
+        result = await git_action(workspaces.review, valid_id(task_id))
+        if result is None:
+            raise HTTPException(404, "Coding workspace not found")
+        return result
+
+    @app.post("/api/coding/tasks/{task_id}/decision")
+    async def decision(task_id: str, request: Request):
+        guard(request)
+        data = await body(request)
+        value = data.get("decision")
+        if value not in ("accepted", "discarded"):
+            raise HTTPException(422, "Decision must be accepted or discarded")
+        result = await git_action(workspaces.decide, valid_id(task_id), value, data.get("digest"))
+        if result is None:
+            raise HTTPException(404, "Coding workspace not found")
+        return {"task": result}
+
+
+async def git_action(action, *args):
+    try:
+        return await asyncio.to_thread(action, *args)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        raise HTTPException(409, str(exc)) from None

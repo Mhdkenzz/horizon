@@ -1,0 +1,367 @@
+import json
+import shutil
+import subprocess
+
+import pytest
+from fastapi.testclient import TestClient
+
+from horizon.api import create_app
+from horizon.coding import ENV
+from horizon.ledger import Ledger
+from horizon.providers import ProviderRegistry
+from horizon.runtime import Runtime
+from horizon.store import Store
+from horizon.tools import Toolbox
+
+
+class ScriptedProvider(ProviderRegistry):
+    model = "test-model"
+    provider_id = "ollama"
+
+    def __init__(self, respond):
+        self.respond = respond
+        self.requests = []
+
+    def resolve(self, provider_id=None, model=None):
+        return self
+
+    def get_profile(self, provider_id=None):
+        return {"id": provider_id or self.provider_id, "model": self.model, "configured": True}
+
+    async def discover_models(self, provider_id=None):
+        return [self.model]
+
+    async def complete(self, messages, tools=None):
+        self.requests.append(messages)
+        return self.respond(len(self.requests), messages, tools)
+
+
+def text(content="done", **metadata):
+    return {"role": "assistant", "content": content, **metadata}
+
+
+def use(name, **args):
+    return text("", tool_calls=[{"function": {"name": name, "arguments": json.dumps(args)}}])
+
+
+def application(tmp_path, provider):
+    return create_app(tmp_path / "horizon.sqlite", tmp_path / "chat", registry=provider)
+
+
+def start(client, **payload):
+    thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+    response = client.post(f"/api/conversations/{thread}/runs",
+                           json={"content": "Complete the task.", "criteria": ["Task is done"], **payload})
+    assert response.status_code == 200, response.text
+    return response.json()["run"]["id"]
+
+
+def finish(client, run):
+    stream = client.get(f"/api/runs/{run}/events")
+    assert stream.status_code == 200
+    return client.get(f"/api/runs/{run}").json()
+
+
+def test_large_artifact_and_mutation_receipt_survive_context_compaction(tmp_path):
+    def respond(turn, messages, tools):
+        if turn == 1:
+            return use("write_file", path="note.txt", content="A" * 10_000)
+        if turn == 2:
+            assert "note.txt" in messages[0]["content"] and "succeeded" in messages[0]["content"]
+            assert max(len(m.get("content", "")) for m in messages) < 8000
+            return use("read_file", path="note.txt")
+        return text()
+    provider = ScriptedProvider(respond)
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        run = start(client, budgets={"context_chars": 8000})
+        detail = finish(client, run)
+        assert detail["run"]["status"] == "completed", detail
+        write, read = [step for step in detail["steps"] if step["kind"] == "tool"]
+        assert write["status"] == "succeeded"
+        assert read["result"]["artifact"]
+        assert len(client.get(f"/api/runs/{run}/artifacts/{read['id']}").json()["artifact"]["content"]) == 10_000
+        assert client.get(f"/api/runs/{run}/artifacts/{write['id']}").status_code == 404
+
+
+def test_partial_provider_response_does_not_execute_tools_or_create_episode(tmp_path):
+    provider = ScriptedProvider(lambda *_: {
+        **use("write_file", path="forbidden.txt", content="should never write"),
+        "content": "Partial answer", "finish_reason": "length",
+        "usage": {"prompt_tokens": 123, "completion_tokens": 99},
+    })
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        run = start(client)
+        detail = finish(client, run)
+        assert detail["run"]["status"] == "incomplete"
+        assert not (tmp_path / "chat" / "forbidden.txt").exists()
+        step, = detail["steps"]
+        assert step["result"]["finish_reason"] == "length"
+        assert step["result"]["usage"]["prompt_tokens"] == 123 and step["result"]["duration_ms"] >= 0
+        assert client.get(f"/api/runs/{run}/episode").status_code == 404
+
+
+def test_exhausted_tool_budget_is_incomplete(tmp_path):
+    provider = ScriptedProvider(lambda turn, *_: use("list_files") if turn == 1 else text("Blocked."))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        detail = finish(client, start(client, budgets={"tool_calls": 1}))
+        assert detail["run"]["status"] == "incomplete"
+        assert "budget" in detail["run"]["error"].lower()
+
+
+def test_atomic_finalization_and_unknown_mutation_recovery(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "test-model", "chat", "do task", {})["id"]
+    with store._connection() as conn:
+        conn.execute("""CREATE TRIGGER deny_episode BEFORE INSERT ON episodes
+                        BEGIN SELECT RAISE(ABORT, 'deny'); END""")
+    import sqlite3
+    with pytest.raises(sqlite3.IntegrityError):
+        ledger.finish(run, "completed", episode=("goal", "result"))
+    assert store.get_run(run)["status"] == "running"
+    assert [event["kind"] for event in store.events(run)] == ["run_started"]
+    step = ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+    assert ledger.recover() == 1
+    assert ledger.steps(run)[0]["id"] == step and ledger.steps(run)[0]["status"] == "unknown"
+    assert store.get_run(run)["status"] == "interrupted"
+    runtime = Runtime(store, Toolbox(tmp_path), ScriptedProvider(lambda *_: text()))
+    with pytest.raises(ValueError, match="unknown outcome"):
+        runtime.resume(run)
+    assert ledger.recover() == 0
+
+
+def test_resume_reuses_confirmed_receipt_and_rejects_duplicate_write(tmp_path):
+    def respond(turn, *_):
+        if turn in {1, 3}:
+            return use("write_file", path="note.txt", content="once")
+        return text("partial", finish_reason="length") if turn == 2 else text("finished")
+    provider = ScriptedProvider(respond)
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        run = start(client)
+        assert finish(client, run)["run"]["status"] == "incomplete"
+        (tmp_path / "chat" / "note.txt").write_text("external edit")
+        result = client.post(f"/api/runs/{run}/resume")
+        assert result.status_code == 200, result.text
+        child = result.json()["run"]["id"]
+        assert finish(client, child)["inputs"]["parent_id"] == run
+        assert (tmp_path / "chat" / "note.txt").read_text() == "external edit"
+        events = client.get(f"/api/runs/{child}/events").text
+        assert '"recovered": true' in events
+
+
+def test_planner_falls_back_to_prompt_instead_of_inventing_criteria(tmp_path):
+    provider = ScriptedProvider(lambda turn, *_: text('["Invented requirement"]') if turn == 1 else text())
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = client.post(f"/api/conversations/{thread}/runs", json={"content": "Fix overflow. Keep the signature."}).json()["run"]["id"]
+        criteria = finish(client, run)["criteria"]
+        assert [item["description"] for item in criteria] == ["Fix overflow.", "Keep the signature."]
+        assert all(item["status"] == "pending" for item in criteria)
+
+
+def git(repository, *args):
+    return subprocess.check_output(["git", "-C", str(repository), *args], env=ENV, text=True).strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    git(repository, "init", "-q")
+    (repository / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    git(repository, "add", "calc.py")
+    git(repository, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "initial")
+    return repository
+
+
+PATCH = """diff --git a/calc.py b/calc.py
+--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a - b
++    return a + b
+"""
+
+
+@pytest.mark.skipif(not shutil.which("bwrap"), reason="Bubblewrap required for coding verification")
+def test_coding_accept_requires_review_digest_and_uses_verified_worktree(tmp_path, repo, monkeypatch):
+    monkeypatch.setenv("HORIZON_TEST_PRIVATE", "private")
+    probe = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr",
+                            "--symlink", "usr/lib64", "/lib64", "--", "/usr/bin/true"], capture_output=True)
+    if probe.returncode:
+        pytest.skip("Bubblewrap namespaces unavailable")
+    def respond(turn, messages, _):
+        system = messages[0]["content"]
+        criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
+        criterion = criteria[0]["id"]
+        if turn == 1:
+            return use("run_verification", criteria=[criterion])
+        if turn == 2:
+            failing = next(json.loads(item["content"]) for item in reversed(messages)
+                           if item.get("name") == "run_verification")
+            assert failing["returncode"] != 0
+            return use("apply_patch", patch=PATCH)
+        if turn == 3:
+            return use("run_verification", criteria=[criterion])
+        if turn == 4:
+            verify = next(json.loads(item["content"]) for item in reversed(messages)
+                          if item.get("name") == "run_verification")
+            assert verify["returncode"] == 0, verify
+            return use("check_criterion", criterion_id=criterion, step_id=verify["step_id"], note="Exit 0")
+        return text("Verified.")
+    provider = ScriptedProvider(respond)
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        run = start(client, mode="coding", task_id=task["id"], verification=[
+            "python3", "-c", "import os, calc; assert calc.add(2,3)==5; assert 'HORIZON_TEST_PRIVATE' not in os.environ"])
+        detail = finish(client, run)
+        assert detail["run"]["status"] == "completed", detail
+        assert detail["criteria"][0]["status"] == "verified" and detail["criteria"][0]["evidence"]
+        assert "a - b" in (repo / "calc.py").read_text()
+        resource = f"/api/coding/tasks/{task['id']}"
+        review = client.get(resource + "/review").json()
+        assert "+    return a + b" in review["diff"]
+        assert client.post(resource + "/decision", json={"decision": "accepted", "digest": "wrong"}).status_code == 409
+        from pathlib import Path
+        file = Path(task["path"]) / "calc.py"
+        saved = file.read_text()
+        file.write_text(saved + "\n# An out-of-band edit\n")
+        assert client.post(resource + "/decision", json={"decision": "accepted", "digest": review["digest"]}).status_code == 409
+        file.write_text(saved)
+        decision = client.post(resource + "/decision", json={"decision": "accepted", "digest": review["digest"]})
+        assert decision.status_code == 200, decision.text
+        accepted = decision.json()["task"]
+        assert git(repo, "rev-parse", accepted["branch"]) == accepted["commit_id"]
+        assert git(repo, "status", "--porcelain") == ""
+        assert not app.state.workspaces.task(task["id"])["status"] == "open"
+
+
+def test_checklist_evidence_must_be_successful_and_current(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    thread = store.create_conversation()["id"]
+    run = ledger.start(thread, "ollama", "test", "coding", "fix", {})["id"]
+    ledger.set_plan(run, ["Tests pass"])
+    criterion = ledger.criteria(run)[0]["id"]
+    unsuccessful = ledger.begin_step(run, "tool", "run_verification", None, {"criteria": [criterion]})
+    ledger.finish_step(unsuccessful, "failed", {"returncode": 1})
+    assert "error" in ledger.check(run, criterion, unsuccessful, "guessed")
+    passed = ledger.begin_step(run, "tool", "run_verification", None, {"criteria": [criterion]})
+    ledger.finish_step(passed, "succeeded", {"returncode": 0})
+    assert ledger.check(run, criterion, passed, "passes")["verified"] == criterion
+    changed = ledger.begin_step(run, "tool", "apply_patch", None, {}, mutates=True)
+    ledger.finish_step(changed, "succeeded", {"applied": True})
+    assert "error" in ledger.check(run, criterion, passed, "previous test passes")
+
+
+def test_cli_and_frontend_share_threads_selection_profiles_and_skills(tmp_path, monkeypatch, capsys):
+    from horizon import cli
+
+    app = application(tmp_path, ScriptedProvider(lambda *_: text()))
+    with TestClient(app, base_url="http://127.0.0.1") as api:
+        client_name = cli.Client
+
+        class SharedClient(client_name):
+            def __init__(self, url):
+                self.http = TestClient(app, base_url="http://127.0.0.1/api/")
+
+        monkeypatch.setattr(cli, "Client", SharedClient)
+
+        def command(*args):
+            assert cli.main(list(args)) == 0, args
+            return json.loads(capsys.readouterr().out)
+
+        room = command("room", "create", "Review room")["conversation"]
+        assert api.get("/api/selection").json()["conversation_id"] == room["id"]
+        assert api.get("/api/conversations").json()["conversations"][0]["mode"] == "agent_room"
+        command("room", "rename", room["id"], "Design review")
+        assert api.get(f"/api/conversations/{room['id']}").json()["conversation"]["title"] == "Design review"
+        command("room", "archive", room["id"])
+        assert api.get("/api/conversations").json()["conversations"] == []
+        command("room", "restore", room["id"])
+        assert api.get("/api/conversations").json()["conversations"][0]["id"] == room["id"]
+        command("agent", "set", "reviewer", "--instructions", "Read before editing", "--read-only")
+        assert api.get("/api/agents").json()["agents"][0]["config"]["allow_writes"] is False
+        command("model", "select", "ollama", "selected-model")
+        config = api.get("/api/config").json()
+        assert config["default_provider"] == "ollama" and config["providers"][0]["default_model"] == "selected-model"
+        skill = command("skill", "create", "--title", "Small changes", "--description", "Keep patches small",
+                        "--instructions", "Read the file first")["skill"]
+        command("skill", "activate", skill["id"])
+        assert api.get("/api/skills?status=active").json()["skills"][1]["id"] == skill["id"]
+        assert "horizon code review" in command("skill", "show", "horizon-cli")["skill"]["instructions"]
+
+
+def test_repo_scoped_memory_excludes_other_repositories(tmp_path):
+    store = Store(tmp_path / "memory.sqlite")
+    store.add_memory("Local deployment uses Jupiter")
+    store.add_memory("Deployment uses Saturn", repository_id="repo-a")
+    store.add_memory("Deployment uses Neptune", repository_id="repo-b")
+    store.add_memory("Deployment convention for my account", scope="user")
+    matches = store.search_memories("What deployment should I use?", repository_id="repo-a")
+    assert {item["content"] for item in matches} == {
+        "Deployment uses Saturn", "Deployment convention for my account"
+    }
+
+
+def test_targeted_edits_require_unique_preimage_and_discard_preserves_source(tmp_path, repo):
+    from pathlib import Path
+
+    from horizon.coding import CodingTools, Workspaces
+
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    toolbox = CodingTools(task["path"], [])
+    with pytest.raises(ValueError, match="exact excerpt"):
+        toolbox._replace("calc.py", "missing excerpt", "replacement")
+    assert toolbox._replace("calc.py", "return a - b", "return a + b")["path"] == "calc.py"
+    assert "+    return a + b" in workspaces.review(task["id"])["diff"]
+    assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    assert not Path(task["path"]).exists()
+    assert "a - b" in (repo / "calc.py").read_text()
+
+
+def test_schema_validation_and_profile_permissions_prevent_execution(tmp_path):
+    def respond(turn, *_):
+        if turn == 1:
+            return use("read_file", path=123)
+        if turn == 2:
+            return use("write_file", path="forbidden.txt", content="never written")
+        return text()
+    provider = ScriptedProvider(respond)
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/reader", json={"allow_writes": False}).status_code == 200
+        run = start(client, agent="reader", allow_writes=True)
+        detail = finish(client, run)
+        assert detail["run"]["status"] == "completed"
+        assert all(step["kind"] != "tool" for step in detail["steps"])
+        events = client.get(f"/api/runs/{run}/events").text
+        assert "path must be string" in events and "Unknown or unavailable tool" in events
+        assert not (tmp_path / "chat" / "forbidden.txt").exists()
+
+
+def test_builtin_skill_is_discovered_then_loaded_in_pages(tmp_path):
+    def respond(turn, messages, _):
+        if turn == 1:
+            assert "horizon-cli" in messages[0]["content"]
+            assert "horizon code accept" not in messages[0]["content"]
+            return use("load_skill", skill_id="horizon-cli")
+        page = next(json.loads(message["content"]) for message in reversed(messages)
+                    if message.get("name") == "load_skill")
+        if turn == 2:
+            assert page["text"].startswith("---")
+            return use("load_skill", skill_id="horizon-cli", offset=page["next_offset"])
+        assert page["text"]
+        return text()
+    with TestClient(application(tmp_path, ScriptedProvider(respond)), base_url="http://127.0.0.1") as client:
+        detail = finish(client, start(client, content="Use the Horizon CLI to explain thread selection."))
+        assert detail["run"]["status"] == "completed"
+        assert [step["name"] for step in detail["steps"] if step["kind"] == "tool"] == ["load_skill", "load_skill"]

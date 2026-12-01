@@ -1,0 +1,301 @@
+"""Horizon CLI. All state changes go through the same API as the browser."""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import sys
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+
+def subcommands(parser, names):
+    actions = parser.add_subparsers(dest="action", required=True)
+    return {name: actions.add_parser(name) for name in names.split()}
+
+
+def options(parser, names):
+    for name in names.split():
+        parser.add_argument(name)
+
+
+def message_options(parser, *, new=True):
+    parser.add_argument("message", help="Message text, or - to read stdin")
+    parser.add_argument("--thread", help="Thread ID. Defaults to the shared selection.")
+    if new:
+        parser.add_argument("--new", action="store_true", help="Create a new thread")
+    parser.add_argument("--agent", help="Saved agent profile")
+    parser.add_argument("--provider")
+    parser.add_argument("--model")
+    parser.add_argument("--criteria", action="append", help="One explicit acceptance criterion. Repeat as needed.")
+    parser.add_argument("--budgets", type=json.loads, help="JSON object overriding execution budgets")
+    parser.add_argument("--read-only", action="store_true")
+    parser.add_argument("--wait", action="store_true", help="Stream the run until it stops")
+
+
+def parser():
+    root = argparse.ArgumentParser(prog="horizon", description="Operate your local Horizon workspace.")
+    root.add_argument("--url", default=os.getenv("HORIZON_URL", "http://127.0.0.1:8787"), help="Local Horizon API base URL")
+    groups = root.add_subparsers(dest="group", required=True)
+    serve = groups.add_parser("serve", help="Start the local server")
+    serve.add_argument("--port", type=int, default=8787)
+    message_options(groups.add_parser("send", help="Send a chat message"))
+    for group in ("thread", "room"):
+        actions = subcommands(groups.add_parser(group), "create list show switch rename archive restore send")
+        actions["create"].add_argument("title", nargs="?", default="New conversation")
+        actions["list"].add_argument("--archived", action="store_true", help="Include archived threads")
+        for action in ("show", "switch", "archive", "restore"):
+            options(actions[action], "id")
+        options(actions["rename"], "id title")
+        message_options(actions["send"])
+    actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start")
+    actions["list"].add_argument("--thread")
+    actions["watch"].add_argument("--after", type=int, default=0, help="Only stream events after this cursor")
+    for action in ("show", "watch", "cancel", "resume", "artifact", "outcome"):
+        options(actions[action], "id")
+    actions["resume"].add_argument("--wait", action="store_true")
+    options(actions["artifact"], "step")
+    actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
+    message_options(actions["start"])
+    actions = subcommands(groups.add_parser("model"), "list select")
+    options(actions["select"], "provider model")
+    actions = subcommands(groups.add_parser("agent"), "list set delete")
+    for action in ("set", "delete"):
+        options(actions[action], "name")
+    for flag in ("provider", "model", "instructions"):
+        actions["set"].add_argument(f"--{flag}")
+    actions["set"].add_argument("--budgets", type=json.loads)
+    actions["set"].add_argument("--read-only", action="store_true")
+    actions = subcommands(groups.add_parser("memory"), "list add update delete")
+    options(actions["add"], "content")
+    actions["add"].add_argument("--scope", choices=("user", "project"), default="project")
+    actions["add"].add_argument("--repo", help="Scope this memory to a registered repository")
+    options(actions["update"], "id content")
+    options(actions["delete"], "id")
+    actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause")
+    actions["list"].add_argument("--status", choices=("draft", "active", "paused"))
+    for action in ("show", "edit", "activate", "pause"):
+        options(actions[action], "id")
+    for flag in ("title", "description", "instructions"):
+        actions["edit"].add_argument(f"--{flag}")
+        actions["create"].add_argument(f"--{flag}", required=True)
+    actions = subcommands(groups.add_parser("repo"), "list add")
+    options(actions["add"], "path")
+    actions = subcommands(groups.add_parser("code"), "list start review accept discard")
+    options(actions["start"], "repository")
+    message_options(actions["start"], new=False)
+    actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\'')
+    for action in ("review", "accept", "discard"):
+        options(actions[action], "id")
+    actions["accept"].add_argument("--digest", required=True, help="Digest returned by code review")
+    return root
+
+
+class Client:
+    def __init__(self, url):
+        address = urlsplit(url)
+        host = address.hostname
+        if (address.scheme not in {"http", "https"} or not host or address.username or address.password
+                or address.path not in {"", "/"} or address.query or address.fragment or not self.loopback(host)):
+            raise ValueError("Horizon URL must be a loopback HTTP origin")
+        self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=30, trust_env=False)
+
+    @staticmethod
+    def loopback(host):
+        if host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
+    @staticmethod
+    def check(response):
+        if response.is_error:
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            raise ValueError(detail or f"HTTP {response.status_code}")
+
+    def call(self, method, path, body=None, **params):
+        response = self.http.request(method, path, json=body, params=params)
+        self.check(response)
+        return response.json()
+
+    def watch(self, run_id, after=0):
+        with self.http.stream("GET", f"runs/{quote(run_id, safe='')}/events", params={"after": after},
+                              timeout=httpx.Timeout(30, read=None)) as response:
+            if response.is_error:
+                response.read()
+                self.check(response)
+            for line in response.iter_lines():
+                if line.startswith("data: "):
+                    print(json.dumps(json.loads(line[6:]), ensure_ascii=False), flush=True)
+        return self.call("GET", f"runs/{quote(run_id, safe='')}")["run"]
+
+    def selected(self, requested=None):
+        return requested or self.call("GET", "selection")["conversation_id"]
+
+    def select(self, ident):
+        return self.call("PUT", "selection", {"conversation_id": ident})
+
+    def create(self, title, mode):
+        value = self.call("POST", "conversations", {"title": title, "mode": mode})
+        self.select(value["conversation"]["id"])
+        return value
+
+
+def output(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2), flush=True)
+
+
+def fields(args, names):
+    return {name: getattr(args, name) for name in names.split() if getattr(args, name) is not None}
+
+
+def send(client, args, mode=None):
+    goal = sys.stdin.read() if args.message == "-" else args.message
+    if not goal.strip() or len(goal) > 100_000:
+        raise ValueError("Message must contain 1 to 100000 characters")
+    if getattr(args, "new", False) and args.thread:
+        raise ValueError("Choose either --new or --thread")
+    if mode == "agent_room" and not args.thread and not args.new:
+        selected = client.selected()
+        if selected and client.call("GET", f"conversations/{quote(selected, safe='')}")["conversation"]["mode"] != mode:
+            args.new = True
+    thread = None if getattr(args, "new", False) else client.selected(args.thread)
+    if thread and mode == "agent_room":
+        if client.call("GET", f"conversations/{quote(thread, safe='')}")["conversation"]["mode"] != mode:
+            raise ValueError("Select an Agent Room thread")
+    if not thread or mode == "coding" and not args.thread:
+        thread = client.create("New conversation", mode or "chat")["conversation"]["id"]
+    payload = {"content": goal, **fields(args, "agent provider model criteria budgets")}
+    if mode:
+        payload["mode"] = mode
+    if args.read_only:
+        payload["allow_writes"] = False
+    task = None
+    if mode == "coding":
+        task = client.call("POST", "coding/tasks", {"repository_id": args.repository})["task"]
+        payload["task_id"] = task["id"]
+        if args.verify is not None:
+            payload["verification"] = args.verify
+    result = client.call("POST", f"conversations/{quote(thread, safe='')}/runs", payload)
+    client.select(thread)
+    if task:
+        result["task"] = task
+    return follow(client, result, args.wait)
+
+
+def follow(client, result, wait):
+    if not wait:
+        return result
+    output(result)
+    return {"run": client.watch(result["run"]["id"])}
+
+
+def dispatch(client, args):
+    group, action = args.group, getattr(args, "action", None)
+    ident = quote(getattr(args, "id", ""), safe="")
+    if group == "send" or action in {"send", "start"}:
+        return send(client, args, {"room": "agent_room", "code": "coding"}.get(group))
+    if group in {"thread", "room"}:
+        mode = "agent_room" if group == "room" else "chat"
+        if action == "create":
+            return client.create(args.title, mode)
+        if action == "list":
+            data = client.call("GET", "conversations", include_archived=args.archived)
+            return {"conversations": [item for item in data["conversations"]
+                                      if group != "room" or item["mode"] == mode]}
+        if action == "show":
+            return client.call("GET", f"conversations/{ident}")
+        if action == "switch":
+            return client.select(args.id)
+        changes = {"title": args.title} if action == "rename" else {"archived": action == "archive"}
+        return client.call("PATCH", f"conversations/{ident}", changes)
+    if group == "run":
+        if action == "list":
+            thread = client.selected(args.thread)
+            if not thread:
+                raise ValueError("Select a thread or pass --thread")
+            return {"runs": client.call("GET", f"conversations/{quote(thread, safe='')}")["runs"]}
+        if action == "show":
+            return client.call("GET", f"runs/{ident}")
+        if action == "watch":
+            return {"run": client.watch(args.id, args.after)}
+        if action == "artifact":
+            return client.call("GET", f"runs/{ident}/artifacts/{quote(args.step, safe='')}")
+        if action == "outcome":
+            return client.call("POST", f"runs/{ident}/outcome", {"outcome": args.outcome})
+        result = client.call("POST", f"runs/{ident}/{action}")
+        return follow(client, result, args.wait) if action == "resume" else result
+    if group == "model":
+        if action == "select":
+            return client.call("PUT", "models/default", {"provider": args.provider, "model": args.model})
+        return client.call("GET", "config")
+    if group == "agent":
+        if action == "list":
+            return client.call("GET", "agents")
+        path = f"agents/{quote(args.name, safe='')}"
+        if action == "delete":
+            return client.call("DELETE", path)
+        profile = fields(args, "provider model instructions budgets")
+        if args.read_only:
+            profile["allow_writes"] = False
+        return client.call("PUT", path, profile)
+    if group == "memory":
+        if action == "list":
+            return client.call("GET", "memories")
+        if action == "add":
+            memory = {"content": args.content, "scope": args.scope}
+            if args.repo:
+                memory["repository_id"] = args.repo
+            return client.call("POST", "memories", memory)
+        return client.call("DELETE" if action == "delete" else "PATCH", f"memories/{ident}",
+                           None if action == "delete" else {"content": args.content})
+    if group == "skill":
+        if action == "list":
+            return client.call("GET", "skills", **({"status": args.status} if args.status else {}))
+        if action == "show":
+            return client.call("GET", f"skills/{ident}")
+        if action == "create":
+            return client.call("POST", "skills", fields(args, "title description instructions"))
+        changes = fields(args, "title description instructions") if action == "edit" else {
+            "status": "active" if action == "activate" else "paused"}
+        return client.call("PATCH", f"skills/{ident}", changes)
+    if group == "repo":
+        if action == "list":
+            return client.call("GET", "repositories")
+        return client.call("POST", "repositories", {"path": args.path})
+    if action == "list":
+        return client.call("GET", "coding/tasks")
+    if action == "review":
+        return client.call("GET", f"coding/tasks/{ident}/review")
+    payload = {"decision": "accepted", "digest": args.digest} if action == "accept" else {"decision": "discarded"}
+    return client.call("POST", f"coding/tasks/{ident}/decision", payload)
+
+
+def main(argv=None):
+    args = parser().parse_args(sys.argv[1:] if argv is None else argv)
+    if args.group == "serve":
+        from .__main__ import serve
+        serve(args.port)
+        return 0
+    try:
+        client = Client(args.url)
+        with client.http:
+            result = dispatch(client, args)
+            output(result)
+            if isinstance(result, dict) and result.get("run", {}).get("status") in {
+                "incomplete", "failed", "cancelled", "interrupted"
+            } and (getattr(args, "wait", False) or getattr(args, "action", None) == "watch"):
+                return 1
+    except (ValueError, httpx.HTTPError) as exc:
+        print(f"horizon: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    return 0
