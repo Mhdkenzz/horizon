@@ -363,7 +363,7 @@ def test_schema_validation_and_profile_permissions_prevent_execution(tmp_path):
         assert detail["run"]["status"] == "completed"
         assert all(step["kind"] != "tool" for step in detail["steps"])
         events = client.get(f"/api/runs/{run}/events").text
-        assert "path must be string" in events and "Unknown or unavailable tool" in events
+        assert "path must be string" in events and "write_file' is not exposed in this run" in events
         assert not (tmp_path / "chat" / "forbidden.txt").exists()
 
 

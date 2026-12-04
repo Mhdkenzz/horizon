@@ -1,0 +1,61 @@
+package dev.horizon.voice;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+
+import java.nio.charset.StandardCharsets;
+import java.security.Key;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.spec.GCMParameterSpec;
+
+/** Encrypts credentials at rest with a non-exportable Android Keystore key. */
+final class SecretStore {
+    private static final String KEY_ALIAS = "horizon.voice.credentials.v1";
+    private final SharedPreferences prefs;
+    private final KeyStore keyStore;
+
+    SecretStore(Context context) throws Exception {
+        prefs = context.getSharedPreferences("encrypted_credentials", Context.MODE_PRIVATE);
+        keyStore = KeyStore.getInstance("AndroidKeyStore");
+        keyStore.load(null);
+        if (!keyStore.containsAlias(KEY_ALIAS)) {
+            KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build());
+            generator.generateKey();
+        }
+    }
+
+    synchronized void put(String name, String value) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, (Key) keyStore.getKey(KEY_ALIAS, null));
+        byte[] encrypted = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
+        prefs.edit()
+                .putString(name + ".iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                .putString(name + ".value", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .apply();
+    }
+
+    synchronized String get(String name) throws Exception {
+        String iv = prefs.getString(name + ".iv", null);
+        String value = prefs.getString(name + ".value", null);
+        if (iv == null || value == null) return "";
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, (Key) keyStore.getKey(KEY_ALIAS, null),
+                new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
+        return new String(cipher.doFinal(Base64.decode(value, Base64.NO_WRAP)), StandardCharsets.UTF_8);
+    }
+
+    synchronized void remove(String name) {
+        prefs.edit().remove(name + ".iv").remove(name + ".value").apply();
+    }
+}

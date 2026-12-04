@@ -1,0 +1,71 @@
+package dev.horizon.voice;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
+final class OpenRouterClient {
+    static String ask(String apiKey, String model, String userText, String previous) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        JSONArray messages = new JSONArray();
+        messages.put(new JSONObject()
+                .put("role", "system")
+                .put("content", "You are a concise, helpful voice assistant. Use web search for current facts and web fetch to inspect useful pages. Cite sources with markdown links. Keep spoken answers clear and brief."));
+        if (previous != null && !previous.isEmpty()) {
+            messages.put(new JSONObject().put("role", "assistant").put("content", previous));
+        }
+        messages.put(new JSONObject().put("role", "user").put("content", userText));
+        body.put("messages", messages);
+        JSONArray tools = new JSONArray();
+        tools.put(new JSONObject().put("type", "openrouter:web_search"));
+        tools.put(new JSONObject().put("type", "openrouter:web_fetch"));
+        body.put("tools", tools);
+
+        HttpURLConnection connection = (HttpURLConnection) new URL("https://openrouter.ai/api/v1/chat/completions").openConnection();
+        connection.setRequestMethod("POST");
+        connection.setConnectTimeout(20000);
+        connection.setReadTimeout(90000);
+        connection.setDoOutput(true);
+        connection.setRequestProperty("Authorization", "Bearer " + apiKey);
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setRequestProperty("HTTP-Referer", "https://horizon.local/");
+        connection.setRequestProperty("X-Title", "Horizon Voice");
+        byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+        try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
+        int code = connection.getResponseCode();
+        InputStream stream = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        String response = read(stream);
+        connection.disconnect();
+        JSONObject result = new JSONObject(response);
+        if (code >= 400) {
+            String message = result.optJSONObject("error") == null
+                    ? "OpenRouter request failed (HTTP " + code + ")"
+                    : result.optJSONObject("error").optString("message", "OpenRouter request failed");
+            throw new IllegalStateException(message);
+        }
+        JSONArray choices = result.optJSONArray("choices");
+        if (choices == null || choices.length() == 0) throw new IllegalStateException("OpenRouter returned no answer");
+        JSONObject message = choices.getJSONObject(0).optJSONObject("message");
+        String content = message == null ? "" : message.optString("content", "");
+        if (content.trim().isEmpty()) throw new IllegalStateException("The selected model returned an empty answer");
+        return content.trim();
+    }
+
+    private static String read(InputStream stream) throws Exception {
+        if (stream == null) return "{}";
+        StringBuilder result = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) result.append(line);
+        }
+        return result.toString();
+    }
+}

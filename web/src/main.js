@@ -6,7 +6,7 @@ import { createModelPicker, createProviderSettings } from "./models.js";
 const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
 const GOAL_SESSION_KEY = "horizon:goal-workflow";
-const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyPaged: false, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, source: null, activity: null, activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], memoriesLoaded: false, skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, sharedSync: false, goalWorkflow: null, slashOpen: false };
+const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyPaged: false, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], memoriesLoaded: false, skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, sharedSync: false, goalWorkflow: null, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
 const memoryDraft = { content: "", kind: "note", scope: "project", repositoryId: "", key: "", expires: "" };
@@ -68,7 +68,7 @@ function buildShell() {
   const scroll = el("div", { class: "chat-scroll", id: "chat-scroll", "aria-live": "polite", "aria-relevant": "additions text" });
   const activity = el("div", { class: "activity-area", id: "activity-area", "aria-live": "polite" });
   const thread = el("div", { class: "message-thread", id: "message-thread" });
-  scroll.append(activity, thread);
+  scroll.append(thread, activity);
   const composer = el("div", { class: "composer-wrap" });
   const slashMenu = el("div", { class: "slash-menu", id: "slash-menu", role: "listbox", "aria-label": "Commands", hidden: true });
   const composerCard = el("form", { class: "composer-card", id: "composer-form" });
@@ -318,7 +318,7 @@ function setView(view, userInitiated = false) {
   const active = state.conversations.find(item => item.id === state.currentId);
   let restoreId = active ? null : state.currentByView[state.view];
   if (active && (state.view === "agents" ? !isAgentConversation(active) : isAgentConversation(active))) {
-    state.currentId = null; state.currentAgents = []; state.messages = []; state.messageNodeCache.clear(); state.mode = "chat"; state.latestRun = null; state.completedRun = null; state.activity = null;
+    state.currentId = null; state.currentAgents = []; state.messages = []; state.messageNodeCache.clear(); state.mode = "chat"; state.latestRun = null; state.completedRun = null; state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = null;
     state.roomAgents = []; tasks.load(null);
     restoreId = state.currentByView[state.view];
   }
@@ -447,8 +447,40 @@ function activityCard(title, detail = "", status = "working") {
   card.append(spinner, el("div", { class: "activity-copy" }, el("span", { class: "activity-title" }, title), detail ? el("span", { class: "activity-detail" }, detail) : null));
   return card;
 }
+function setRunActivity(next) {
+  state.activity = next;
+}
+function upsertActivityStep(id, changes) {
+  if (!id) return;
+  const index = state.activityHistory.findIndex(item => item.id === id);
+  if (index < 0) state.activityHistory.push({ id, ...changes });
+  else state.activityHistory[index] = { ...state.activityHistory[index], ...changes };
+  const active = state.activityHistory.filter(item => item.status === "working");
+  const finished = state.activityHistory.filter(item => item.status !== "working").slice(-4);
+  state.activityHistory = [...finished, ...active];
+}
+function finishActiveActivitySteps(status, suffix = "") {
+  state.activityHistory = state.activityHistory.map(item => item.status === "working" ? {
+    ...item, status, detail: [item.detail, suffix].filter(Boolean).join(" · "),
+  } : item);
+}
+function finishRoomAgents(status) {
+  state.roomAgents = state.roomAgents.map(agent => agent.state === "Finished"
+    ? agent : { ...agent, state });
+}
+function resetRunActivityFor(runId, conversationId = state.currentId) {
+  if (state.activityRunId !== runId || state.activityConversationId !== conversationId) {
+    state.activityHistory = [];
+    state.activity = null;
+    state.completedRun = null;
+    state.roomAgents = [];
+  }
+  state.activityRunId = runId;
+  state.activityConversationId = conversationId;
+}
 function renderActivity() {
-  const activityKey = JSON.stringify([state.roomAgents, state.activity, state.completedRun]);
+  const keepActivityInView = (state.running || state.sending || state.busy) && nearMessageBottom();
+  const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun]);
   if (activityKey !== state.activityRenderKey) {
     state.activityRenderKey = activityKey;
     ui.activity.replaceChildren();
@@ -461,6 +493,15 @@ function renderActivity() {
         room.append(row);
       });
       ui.activity.append(room);
+    }
+    if (state.activityHistory.length) {
+      const history = el("div", { class: "activity-history", "aria-label": "Recent run activity" });
+      state.activityHistory.forEach(item => {
+        const card = activityCard(item.title, item.detail, item.status);
+        if (item.output) card.append(el("pre", { class: "tool-output" }, item.output));
+        history.append(card);
+      });
+      ui.activity.append(history);
     }
     if (state.activity) {
       const card = activityCard(state.activity.title, state.activity.detail, state.activity.status);
@@ -483,6 +524,7 @@ function renderActivity() {
   ui.stopButton.hidden = !state.running;
   ui.sendButton.disabled = state.running || state.busy;
   ui.textarea.disabled = state.running;
+  if (keepActivityInView) ui.scroll.scrollTop = ui.scroll.scrollHeight;
   renderModelPicker();
 }
 function setContextOpen(open) {
@@ -852,7 +894,7 @@ async function createConversation() {
     }
     if (navigationToken !== state.navigationToken) return;
     state.conversations = [conversation, ...state.conversations.filter(item => item.id !== conversation.id)];
-    state.currentId = conversation.id; state.currentAgents = conversationAgents(conversation).length ? conversationAgents(conversation) : agentNames; state.currentByView[state.view] = conversation.id; state.sharedUpdated = conversation.updated_at; state.messages = []; state.messageNodeCache.clear(); state.messageWindowStart = 0; state.historyHasMore = false; state.historyBefore = null; state.historyPaged = false; state.loadedOlderPages = 0; state.activity = null; state.roomAgents = []; state.mode = normalizeRunMode(conversation.mode ?? conversationMode);
+    state.currentId = conversation.id; state.currentAgents = conversationAgents(conversation).length ? conversationAgents(conversation) : agentNames; state.currentByView[state.view] = conversation.id; state.sharedUpdated = conversation.updated_at; state.messages = []; state.messageNodeCache.clear(); state.messageWindowStart = 0; state.historyHasMore = false; state.historyBefore = null; state.historyPaged = false; state.loadedOlderPages = 0; if (!state.sending) state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = conversation.id; state.roomAgents = []; state.mode = normalizeRunMode(conversation.mode ?? conversationMode);
     if (!starterDraft) restoreDraft();
     else { state.drafts.set(draftKey(), starterDraft); ui.textarea.value = starterDraft; autoSize(); }
     if (starterDraftKey) tasks.moveMemoryOverrides(starterDraftKey, draftKey());
@@ -877,7 +919,7 @@ async function openConversation(id, publishSelection = false, preloadedData = nu
   try {
     const data = preloadedData ?? await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE });
     if (navigationToken !== state.navigationToken) return;
-    state.currentId = id; state.currentAgents = []; state.sharedUpdated = state.conversations.find(c => c.id === id)?.updated_at ?? data.conversation.updated_at; state.messages = data.messages; state.messageNodeCache.clear(); state.loadedOlderPages = 0; state.activity = null; state.roomAgents = [];
+    state.currentId = id; state.currentAgents = []; state.sharedUpdated = state.conversations.find(c => c.id === id)?.updated_at ?? data.conversation.updated_at; state.messages = data.messages; state.messageNodeCache.clear(); state.loadedOlderPages = 0; state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = id; state.roomAgents = [];
     state.messageWindowStart = data.pagedMessages ? 0 : Math.max(0, data.messages.length - MESSAGE_PAGE_SIZE);
     state.historyHasMore = data.pagedMessages && data.hasMoreMessages;
     state.historyBefore = data.nextMessageBefore ?? data.messages[0]?.id ?? null;
@@ -946,11 +988,13 @@ async function openConversation(id, publishSelection = false, preloadedData = nu
 function reconnectRun(run, { messageCursor = 0 } = {}) {
   const runId = run.id ?? run.run_id;
   if (!runId) return;
+  if (state.runId === runId && state.runConversationId === state.currentId && state.running) return;
+  resetRunActivityFor(runId, state.currentId);
   state.runId = runId; state.runConversationId = state.currentId; state.running = true;
   state.latestRun = runId;
   tasks.load(runId);
   state.mode = normalizeRunMode(run.mode);
-  state.activity = { title: "Run in progress", detail: run.model || "Reconnected to the active run", status: "working" };
+  state.activity ??= { title: "Working…", detail: run.model || "Reconnected to the active run", status: "working" };
   attachRunStream(runId, state.currentId, messageCursor);
   renderActivity();
 }
@@ -964,6 +1008,10 @@ function seenEventsForRun(runId) {
     return new Set(Array.isArray(stored) ? stored.map(String) : []);
   } catch { return new Set(); }
 }
+const ACTIVITY_REPLAY_KINDS = new Set([
+  "run_started", "model_started", "model_step", "model_failed", "agent_started", "agent_completed",
+  "tool_started", "tool_result", "run_completed", "run_failed", "run_incomplete", "run_cancelled", "run_interrupted",
+]);
 function attachRunStream(runId, conversationId, messageCursor = 0) {
   state.source?.close();
   state.seenEventIds = seenEventsForRun(runId);
@@ -973,12 +1021,16 @@ function attachRunStream(runId, conversationId, messageCursor = 0) {
     const event = normalizeEvent(raw); if (!event) return;
     const eventId = Number(event.id);
     if (event.kind === "message" && Number(messageCursor) > 0 && Number.isFinite(eventId) && eventId <= Number(messageCursor)) return;
+    let wasSeen = false;
     if (event.id != null) {
       const id = String(event.id);
-      if (state.seenEventIds.has(id)) return;
-      state.seenEventIds.add(id);
-      try { sessionStorage.setItem(`horizon:events:${runId}`, JSON.stringify([...state.seenEventIds])); } catch { /* event IDs are also deduplicated by persisted message ID */ }
+      wasSeen = state.seenEventIds.has(id);
+      if (!wasSeen) {
+        state.seenEventIds.add(id);
+        try { sessionStorage.setItem(`horizon:events:${runId}`, JSON.stringify([...state.seenEventIds])); } catch { /* event IDs are also deduplicated by persisted message ID */ }
+      }
     }
+    if (wasSeen && !ACTIVITY_REPLAY_KINDS.has(event.kind)) return;
     handleRunEvent(event);
   };
   state.source.onerror = async () => {
@@ -988,9 +1040,10 @@ function attachRunStream(runId, conversationId, messageCursor = 0) {
       try {
         const { run } = await api.run(runId);
         if (state.runId !== runId || !state.running) return;
-        const terminal = { completed: "run_completed", incomplete: "run_incomplete", failed: "run_failed",
-          interrupted: "run_interrupted", cancelled: "run_cancelled" }[run.status];
-        if (terminal) handleRunEvent({ kind: terminal, data: run });
+        if (["completed", "incomplete", "failed", "interrupted", "cancelled"].includes(run.status)) {
+          state.activity = { title: "Syncing final activity", detail: "Loading the saved events for this run…", status: "working" };
+          renderActivity();
+        }
       } catch { /* EventSource keeps trying while the API is unreachable. */ }
     }
   };
@@ -999,7 +1052,23 @@ function handleRunEvent(event) {
   if (!event) return;
   const d = event.data ?? {};
   switch (event.kind) {
-    case "run_started": state.activity = { title: "Starting run", detail: d.model || state.model, status: "working" }; break;
+    case "run_started": setRunActivity({ title: "Working…", detail: d.model || state.model, status: "working" }); break;
+    case "model_started": {
+      const phase = ({ plan: "Planning the task", act: "Thinking through your request", summarize_budget: "Preparing a final answer" })[d.phase] || "Thinking through your request";
+      upsertActivityStep(d.step_id, { title: phase, detail: d.agent ? `${d.agent} · ${d.model || state.model}` : (d.model || state.model), status: "working" });
+      setRunActivity(null); break;
+    }
+    case "model_step": {
+      const phase = ({ plan: "Plan ready", act: "Thinking complete", summarize_budget: "Final answer ready" })[d.phase] || "Thinking complete";
+      const elapsed = Number.isFinite(Number(d.duration_ms)) ? ` · ${(Number(d.duration_ms) / 1000).toFixed(1)}s` : "";
+      upsertActivityStep(d.step_id, { title: phase, detail: `${d.agent ? `${d.agent} · ` : ""}${d.model || state.model}${elapsed}`, status: "done" });
+      setRunActivity(null); break;
+    }
+    case "model_failed": {
+      const elapsed = Number.isFinite(Number(d.duration_ms)) ? ` · ${(Number(d.duration_ms) / 1000).toFixed(1)}s` : "";
+      upsertActivityStep(d.step_id, { title: "Model request failed", detail: `${d.error || "The model could not complete the request."}${elapsed}`, status: "failed" });
+      setRunActivity(null); break;
+    }
     case "checklist": tasks.update(d.criteria); break;
     case "agent_started": {
       const name = d.agent ?? d.name ?? "Agent";
@@ -1008,7 +1077,8 @@ function handleRunEvent(event) {
         if (existing) existing.state = d.status || "Working on the request…";
         else state.roomAgents.push({ name, state: d.status || "Working on the request…" });
       }
-      state.activity = { title: `${name} is working`, detail: d.task ?? d.status ?? "Working through the request", status: "working" }; break;
+      upsertActivityStep(`agent:${name}`, { title: `${name} is working`, detail: d.task ?? d.status ?? "Working through the request", status: "working" });
+      setRunActivity(null); break;
     }
     case "message": {
       const message = d.message && typeof d.message === "object" ? d.message : d;
@@ -1024,26 +1094,34 @@ function handleRunEvent(event) {
     case "tool_started": {
       const tool = d.tool ?? d.name ?? "a tool";
       const args = d.arguments == null ? "Working with workspace context" : typeof d.arguments === "string" ? d.arguments : JSON.stringify(d.arguments, null, 2);
-      state.activity = { title: `Using ${tool}`, detail: d.description ?? args, status: "working" }; break;
+      upsertActivityStep(`tool:${d.activity_id ?? d.tool_call_id ?? event.id ?? tool}`, { title: `Using ${tool}`, detail: d.description ?? args, status: "working" });
+      setRunActivity(null); break;
     }
     case "tool_result": {
       const tool = d.tool ?? d.name;
       const result = d.result ?? d.output ?? d.content ?? d;
       const output = typeof sanitizedToolResult(result) === "string" ? sanitizedToolResult(result) : JSON.stringify(sanitizedToolResult(result), null, 2);
-      state.activity = { title: tool ? `${tool} complete` : "Tool complete", detail: "Tool output", output, status: "done" }; break;
+      const status = d.status ?? "done";
+      const title = status === "skipped" ? `${tool || "Tool"} skipped` : status === "failed" ? `${tool || "Tool"} failed` : `${tool || "Tool"} complete`;
+      const detail = status === "skipped" ? "Tool was not started" : status === "failed" ? "Tool finished with an error" : "Tool output";
+      upsertActivityStep(`tool:${d.activity_id ?? d.tool_call_id ?? event.id ?? tool}`, { title, detail, output, status });
+      setRunActivity(null); break;
     }
     case "agent_completed": {
       const name = d.agent ?? d.name; const agent = state.roomAgents.find(a => a.name === name); if (agent) agent.state = "Finished";
-      state.activity = { title: `${name || "Agent"} finished`, detail: "Perspective added to the discussion", status: "done" }; break;
+      upsertActivityStep(`agent:${name}`, { title: `${name || "Agent"} finished`, detail: "Perspective added to the discussion", status: "done" });
+      setRunActivity(null); break;
     }
-    case "run_completed": state.activity = null; state.completedRun = { id: state.runId }; finishRun(true, event.kind); return;
-    case "run_failed": state.completedRun = null; state.activity = { title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }; showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false, event.kind); return;
-    case "run_incomplete": state.completedRun = null; state.activity = { title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }; finishRun(false, event.kind); return;
-    case "run_cancelled": state.completedRun = null; state.activity = { title: "Run stopped", detail: "The run was cancelled.", status: "done" }; finishRun(false, event.kind); return;
+    case "run_completed": finishActiveActivitySteps("failed", "Final activity event was not received"); finishRoomAgents("Finished"); setRunActivity(null); state.completedRun = { id: state.runId }; finishRun(true, event.kind); return;
+    case "run_failed": state.completedRun = null; finishActiveActivitySteps("failed", "Run failed before this step finished"); finishRoomAgents("Stopped · Run failed"); setRunActivity({ title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }); showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false, event.kind); return;
+    case "run_incomplete": state.completedRun = null; finishActiveActivitySteps("failed", "Run ended before this step finished"); finishRoomAgents("Stopped · Run incomplete"); setRunActivity({ title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }); finishRun(false, event.kind); return;
+    case "run_cancelled": state.completedRun = null; finishActiveActivitySteps("failed", "Run cancelled before this step finished"); finishRoomAgents("Stopped · Run cancelled"); setRunActivity({ title: "Run stopped", detail: "The run was cancelled.", status: "done" }); finishRun(false, event.kind); return;
     case "run_interrupted": {
       state.completedRun = null;
       const reason = d.error ?? d.message ?? "The run ended before it completed.";
-      state.activity = { title: "Run interrupted", detail: reason, status: "failed" };
+      finishActiveActivitySteps("failed", "Run interrupted before this step finished");
+      finishRoomAgents("Stopped · Run interrupted");
+      setRunActivity({ title: "Run interrupted", detail: reason, status: "failed" });
       showNotice(`Run interrupted: ${reason}`); finishRun(false, event.kind); return;
     }
     default: break;
@@ -1070,9 +1148,16 @@ async function finishRun(refresh = true, terminalKind = "run_completed") {
       mergePersistedMessages(data.messages);
       renderMessages({ scrollToBottom: nearMessageBottom() });
       state.conversations = conversations; renderConversations();
+      const latest = [...data.runs].sort((a, b) => new Date(b.created_at ?? b.started_at ?? 0) - new Date(a.created_at ?? a.started_at ?? 0))[0];
+      state.sharedUpdated = data.conversation?.updated_at ?? state.sharedUpdated;
+      if (latest?.id && latest.id !== runId) {
+        state.latestRun = latest.id;
+        state.completedRun = null;
+        reconnectRun(latest, { messageCursor: data.historyEventCursor });
+        return;
+      }
       {
         const item = state.conversations.find(c => c.id === conversationId);
-        state.sharedUpdated = item?.updated_at ?? state.sharedUpdated;
         if (item?.title) ui.currentTitle.textContent = item.title;
         if (state.contextTab === "files") await loadFiles(state.filePath);
         else if (state.contextTab === "memory") await loadMemories();
@@ -1165,14 +1250,24 @@ async function submitMessage(event) {
   if (!activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
     showNotice("Select a configured provider and model, or a saved agent profile."); return;
   }
+  state.activityHistory = [];
+  state.activityRunId = null;
+  state.activityConversationId = state.currentId;
+  state.activity = { title: "Working…", detail: "Preparing your request", status: "working" };
+  renderActivity();
+  ui.scroll.scrollTop = ui.scroll.scrollHeight;
   state.completedRun = null;
   state.runGeneration += 1;
   let conversationId = state.currentId;
-  if (!conversationId) { await createConversation(); conversationId = state.currentId; if (!conversationId) return; }
+  if (!conversationId) {
+    state.sending = true;
+    await createConversation(); conversationId = state.currentId;
+    if (!conversationId) { state.sending = false; state.activity = null; renderActivity(); return; }
+  }
   const overrideDraftKey = draftKey();
   const memoryOverrides = tasks.memoryOverrides(overrideDraftKey);
   const optimisticId = `local-${crypto.randomUUID()}`;
-  state.busy = true; state.sending = true; state.activity = { title: "Starting run", detail: "", status: "working" }; state.roomAgents = []; renderActivity();
+  state.busy = true; state.sending = true; state.roomAgents = []; renderActivity();
   try {
     const setup = activeAgents.length ? {} : await tasks.prepare(state.mode);
     if (activeAgents.length === 1) setup.agent = activeAgents[0];
@@ -1314,12 +1409,13 @@ async function refreshCurrentConversation(item) {
       state.historyBefore = data.nextMessageBefore ?? data.messages[0]?.id ?? null;
     }
     state.historyEventCursor = data.historyEventCursor ?? state.historyEventCursor;
-    state.sharedUpdated = item.updated_at;
+    state.sharedUpdated = data.conversation?.updated_at ?? state.sharedUpdated;
     state.skillsLoaded = false;
     restoreModel(data.modelSelection);
     ui.currentTitle.textContent = item.title || data.conversation?.title || "Conversation";
     renderMessages({ scrollToBottom: stickToBottom });
     const latest = data.runs[0];
+    resetRunActivityFor(latest?.id ?? null, id);
     state.latestRun = latest?.id ?? null;
     const members = conversationAgents(data.conversation).length ? conversationAgents(data.conversation) : conversationAgents(item);
     state.currentAgents = members;
@@ -1415,7 +1511,7 @@ async function syncWorkspace(force = false) {
       ?? compatible.find(item => item.id === state.currentByView[state.view]);
     if (!desired) {
       if (state.currentId) {
-        state.currentId = null; state.currentAgents = []; state.messages = []; state.latestRun = null; state.completedRun = null;
+        state.currentId = null; state.currentAgents = []; state.messages = []; state.latestRun = null; state.completedRun = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = null;
         restoreModel();
         state.activity = null; state.roomAgents = []; tasks.load(null); renderActivity();
         ui.currentTitle.textContent = state.view === "agents" ? "Agents" : "New conversation";

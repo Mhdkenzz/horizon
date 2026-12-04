@@ -179,7 +179,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(runtime, run)
         self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "completed")
         self.assertEqual([item["kind"] for item in self.store.events(run["id"])],
-                         ["run_started", "message", "run_completed"])
+                         ["run_started", "model_started", "model_step", "message", "run_completed"])
         self.assertEqual(self.store.events(run["id"])[0]["data"]["provider"], "ollama")
         message_event = next(event for event in self.store.events(run["id"]) if event["kind"] == "message")
         self.assertEqual(message_event["data"]["id"], "c1-m2")

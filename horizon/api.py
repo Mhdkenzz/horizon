@@ -605,6 +605,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             try:
                 atomic_update = getattr(store, "set_episode_outcome_and_record_skill_uses", None)
                 if callable(atomic_update):
+                    from .builtin import BUILTIN_SKILL_IDS
                     skill_ids = []
                     for event in store.events(run_id, kind="skill_used"):
                         data = event.get("data") or {}
@@ -613,6 +614,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                             skill_ids.extend(
                                 item["id"] for item in used
                                 if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+                                and item["id"] not in BUILTIN_SKILL_IDS
                             )
                     episode = atomic_update(run_id, outcome, list(dict.fromkeys(skill_ids)))
                 else:
@@ -629,9 +631,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     async def list_skills(status: str | None = None):
         if status is not None and status not in SKILL_STATUSES:
             raise HTTPException(422, "Invalid skill status")
-        from .builtin import CLI_SKILL
-        builtins = [CLI_SKILL] if status in (None, "active") else []
-        return {"skills": [*builtins, *store.list_skills(status=status)]}
+        from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
+        stored = store.list_skills(status=status)
+        # Preserve the existing active-list contract: CLI remains first and stored skills follow it.
+        return {"skills": [CLI_SKILL, *stored, BLOCKER_RECOVERY_SKILL]
+                if status in (None, "active") else stored}
 
     @app.post("/api/skills")
     async def create_skill(request: Request):
@@ -644,9 +648,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
 
     @app.get("/api/skills/{skill_id}")
     async def get_skill(skill_id: str):
-        if skill_id == "horizon-cli":
-            from .builtin import CLI_SKILL
-            return {"skill": CLI_SKILL}
+        if skill_id in {"horizon-cli", "blocker-recovery"}:
+            from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
+            return {"skill": CLI_SKILL if skill_id == "horizon-cli" else BLOCKER_RECOVERY_SKILL}
         skill = store.get_skill(_valid_id(skill_id))
         if skill is None:
             raise HTTPException(404, "Skill not found")
