@@ -9,17 +9,20 @@ import os
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ade_api
-from .coding import Workspaces
+from .coding import Workspaces, git
 from .ledger import Ledger
+from .monitoring import AgentMonitor
+from .providers import PROVIDER_LABELS, ProviderError
 from .store import Store
 from .tools import Toolbox
 
@@ -56,6 +59,18 @@ def _valid_id(value: str) -> str:
         return str(uuid.UUID(value))
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(400, "Invalid id") from None
+
+
+def _memory_timestamp(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise HTTPException(422, f"{field} must be an ISO 8601 timestamp with a timezone")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, f"{field} must be an ISO 8601 timestamp with a timezone") from None
+    return parsed.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 async def _body(request: Request) -> dict[str, Any]:
@@ -109,26 +124,33 @@ def _runtime_instance(store: Store, toolbox: Toolbox, registry: Any, workspaces)
         raise RuntimeError("Horizon runtime is not available") from exc
 
 
-async def _stream_run_events(store: Store, request: Request, run_id: str, cursor: int):
-    while True:
-        for event in store.events(run_id, after=cursor):
-            cursor = event["id"]
-            payload = json.dumps({"id": event["id"], "kind": event["kind"], "data": event["data"]}, ensure_ascii=False)
-            yield f"id: {event['id']}\nevent: message\ndata: {payload}\n\n"
+def _sse_frame(event):
+    payload = json.dumps({key: event[key] for key in ("id", "kind", "data")}, ensure_ascii=False)
+    return f"id: {event['id']}\nevent: message\ndata: {payload}\n\n"
 
-        current = store.get_run(run_id)
-        if current is None or current["status"] != "running":
-            # The run may have become terminal while a prior event was being
-            # yielded. Fetch once more so terminal events appended in that
-            # interval are not lost when the stream closes.
+
+async def _stream_run_events(store: Store, request: Request, run_id: str, cursor: int):
+    with store.run_event_notifications(run_id) as wake:
+        while True:
+            wake.clear()
             for event in store.events(run_id, after=cursor):
                 cursor = event["id"]
-                payload = json.dumps({"id": event["id"], "kind": event["kind"], "data": event["data"]}, ensure_ascii=False)
-                yield f"id: {event['id']}\nevent: message\ndata: {payload}\n\n"
-            break
-        if await request.is_disconnected():
-            break
-        await asyncio.sleep(0.1)
+                yield _sse_frame(event)
+
+            current = store.get_run(run_id)
+            if current is None or current["status"] != "running":
+                # Drain terminal events committed while the prior batch was being sent.
+                for event in store.events(run_id, after=cursor):
+                    yield _sse_frame(event)
+                break
+            if await request.is_disconnected():
+                break
+            try:
+                async with asyncio.timeout(1):
+                    await wake.wait()
+            except TimeoutError:
+                # Catch writes from another store instance and check for disconnects.
+                pass
 
 
 def create_app(db_path: str | Path | None = None, workspace: str | Path | None = None,
@@ -139,6 +161,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     terminal = os.environ.get("HORIZON_ALLOW_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
     store = Store(database)
     ledger = Ledger(store)
+    monitor = AgentMonitor(store)
     workspaces = Workspaces(store, database.resolve().parent / "worktrees")
     workdir.mkdir(parents=True, exist_ok=True)
     toolbox = Toolbox(workdir, allow_terminal=terminal)
@@ -150,11 +173,16 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             registry = None
     if runtime is None and registry is not None:
         runtime = _runtime_instance(store, toolbox, registry, workspaces)
+    codex = getattr(registry, "codex", None)
+    provider_ids = PROVIDER_LABELS.keys() if codex is not None else ("ollama", "openai")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ledger.recover()
+        monitor_task = asyncio.create_task(monitor.run())
         yield
+        monitor_task.cancel()
+        await asyncio.gather(monitor_task, return_exceptions=True)
         if runtime is not None:
             tasks = list(getattr(runtime, "tasks", {}).values())
             for task in tasks:
@@ -162,6 +190,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+        if codex:
+            await codex.close()
 
     app = FastAPI(title="Horizon", lifespan=lifespan)
     app.state.store, app.state.toolbox = store, toolbox
@@ -183,50 +213,76 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         return await call_next(request)
 
     @app.get("/api/config")
-    async def config():
-        providers = []
+    async def config(refresh: bool = False):
         default_provider = "ollama"
         preferred = _preferred_model(store)
         if registry is not None:
             try:
                 default_profile = registry.get_profile()
-                if isinstance(default_profile, dict) and default_profile.get("id") in {"ollama", "openai"}:
+                if isinstance(default_profile, dict) and default_profile.get("id") in provider_ids:
                     default_provider = default_profile["id"]
             except Exception:
                 pass
-        for provider_id, label in (("ollama", "Ollama"), ("openai", "OpenAI compatible")):
-            profile = {}
-            if registry is not None:
+
+        async def describe(provider_id):
+            profile, models = {}, []
+            if provider_id == "codex":
+                profile = await codex.describe(refresh=refresh)
+                models = profile["models"]
+            elif registry is not None:
                 try:
                     profile = registry.get_profile(provider_id)
                     models = await registry.discover_models(provider_id)
                 except Exception:
                     profile, models = {}, []
-            else:
-                models = []
             default_model = profile.get("model", "")
             if preferred.get("provider") == provider_id and profile.get("configured"):
-                default_provider = provider_id
                 default_model = preferred["model"]
             if default_model and default_model not in models:
                 models = [default_model, *models]
-            providers.append({"id": provider_id, "label": label, "models": models,
-                              "default_model": default_model, "configured": bool(profile.get("configured", False))})
+            return {"id": provider_id, "label": PROVIDER_LABELS[provider_id], "models": models,
+                    "default_model": default_model, "configured": bool(profile.get("configured")),
+                    **{key: profile[key] for key in ("connection", "detail", "model_details", "usage")
+                       if key in profile}}
+
+        providers = await asyncio.gather(*(describe(provider_id) for provider_id in provider_ids))
+        if any(p["id"] == preferred.get("provider") and p["configured"] for p in providers):
+            default_provider = preferred["provider"]
         return {"providers": providers, "default_provider": default_provider, "workspace": str(app.state.workspace), "terminal_enabled": terminal}
+
+    @app.post("/api/providers/codex/login")
+    async def start_codex_login(request: Request):
+        _write_guard(request)
+        if codex is None:
+            raise HTTPException(503, "Codex is unavailable")
+        try:
+            url = await codex.start_login()
+        except ProviderError as exc:
+            raise HTTPException(503, str(exc)) from None
+        return {"url": url}
+
+    @app.get("/api/providers/codex/login")
+    async def codex_login_status():
+        if codex is None:
+            raise HTTPException(503, "Codex is unavailable")
+        return codex.login_status()
+
+    async def validate_model(data):
+        provider_id, model = data.get("provider"), data.get("model")
+        if not isinstance(provider_id, str) or provider_id not in provider_ids or not isinstance(model, str) or not 1 <= len(model.strip()) <= 300:
+            raise HTTPException(422, "Provide a supported provider and model ID")
+        try:
+            profile = await codex.describe() if provider_id == "codex" else registry.get_profile(provider_id)
+            if not profile.get("configured"):
+                raise ValueError(profile.get("detail") or "Provider is unavailable")
+        except (AttributeError, ValueError) as exc:
+            raise HTTPException(422, str(exc) if isinstance(exc, ValueError) else "Provider is unavailable") from None
+        return {"provider": provider_id, "model": model.strip()}
 
     @app.put("/api/models/default")
     async def set_default_model(request: Request):
         _write_guard(request)
-        data = await _body(request)
-        provider_id, model = data.get("provider"), data.get("model")
-        if provider_id not in ("ollama", "openai") or not isinstance(model, str) or not 1 <= len(model.strip()) <= 300:
-            raise HTTPException(422, "Provide a supported provider and model ID")
-        try:
-            if registry is None or not registry.get_profile(provider_id).get("configured"):
-                raise ValueError
-        except (AttributeError, ValueError):
-            raise HTTPException(422, "Provider is unavailable") from None
-        data = {"provider": provider_id, "model": model.strip()}
+        data = await validate_model(await _body(request))
         store._transaction(lambda conn: conn.execute(
             "INSERT INTO app_preferences VALUES ('model',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (json.dumps(data),)))
@@ -240,38 +296,124 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         return {"conversations": [{**item, "archived": item["id"] in archived} for item in items
                                   if include_archived or item["id"] not in archived]}
 
+    @app.get("/api/workspace/startup")
+    def workspace_startup(message_limit: int = Query(60, ge=1, le=200)):
+        with store._connection() as conn:
+            conn.execute("BEGIN")
+            conversations = [store._conversation_dict(row, conn) for row in conn.execute(
+                "SELECT c.* FROM conversations c LEFT JOIN archived_conversations a ON a.conversation_id=c.id "
+                "WHERE a.conversation_id IS NULL ORDER BY c.updated_at DESC,c.id"
+            )]
+            preference = conn.execute("SELECT value FROM app_preferences WHERE key='conversation'").fetchone()
+            selected = next((item for item in conversations if preference and item["id"] == preference["value"]),
+                            conversations[0] if conversations else None)
+            detail = paged_conversation(conn, selected, message_limit) if selected else None
+        return {"conversations": conversations, "selected": detail}
+
     @app.post("/api/conversations")
     async def create_conversation(request: Request):
         _write_guard(request)
         body = await _body(request)
+        if body.keys() - {"title", "mode", "agents", "reuse_empty"}:
+            raise HTTPException(422, "Unknown conversation field")
         title, mode = body.get("title", "New conversation"), body.get("mode", "chat")
         if not isinstance(title, str) or len(title) > 300:
             raise HTTPException(422, "title must be a string up to 300 characters")
         if not isinstance(mode, str):
             raise HTTPException(422, "Invalid mode")
-        mode = "agent_room" if mode == "room" else mode
+        agents = body.get("agents", [])
+        if (not isinstance(agents, list) or len(agents) > 20
+                or any(not isinstance(name, str) or not name for name in agents)
+                or len(set(agents)) != len(agents)):
+            raise HTTPException(422, "agents must be a list of unique profile names")
+        reuse_empty = body.get("reuse_empty", False)
+        if type(reuse_empty) is not bool:
+            raise HTTPException(422, "reuse_empty must be a boolean")
+        if agents:
+            mode = "chat" if len(agents) == 1 else "agent_room"
+        else:
+            mode = "agent_room" if mode == "room" else mode
         if mode not in VALID_MODES:
             raise HTTPException(422, "Invalid mode")
-        return {"conversation": store.create_conversation(title, mode)}
+        try:
+            conversation = store.create_conversation(title, mode, agents, reuse_empty=reuse_empty)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"conversation": conversation}
 
     @app.get("/api/conversations/{conversation_id}")
-    async def conversation(conversation_id: str):
+    def conversation(conversation_id: str, message_limit: int | None = Query(None, ge=1, le=200),
+                     before_message: str | None = None):
         conversation_id = _valid_id(conversation_id)
-        item = store.get_conversation(conversation_id)
-        if item is None:
+        if message_limit is None:
+            if before_message is not None:
+                raise HTTPException(422, "Provide message_limit when paging messages")
+            item = store.get_conversation(conversation_id)
+            if item is None:
+                raise HTTPException(404, "Conversation not found")
+            return {"conversation": item, "model_selection": ledger.conversation_model(conversation_id),
+                    "messages": store.messages(conversation_id), "runs": store.runs(conversation_id)}
+        before_message = _valid_id(before_message) if before_message is not None else None
+        with store._connection() as conn:
+            # Reconnecting clients need a consistent transcript, run state, and replay boundary.
+            conn.execute("BEGIN")
+            item = store.get_conversation(conversation_id, connection=conn)
+            if item is None:
+                raise HTTPException(404, "Conversation not found")
+            return paged_conversation(conn, item, message_limit, before_message)
+
+    def paged_conversation(conn, item, message_limit, before_message=None):
+        conversation_id = item["id"]
+        model_selection = ledger.conversation_model(conversation_id, connection=conn)
+        try:
+            messages, has_more = store.message_page(conn, conversation_id, message_limit, before_message)
+        except KeyError:
+            raise HTTPException(404, "History cursor not found in this conversation") from None
+        latest = store.latest_run(conversation_id, connection=conn)
+        event_cursor = 0
+        if latest and latest["status"] == "running":
+            row = conn.execute("SELECT id FROM events WHERE run_id=? ORDER BY id DESC LIMIT 1",
+                               (latest["id"],)).fetchone()
+            if row:
+                event_cursor = row["id"]
+        return {"conversation": item, "model_selection": model_selection, "messages": messages,
+                "runs": [latest] if latest else [], "history": {"has_more": has_more,
+                "before": messages[0]["id"] if has_more else None, "event_cursor": event_cursor}}
+
+    @app.put("/api/conversations/{conversation_id}/model")
+    async def set_conversation_model(conversation_id: str, request: Request):
+        _write_guard(request)
+        conversation_id = _valid_id(conversation_id)
+        conversation = store.get_conversation(conversation_id)
+        if conversation is None:
             raise HTTPException(404, "Conversation not found")
-        return {"conversation": item, "messages": store.messages(conversation_id), "runs": store.runs(conversation_id)}
+        choice = await validate_model(await _body(request))
+        ledger.set_conversation_model(conversation_id, choice)
+        return choice
 
     @app.post("/api/conversations/{conversation_id}/runs")
     async def start_run(conversation_id: str, request: Request):
         _write_guard(request)
         conversation_id = _valid_id(conversation_id)
-        if store.get_conversation(conversation_id) is None:
+        conversation = store.get_conversation(conversation_id)
+        if conversation is None:
             raise HTTPException(404, "Conversation not found")
         body = await _body(request)
         content = body.get("content")
         provider_id, model = body.get("provider"), body.get("model")
-        mode = body.get("mode", store.get_conversation(conversation_id)["mode"])
+        members = conversation.get("agents", [])
+        if members:
+            bound_mode = "agent_room" if len(members) > 1 else "chat"
+            requested_mode = body.get("mode")
+            if requested_mode is not None:
+                requested_mode = "agent_room" if requested_mode == "room" else requested_mode
+                if requested_mode != bound_mode:
+                    raise HTTPException(422, f"This saved agent conversation only supports mode '{bound_mode}'")
+            if body.get("task_id") is not None:
+                raise HTTPException(422, "Saved agent conversations cannot use coding tasks; start a separate coding conversation")
+            mode = bound_mode
+        else:
+            mode = body.get("mode", conversation["mode"])
         if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
             raise HTTPException(422, "content must be non-empty and at most 100000 characters")
         if not isinstance(mode, str):
@@ -287,15 +429,62 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(503, "Runtime is unavailable")
         try:
             if getattr(runtime, "ledger", None):
-                config = ade_api.run_config(body, store)
+                if members:
+                    profiles = [ade_api.load_agent(store, name) for name in members]
+                    if any(profile is None for profile in profiles):
+                        missing = [name for name, profile in zip(members, profiles) if profile is None]
+                        raise ValueError(f"Saved agent profile no longer exists: {missing[0]}")
+                    if len(members) == 1:
+                        if body.get("agent", members[0]) != members[0]:
+                            raise ValueError("This conversation is bound to its saved agent profile")
+                        config = ade_api.run_config({**body, "agent": members[0]}, store)
+                        config["bound_agent"] = members[0]
+                    else:
+                        if "agent" in body:
+                            raise ValueError("This conversation is bound to its saved agent profiles")
+                        config = ade_api.run_config({key: value for key, value in body.items() if key != "agent"}, store)
+                        config["agent_profiles"] = [
+                            {"name": name, "config": profile} for name, profile in zip(members, profiles)]
+                        config["allow_writes"] = False
+                else:
+                    config = ade_api.run_config(body, store)
                 task_id = _valid_id(body.get("task_id")) if mode == "coding" else None
                 if mode == "coding" and workspaces.task(task_id) is None:
                     raise ValueError("Coding workspace not found")
-                preferred = _preferred_model(store)
-                selected_provider = provider_id or config.get("provider") or preferred.get("provider")
-                selected_model = model or config.get("model")
-                if not selected_model and selected_provider == preferred.get("provider"):
-                    selected_model = preferred.get("model")
+                thread_choice = ledger.conversation_model(conversation_id)
+                workspace_choice = _preferred_model(store)
+                selected_provider = ((config.get("provider") or provider_id) if members else
+                                     (provider_id or config.get("provider"))
+                                     or thread_choice.get("provider") or workspace_choice.get("provider"))
+                selected_model = (config.get("model") or None) if members else (model or config.get("model"))
+                if len(members) > 1:
+                    needs_fallback = any(not profile.get("provider") for profile in profiles)
+                    if needs_fallback:
+                        fallback_provider = selected_provider or (registry.get_profile().get("id") if registry else None)
+                        fallback_model = model if provider_id in (None, fallback_provider) else None
+                        if not fallback_model:
+                            fallback_model = next((choice["model"] for choice in (thread_choice, workspace_choice)
+                                                   if choice.get("provider") == fallback_provider and choice.get("model")), None)
+                        config["member_fallback"] = {"provider": fallback_provider, "model": fallback_model}
+                    # Group members keep their own provider/model. Pick an explicitly
+                    # configured member for run-level planning so an unrelated global
+                    # default cannot block the saved group.
+                    planning_profile = next((profile for profile in profiles if profile.get("provider")), None)
+                    if planning_profile:
+                        selected_provider = planning_profile["provider"]
+                        selected_model = planning_profile.get("model") or next(
+                            (choice["model"] for choice in (thread_choice, workspace_choice)
+                             if choice.get("provider") == selected_provider and choice.get("model")), None)
+                if not selected_model and (not config.get("provider") or config["provider"] == selected_provider):
+                    selected_model = config.get("model")
+                if not selected_model:
+                    selected_model = next((choice["model"] for choice in (thread_choice, workspace_choice)
+                                           if choice.get("provider") == selected_provider and choice.get("model")), None)
+                if codex is not None and (selected_provider or registry.get_profile()["id"]) == "codex":
+                    profile = await codex.describe()
+                    if not profile["configured"]:
+                        raise ValueError(profile["detail"])
+                    selected_model = selected_model or profile["model"] or codex.model
                 result = runtime.start(conversation_id, content, model=selected_model, mode=mode,
                                        provider_id=selected_provider, config=config, task_id=task_id)
             else:
@@ -417,9 +606,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 atomic_update = getattr(store, "set_episode_outcome_and_record_skill_uses", None)
                 if callable(atomic_update):
                     skill_ids = []
-                    for event in store.events(run_id):
-                        if event.get("kind") != "skill_used":
-                            continue
+                    for event in store.events(run_id, kind="skill_used"):
                         data = event.get("data") or {}
                         used = data.get("skills", []) if isinstance(data, dict) else []
                         if isinstance(used, list):
@@ -489,9 +676,58 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(404, "Skill not found")
         return {"skill": updated}
 
+    def memory_history(items):
+        revisions = {}
+        now = datetime.now(timezone.utc)
+        for item in items:
+            item["stale"] = False
+            item["stale_reason"] = None
+            item["superseded"] = bool(item.get("superseded_by"))
+            if item.get("kind") != "fact":
+                continue
+            try:
+                checked = datetime.fromisoformat((item.get("checked_at") or "").replace("Z", "+00:00"))
+                expires = datetime.fromisoformat((item.get("expires_at") or "").replace("Z", "+00:00"))
+                if checked.tzinfo is None or expires.tzinfo is None:
+                    raise ValueError
+            except ValueError:
+                item["stale"], item["stale_reason"] = True, "unknown_timestamp"
+                continue
+            if checked > now:
+                item["stale"], item["stale_reason"] = True, "checked_in_future"
+            elif expires <= now:
+                item["stale"], item["stale_reason"] = True, "expired"
+            elif item.get("repository_id"):
+                repo = item["repository_id"]
+                if repo not in revisions:
+                    record = next((repo_row for repo_row in workspaces.repositories() if repo_row["id"] == repo), None)
+                    try:
+                        revisions[repo] = git(record["path"], "rev-parse", "--verify", "HEAD").strip() if record else None
+                    except (OSError, ValueError):
+                        revisions[repo] = None
+                if not item.get("repo_revision"):
+                    item["stale"], item["stale_reason"] = True, "unknown_revision"
+                elif revisions[repo] is None:
+                    item["stale"], item["stale_reason"] = True, "dependency_unavailable"
+                elif item["repo_revision"] != revisions[repo]:
+                    item["stale"], item["stale_reason"] = True, "dependency_changed"
+        return items
+
     @app.get("/api/memories")
-    async def memories():
-        return {"memories": store.list_memories()}
+    def memories(q: str | None = None, repository_id: str | None = None,
+                 limit: int | None = Query(None, ge=1, le=1000)):
+        if repository_id is not None:
+            repository_id = _valid_id(repository_id)
+        if q is not None:
+            rows = store.search_memories(q, limit=limit or 100, repository_id=repository_id)
+        else:
+            rows = store.list_memories()
+            if repository_id:
+                rows = [row for row in rows if row["scope"] == "user" or
+                        (row["scope"] == "project" and row.get("repository_id") == repository_id)]
+            if limit is not None:
+                rows = rows[-limit:]
+        return {"memories": memory_history(rows)}
 
     @app.post("/api/memories")
     async def add_memory(request: Request):
@@ -499,15 +735,73 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         body = await _body(request)
         content, scope = body.get("content"), body.get("scope", "project")
         repository_id = body.get("repository_id")
+        kind = body.get("kind", "note")
+        key = body.get("key")
+        source = body.get("source", "user")
+        if isinstance(source, str) and source.strip() == "repository_verification":
+            raise HTTPException(422, "Repository verification provenance is reserved for durable receipts")
+        if isinstance(key, str) and key.strip().startswith("repository-verification:"):
+            raise HTTPException(422, "Repository verification keys are reserved for durable receipts")
+        allowed_fields = {"content", "scope", "repository_id", "kind", "key", "source", "checked_at",
+                          "expires_at", "repo_revision", "supersedes_id"}
+        if set(body) - allowed_fields:
+            raise HTTPException(422, "Unknown memory field")
         if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
             raise HTTPException(422, "content must be non-empty and at most 100000 characters")
         if not isinstance(scope, str) or scope not in {"user", "project"}:
             raise HTTPException(422, "Invalid scope")
+        if not isinstance(kind, str) or kind not in {"note", "preference", "decision", "fact"}:
+            raise HTTPException(422, "Invalid memory kind")
+        if kind != "note" and (not isinstance(key, str) or not key.strip() or len(key.strip()) > 300):
+            raise HTTPException(422, "Structured memories require a key up to 300 characters")
+        if "key" in body and (not isinstance(key, str) or len(key.strip()) > 300):
+            raise HTTPException(422, "key must be text up to 300 characters")
+        if not isinstance(source, str) or not source.strip() or len(source.strip()) > 300:
+            raise HTTPException(422, "source must be non-empty text up to 300 characters")
+        if kind != "fact" and ({"checked_at", "expires_at"} & set(body)):
+            raise HTTPException(422, "checked_at and expires_at are only valid for facts")
         if repository_id is not None:
             repository_id = _valid_id(repository_id)
             if scope != "project" or not any(repo["id"] == repository_id for repo in workspaces.repositories()):
                 raise HTTPException(422, "Choose a registered repository for project memory")
-        return {"memory": store.add_memory(content, scope=scope, source="user", repository_id=repository_id)}
+        if "repo_revision" in body:
+            raise HTTPException(422, "repo_revision is resolved from the registered repository HEAD")
+        checked_at = expires_at = repo_revision = None
+        if kind == "fact":
+            checked_at = _memory_timestamp(body["checked_at"], "checked_at") if "checked_at" in body else datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            if "expires_at" in body:
+                expires_at = _memory_timestamp(body["expires_at"], "expires_at")
+            else:
+                try:
+                    expires_at = (datetime.fromisoformat(checked_at.replace("Z", "+00:00")) + timedelta(hours=1)).isoformat(
+                        timespec="milliseconds").replace("+00:00", "Z")
+                except OverflowError:
+                    raise HTTPException(422, "checked_at is too far in the future; provide expires_at explicitly") from None
+            if datetime.fromisoformat(expires_at.replace("Z", "+00:00")) <= datetime.fromisoformat(checked_at.replace("Z", "+00:00")):
+                raise HTTPException(422, "expires_at must be later than checked_at")
+            if repository_id:
+                record = next(repo for repo in workspaces.repositories() if repo["id"] == repository_id)
+                try:
+                    dirty = await asyncio.to_thread(git, record["path"], "status", "--porcelain")
+                    if dirty.strip():
+                        raise HTTPException(422, "Commit source repository changes before recording a repository fact")
+                    repo_revision = (await asyncio.to_thread(
+                        git, record["path"], "rev-parse", "--verify", "HEAD")).strip()
+                    dirty_after_head = await asyncio.to_thread(git, record["path"], "status", "--porcelain")
+                    if dirty_after_head.strip():
+                        raise HTTPException(422, "Commit source repository changes before recording a repository fact")
+                except HTTPException:
+                    raise
+                except (OSError, ValueError):
+                    raise HTTPException(422, "Could not resolve repository HEAD for fact") from None
+        supersedes_id = _valid_id(body["supersedes_id"]) if body.get("supersedes_id") else None
+        try:
+            memory = store.add_memory(content.strip(), scope=scope, source=source.strip(), repository_id=repository_id,
+                                      kind=kind, key=key, checked_at=checked_at, expires_at=expires_at,
+                                      repo_revision=repo_revision, supersedes_id=supersedes_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return {"memory": memory}
 
     @app.patch("/api/memories/{memory_id}")
     async def update_memory(memory_id: str, request: Request):
@@ -517,7 +811,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         content = body.get("content")
         if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
             raise HTTPException(422, "content must be non-empty and at most 100000 characters")
-        item = store.update_memory(memory_id, content)
+        try:
+            item = store.update_memory(memory_id, content.strip())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         if item is None:
             raise HTTPException(404, "Memory not found")
         return {"memory": item}
@@ -544,7 +841,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(400, result["error"])
         return result
 
-    ade_api.install(app, store, ledger, workspaces, runtime, _write_guard, _body, _valid_id)
+    ade_api.install(app, store, ledger, workspaces, runtime, _write_guard, _body, _valid_id,
+                    monitor=monitor)
     web_dir = SOURCE_WEB if (SOURCE_WEB / "index.html").is_file() else Path(sys.prefix) / "share" / "horizon" / "web"
     if web_dir.is_dir():
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")

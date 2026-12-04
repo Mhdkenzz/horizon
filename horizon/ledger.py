@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from .store import Store, _now
@@ -32,11 +33,22 @@ CREATE INDEX IF NOT EXISTS criteria_run ON criteria(run_id);
 CREATE TABLE IF NOT EXISTS agent_profiles (
     name TEXT PRIMARY KEY, config TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS conversation_agents (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    profile_name TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK(position >= 0),
+    PRIMARY KEY(conversation_id, profile_name),
+    UNIQUE(conversation_id, position)
+);
 CREATE TABLE IF NOT EXISTS archived_conversations (
     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS app_preferences (
     key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversation_models (
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL, model TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS repositories (
     id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE
@@ -46,6 +58,13 @@ CREATE TABLE IF NOT EXISTS coding_tasks (
     path TEXT NOT NULL, base TEXT NOT NULL, branch TEXT NOT NULL,
     status TEXT NOT NULL, commit_id TEXT
 );
+CREATE TABLE IF NOT EXISTS conversation_commitments (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', task_id TEXT, run_id TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversation_commitments_open
+ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
 MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory"}
@@ -122,8 +141,13 @@ class Ledger:
                     "FROM criteria WHERE run_id=? ORDER BY rowid", (run_id, parent_id)
                 )
             conn.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
-            event(conn, run_id, "run_started", {"conversation_id": conversation_id, "mode": mode,
-                                                "provider": provider, "model": model, "parent_id": parent_id}, now)
+            run_data = {"conversation_id": conversation_id, "mode": mode, "provider": provider,
+                        "model": model, "parent_id": parent_id}
+            if config.get("bound_agent"):
+                run_data["agent"] = config["bound_agent"]
+            if config.get("agent_profiles"):
+                run_data["agents"] = [member["name"] for member in config["agent_profiles"]]
+            event(conn, run_id, "run_started", run_data, now)
         self.store._transaction(insert)
         return self.store.get_run(run_id)
 
@@ -143,6 +167,7 @@ class Ledger:
                 )
             event(conn, run_id, TERMINAL[status], {"status": status, **({"error": error} if error else {})}, now)
         self.store._transaction(finish)
+        self.store._notify_run(run_id)
 
     def recover(self):
         ids = []
@@ -156,6 +181,23 @@ class Ledger:
         with self.store._connection() as conn:
             row = conn.execute("SELECT * FROM run_inputs WHERE run_id=?", (run_id,)).fetchone()
         return {**dict(row), "config": json.loads(row["config"])} if row else None
+
+    def conversation_model(self, conversation_id, *, connection=None):
+        with (nullcontext(connection) if connection is not None else self.store._connection()) as conn:
+            choice = conn.execute("SELECT provider,model FROM conversation_models WHERE conversation_id=?",
+                                  (conversation_id,)).fetchone()
+            if choice is None:
+                choice = conn.execute(
+                    "SELECT i.provider,r.model FROM runs r JOIN run_inputs i ON i.run_id=r.id "
+                    "WHERE r.conversation_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
+                    (conversation_id,)).fetchone()
+        return dict(choice) if choice else {}
+
+    def set_conversation_model(self, conversation_id, choice):
+        self.store._transaction(lambda conn: conn.execute(
+            "INSERT INTO conversation_models VALUES (?,?,?) ON CONFLICT(conversation_id) "
+            "DO UPDATE SET provider=excluded.provider, model=excluded.model",
+            (conversation_id, choice["provider"], choice["model"])))
 
     def lineage(self, run_id):
         lineage = []
@@ -205,6 +247,44 @@ class Ledger:
     def criteria(self, run_id):
         with self.store._connection() as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
+
+    def commitments(self, conversation_id, *, task_id=None, run_id=None, open_only=False, applicable=False):
+        with self.store._connection() as conn:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT * FROM conversation_commitments WHERE conversation_id=? ORDER BY created_at,id",
+                (conversation_id,))]
+        return [item for item in rows if (not open_only or item["status"] == "open")
+                and (not (applicable or task_id is not None)
+                     or item["task_id"] is None or item["task_id"] == task_id)
+                and (run_id is None or item["run_id"] is None or item["run_id"] == run_id)]
+
+    def add_commitment(self, conversation_id, text, *, task_id=None, run_id=None):
+        ident, now = str(uuid.uuid4()), _now()
+        def insert(conn):
+            if not conn.execute("SELECT 1 FROM conversations WHERE id=?", (conversation_id,)).fetchone():
+                return None
+            conn.execute("INSERT INTO conversation_commitments VALUES (?,?,?,'open',?,?,?,?)",
+                         (ident, conversation_id, text, task_id, run_id, now, now))
+        self.store._transaction(insert)
+        return self.commitment(conversation_id, ident)
+
+    def commitment(self, conversation_id, commitment_id):
+        with self.store._connection() as conn:
+            row = conn.execute("SELECT * FROM conversation_commitments WHERE conversation_id=? AND id=?",
+                               (conversation_id, commitment_id)).fetchone()
+        return dict(row) if row else None
+
+    def update_commitment(self, conversation_id, commitment_id, *, status=None, text=None):
+        now = _now()
+        def update(conn):
+            row = conn.execute("SELECT * FROM conversation_commitments WHERE conversation_id=? AND id=?",
+                               (conversation_id, commitment_id)).fetchone()
+            if not row:
+                return False
+            conn.execute("UPDATE conversation_commitments SET status=?,text=?,updated_at=? WHERE id=?",
+                         (status or row["status"], text if text is not None else row["text"], now, commitment_id))
+            return True
+        return self.store._transaction(update)
 
     def set_plan(self, run_id, descriptions):
         def write(conn):

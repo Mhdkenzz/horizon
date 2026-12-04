@@ -30,6 +30,8 @@ def message_options(parser, *, new=True):
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--criteria", action="append", help="One explicit acceptance criterion. Repeat as needed.")
+    parser.add_argument("--ignore-memory", dest="memory_overrides", action="append", metavar="KEY",
+                        help="Ignore a saved memory topic for this run. Repeat as needed.")
     parser.add_argument("--budgets", type=json.loads, help="JSON object overriding execution budgets")
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--wait", action="store_true", help="Stream the run until it stops")
@@ -61,6 +63,7 @@ def parser():
     message_options(actions["start"])
     actions = subcommands(groups.add_parser("model"), "list select")
     options(actions["select"], "provider model")
+    actions["select"].add_argument("--thread", help="Save the model to a specific thread")
     actions = subcommands(groups.add_parser("agent"), "list set delete")
     for action in ("set", "delete"):
         options(actions[action], "name")
@@ -69,9 +72,15 @@ def parser():
     actions["set"].add_argument("--budgets", type=json.loads)
     actions["set"].add_argument("--read-only", action="store_true")
     actions = subcommands(groups.add_parser("memory"), "list add update delete")
+    actions["list"].add_argument("--query", help="Search all saved notes, including memory history")
     options(actions["add"], "content")
     actions["add"].add_argument("--scope", choices=("user", "project"), default="project")
     actions["add"].add_argument("--repo", help="Scope this memory to a registered repository")
+    actions["add"].add_argument("--kind", choices=("note", "preference", "decision", "fact"))
+    actions["add"].add_argument("--key", help="Stable topic for a preference, decision, or fact")
+    actions["add"].add_argument("--checked-at", help="Fact verification time in ISO 8601")
+    actions["add"].add_argument("--expires-at", help="Fact expiry time in ISO 8601")
+    actions["add"].add_argument("--supersedes", dest="supersedes_id", help="ID of the memory being replaced")
     options(actions["update"], "id content")
     options(actions["delete"], "id")
     actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause")
@@ -100,7 +109,7 @@ class Client:
         if (address.scheme not in {"http", "https"} or not host or address.username or address.password
                 or address.path not in {"", "/"} or address.query or address.fragment or not self.loopback(host)):
             raise ValueError("Horizon URL must be a loopback HTTP origin")
-        self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=30, trust_env=False)
+        self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=45, trust_env=False)
 
     @staticmethod
     def loopback(host):
@@ -172,7 +181,13 @@ def send(client, args, mode=None):
             raise ValueError("Select an Agent Room thread")
     if not thread or mode == "coding" and not args.thread:
         thread = client.create("New conversation", mode or "chat")["conversation"]["id"]
+    if mode == "coding" and args.thread and thread:
+        conversation = client.call("GET", f"conversations/{quote(thread, safe='')}")["conversation"]
+        if conversation.get("agents"):
+            raise ValueError("Saved agent conversations cannot use coding tasks; select or create an unbound coding conversation")
     payload = {"content": goal, **fields(args, "agent provider model criteria budgets")}
+    if getattr(args, "memory_overrides", None):
+        payload["memory_overrides"] = args.memory_overrides
     if mode:
         payload["mode"] = mode
     if args.read_only:
@@ -234,7 +249,8 @@ def dispatch(client, args):
         return follow(client, result, args.wait) if action == "resume" else result
     if group == "model":
         if action == "select":
-            return client.call("PUT", "models/default", {"provider": args.provider, "model": args.model})
+            path = f"conversations/{quote(args.thread, safe='')}/model" if args.thread else "models/default"
+            return client.call("PUT", path, {"provider": args.provider, "model": args.model})
         return client.call("GET", "config")
     if group == "agent":
         if action == "list":
@@ -248,9 +264,10 @@ def dispatch(client, args):
         return client.call("PUT", path, profile)
     if group == "memory":
         if action == "list":
-            return client.call("GET", "memories")
+            return client.call("GET", "memories", **({"q": args.query} if args.query else {}))
         if action == "add":
-            memory = {"content": args.content, "scope": args.scope}
+            memory = {"content": args.content, "scope": args.scope,
+                      **fields(args, "kind key checked_at expires_at supersedes_id")}
             if args.repo:
                 memory["repository_id"] = args.repo
             return client.call("POST", "memories", memory)

@@ -7,28 +7,54 @@ async function request(path, options = {}) {
   });
   const body = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
-    throw new Error(body?.detail || body?.error || `Request failed (${response.status})`);
+    const error = new Error(body?.detail || body?.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
   }
   return body;
 }
 
 const listFrom = (body, key) => Array.isArray(body) ? body : Array.isArray(body?.[key]) ? body[key] : [];
+function normalizeConversation(body) {
+  return {
+    conversation: body?.conversation ?? {}, messages: listFrom(body, "messages"), runs: listFrom(body, "runs"),
+    modelSelection: body?.model_selection ?? {}, hasMoreMessages: Boolean(body?.history?.has_more),
+    nextMessageBefore: body?.history?.before ?? null, historyEventCursor: Number(body?.history?.event_cursor ?? 0),
+    pagedMessages: body?.history != null,
+  };
+}
 export const api = {
-  async config() {
-    const raw = await request("/config");
+  async config(refresh = false) {
+    const raw = await request(refresh ? "/config?refresh=true" : "/config", { cache: "no-store" });
     return { providers: listFrom(raw, "providers").map(p => ({
       id: String(p.id ?? p.name ?? ""), label: p.label ?? p.name ?? p.id ?? "Provider",
       models: listFrom(p, "models").map(m => typeof m === "string" ? m : m.id ?? m.name).filter(Boolean),
       default_model: p.default_model ?? p.defaultModel ?? "", configured: Boolean(p.configured),
+      connection: p.connection ?? "", detail: p.detail ?? "",
+      modelDetails: p.model_details ?? {}, usage: listFrom(p, "usage"),
     })), default_provider: raw?.default_provider ?? raw?.defaultProvider ?? "", workspace: raw?.workspace ?? "Workspace", terminal_enabled: Boolean(raw?.terminal_enabled ?? raw?.terminalEnabled) };
   },
   async conversations() { return listFrom(await request("/conversations"), "conversations"); },
+  async workspaceStartup() {
+    const body = await request("/workspace/startup");
+    return { conversations: listFrom(body, "conversations"), selected: body?.selected ? normalizeConversation(body.selected) : null };
+  },
   selection() { return request("/selection"); },
+  codexLogin() { return request("/providers/codex/login", { method: "POST" }); },
+  codexLoginStatus() { return request("/providers/codex/login", { cache: "no-store" }); },
   select(id) { return request("/selection", { method: "PUT", body: JSON.stringify({ conversation_id: id }) }); },
-  async createConversation(title, mode) { const b = await request("/conversations", { method: "POST", body: JSON.stringify({ title, mode }) }); return b?.conversation ?? b; },
-  async conversation(id) {
-    const b = await request(`/conversations/${encodeURIComponent(id)}`);
-    return { conversation: b?.conversation ?? {}, messages: listFrom(b, "messages"), runs: listFrom(b, "runs") };
+  async createConversation(title, mode, { agents = [], reuseEmpty = true } = {}) { const b = await request("/conversations", { method: "POST", body: JSON.stringify({ title, mode, agents, reuse_empty: reuseEmpty }) }); return b?.conversation ?? b; },
+  async conversation(id, { messageLimit, before } = {}) {
+    const query = new URLSearchParams();
+    if (messageLimit != null) query.set("message_limit", String(messageLimit));
+    if (before != null) query.set("before_message", String(before));
+    const suffix = query.size ? `?${query}` : "";
+    return normalizeConversation(await request(`/conversations/${encodeURIComponent(id)}${suffix}`));
+  },
+  setConversationModel(id, provider, model) {
+    return request(`/conversations/${encodeURIComponent(id)}/model`, {
+      method: "PUT", body: JSON.stringify({ provider, model }),
+    });
   },
   async createRun(id, payload) { const b = await request(`/conversations/${encodeURIComponent(id)}/runs`, { method: "POST", body: JSON.stringify(payload) }); return b?.run ?? b; },
   events(id) { return new EventSource(`${API}/runs/${encodeURIComponent(id)}/events`); },
@@ -36,7 +62,11 @@ export const api = {
   run(id) { return request(`/runs/${encodeURIComponent(id)}`); },
   artifact(id, step) { return request(`/runs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(step)}`); },
   resumeRun(id) { return request(`/runs/${encodeURIComponent(id)}/resume`, { method: "POST" }); },
-  agents() { return request("/agents"); },
+  async agents() {
+    const body = await request("/agents");
+    return { agents: listFrom(body, "agents"), sources: body?.sources ?? {}, roomRoles: listFrom(body, "room_roles") };
+  },
+  saveAgent(name, config) { return request(`/agents/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(config) }); },
   repositories() { return request("/repositories"); },
   registerRepo(path) { return request("/repositories", { method: "POST", body: JSON.stringify({ path }) }); },
   createTask(repository_id) { return request("/coding/tasks", { method: "POST", body: JSON.stringify({ repository_id }) }); },
@@ -45,10 +75,19 @@ export const api = {
   decideTask(id, decision, digest) { return request(`/coding/tasks/${encodeURIComponent(id)}/decision`, {
     method: "POST", body: JSON.stringify({ decision, digest }),
   }); },
-  async memories() { return listFrom(await request("/memories"), "memories"); },
-  async createMemory(content, scope) { const b = await request("/memories", { method: "POST", body: JSON.stringify({ content, scope }) }); return b?.memory ?? b; },
-  async updateMemory(id, content) { return request(`/memories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }); },
+  async memories(query = "") {
+    const suffix = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
+    return listFrom(await request(`/memories${suffix}`), "memories");
+  },
+  async createMemory(content, scope, fields = {}) {
+    const b = await request("/memories", { method: "POST", body: JSON.stringify({ content, scope, ...fields }) });
+    return b?.memory ?? b;
+  },
+  async updateMemory(id, content) { const b = await request(`/memories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }); return b?.memory ?? b; },
   async deleteMemory(id) { return request(`/memories/${encodeURIComponent(id)}`, { method: "DELETE" }); },
+  commitments(conversationId) { return request(`/conversations/${encodeURIComponent(conversationId)}/commitments`); },
+  createCommitment(conversationId, text) { return request(`/conversations/${encodeURIComponent(conversationId)}/commitments`, { method: "POST", body: JSON.stringify({ text }) }); },
+  updateCommitment(conversationId, commitmentId, changes) { return request(`/conversations/${encodeURIComponent(conversationId)}/commitments/${encodeURIComponent(commitmentId)}`, { method: "PATCH", body: JSON.stringify(changes) }); },
   async episodes(limit = 100, offset = 0) {
     const body = await request(`/episodes?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`);
     return { episodes: listFrom(body, "episodes"), total: Number(body?.total ?? 0), offset: Number(body?.offset ?? offset), limit: Number(body?.limit ?? limit) };

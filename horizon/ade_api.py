@@ -10,10 +10,12 @@ from fastapi import HTTPException, Request
 
 from .coding import command_args
 from .ledger import budgets_for, encode
+from .monitoring import validate_monitor_config
 
 
 def profile_config(body):
-    if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes"}:
+    if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes",
+                      "sources", "scan_interval_minutes"}:
         raise ValueError("Unknown agent profile field")
     for name, maximum in (("provider", 100), ("model", 300), ("instructions", 4000)):
         if name in body and (not isinstance(body[name], str) or not 1 <= len(body[name].strip()) <= maximum):
@@ -43,6 +45,12 @@ def run_config(body, store):
         **profile, "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
         "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
     }
+    if "memory_overrides" in body:
+        keys = body["memory_overrides"]
+        if (not isinstance(keys, list) or len(keys) > 50 or
+                any(not isinstance(key, str) or not key.strip() or len(key) > 200 for key in keys)):
+            raise ValueError("memory_overrides must be a list of memory keys")
+        config["memory_overrides"] = list(dict.fromkeys(key.strip() for key in keys))
     if type(body.get("allow_writes", True)) is not bool:
         raise ValueError("allow_writes must be a boolean")
     if "criteria" in body:
@@ -61,15 +69,78 @@ def validated_budgets(overrides):
     return overrides
 
 
-def install(app, store, ledger, workspaces, runtime, guard, body, valid_id):
+def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, monitor=None):
     def rows(sql, arguments=()):
         with store._connection() as conn:
             return [dict(row) for row in conn.execute(sql, arguments)]
 
+    @app.get("/api/conversations/{conversation_id}/commitments")
+    async def get_commitments(conversation_id: str, task_id: str | None = None, run_id: str | None = None):
+        ident = valid_id(conversation_id)
+        if store.get_conversation(ident) is None:
+            raise HTTPException(404, "Conversation not found")
+        task = valid_id(task_id) if task_id else None
+        run = valid_id(run_id) if run_id else None
+        return {"commitments": ledger.commitments(ident, task_id=task, run_id=run)}
+
+    @app.post("/api/conversations/{conversation_id}/commitments")
+    async def add_commitment(conversation_id: str, request: Request):
+        guard(request)
+        ident = valid_id(conversation_id)
+        if store.get_conversation(ident) is None:
+            raise HTTPException(404, "Conversation not found")
+        data = await body(request)
+        if data.keys() - {"text", "task_id", "run_id"}:
+            raise HTTPException(422, "Unknown commitment field")
+        text = data.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text.strip()) > 2000:
+            raise HTTPException(422, "text must be non-empty and at most 2000 characters")
+        task = valid_id(data["task_id"]) if data.get("task_id") else None
+        run = valid_id(data["run_id"]) if data.get("run_id") else None
+        if task and not any(item["id"] == task for item in workspaces.tasks()):
+            raise HTTPException(422, "Coding task not found")
+        if task and not run:
+            linked = rows("SELECT 1 FROM runs r JOIN run_inputs i ON i.run_id=r.id "
+                          "WHERE r.conversation_id=? AND i.task_id=? LIMIT 1", (ident, task))
+            if not linked:
+                raise HTTPException(422, "Coding task has no run in this conversation")
+        if run:
+            record = store.get_run(run)
+            if not record or record["conversation_id"] != ident:
+                raise HTTPException(422, "Run does not belong to this conversation")
+            inputs = ledger.inputs(run) or {}
+            run_task = inputs.get("task_id")
+            if task:
+                if run_task != task:
+                    raise HTTPException(422, "Coding task does not belong to this run")
+            elif run_task:
+                task = run_task
+                if workspaces.task(task) is None:
+                    raise HTTPException(422, "Coding task not found")
+        item = ledger.add_commitment(ident, text.strip(), task_id=task, run_id=run)
+        return {"commitment": item}
+
+    @app.patch("/api/conversations/{conversation_id}/commitments/{commitment_id}")
+    async def update_commitment(conversation_id: str, commitment_id: str, request: Request):
+        guard(request)
+        ident, item_id = valid_id(conversation_id), valid_id(commitment_id)
+        data = await body(request)
+        if not data or data.keys() - {"status", "text"}:
+            raise HTTPException(422, "Supply status or text")
+        status, text = data.get("status"), data.get("text")
+        if status is not None and (not isinstance(status, str) or status not in {"open", "completed", "cancelled"}):
+            raise HTTPException(422, "status must be open, completed, or cancelled")
+        if text is not None and (not isinstance(text, str) or not text.strip() or len(text.strip()) > 2000):
+            raise HTTPException(422, "text must be non-empty and at most 2000 characters")
+        if not ledger.update_commitment(ident, item_id, status=status, text=text.strip() if text else text):
+            raise HTTPException(404, "Commitment not found")
+        return {"commitment": ledger.commitment(ident, item_id)}
+
     @app.get("/api/selection")
     async def selection():
         value = rows("SELECT value FROM app_preferences WHERE key='conversation'")
-        return {"conversation_id": value[0]["value"] if value else None}
+        ident = value[0]["value"] if value else None
+        return {"conversation_id": ident, "conversation": store.get_conversation(ident) if ident else None}
 
     @app.put("/api/selection")
     async def select(request: Request):
@@ -83,7 +154,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id):
             conn.execute("INSERT INTO app_preferences VALUES ('conversation',?) ON CONFLICT(key) "
                          "DO UPDATE SET value=excluded.value", (ident,))
         store._transaction(select)
-        return {"conversation_id": ident}
+        return {"conversation_id": ident, "conversation": store.get_conversation(ident)}
 
     @app.patch("/api/conversations/{conversation_id}")
     async def update_thread(conversation_id: str, request: Request):
@@ -116,9 +187,13 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id):
     @app.get("/api/agents")
     async def agents():
         from .runtime import AGENT_ROLES
-        return {"agents": [{**row, "config": json.loads(row["config"])} for row in rows(
-            "SELECT * FROM agent_profiles ORDER BY name")],
-            "room_roles": [{"name": name, "instructions": text} for name, text in AGENT_ROLES]}
+        profiles = rows("SELECT * FROM agent_profiles ORDER BY name")
+        statuses = monitor.statuses() if monitor else {}
+        return {"agents": [{**row, "config": json.loads(row["config"]),
+                            **({"monitor": statuses.get(row["name"])} if monitor else {})}
+                           for row in profiles],
+                "sources": monitor.source_availability() if monitor else {},
+                "room_roles": [{"name": name, "instructions": text} for name, text in AGENT_ROLES]}
 
     @app.put("/api/agents/{name}")
     async def save_agent(name: str, request: Request):
@@ -130,9 +205,20 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id):
             config = profile_config(data)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        store._transaction(lambda c: c.execute(
-            "INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
-            (name, encode(config))))
+        def save(conn):
+            previous = conn.execute("SELECT config FROM agent_profiles WHERE name=?", (name,)).fetchone()
+            if previous:
+                saved = json.loads(previous["config"])
+                for key in ("sources", "scan_interval_minutes"):
+                    if key not in data and key in saved:
+                        config[key] = saved[key]
+                validate_monitor_config(config)
+            conn.execute("INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
+                         (name, encode(config)))
+        try:
+            store._transaction(save)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         return {"name": name, "config": config}
 
     @app.delete("/api/agents/{name}")

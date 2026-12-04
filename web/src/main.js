@@ -1,35 +1,65 @@
 import { api } from "./api.js";
 import { el, icon, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
 import { createTaskPanel } from "./tasks.js";
+import { createModelPicker, createProviderSettings } from "./models.js";
 
 const root = document.querySelector("#app");
-const state = { config: null, conversations: [], currentId: null, messages: [], provider: "", model: "", mode: "chat", running: false, runId: null, runConversationId: null, source: null, activity: null, completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], memories: [], episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, sharedSync: false };
+const MESSAGE_PAGE_SIZE = 60;
+const GOAL_SESSION_KEY = "horizon:goal-workflow";
+const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyPaged: false, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, source: null, activity: null, activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], memoriesLoaded: false, skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, sharedSync: false, goalWorkflow: null, slashOpen: false };
+let memoryQuery = "";
+let memoryRepositories = null;
+const memoryDraft = { content: "", kind: "note", scope: "project", repositoryId: "", key: "", expires: "" };
+let selectionWrites = Promise.resolve();
+function writeSelection(id, navigationToken) {
+  state.selectionWriteRevision += 1;
+  state.selectionWritesPending += 1;
+  const write = selectionWrites.catch(() => {}).then(async () => {
+    if (navigationToken !== state.navigationToken) return false;
+    await api.select(id);
+    return true;
+  });
+  const settled = write.finally(() => {
+    state.selectionWritesPending -= 1;
+    state.selectionWriteRevision += 1;
+  });
+  selectionWrites = settled;
+  return settled;
+}
 const esc = s => String(s ?? "");
+const settings = createProviderSettings({
+  getConfig: () => state.config,
+  refreshConfig: async (refresh = true) => {
+    state.config = await api.config(refresh);
+    if (!state.provider || !state.model) restoreModel({ provider: state.provider });
+    renderModelPicker();
+  },
+});
+const picker = createModelPicker({ onSelect: selectModel, onManage: settings.open });
 
 function buildShell() {
   const shell = el("div", { class: "app-shell" });
   const sidebar = el("aside", { class: "sidebar", id: "sidebar", "aria-label": "Conversations" });
   const brand = el("a", { class: "brand", href: "/", "aria-label": "Horizon home" }, el("span", { class: "brand-mark" }, el("span", {})), el("span", { class: "brand-word" }, "horizon"));
+  const modeSwitch = el("div", { class: "mode-switch", role: "radiogroup", "aria-label": "Workspace view" });
+  const homeMode = el("button", { class: "mode-option is-active", type: "button", role: "radio", "aria-checked": "true", tabindex: "0", "data-view": "home" }, icon("home", 15), "Home");
+  const agentsMode = el("button", { class: "mode-option", type: "button", role: "radio", "aria-checked": "false", tabindex: "-1", "data-view": "agents" }, el("span", { class: "duet-mark", "aria-hidden": "true" }, ...Array.from({ length: 7 }, (_, index) => el("i", { style: `--dot:${index}` }))), "Agents");
+  const modeTrack = el("span", { class: "mode-track", "aria-hidden": "true" }, el("span", { class: "mode-thumb" }));
+  modeSwitch.append(modeTrack, homeMode, agentsMode);
   const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, "⌘ K"));
-  const sidebarHeading = el("div", { class: "sidebar-section-label" }, "RECENT");
+  const sidebarHeading = el("div", { class: "sidebar-section-label", id: "sidebar-heading" }, "RECENT");
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
-  const sideBottom = el("div", { class: "sidebar-bottom" }, el("div", { class: "workspace-chip" }, el("span", { class: "online-dot" }), el("span", { id: "workspace-label" }, "Workspace")), el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
-  sidebar.append(brand, newChat, sidebarHeading, convList, sideBottom);
+  const workspaceToggle = el("button", { class: "workspace-chip", type: "button", id: "workspace-label", "aria-label": "Toggle workspace context" }, el("span", { class: "online-dot" }), el("span", {}, "Workspace"));
+  const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
+  sidebar.append(brand, modeSwitch, newChat, sidebarHeading, convList, sideBottom);
 
   const main = el("main", { class: "main-column" });
   const topbar = el("header", { class: "topbar" });
-  const menuBtn = el("button", { class: "icon-button mobile-menu", type: "button", id: "menu-toggle", "aria-label": "Open conversations" }, icon("menu"));
+  const menuBtn = el("button", { class: "icon-button mobile-menu", type: "button", id: "menu-toggle", "aria-label": "Open conversations", "aria-controls": "sidebar", "aria-expanded": "false" }, icon("menu"));
   const breadcrumb = el("div", { class: "breadcrumb" }, el("span", { class: "breadcrumb-root" }, "Workspace"), icon("chevron", 14), el("span", { id: "current-title", class: "breadcrumb-current" }, "New conversation"));
   const topControls = el("div", { class: "top-controls" });
-  const providerWrap = el("label", { class: "select-wrap provider-select" }); providerWrap.append(el("span", { class: "sr-only" }, "Provider"));
-  const providerSelect = el("select", { id: "provider-select", "aria-label": "Provider" }); providerWrap.append(providerSelect);
-  const modelWrap = el("label", { class: "select-wrap model-select" }); modelWrap.append(el("span", { class: "sr-only" }, "Model"));
-  const modelSelect = el("select", { id: "model-select", "aria-label": "Model" }); modelWrap.append(modelSelect);
-  const roomLabel = el("label", { class: "room-toggle", title: "Ask three agents to discuss your request" });
-  const roomCheck = el("input", { id: "room-toggle", type: "checkbox", role: "switch", "aria-label": "Agent Room" });
-  roomLabel.append(roomCheck, el("span", { class: "room-switch" }), el("span", { class: "room-toggle-text" }, "Agent Room"));
   const contextToggle = el("button", { class: "icon-button context-toggle", type: "button", id: "context-toggle", "aria-label": "Show context panel", "aria-expanded": "true" }, icon("folder"));
-  topControls.append(providerWrap, modelWrap, el("span", { class: "top-divider" }), roomLabel, contextToggle);
+  topControls.append(picker.node, contextToggle);
   topbar.append(menuBtn, breadcrumb, topControls);
 
   const notice = el("div", { class: "notice", id: "notice", role: "alert", hidden: true });
@@ -40,6 +70,7 @@ function buildShell() {
   const thread = el("div", { class: "message-thread", id: "message-thread" });
   scroll.append(activity, thread);
   const composer = el("div", { class: "composer-wrap" });
+  const slashMenu = el("div", { class: "slash-menu", id: "slash-menu", role: "listbox", "aria-label": "Commands", hidden: true });
   const composerCard = el("form", { class: "composer-card", id: "composer-form" });
   const textarea = el("textarea", { id: "composer-input", rows: "1", placeholder: "Ask anything, or bring an idea to explore…", "aria-label": "Message Horizon", autocomplete: "off" });
   const composerFoot = el("div", { class: "composer-footer" });
@@ -48,7 +79,7 @@ function buildShell() {
   composerFoot.append(composerHint, sendButton);
   composerCard.append(textarea, composerFoot);
   const stopButton = el("button", { class: "stop-button", id: "stop-button", type: "button", hidden: true }, icon("stop", 15), el("span", {}, "Stop"));
-  composer.append(stopButton, composerCard, el("p", { class: "composer-disclaimer" }, "Horizon can make mistakes. Review important details before acting."));
+  composer.append(stopButton, slashMenu, composerCard, el("p", { class: "composer-disclaimer" }, "Horizon can make mistakes. Review important details before acting."));
   chat.append(scroll, composer);
 
   const context = el("aside", { class: "context-panel", id: "context-panel", "aria-label": "Workspace context" });
@@ -65,14 +96,28 @@ function buildShell() {
   content.append(chat, context);
   main.append(topbar, notice, content);
   shell.append(sidebar, main);
-  root.replaceChildren(shell);
-  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, sendButton, stopButton, providerSelect, modelSelect, roomCheck, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: sideBottom.querySelector("#workspace-label") };
+  root.replaceChildren(shell, settings.node);
+  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild };
 }
 
 const ui = buildShell();
+function setSidebarOpen(open) {
+  const mobile = window.innerWidth <= 760;
+  ui.sidebar.classList.toggle("is-open", Boolean(open));
+  ui.menuBtn.setAttribute("aria-expanded", String(Boolean(open)));
+  ui.menuBtn.setAttribute("aria-label", open ? "Close conversations" : "Open conversations");
+  ui.sidebar.inert = mobile && !open;
+  ui.sidebar.setAttribute("aria-hidden", String(mobile && !open));
+}
+function draftKey(id = state.currentId, view = state.view) { return id ? `thread:${id}` : `view:${view}`; }
+function rememberDraft() { state.drafts.set(draftKey(), ui.textarea.value); }
+function restoreDraft() { ui.textarea.value = state.drafts.get(draftKey()) ?? ""; autoSize(); }
 const tasks = createTaskPanel({
   changed: () => { if (state.contextTab === "tasks") renderContext(); },
   notice: message => showNotice(message),
+  getConversationId: () => state.currentId,
+  getDraftKey: draftKey,
+  canConfigureRun: () => state.view === "home",
   resume: async id => {
     if (state.running || state.busy) return;
     state.busy = true; renderActivity();
@@ -81,37 +126,320 @@ const tasks = createTaskPanel({
   },
 });
 setContextOpen(window.innerWidth > 760);
+setSidebarOpen(false);
 function showNotice(message, kind = "error") { ui.notice.className = `notice ${kind}`; ui.notice.textContent = message; ui.notice.hidden = !message; }
 function clearNotice() { ui.notice.hidden = true; ui.notice.textContent = ""; }
+function saveGoalWorkflow() {
+  try {
+    if (state.goalWorkflow) sessionStorage.setItem(GOAL_SESSION_KEY, JSON.stringify(state.goalWorkflow));
+    else sessionStorage.removeItem(GOAL_SESSION_KEY);
+  } catch { /* Goal continuation is best-effort if browser storage is unavailable. */ }
+}
 function currentProvider() { return state.config?.providers?.find(p => p.id === state.provider); }
-function setupProviderSelects() {
-  const providers = state.config?.providers ?? [];
-  ui.providerSelect.replaceChildren(...providers.map(p => el("option", { value: p.id }, p.label)));
-  if (!providers.length) {
-    ui.providerSelect.append(el("option", { value: "" }, "No providers"));
-    ui.modelSelect.replaceChildren(el("option", { value: "" }, "Unavailable"));
+function restoreModel(choice = {}) {
+  if (!state.config) {
+    state.provider = choice.provider ?? "";
+    state.model = choice.model ?? "";
+    renderModelPicker();
     return;
   }
-  const provider = providers.find(p => p.id === state.provider) || providers.find(p => p.id === state.config.default_provider && p.configured) || providers.find(p => p.configured) || providers[0];
-  state.provider = provider.id; ui.providerSelect.value = state.provider;
-  setupModels();
+  const providers = state.config?.providers ?? [];
+  const provider = providers.find(p => p.id === choice.provider)
+    ?? providers.find(p => p.id === state.config.default_provider && p.configured)
+    ?? providers.find(p => p.configured) ?? providers[0];
+  state.provider = provider?.id ?? "";
+  state.model = (provider?.id === choice.provider ? choice.model : "") || provider?.default_model || provider?.models[0] || "";
+  renderModelPicker();
 }
-function setupModels() {
-  const provider = currentProvider(); const models = provider?.models ?? [];
-  state.model = models.includes(state.model) ? state.model : provider?.default_model && models.includes(provider.default_model) ? provider.default_model : (models[0] ?? "");
-  ui.modelSelect.replaceChildren(...(models.length ? models.map(m => el("option", { value: m }, m)) : [el("option", { value: "" }, "No models available")]));
-  ui.modelSelect.value = state.model;
+function renderModelPicker() {
+  picker.update(state.config, state.provider, state.model, state.running || state.busy);
+}
+async function selectModel(provider, model) {
+  if (state.running || state.busy || provider === state.provider && model === state.model) return;
+  const conversationId = state.currentId;
+  state.busy = true;
+  renderActivity();
+  clearNotice();
+  try {
+    if (conversationId) await api.setConversationModel(conversationId, provider, model);
+    if (conversationId === state.currentId) restoreModel({ provider, model });
+  } catch (error) {
+    showNotice(`Could not select model: ${error.message}`);
+  } finally {
+    state.busy = false;
+    renderActivity();
+  }
 }
 function renderConversations() {
+  const key = `${state.view}|${state.currentId ?? ""}|${[...state.selectedAgents].sort().join(",")}|${state.expandedAgent}|${state.agentsLoading}|${state.agentsError}|${JSON.stringify([state.agents, state.agentSources])}|${state.conversations.map(c => `${c.id}:${c.title ?? c.name ?? ""}:${c.updated_at ?? ""}`).join("|")}`;
+  if (key === state.conversationRenderKey) return;
+  state.conversationRenderKey = key;
   ui.convList.replaceChildren();
-  if (!state.conversations.length) ui.convList.append(el("p", { class: "sidebar-empty" }, "Your conversations will appear here."));
-  for (const conversation of state.conversations) ui.convList.append(conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true)));
+  if (state.view === "agents") { renderAgentSidebar(); return; }
+  const homeConversations = state.conversations.filter(conversation => !conversationAgents(conversation).length && !["room", "agent_room"].includes(conversation.mode));
+  if (!homeConversations.length) ui.convList.append(el("p", { class: "sidebar-empty" }, "Your conversations will appear here."));
+  for (const conversation of homeConversations) ui.convList.append(conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true)));
 }
-function renderMessages() {
-  ui.thread.replaceChildren();
-  if (!state.messages.length) ui.thread.append(emptyState(value => { ui.textarea.value = value; ui.textarea.focus(); autoSize(); }));
-  else normalizeMessages(state.messages).forEach(m => ui.thread.append(messageNode(m)));
-  ui.scroll.scrollTop = ui.scroll.scrollHeight;
+function conversationAgents(conversation) { return Array.isArray(conversation?.agents) ? conversation.agents : []; }
+function isAgentConversation(conversation) { return conversationAgents(conversation).length > 0 || ["room", "agent_room"].includes(conversation?.mode); }
+function historicalAgentNames() {
+  const legacyRooms = state.conversations.some(conversation => !conversationAgents(conversation).length && ["room", "agent_room"].includes(conversation.mode)) ? ["Agent Room"] : [];
+  return [...new Set([...state.agents.map(agent => agent.name), ...state.conversations.flatMap(conversationAgents), ...legacyRooms])].sort((a, b) => a.localeCompare(b));
+}
+function renderAgentSidebar() {
+  if (state.agentsLoading) { ui.convList.append(el("p", { class: "sidebar-empty" }, "Loading agent profiles…")); return; }
+  if (state.agentsError) ui.convList.append(el("p", { class: "agent-error" }, `Agent profiles are unavailable: ${state.agentsError}`));
+  const formState = state.agentForm;
+  const create = el("details", { class: "agent-create" }, el("summary", {}, icon("plus", 14), formState.editingName ? `Editing ${formState.editingName}` : "Create an agent"));
+  create.open = Boolean(formState.open);
+  create.addEventListener("toggle", () => { state.agentForm.open = create.open; });
+  const form = el("form", { class: "agent-form" });
+  const name = el("input", { name: "name", required: true, pattern: "[A-Za-z0-9_\\-]{1,60}", maxlength: "60", placeholder: "Name (letters, numbers, _ or -)", "aria-label": "Agent name" });
+  const instructions = el("textarea", { name: "instructions", rows: "3", maxlength: "4000", placeholder: "What should this agent focus on?", "aria-label": "Agent instructions" });
+  const provider = el("input", { name: "provider", maxlength: "100", placeholder: "Provider (optional)", "aria-label": "Agent provider" });
+  const model = el("input", { name: "model", maxlength: "300", placeholder: "Model (optional)", "aria-label": "Agent model" });
+  const sourceRow = el("div", { class: "agent-source-row" });
+  const gmail = el("input", { type: "checkbox", name: "gmail" }); const github = el("input", { type: "checkbox", name: "github" });
+  sourceRow.append(el("label", {}, gmail, " Gmail"), el("label", {}, github, " GitHub"));
+  const interval = el("input", { name: "scan_interval_minutes", type: "number", min: "0", max: "1440", step: "1", value: "0", "aria-label": "Scan interval in minutes; zero pauses scanning" });
+  name.value = formState.name; name.disabled = Boolean(formState.editingName);
+  instructions.value = formState.instructions; provider.value = formState.provider; model.value = formState.model;
+  gmail.checked = formState.gmail; github.checked = formState.github; interval.value = formState.interval || "0";
+  const feedback = el("p", { class: "agent-form-feedback", role: "status" }, formState.feedback);
+  const save = el("button", { class: "small-primary", type: "submit" }, "Save agent");
+  const cancel = el("button", { class: "agent-form-cancel", type: "button" }, "Cancel");
+  cancel.addEventListener("click", () => {
+    state.agentForm = { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" };
+    state.conversationRenderKey = ""; renderConversations(); ui.convList.querySelector(".agent-create summary")?.focus();
+  });
+  if (formState.editingName) save.textContent = "Save changes";
+  form.append(name, instructions, provider, model, el("fieldset", { class: "agent-source-fieldset" }, el("legend", {}, "Read-only sources"), sourceRow), el("label", { class: "agent-interval" }, el("span", {}, "Scan interval · 0 pauses"), interval), feedback, el("div", { class: "agent-form-actions" }, cancel, save));
+  const rememberProfileFields = () => {
+    Object.assign(state.agentForm, { name: name.value, instructions: instructions.value, provider: provider.value, model: model.value, gmail: gmail.checked, github: github.checked, interval: interval.value });
+  };
+  form.addEventListener("input", rememberProfileFields); form.addEventListener("change", rememberProfileFields);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!name.value.trim()) return;
+    const scanInterval = Number(interval.value || 0);
+    if (scanInterval !== 0 && (!Number.isInteger(scanInterval) || scanInterval < 15 || scanInterval > 1440)) { feedback.textContent = formState.feedback = "Use 0 to pause, or a whole number from 15 to 1440 minutes."; return; }
+    const sources = [gmail.checked ? "gmail" : null, github.checked ? "github" : null].filter(Boolean);
+    if (scanInterval > 0 && !sources.length) { feedback.textContent = formState.feedback = "Choose Gmail or GitHub before enabling scheduled scans."; return; }
+    save.disabled = true; cancel.disabled = true; feedback.textContent = "Saving agent…"; formState.feedback = feedback.textContent;
+    try {
+      const config = { ...(formState.config ?? {}), sources, scan_interval_minutes: scanInterval };
+      if (instructions.value.trim()) config.instructions = instructions.value.trim(); else delete config.instructions;
+      if (provider.value.trim()) config.provider = provider.value.trim(); else delete config.provider;
+      if (model.value.trim()) config.model = model.value.trim(); else delete config.model;
+      const saveName = formState.editingName || name.value.trim();
+      await api.saveAgent(saveName, config);
+      state.agentForm = { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" };
+      state.agentsLoaded = false; state.agentsError = ""; await loadAgents();
+      showNotice(`Agent ${saveName} saved.`, "info");
+    } catch (error) { feedback.textContent = `Could not save agent: ${error.message}`; formState.feedback = feedback.textContent; }
+    finally { save.disabled = false; cancel.disabled = false; }
+  });
+  create.append(form); ui.convList.append(create);
+  const names = historicalAgentNames();
+  if (!names.length && !state.agentsError) ui.convList.append(el("p", { class: "sidebar-empty" }, "Create an agent profile to begin."));
+  for (const agentName of names) {
+    const agent = state.agents.find(item => item.name === agentName);
+    const saved = Boolean(agent);
+    const section = el("section", { class: `agent-sidebar-card ${saved ? "" : "is-legacy"}` });
+    const head = el("div", { class: "agent-sidebar-head" });
+    const select = el("input", { type: "checkbox", checked: state.selectedAgents.has(agentName) && saved, disabled: !saved, "aria-label": `Select ${agentName} for a new chat` });
+    select.addEventListener("change", () => { if (select.checked) state.selectedAgents.add(agentName); else state.selectedAgents.delete(agentName); syncAgentActions(); renderMessages(); });
+    const nameButton = el("button", { class: "agent-name-button", type: "button", "aria-expanded": String(state.expandedAgent === agentName), "data-agent-name": agentName }, el("span", { class: "duet-mark small" }, ...Array.from({ length: 7 }, (_, index) => el("i", { style: `--dot:${index}` }))), el("span", {}, agentName));
+    nameButton.addEventListener("click", () => { state.expandedAgent = state.expandedAgent === agentName ? "" : agentName; renderConversations(); ui.convList.querySelectorAll(".agent-name-button").forEach(button => { if (button.dataset.agentName === agentName) button.focus({ preventScroll: true }); }); });
+    head.append(select, nameButton, saved ? el("button", { class: "agent-edit", type: "button", "aria-label": `Edit ${agentName}` }, "Edit") : el("span", { class: "agent-legacy-label" }, "History"));
+    section.append(head);
+    if (saved) {
+      const sources = state.agentSources;
+      const monitor = agent.monitor;
+      const monitorFallback = Number(agent.config?.scan_interval_minutes ?? 0) === 0 ? "Scanning paused." : "Monitoring status unavailable from this server.";
+      section.append(el("p", { class: "agent-monitor" }, monitor ? `${monitor.status || "Monitor"}${monitor.last_checked_at ? ` · checked ${formatDate(monitor.last_checked_at)}` : ""}${monitor.error ? ` · ${monitor.error}` : ""}` : monitorFallback));
+      section.append(el("p", { class: "agent-connections" }, `Gmail ${typeof sources.gmail === "boolean" ? sources.gmail ? "available" : "unavailable" : "availability unknown"} · GitHub ${typeof sources.github === "boolean" ? sources.github ? "available" : "unavailable" : "availability unknown"}`));
+      head.querySelector(".agent-edit").addEventListener("click", () => {
+        const configuredSources = Array.isArray(agent.config?.sources) ? agent.config.sources : [];
+        state.agentForm = { open: true, editingName: agentName, name: agentName, instructions: agent.config?.instructions ?? "", provider: agent.config?.provider ?? "", model: agent.config?.model ?? "", gmail: configuredSources.includes("gmail"), github: configuredSources.includes("github"), interval: String(agent.config?.scan_interval_minutes ?? 0), config: { ...agent.config }, feedback: "" };
+        state.conversationRenderKey = ""; renderConversations();
+        const editForm = ui.convList.querySelector(".agent-form");
+        editForm?.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+        editForm?.querySelector("textarea")?.focus({ preventScroll: true });
+      });
+    }
+    if (state.expandedAgent === agentName) {
+      const history = state.conversations.filter(conversation => conversationAgents(conversation).includes(agentName) || agentName === "Agent Room" && !conversationAgents(conversation).length && ["room", "agent_room"].includes(conversation.mode));
+      if (!history.length) section.append(el("p", { class: "agent-history-empty" }, "No chats with this agent yet."));
+      for (const conversation of history) section.append(conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true)));
+    }
+    ui.convList.append(section);
+  }
+  syncAgentActions();
+}
+function syncAgentActions() {
+  if (state.view !== "agents") return;
+  const count = state.selectedAgents.size;
+  ui.newChat.querySelector("span").textContent = count > 1 ? `New group chat · ${count}` : count === 1 ? "New agent chat" : "New chat";
+  ui.newChat.querySelector("kbd").hidden = true;
+  ui.sidebarHeading.textContent = count > 1 ? "SELECTED PROFILES" : "AGENT HISTORY";
+}
+async function loadAgents({ refresh = false } = {}) {
+  if (state.agentsLoading || state.agentsRefreshing) return;
+  if (refresh) state.agentsRefreshing = true;
+  else { state.agentsLoading = true; renderConversations(); }
+  try {
+    const data = await api.agents(); state.agents = data.agents; state.agentSources = data.sources; state.agentsLoaded = true; state.agentsError = "";
+    state.lastAgentRefresh = Date.now();
+    const current = state.conversations.find(item => item.id === state.currentId);
+    if (current) state.selectedAgents = new Set(conversationAgents(current).filter(name => state.agents.some(agent => agent.name === name)));
+  } catch (error) { state.agentsError = error.message; }
+  finally { state.agentsLoading = false; state.agentsRefreshing = false; renderConversations(); if (state.view === "agents") renderMessages(); }
+}
+function setView(view, userInitiated = false) {
+  if (state.running || state.sending || state.busy || state.goalWorkflow) { showNotice(state.goalWorkflow ? "Wait for /goal to finish or stop its active run before switching views." : state.busy ? "Wait for the current action to finish before switching views." : "Stop the current run before switching views."); return; }
+  const nextView = view === "agents" ? "agents" : "home";
+  if (nextView === state.view) return;
+  rememberDraft();
+  if (nextView !== state.view) state.navigationToken += 1;
+  if (state.currentId) state.currentByView[state.view] = state.currentId;
+  state.view = nextView;
+  try { localStorage.setItem("horizon:view", state.view); } catch { /* Local view preference is optional. */ }
+  root.dataset.view = state.view;
+  for (const [button, key] of [[ui.homeMode, "home"], [ui.agentsMode, "agents"]]) {
+    button.classList.toggle("is-active", state.view === key); button.setAttribute("aria-checked", String(state.view === key));
+    button.tabIndex = state.view === key ? 0 : -1;
+  }
+  ui.newChat.querySelector("span").textContent = state.view === "home" ? "New conversation" : "New chat";
+  ui.newChat.querySelector("kbd").hidden = state.view === "agents";
+  ui.textarea.placeholder = state.view === "agents" ? "Message an agent or group…" : "Ask anything, or bring an idea to explore…";
+  ui.textarea.setAttribute("aria-label", state.view === "agents" ? "Message an agent or group" : "Message Horizon");
+  ui.sidebarHeading.textContent = state.view === "home" ? "RECENT" : "AGENT HISTORY";
+  const active = state.conversations.find(item => item.id === state.currentId);
+  let restoreId = active ? null : state.currentByView[state.view];
+  if (active && (state.view === "agents" ? !isAgentConversation(active) : isAgentConversation(active))) {
+    state.currentId = null; state.currentAgents = []; state.messages = []; state.messageNodeCache.clear(); state.mode = "chat"; state.latestRun = null; state.completedRun = null; state.activity = null;
+    state.roomAgents = []; tasks.load(null);
+    restoreId = state.currentByView[state.view];
+  }
+  restoreDraft();
+  ui.currentTitle.textContent = state.view === "agents" && !state.currentId ? "Agents" : state.conversations.find(item => item.id === state.currentId)?.title || "New conversation";
+  renderConversations(); renderMessages({ scrollToBottom: true }); renderActivity();
+  if (state.view === "agents" && !state.agentsLoaded) void loadAgents();
+  const restore = state.conversations.find(item => item.id === restoreId && (state.view === "agents" ? isAgentConversation(item) : !isAgentConversation(item)));
+  if (restore) void openConversation(restore.id, userInitiated);
+  if (userInitiated && window.innerWidth <= 760) setSidebarOpen(false);
+}
+function renderMessages({ scrollToBottom = false } = {}) {
+  if (!state.historyButton) {
+    state.historyButton = el("button", { class: "history-load-more", type: "button", hidden: true }, "Load earlier messages");
+    state.historyButton.addEventListener("click", loadOlderMessages);
+    state.messageListNode = el("div", { class: "message-list" });
+    ui.thread.append(state.historyButton, state.messageListNode);
+  }
+  state.historyButton.hidden = !state.messages.length || !(state.messageWindowStart > 0 || state.historyHasMore);
+  state.historyButton.disabled = state.historyLoading;
+  state.historyButton.textContent = state.historyLoading ? "Loading earlier messages…" : "Load earlier messages";
+  const desired = [];
+  if (!state.messages.length) {
+    state.messageWindowStart = 0;
+    if (!state.messageNodeCache.has("__empty__")) {
+      state.messageNodeCache.set("__empty__", emptyState(value => { ui.textarea.value = value; ui.textarea.focus(); autoSize(); }));
+    }
+    if (state.view === "agents") {
+      const intro = el("section", { class: "agents-empty", "aria-labelledby": "agents-empty-title" },
+        el("span", { class: "duet-mark large", "aria-hidden": "true" }, ...Array.from({ length: 7 }, (_, index) => el("i", { style: `--dot:${index}` }))),
+        el("h1", { id: "agents-empty-title" }, "Chat with your agents"),
+        el("p", {}, state.selectedAgents.size ? `${[...state.selectedAgents].join(" · ")} selected. Your new chat will keep these profiles together.` : "Choose an agent for a focused chat, or select several profiles to start a group."));
+      const choices = el("div", { class: "agents-empty-choices" });
+      (state.currentId ? [] : state.agents.filter(agent => !state.selectedAgents.has(agent.name)).slice(0, 4)).forEach(agent => {
+        const choose = el("button", { type: "button", class: "agent-choice" }, el("span", { class: "duet-mark small", "aria-hidden": "true" }, ...Array.from({ length: 7 }, (_, index) => el("i", { style: `--dot:${index}` }))), agent.name, icon("arrow", 14));
+        choose.addEventListener("click", () => { state.selectedAgents.add(agent.name); renderConversations(); renderMessages(); }); choices.append(choose);
+      });
+      intro.append(choices); desired.push(intro);
+    } else desired.push(state.messageNodeCache.get("__empty__"));
+  } else {
+    const start = state.messageWindowStart;
+    const visible = normalizeMessages(state.messages.slice(start));
+    visible.forEach((message, index) => {
+      const key = String(message.id ?? `${message.role}:${start + index}`);
+      const signature = JSON.stringify(message);
+      let cached = state.messageNodeCache.get(key);
+      if (!cached || cached.signature !== signature) {
+        cached = { signature, node: messageNode(message) };
+        state.messageNodeCache.set(key, cached);
+      }
+      desired.push(cached.node);
+    });
+  }
+  for (let index = 0; index < desired.length; index += 1) {
+    const current = state.messageListNode.children[index];
+    if (current !== desired[index]) state.messageListNode.insertBefore(desired[index], current ?? null);
+  }
+  while (state.messageListNode.children.length > desired.length) state.messageListNode.lastElementChild.remove();
+  if (scrollToBottom) ui.scroll.scrollTop = ui.scroll.scrollHeight;
+}
+function nearMessageBottom() { return ui.scroll.scrollHeight - ui.scroll.scrollTop - ui.scroll.clientHeight < 100; }
+function mergePersistedMessages(incoming) {
+  const merged = [...state.messages];
+  const indexes = new Map(merged.map((message, index) => [String(message.id), index]));
+  for (const message of incoming) {
+    const id = message.id == null ? null : String(message.id);
+    if (id && indexes.has(id)) {
+      const index = indexes.get(id);
+      if (JSON.stringify(merged[index]) !== JSON.stringify(message)) merged[index] = message;
+      continue;
+    }
+    const optimistic = message.role === "user"
+      ? merged.findIndex(item => String(item.id).startsWith("local-") && item.role === "user" && item.content === message.content)
+      : -1;
+    if (optimistic >= 0) {
+      merged[optimistic] = message;
+      if (id) indexes.set(id, optimistic);
+    } else {
+      merged.push(message);
+      if (id) indexes.set(id, merged.length - 1);
+    }
+  }
+  state.messages = merged;
+}
+async function loadOlderMessages() {
+  if (state.historyLoading || !state.currentId) return;
+  const conversationId = state.currentId;
+  const navigationToken = state.navigationToken;
+  const previousHeight = ui.scroll.scrollHeight;
+  const previousTop = ui.scroll.scrollTop;
+  const olderStart = Math.max(0, state.messageWindowStart - MESSAGE_PAGE_SIZE);
+  if (olderStart < state.messageWindowStart) {
+    state.messageWindowStart = olderStart;
+    renderMessages();
+    ui.scroll.scrollTop = previousTop + (ui.scroll.scrollHeight - previousHeight);
+    return;
+  }
+  if (!state.historyHasMore) return;
+  state.historyLoading = true;
+  renderMessages();
+  try {
+    const page = await api.conversation(conversationId, { messageLimit: MESSAGE_PAGE_SIZE, before: state.historyBefore });
+    if (conversationId !== state.currentId || navigationToken !== state.navigationToken) return;
+    if (page.messages.length) {
+      const existing = new Set(state.messages.map(message => String(message.id)));
+      state.messages = [...page.messages.filter(message => !existing.has(String(message.id))), ...state.messages];
+      state.historyBefore = page.nextMessageBefore ?? page.messages[0]?.id ?? state.historyBefore;
+      state.historyHasMore = page.hasMoreMessages;
+      state.messageWindowStart = 0;
+      state.loadedOlderPages += 1;
+    } else state.historyHasMore = false;
+    renderMessages();
+    ui.scroll.scrollTop = previousTop + (ui.scroll.scrollHeight - previousHeight);
+  } catch (error) {
+    showNotice(`Could not load earlier messages: ${error.message}`);
+  } finally {
+    if (conversationId === state.currentId && navigationToken === state.navigationToken) {
+      state.historyLoading = false;
+      renderMessages();
+    }
+  }
 }
 function activityCard(title, detail = "", status = "working") {
   const card = el("div", { class: `activity-card ${status}` });
@@ -120,49 +448,64 @@ function activityCard(title, detail = "", status = "working") {
   return card;
 }
 function renderActivity() {
-  ui.activity.replaceChildren();
-  if (state.roomAgents.length) {
-    const room = el("section", { class: "room-discussion", "aria-label": "Agent Room discussion" });
-    room.append(el("div", { class: "room-discussion-head" }, el("span", { class: "live-dot" }), el("span", {}, "AGENT ROOM"), el("span", { class: "room-count" }, `${state.roomAgents.length} agents`)));
-    state.roomAgents.forEach(agent => {
-      const row = el("div", { class: "room-agent" });
-      row.append(el("span", { class: `agent-orb orb-${state.roomAgents.indexOf(agent) % 3}`, "aria-hidden": "true" }, agent.name.slice(0, 1)), el("div", {}, el("div", { class: "room-agent-name" }, agent.name), el("div", { class: "room-agent-state" }, agent.state || "Thinking through the request…")));
-      room.append(row);
-    });
-    ui.activity.append(room);
-  }
-  if (state.activity) {
-    const card = activityCard(state.activity.title, state.activity.detail, state.activity.status);
-    if (state.activity.output) card.append(el("pre", { class: "tool-output" }, state.activity.output));
-    ui.activity.append(card);
-  }
-  if (state.completedRun) {
-    const feedback = el("section", { class: "run-feedback" });
-    feedback.append(el("p", {}, "Did this run solve your task? Marking it succeeded creates an editable skill draft. You decide separately whether to activate it."));
-    if (state.completedRun.outcome) feedback.append(el("span", { class: "feedback-status" }, `Marked ${state.completedRun.outcome}${state.completedRun.outcome === "succeeded" ? " · skill draft created" : ""}`));
-    else {
-      const success = el("button", { class: "small-primary", type: "button" }, "Succeeded · create draft");
-      const failure = el("button", { class: "text-action", type: "button" }, "Did not succeed");
-      success.addEventListener("click", () => submitOutcome("succeeded")); failure.addEventListener("click", () => submitOutcome("failed"));
-      feedback.append(success, failure);
+  const activityKey = JSON.stringify([state.roomAgents, state.activity, state.completedRun]);
+  if (activityKey !== state.activityRenderKey) {
+    state.activityRenderKey = activityKey;
+    ui.activity.replaceChildren();
+    if (state.roomAgents.length) {
+      const room = el("section", { class: "room-discussion", "aria-label": "Agent Room discussion" });
+      room.append(el("div", { class: "room-discussion-head" }, el("span", { class: "live-dot" }), el("span", {}, "AGENT ROOM"), el("span", { class: "room-count" }, `${state.roomAgents.length} agents`)));
+      state.roomAgents.forEach(agent => {
+        const row = el("div", { class: "room-agent" });
+        row.append(el("span", { class: `agent-orb orb-${state.roomAgents.indexOf(agent) % 3}`, "aria-hidden": "true" }, agent.name.slice(0, 1)), el("div", {}, el("div", { class: "room-agent-name" }, agent.name), el("div", { class: "room-agent-state" }, agent.state || "Thinking through the request…")));
+        room.append(row);
+      });
+      ui.activity.append(room);
     }
-    ui.activity.append(feedback);
+    if (state.activity) {
+      const card = activityCard(state.activity.title, state.activity.detail, state.activity.status);
+      if (state.activity.output) card.append(el("pre", { class: "tool-output" }, state.activity.output));
+      ui.activity.append(card);
+    }
+    if (state.completedRun) {
+      const feedback = el("section", { class: "run-feedback" });
+      feedback.append(el("p", {}, "Did this run solve your task? Marking it succeeded creates an editable skill draft. You decide separately whether to activate it."));
+      if (state.completedRun.outcome) feedback.append(el("span", { class: "feedback-status" }, `Marked ${state.completedRun.outcome}${state.completedRun.outcome === "succeeded" ? " · skill draft created" : ""}`));
+      else {
+        const success = el("button", { class: "small-primary", type: "button" }, "Succeeded · create draft");
+        const failure = el("button", { class: "text-action", type: "button" }, "Did not succeed");
+        success.addEventListener("click", () => submitOutcome("succeeded")); failure.addEventListener("click", () => submitOutcome("failed"));
+        feedback.append(success, failure);
+      }
+      ui.activity.append(feedback);
+    }
   }
   ui.stopButton.hidden = !state.running;
   ui.sendButton.disabled = state.running || state.busy;
   ui.textarea.disabled = state.running;
-  ui.providerSelect.disabled = state.running;
-  ui.modelSelect.disabled = state.running;
-  ui.roomCheck.disabled = state.running;
+  renderModelPicker();
 }
-function setContextOpen(open) { ui.context.classList.toggle("is-hidden", !open); ui.context.inert = !open; ui.context.setAttribute("aria-hidden", String(!open)); document.body.classList.toggle("context-hidden", !open); document.querySelector("#context-toggle").setAttribute("aria-expanded", String(open)); }
+function setContextOpen(open) {
+  ui.context.classList.toggle("is-hidden", !open); ui.context.inert = !open; ui.context.setAttribute("aria-hidden", String(!open));
+  document.body.classList.toggle("context-hidden", !open);
+  const toggle = document.querySelector("#context-toggle"); toggle.setAttribute("aria-expanded", String(open)); toggle.setAttribute("aria-label", open ? "Hide context panel" : "Show context panel");
+  ui.workspace.setAttribute("aria-expanded", String(open));
+  if (open) {
+    renderContext();
+    if (state.contextTab === "files" && !state.filesLoaded) void loadFiles(state.filePath);
+    else if (state.contextTab === "memory") void loadMemories();
+    else if (state.contextTab === "skills" && !state.skillsLoaded) void loadSkills();
+  }
+}
 
 function renderContext() {
   const tabs = { tasks: ui.tasksTab, files: ui.filesTab, memory: ui.memoriesTab, skills: ui.skillsTab };
   for (const [name, tab] of Object.entries(tabs)) {
     tab.classList.toggle("is-selected", name === state.contextTab);
     tab.setAttribute("aria-selected", String(name === state.contextTab));
+    tab.tabIndex = name === state.contextTab ? 0 : -1;
   }
+  ui.contextBody.setAttribute("aria-labelledby", tabs[state.contextTab].id);
   ui.contextBody.replaceChildren();
   if (state.contextTab === "tasks") tasks.render(ui.contextBody, state.running || state.busy);
   else if (state.contextTab === "skills") renderSkills();
@@ -170,10 +513,16 @@ function renderContext() {
   else renderMemories();
 }
 async function loadFiles(path = ".") {
+  const requestId = ++state.fileRequest;
   state.filePath = path;
   ui.contextBody.replaceChildren(el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading files…"));
-  try { state.files = await api.files(path); renderContext(); }
-  catch (error) { ui.contextBody.replaceChildren(el("p", { class: "context-error" }, `Could not load files: ${error.message}`)); }
+  try {
+    const files = await api.files(path);
+    if (requestId !== state.fileRequest || path !== state.filePath || state.contextTab !== "files") return;
+    state.files = files; state.filesLoaded = true; renderContext();
+  } catch (error) {
+    if (requestId === state.fileRequest && state.contextTab === "files") ui.contextBody.replaceChildren(el("p", { class: "context-error" }, `Could not load files: ${error.message}`));
+  }
 }
 function renderFiles() {
   const heading = el("div", { class: "panel-subhead" });
@@ -200,28 +549,94 @@ async function previewFile(path) {
   try { state.filePreview = await api.fileContent(path); renderContext(); }
   catch (error) { showNotice(`Could not open ${path}: ${error.message}`); }
 }
-async function loadMemories() {
+async function loadMemories(query = memoryQuery, { focusSearch = false } = {}) {
+  if (state.contextTab !== "memory") { state.memoriesLoaded = false; return; }
+  const requestId = ++state.memoryRequest;
+  memoryQuery = query;
   ui.contextBody.replaceChildren(el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading memory…"));
-  try { state.memories = await api.memories(); renderContext(); }
-  catch (error) { ui.contextBody.replaceChildren(el("p", { class: "context-error" }, `Could not load memory: ${error.message}`)); }
+  try {
+    const [memories, repositories] = await Promise.all([
+      api.memories(query), api.repositories().catch(() => null),
+    ]);
+    if (requestId !== state.memoryRequest || state.contextTab !== "memory") return;
+    if (repositories) memoryRepositories = repositories.repositories;
+    state.memories = memories; state.memoriesLoaded = true; renderContext();
+    if (focusSearch && !ui.context.inert) {
+      const search = ui.contextBody.querySelector('input[type="search"]');
+      search.focus();
+      search.setSelectionRange(search.value.length, search.value.length);
+    }
+  } catch (error) {
+    if (requestId === state.memoryRequest && state.contextTab === "memory") ui.contextBody.replaceChildren(el("p", { class: "context-error" }, `Could not load memory: ${error.message}`));
+  }
 }
 function renderMemories() {
-  ui.contextBody.append(el("p", { class: "context-intro" }, "Facts saved here can help Horizon understand your preferences and projects."));
+  ui.contextBody.append(el("p", { class: "context-intro" }, "Save notes, facts, preferences, and decisions for future runs."));
   const addForm = el("form", { class: "memory-form", id: "memory-form" });
-  const input = el("textarea", { rows: "2", placeholder: "Add something worth remembering…", "aria-label": "New memory" });
+  const input = el("textarea", { rows: "2", placeholder: "Add something worth remembering…", "aria-label": "Memory content", required: true });
+  input.value = memoryDraft.content;
+  const kind = el("select", { "aria-label": "Memory type" }, ...["note", "preference", "decision", "fact"].map(value => el("option", { value }, value[0].toUpperCase() + value.slice(1))));
+  kind.value = memoryDraft.kind;
   const scope = el("select", { "aria-label": "Memory scope" }, el("option", { value: "project" }, "Project"), el("option", { value: "user" }, "Personal"));
-  addForm.append(input, el("div", { class: "memory-form-actions" }, scope, el("button", { class: "small-primary", type: "submit" }, icon("plus", 14), "Save memory")));
+  scope.value = memoryDraft.scope;
+  const repository = el("select", { "aria-label": "Repository dependency" }, el("option", { value: "" }, "Workspace"), ...(memoryRepositories ?? []).map(repo => el("option", { value: repo.id }, repo.path)));
+  repository.value = memoryDraft.repositoryId;
+  const key = el("input", { type: "text", maxlength: "160", placeholder: "Stable key (required for structured types)", "aria-label": "Stable memory key" });
+  key.value = memoryDraft.key;
+  const expires = el("input", { type: "datetime-local", "aria-label": "Fact expiry (optional)" });
+  expires.value = memoryDraft.expires;
+  const metadata = el("div", { class: "memory-form-fields" }, kind, scope, repository, key, expires);
+  const syncFields = () => {
+    const structured = kind.value !== "note";
+    key.hidden = !structured;
+    key.required = structured;
+    expires.hidden = kind.value !== "fact";
+    repository.disabled = scope.value !== "project";
+    if (scope.value !== "project") { repository.value = ""; memoryDraft.repositoryId = ""; }
+  };
+  kind.addEventListener("change", syncFields); scope.addEventListener("change", syncFields); syncFields();
+  input.addEventListener("input", () => { memoryDraft.content = input.value; });
+  kind.addEventListener("change", () => { memoryDraft.kind = kind.value; });
+  scope.addEventListener("change", () => { memoryDraft.scope = scope.value; });
+  repository.addEventListener("change", () => { memoryDraft.repositoryId = repository.value; });
+  key.addEventListener("input", () => { memoryDraft.key = key.value; });
+  expires.addEventListener("input", () => { memoryDraft.expires = expires.value; });
+  const save = el("button", { class: "small-primary", type: "submit" }, icon("plus", 14), "Save memory");
+  addForm.append(input, metadata, el("div", { class: "memory-form-actions" }, el("span", { class: "memory-form-hint" }, "Fact check time is user-recorded at save; default expiry is one hour later."), save));
   addForm.addEventListener("submit", async event => {
-    event.preventDefault(); const content = input.value.trim(); if (!content) return;
-    try { await api.createMemory(content, scope.value); await loadMemories(); }
+    event.preventDefault(); const content = input.value.trim(); if (!content || save.disabled) return;
+    if (kind.value === "fact" && !window.confirm("Save this as a fact you checked?")) return;
+    const fields = { kind: kind.value };
+    if (kind.value !== "note" && key.value.trim()) fields.key = key.value.trim();
+    if (repository.value && scope.value === "project") fields.repository_id = repository.value;
+    if (kind.value === "fact" && expires.value) fields.expires_at = new Date(expires.value).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const submittedDraft = { ...memoryDraft };
+    save.disabled = true;
+    try {
+      await api.createMemory(content, scope.value, fields);
+      if (Object.entries(submittedDraft).every(([field, value]) => memoryDraft[field] === value)) {
+        Object.assign(memoryDraft, { content: "", kind: "note", scope: "project", repositoryId: "", key: "", expires: "" });
+      }
+      await loadMemories();
+    }
     catch (error) { showNotice(`Could not save memory: ${error.message}`); }
+    finally { save.disabled = false; }
   });
-  ui.contextBody.append(addForm, el("div", { class: "memory-list-heading" }, "SAVED MEMORIES"));
+  const search = el("form", { class: "memory-search" });
+  const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search current and older memories", "aria-label": "Search memory history" });
+  search.append(searchInput, el("button", { class: "text-action", type: "submit" }, "Search"));
+  search.addEventListener("submit", event => { event.preventDefault(); void loadMemories(searchInput.value, { focusSearch: true }); });
+  ui.contextBody.append(addForm, search, el("div", { class: "memory-list-heading" }, memoryQuery ? `SEARCH RESULTS · ${state.memories.length}` : "SAVED MEMORIES"));
   if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, "No memories saved yet.")));
   state.memories.forEach(memory => {
     const card = el("article", { class: "memory-card" });
     const content = el("p", { class: "memory-content" }, memory.content || "");
-    const meta = el("div", { class: "memory-meta" }, el("span", {}, memory.scope || "project"), memory.source ? el("span", {}, `Source: ${memory.source}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null);
+    const status = memory.effective_status || memory.status || (memory.superseded_by || memory.superseded ? "replaced" : memory.stale ? "stale" : "current");
+    const repositoryName = memory.repository_id ? memory.repository_name || memoryRepositories?.find(repo => repo.id === memory.repository_id)?.path || "Registered repository" : null;
+    const automatic = memory.source === "repository_verification";
+    const source = automatic ? "Automatic verification" : memory.source ? `Source: ${memory.source}` : "";
+    const checked = automatic ? "Check ran" : "User check recorded";
+    const meta = el("div", { class: "memory-meta" }, el("span", {}, memory.kind || "note"), el("span", {}, memory.scope || "project"), repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null, memory.superseded_by ? el("span", {}, `Replaced by ${String(memory.superseded_by).slice(0, 8)}`) : null);
     const actions = el("div", { class: "memory-actions" });
     const edit = el("button", { class: "text-action", type: "button" }, "Edit");
     const del = el("button", { class: "text-action danger-action", type: "button", "aria-label": "Delete memory" }, icon("trash", 13), "Delete");
@@ -233,7 +648,31 @@ function renderMemories() {
     del.addEventListener("click", async () => {
       try { await api.deleteMemory(memory.id); await loadMemories(); } catch (error) { showNotice(`Could not delete memory: ${error.message}`); }
     });
-    actions.append(edit, del); card.append(content, meta, actions); ui.contextBody.append(card);
+    if (!memory.kind || memory.kind === "note") actions.append(edit);
+    if (!automatic && ["preference", "decision", "fact"].includes(memory.kind) && status !== "replaced") {
+      const isFact = memory.kind === "fact";
+      const replace = el("button", { class: "text-action", type: "button" }, isFact ? "Record new check" : "Replace");
+      replace.addEventListener("click", async () => {
+        if (replace.disabled) return;
+        const replacement = isFact
+          ? window.prompt("After rechecking the fact, enter what you confirmed.", memory.content)
+          : window.prompt(`Replace ${memory.kind}`, "");
+        if (replacement == null || !replacement.trim()) return;
+        const stableKey = memory.key || window.prompt(`Stable key for this ${memory.kind}`, "");
+        if (!stableKey?.trim()) return;
+        if (isFact && !window.confirm("Record the result of your new check now?")) return;
+        replace.disabled = true;
+        try {
+          await api.createMemory(replacement.trim(), memory.scope || "project", {
+            kind: memory.kind, key: stableKey.trim(), ...(memory.repository_id ? { repository_id: memory.repository_id } : {}), supersedes_id: memory.id,
+          });
+          await loadMemories();
+        } catch (error) { showNotice(`Could not ${isFact ? "record the check" : "replace memory"}: ${error.message}`); }
+        finally { replace.disabled = false; }
+      });
+      actions.append(replace);
+    }
+    actions.append(del); card.append(content, meta, actions); ui.contextBody.append(card);
   });
 }
 async function submitOutcome(outcome) {
@@ -244,17 +683,19 @@ async function submitOutcome(outcome) {
     const result = await api.runOutcome(run.id, outcome);
     if (state.completedRun?.id !== run.id) return;
     state.completedRun = { ...run, outcome: result.episode?.outcome ?? outcome };
+    state.skillsLoaded = false;
     if (result.episode) {
       state.episodes = state.episodes.map(episode => episode.id === result.episode.id ? { ...episode, ...result.episode } : episode);
       state.skillSourceEpisodes = state.skillSourceEpisodes.map(episode => episode.id === result.episode.id ? { ...episode, ...result.episode } : episode);
     }
-    if (state.contextTab === "skills") await loadSkills();
+    if (state.contextTab === "skills") await loadSkills(true);
     renderActivity();
   } catch (error) { showNotice(`Could not save run feedback: ${error.message}`); }
   finally { if (state.completedRun?.id === run.id) { state.completedRun.busy = false; renderActivity(); } }
 }
-async function loadSkills() {
+async function loadSkills(force = false) {
   if (state.contextTab !== "skills") return;
+  if (state.skillsLoaded && !force) { renderContext(); return; }
   const token = ++state.contextToken;
   ui.contextBody.replaceChildren(el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading skills…"));
   try {
@@ -265,6 +706,7 @@ async function loadSkills() {
     const sources = await Promise.all(sourceIds.map(id => api.episode(id).catch(() => null)));
     if (token !== state.contextToken || state.contextTab !== "skills") return;
     state.skills = skills;
+    state.skillsLoaded = true;
     state.episodes = episodePage.episodes;
     state.skillSourceEpisodes = sources.filter(Boolean);
     state.episodeOffset = episodePage.episodes.length;
@@ -307,9 +749,12 @@ function renderSkills() {
         ui.contextBody.append(card);
         continue;
       }
-      const title = el("input", { class: "skill-title", value: skill.title || "", maxlength: "200", "aria-label": "Skill title" });
-      const description = el("textarea", { rows: "2", maxlength: "2000", "aria-label": "Skill description" }); description.value = skill.description || "";
-      const instructions = el("textarea", { rows: "6", maxlength: "20000", "aria-label": "Skill instructions" }); instructions.value = skill.instructions || "";
+      const edits = state.skillEdits.get(skill.id) || {};
+      const title = el("input", { class: "skill-title", value: edits.title ?? skill.title ?? "", maxlength: "200", "aria-label": "Skill title" });
+      const description = el("textarea", { rows: "2", maxlength: "2000", "aria-label": "Skill description" }); description.value = edits.description ?? skill.description ?? "";
+      const instructions = el("textarea", { rows: "6", maxlength: "20000", "aria-label": "Skill instructions" }); instructions.value = edits.instructions ?? skill.instructions ?? "";
+      const rememberEdits = () => state.skillEdits.set(skill.id, { title: title.value, description: description.value, instructions: instructions.value });
+      title.addEventListener("input", rememberEdits); description.addEventListener("input", rememberEdits); instructions.addEventListener("input", rememberEdits);
       const episode = sourceById.get(skill.evidence_episode_id);
       card.append(el("label", {}, "Title", title), el("label", {}, "Description", description), el("label", {}, "Instructions", instructions));
       if (episode) card.append(el("p", { class: "skill-evidence" }, `Source: ${episode.goal || "Completed run"}`));
@@ -317,7 +762,7 @@ function renderSkills() {
       const save = el("button", { class: "small-primary", type: "button" }, "Save edits");
       save.addEventListener("click", async () => {
         save.disabled = true;
-        try { await api.updateSkill(skill.id, { title: title.value.trim(), description: description.value.trim(), instructions: instructions.value.trim() }); await loadSkills(); }
+        try { await api.updateSkill(skill.id, { title: title.value.trim(), description: description.value.trim(), instructions: instructions.value.trim() }); state.skillEdits.delete(skill.id); state.skillsLoaded = false; await loadSkills(true); }
         catch (error) { showNotice(`Could not save skill: ${error.message}`); save.disabled = false; }
       }); actions.append(save);
       if (status !== "active") {
@@ -360,63 +805,116 @@ async function submitEpisodeOutcome(episode, outcome) {
   state.feedbackPending.add(episode.run_id); renderContext();
   try {
     const result = await api.runOutcome(episode.run_id, outcome);
+    state.skillsLoaded = false;
     state.episodes = state.episodes.map(item => item.id === episode.id ? { ...item, ...result.episode } : item);
     state.skillSourceEpisodes = state.skillSourceEpisodes.map(item => item.id === episode.id ? { ...item, ...result.episode } : item);
     if (state.completedRun?.id === episode.run_id) {
       state.completedRun = { ...state.completedRun, outcome: result.episode?.outcome ?? outcome };
       renderActivity();
     }
-    if (state.contextTab === "skills") await loadSkills();
+    if (state.contextTab === "skills") await loadSkills(true);
   } catch (error) { showNotice(`Could not save run feedback: ${error.message}`); }
   finally { state.feedbackPending.delete(episode.run_id); if (state.contextTab === "skills") renderContext(); }
 }
 async function changeSkillStatus(id, status) {
-  try { await api.updateSkill(id, { status }); await loadSkills(); }
+  try { await api.updateSkill(id, { status }); state.skillsLoaded = false; await loadSkills(true); }
   catch (error) { showNotice(`Could not update skill status: ${error.message}`); }
 }
 function formatDate(value) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "" : date.toLocaleDateString(undefined, { month: "short", day: "numeric" }); }
+function formatDateTime(value) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "" : date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
 
 async function createConversation() {
+  if (state.goalWorkflow) { showNotice("Wait for /goal to finish or stop its active run before switching chats.", "info"); return; }
   if (state.running) { showNotice("Stop the current run before switching to a new conversation."); return; }
+  if (state.busy) return;
+  const active = state.conversations.find(item => item.id === state.currentId);
+  if (state.view === "home" && active && (active.title || active.name) === "New conversation"
+      && !isAgentConversation(active) && !state.messages.length && !state.latestRun) {
+    ui.textarea.focus(); return;
+  }
+  const starterDraftKey = state.currentId ? null : draftKey();
+  const starterDraft = starterDraftKey ? ui.textarea.value : "";
+  rememberDraft();
+  const agentNames = state.view === "agents" ? [...state.selectedAgents].filter(name => state.agents.some(agent => agent.name === name)) : [];
+  if (state.view === "agents" && !agentNames.length) { showNotice("Select at least one saved agent profile before starting an agent chat.", "info"); return; }
+  const initialChoice = !agentNames.length && !state.currentId && currentProvider()?.configured && state.model
+    ? { provider: state.provider, model: state.model } : {};
   const navigationToken = ++state.navigationToken;
+  const conversationMode = agentNames.length > 1 ? "agent_room" : "chat";
   state.completedRun = null;
   clearNotice(); state.busy = true; renderActivity();
   try {
-    const conversation = await api.createConversation("New conversation", state.mode);
+    const conversation = await api.createConversation("New conversation", conversationMode, { agents: agentNames, reuseEmpty: true });
     if (navigationToken !== state.navigationToken) return;
     if (!conversation?.id) throw new Error("The server did not return a conversation ID.");
-    await api.select(conversation.id);
+    if (initialChoice.model) {
+      await api.setConversationModel(conversation.id, initialChoice.provider, initialChoice.model);
+    }
     if (navigationToken !== state.navigationToken) return;
     state.conversations = [conversation, ...state.conversations.filter(item => item.id !== conversation.id)];
-    state.currentId = conversation.id; state.messages = []; state.activity = null; state.roomAgents = [];
+    state.currentId = conversation.id; state.currentAgents = conversationAgents(conversation).length ? conversationAgents(conversation) : agentNames; state.currentByView[state.view] = conversation.id; state.sharedUpdated = conversation.updated_at; state.messages = []; state.messageNodeCache.clear(); state.messageWindowStart = 0; state.historyHasMore = false; state.historyBefore = null; state.historyPaged = false; state.loadedOlderPages = 0; state.activity = null; state.roomAgents = []; state.mode = normalizeRunMode(conversation.mode ?? conversationMode);
+    if (!starterDraft) restoreDraft();
+    else { state.drafts.set(draftKey(), starterDraft); ui.textarea.value = starterDraft; autoSize(); }
+    if (starterDraftKey) tasks.moveMemoryOverrides(starterDraftKey, draftKey());
+    state.drafts.delete(`view:${state.view}`);
     state.latestRun = null; tasks.load(null);
-    ui.currentTitle.textContent = conversation.title || "New conversation"; renderConversations(); renderMessages(); renderActivity();
+    restoreModel(initialChoice);
+    ui.currentTitle.textContent = conversation.title || "New conversation"; renderConversations(); renderMessages({ scrollToBottom: true }); renderActivity();
+    void writeSelection(conversation.id, navigationToken).catch(error => { if (navigationToken === state.navigationToken) showNotice(`Could not select conversation: ${error.message}`); });
+    if (window.innerWidth <= 760) setSidebarOpen(false);
   } catch (error) { showNotice(`Could not start a conversation: ${error.message}`); }
   finally { if (navigationToken === state.navigationToken) { state.busy = false; renderActivity(); } }
 }
-async function openConversation(id, publishSelection = false) {
+async function openConversation(id, publishSelection = false, preloadedData = null) {
+  if (state.goalWorkflow && id !== state.currentId) { showNotice("Wait for /goal to finish or stop its active run before switching chats.", "info"); return; }
+  if (state.busy) return;
+  if (state.sending) { showNotice("Wait for the current message to start before switching conversations."); return; }
   if (state.running) { showNotice("Stop the current run before switching conversations."); return; }
+  rememberDraft();
   const navigationToken = ++state.navigationToken;
   state.completedRun = null;
   clearNotice(); state.busy = true; renderActivity();
   try {
-    const data = await api.conversation(id);
+    const data = preloadedData ?? await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE });
     if (navigationToken !== state.navigationToken) return;
-    if (publishSelection) await api.select(id);
-    if (navigationToken !== state.navigationToken) return;
-    state.currentId = id; state.messages = data.messages; state.activity = null; state.roomAgents = [];
+    state.currentId = id; state.currentAgents = []; state.sharedUpdated = state.conversations.find(c => c.id === id)?.updated_at ?? data.conversation.updated_at; state.messages = data.messages; state.messageNodeCache.clear(); state.loadedOlderPages = 0; state.activity = null; state.roomAgents = [];
+    state.messageWindowStart = data.pagedMessages ? 0 : Math.max(0, data.messages.length - MESSAGE_PAGE_SIZE);
+    state.historyHasMore = data.pagedMessages && data.hasMoreMessages;
+    state.historyBefore = data.nextMessageBefore ?? data.messages[0]?.id ?? null;
+    state.historyPaged = data.pagedMessages;
+    state.historyEventCursor = data.historyEventCursor ?? 0;
+    state.historyLoading = false;
+    restoreModel(data.modelSelection);
     const item = state.conversations.find(c => c.id === id) || data.conversation;
+    const members = conversationAgents(data.conversation).length ? conversationAgents(data.conversation) : conversationAgents(item);
+    state.currentAgents = members;
+    restoreDraft();
+    state.view = members.length || ["room", "agent_room"].includes(data.conversation?.mode) ? "agents" : "home";
+    root.dataset.view = state.view;
+    try { localStorage.setItem("horizon:view", state.view); } catch { /* Local view preference is optional. */ }
+    state.currentByView[state.view] = id;
+    state.selectedAgents = new Set(members.filter(name => state.agents.some(agent => agent.name === name)));
+    ui.homeMode.classList.toggle("is-active", state.view === "home"); ui.homeMode.setAttribute("aria-checked", String(state.view === "home"));
+    ui.agentsMode.classList.toggle("is-active", state.view === "agents"); ui.agentsMode.setAttribute("aria-checked", String(state.view === "agents"));
+    ui.homeMode.tabIndex = state.view === "home" ? 0 : -1; ui.agentsMode.tabIndex = state.view === "agents" ? 0 : -1;
+    ui.newChat.querySelector("span").textContent = state.view === "home" ? "New conversation" : "New chat";
+    ui.newChat.querySelector("kbd").hidden = state.view === "agents";
+    ui.textarea.placeholder = state.view === "agents" ? "Message an agent or group…" : "Ask anything, or bring an idea to explore…";
+    ui.textarea.setAttribute("aria-label", state.view === "agents" ? "Message an agent or group" : "Message Horizon");
+    ui.sidebarHeading.textContent = state.view === "home" ? "RECENT" : "AGENT HISTORY";
+    state.conversationRenderKey = "";
     ui.currentTitle.textContent = item?.title || data.conversation?.title || "Conversation";
-    renderConversations(); renderMessages();
-    document.querySelector("#sidebar").classList.remove("is-open");
+    renderConversations(); renderMessages({ scrollToBottom: true });
+    if (publishSelection) void writeSelection(id, navigationToken).catch(error => { if (navigationToken === state.navigationToken) showNotice(`Could not select conversation: ${error.message}`); });
+    if (publishSelection) setSidebarOpen(false);
     const runs = [...data.runs].sort((a, b) => new Date(b.created_at ?? b.started_at ?? 0) - new Date(a.created_at ?? a.started_at ?? 0));
     const latest = runs[0];
     state.latestRun = latest?.id ?? null;
     tasks.load(state.latestRun);
-    state.mode = normalizeRunMode(latest?.mode ?? data.conversation?.mode);
-    ui.roomCheck.checked = state.mode === "room";
+    state.mode = members.length > 1 ? "room" : normalizeRunMode(latest?.mode ?? data.conversation?.mode);
+    if (state.view === "agents" && !state.agentsLoaded) void loadAgents();
     if (latest && ["queued", "pending", "running", "started", "in_progress"].includes(String(latest.status ?? "").toLowerCase())) {
-      reconnectRun(latest);
+      reconnectRun(latest, { messageCursor: data.historyEventCursor });
     } else if (latest && ["incomplete", "interrupted", "abandoned", "failed", "cancelled", "canceled", "completed", "complete", "succeeded"].includes(String(latest.status ?? "").toLowerCase())) {
       const status = String(latest.status).toLowerCase();
       const completedRunId = latest.id ?? latest.run_id;
@@ -430,23 +928,30 @@ async function openConversation(id, publishSelection = false) {
       const stopped = status === "cancelled" || status === "canceled";
       state.activity = { title: failed ? "Run did not complete" : stopped ? "Run stopped" : "Last run completed", detail: failed ? latest.error || "The previous run ended before it completed." : stopped ? "The previous run was cancelled." : "The previous run completed.", status: failed ? "failed" : "done" };
       renderActivity();
+      if (state.goalWorkflow?.conversationId === id) {
+        const terminalKind = { completed: "run_completed", complete: "run_completed", succeeded: "run_completed",
+          incomplete: "run_incomplete", failed: "run_failed", interrupted: "run_interrupted",
+          abandoned: "run_interrupted", cancelled: "run_cancelled", canceled: "run_cancelled" }[status];
+        setTimeout(() => { if (state.goalWorkflow?.conversationId === id) void continueGoalWorkflow(terminalKind); }, 0);
+      }
     }
   } catch (error) { showNotice(`Could not open conversation: ${error.message}`); }
-  finally { if (navigationToken === state.navigationToken) { state.busy = false; renderActivity(); } }
+  finally {
+    if (navigationToken === state.navigationToken) {
+      state.busy = false; renderActivity();
+      if (state.contextTab === "tasks") renderContext();
+    }
+  }
 }
-function reconnectRun(run) {
+function reconnectRun(run, { messageCursor = 0 } = {}) {
   const runId = run.id ?? run.run_id;
   if (!runId) return;
   state.runId = runId; state.runConversationId = state.currentId; state.running = true;
   state.latestRun = runId;
   tasks.load(runId);
-  state.mode = normalizeRunMode(run.mode); ui.roomCheck.checked = state.mode === "room";
-  const runProvider = run.provider ?? run.provider_id;
-  if (runProvider && state.config.providers.some(p => p.id === runProvider)) { state.provider = runProvider; ui.providerSelect.value = runProvider; setupModels(); }
-  const runModel = run.model ?? run.model_id;
-  if (runModel && currentProvider()?.models.includes(runModel)) { state.model = runModel; ui.modelSelect.value = runModel; }
-  state.activity = { title: "Run in progress", detail: "Reconnected to the active run", status: "working" };
-  attachRunStream(runId, state.currentId);
+  state.mode = normalizeRunMode(run.mode);
+  state.activity = { title: "Run in progress", detail: run.model || "Reconnected to the active run", status: "working" };
+  attachRunStream(runId, state.currentId, messageCursor);
   renderActivity();
 }
 function normalizeEvent(event) {
@@ -459,13 +964,15 @@ function seenEventsForRun(runId) {
     return new Set(Array.isArray(stored) ? stored.map(String) : []);
   } catch { return new Set(); }
 }
-function attachRunStream(runId, conversationId) {
+function attachRunStream(runId, conversationId, messageCursor = 0) {
   state.source?.close();
   state.seenEventIds = seenEventsForRun(runId);
   state.source = api.events(runId);
   state.source.onmessage = raw => {
     if (state.runId !== runId || state.runConversationId !== conversationId || state.currentId !== conversationId) return;
     const event = normalizeEvent(raw); if (!event) return;
+    const eventId = Number(event.id);
+    if (event.kind === "message" && Number(messageCursor) > 0 && Number.isFinite(eventId) && eventId <= Number(messageCursor)) return;
     if (event.id != null) {
       const id = String(event.id);
       if (state.seenEventIds.has(id)) return;
@@ -492,11 +999,11 @@ function handleRunEvent(event) {
   if (!event) return;
   const d = event.data ?? {};
   switch (event.kind) {
-    case "run_started": state.activity = { title: "Starting run", detail: state.model, status: "working" }; break;
+    case "run_started": state.activity = { title: "Starting run", detail: d.model || state.model, status: "working" }; break;
     case "checklist": tasks.update(d.criteria); break;
     case "agent_started": {
       const name = d.agent ?? d.name ?? "Agent";
-      if (state.mode === "room" || ui.roomCheck.checked) {
+      if (state.mode === "room") {
         const existing = state.roomAgents.find(a => a.name === name);
         if (existing) existing.state = d.status || "Working on the request…";
         else state.roomAgents.push({ name, state: d.status || "Working on the request…" });
@@ -510,7 +1017,7 @@ function handleRunEvent(event) {
         const id = message.id ?? (event.id == null ? null : `live-${state.runId}-${event.id}`);
         if (id && !state.messages.some(m => String(m.id) === String(id))) state.messages.push({ ...message, id, role: message.role || "assistant", content, agent: message.agent ?? d.agent });
         const agent = state.roomAgents.find(a => a.name === (message.agent ?? d.agent)); if (agent) { agent.content = content; agent.state = "Shared a perspective"; }
-        if (id) renderMessages();
+        if (id) renderMessages({ scrollToBottom: nearMessageBottom() });
       }
       break;
     }
@@ -529,21 +1036,21 @@ function handleRunEvent(event) {
       const name = d.agent ?? d.name; const agent = state.roomAgents.find(a => a.name === name); if (agent) agent.state = "Finished";
       state.activity = { title: `${name || "Agent"} finished`, detail: "Perspective added to the discussion", status: "done" }; break;
     }
-    case "run_completed": state.activity = null; state.completedRun = { id: state.runId }; finishRun(); return;
-    case "run_failed": state.completedRun = null; state.activity = { title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }; showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false); return;
-    case "run_incomplete": state.completedRun = null; state.activity = { title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }; finishRun(false); return;
-    case "run_cancelled": state.completedRun = null; state.activity = { title: "Run stopped", detail: "The run was cancelled.", status: "done" }; finishRun(false); return;
+    case "run_completed": state.activity = null; state.completedRun = { id: state.runId }; finishRun(true, event.kind); return;
+    case "run_failed": state.completedRun = null; state.activity = { title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }; showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false, event.kind); return;
+    case "run_incomplete": state.completedRun = null; state.activity = { title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }; finishRun(false, event.kind); return;
+    case "run_cancelled": state.completedRun = null; state.activity = { title: "Run stopped", detail: "The run was cancelled.", status: "done" }; finishRun(false, event.kind); return;
     case "run_interrupted": {
       state.completedRun = null;
       const reason = d.error ?? d.message ?? "The run ended before it completed.";
       state.activity = { title: "Run interrupted", detail: reason, status: "failed" };
-      showNotice(`Run interrupted: ${reason}`); finishRun(false); return;
+      showNotice(`Run interrupted: ${reason}`); finishRun(false, event.kind); return;
     }
     default: break;
   }
   renderActivity();
 }
-async function finishRun(refresh = true) {
+async function finishRun(refresh = true, terminalKind = "run_completed") {
   const conversationId = state.runConversationId;
   const runId = state.runId;
   const runGeneration = state.runGeneration;
@@ -551,101 +1058,339 @@ async function finishRun(refresh = true) {
   state.running = false; renderActivity();
   if (state.source) { state.source.close(); state.source = null; }
   state.runId = null; state.runConversationId = null;
-  if (runId) tasks.load(runId);
+  if (runId) tasks.load(runId, { force: true });
+  state.skillsLoaded = false;
   if (refresh && conversationId) {
     try {
-      const data = await api.conversation(conversationId);
+      const [data, conversations] = await Promise.all([
+        api.conversation(conversationId, { messageLimit: MESSAGE_PAGE_SIZE }),
+        api.conversations(),
+      ]);
       if (runGeneration !== state.runGeneration || navigationToken !== state.navigationToken || state.currentId !== conversationId || state.completedRun?.id !== runId) return;
-      state.messages = data.messages; renderMessages();
-      const conversations = await api.conversations();
-      if (runGeneration !== state.runGeneration || navigationToken !== state.navigationToken || state.currentId !== conversationId || state.completedRun?.id !== runId) return;
+      mergePersistedMessages(data.messages);
+      renderMessages({ scrollToBottom: nearMessageBottom() });
       state.conversations = conversations; renderConversations();
       {
         const item = state.conversations.find(c => c.id === conversationId);
+        state.sharedUpdated = item?.updated_at ?? state.sharedUpdated;
         if (item?.title) ui.currentTitle.textContent = item.title;
         if (state.contextTab === "files") await loadFiles(state.filePath);
         else if (state.contextTab === "memory") await loadMemories();
-        else if (state.contextTab === "skills") await loadSkills();
+        else if (state.contextTab === "skills") await loadSkills(true);
       }
     }
     catch { /* streamed content remains visible if refresh is temporarily unavailable */ }
   }
+  if (state.goalWorkflow && state.goalWorkflow.conversationId === conversationId) {
+    if (terminalKind === "run_cancelled" || terminalKind === "run_interrupted" || state.goalWorkflow.iterations >= 24) {
+      const stopped = terminalKind !== "run_completed";
+      state.goalWorkflow = null;
+      saveGoalWorkflow();
+      showNotice(stopped ? "Goal workflow stopped with the run." : "Goal stopped after 24 review cycles. Review the latest changes and start another goal if needed.", "info");
+      return;
+    }
+    await continueGoalWorkflow(terminalKind);
+  }
+}
+
+function modelForGoal(role) {
+  const target = role === "review" ? /gpt[- .]?6[.]2[- .]?sol|gpt[- .]?6[- .]?2[- .]?sol/i : /gpt[- .]?6[- .]?luna/i;
+  for (const provider of state.config?.providers ?? []) {
+    if (!provider.configured) continue;
+    const model = (provider.models ?? []).find(value => target.test(String(value)));
+    if (model) return { provider: provider.id, model };
+  }
+  return { provider: state.provider, model: state.model };
+}
+
+async function continueGoalWorkflow(terminalKind) {
+  const workflow = state.goalWorkflow;
+  if (!workflow || workflow.conversationId !== state.currentId) return;
+  const assistant = [...state.messages].reverse().find(message => message.role === "assistant" && message.content);
+  if (workflow.phase === "review") {
+    const review = assistant?.content ?? "The reviewer did not return a readable report. Inspect the diff and test output, then fix anything uncertain.";
+    if (/\bGOAL_REVIEW_CLEAR\b/.test(review) && terminalKind === "run_completed") {
+      state.goalWorkflow = null;
+      saveGoalWorkflow();
+      state.activity = { title: "Goal complete", detail: "The reviewer found no remaining issues.", status: "done" };
+      renderActivity();
+      return;
+    }
+    workflow.lastReview = review;
+    workflow.phase = "implement";
+  } else {
+    workflow.phase = "review";
+  }
+  workflow.iterations += workflow.phase === "review" ? 0 : 1;
+  saveGoalWorkflow();
+  const role = workflow.phase;
+  const prompt = role === "review"
+    ? `Review the current workspace diff for the goal below. Inspect relevant code and test output. Do not edit files. Look for bugs, missing requirements, regressions, and tests that were stopped early. If and only if you find no actionable issue, return exactly GOAL_REVIEW_CLEAR. Otherwise list concrete findings and evidence, without fixing them.\n\nGoal: ${workflow.goal}`
+    : `Continue this goal in the same workspace. Run the relevant checks and inspect all reported failures, including output truncated by an earlier run. Fix issues, then run checks again.\n\nGoal: ${workflow.goal}\n\nIndependent review findings to address:\n${workflow.lastReview || "The previous run ended before it confirmed the checks passed."}`;
+  const choice = modelForGoal(role);
+  const payload = { content: prompt, mode: workflow.mode, task_id: workflow.taskId, provider: choice.provider, model: choice.model };
+  if (role === "review") payload.allow_writes = false;
+  workflow.messageStart = state.messages.length;
+  state.activity = { title: role === "review" ? "Independent review" : "Fixing review findings", detail: choice.model, status: "working" };
+  renderActivity();
+  try {
+    const run = await api.createRun(workflow.conversationId, payload);
+    reconnectRun(run);
+  } catch (error) {
+    state.goalWorkflow = null;
+    saveGoalWorkflow();
+    state.activity = { title: "Goal stopped", detail: error.message, status: "failed" };
+    showNotice(`Could not continue goal: ${error.message}`);
+    renderActivity();
+  }
 }
 async function submitMessage(event) {
   event.preventDefault();
-  const content = ui.textarea.value.trim(); if (!content || state.running || state.busy) return;
+  const rawText = ui.textarea.value.trim(); if (!rawText || state.running || state.busy) return;
+  const startsGoal = /^\/goal(?:\s|$)/i.test(rawText);
+  if (state.goalWorkflow && !startsGoal) { showNotice("Wait for /goal to finish or stop its active run before sending another message.", "info"); return; }
+  const text = startsGoal ? rawText.replace(/^\/goal\s*/i, "").trim() : rawText;
+  if (!text) { showNotice("Add the goal after /goal.", "info"); return; }
+  if (startsGoal && state.goalWorkflow) { showNotice("A goal workflow is already active in this chat.", "info"); return; }
   clearNotice();
-  if (!tasks.profile() && (!currentProvider()?.configured || !state.model)) {
+  const activeConversation = state.conversations.find(item => item.id === state.currentId);
+  const activeAgents = state.currentId === activeConversation?.id && state.currentAgents.length
+    ? state.currentAgents
+    : state.currentId ? conversationAgents(activeConversation)
+      : state.view === "agents" ? [...state.selectedAgents].filter(name => state.agents.some(agent => agent.name === name)) : [];
+  if (startsGoal && activeAgents.length) { showNotice("/goal runs in regular chats. Open a Home conversation to start one.", "info"); return; }
+  if (activeAgents.length && (!state.agentsLoaded || activeAgents.some(name => !state.agents.some(agent => agent.name === name)))) {
+    showNotice("A saved agent in this chat is unavailable. Recreate the profile before starting another run.", "info"); return;
+  }
+  if (!activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
     showNotice("Select a configured provider and model, or a saved agent profile."); return;
   }
   state.completedRun = null;
   state.runGeneration += 1;
   let conversationId = state.currentId;
   if (!conversationId) { await createConversation(); conversationId = state.currentId; if (!conversationId) return; }
-  const text = ui.textarea.value.trim();
+  const overrideDraftKey = draftKey();
+  const memoryOverrides = tasks.memoryOverrides(overrideDraftKey);
   const optimisticId = `local-${crypto.randomUUID()}`;
-  state.busy = true; state.activity = { title: "Starting run", detail: "", status: "working" }; state.roomAgents = []; renderActivity();
+  state.busy = true; state.sending = true; state.activity = { title: "Starting run", detail: "", status: "working" }; state.roomAgents = []; renderActivity();
   try {
-    const setup = await tasks.prepare(state.mode);
-    const model = setup.agent ? {} : { provider: state.provider, model: state.model };
-    const run = await api.createRun(conversationId, { content: text, ...model, mode: state.mode, ...setup });
+    const setup = activeAgents.length ? {} : await tasks.prepare(state.mode);
+    if (activeAgents.length === 1) setup.agent = activeAgents[0];
+    const selected = startsGoal ? modelForGoal("implement") : { provider: state.provider, model: state.model };
+    const model = activeAgents.length || setup.agent ? {} : selected;
+    const runPayload = activeAgents.length ? { content: text, ...setup } : { content: text, ...model, mode: state.mode, ...setup };
+    if (startsGoal) runPayload.content = text;
+    if (memoryOverrides.length) runPayload.memory_overrides = memoryOverrides;
+    const run = await api.createRun(conversationId, runPayload);
     const runId = run?.id ?? run?.run_id;
     if (!runId) throw new Error("The server did not return a run ID.");
+    tasks.clearMemoryOverrides(overrideDraftKey, memoryOverrides);
+    if (startsGoal) {
+      state.goalWorkflow = { conversationId, goal: text, mode: runPayload.mode ?? state.mode,
+        taskId: runPayload.task_id ?? null, phase: "implement", iterations: 0, lastReview: "" };
+      saveGoalWorkflow();
+    }
     ui.textarea.value = ""; autoSize();
+    state.drafts.delete(draftKey());
+    const stickToBottom = nearMessageBottom();
     state.messages.push({ id: optimisticId, role: "user", content: text });
-    renderMessages();
+    renderMessages({ scrollToBottom: stickToBottom });
     reconnectRun(run);
   } catch (error) {
+    ui.textarea.value = text; autoSize(); state.drafts.set(draftKey(), text);
     state.running = false; state.activity = { title: "Could not start run", detail: error.message, status: "failed" }; showNotice(`Could not send message: ${error.message}`); renderActivity();
   } finally {
-    state.busy = false; renderActivity();
+    state.busy = false; state.sending = false; renderActivity();
     if (state.contextTab === "tasks") renderContext();
   }
 }
 async function stopRun() {
   if (!state.runId) return;
+  const runId = state.runId;
   ui.stopButton.disabled = true;
-  try { await api.cancelRun(state.runId); state.activity = { title: "Stopping run", detail: "Cancellation requested…", status: "working" }; renderActivity(); }
-  catch (error) { showNotice(`Could not stop the run: ${error.message}`); }
+  try {
+    await api.cancelRun(runId);
+    if (state.runId === runId && state.running) {
+      state.activity = { title: "Stopping run", detail: "Cancellation requested…", status: "working" };
+      renderActivity();
+    }
+  }
+  catch (error) { if (state.runId === runId && state.running) showNotice(`Could not stop the run: ${error.message}`); }
   finally { ui.stopButton.disabled = false; }
 }
 function autoSize() { ui.textarea.style.height = "auto"; ui.textarea.style.height = `${Math.min(ui.textarea.scrollHeight, 180)}px`; }
-function providerHelp() {
-  const configured = state.config?.providers?.filter(p => p.configured).map(p => p.label) ?? [];
-  const lines = ["Provider setup", "", configured.length ? `Ready: ${configured.join(", ")}` : "No provider is configured yet.", "", "Set provider profiles on the Horizon server, then restart it. Ollama uses OLLAMA_ENDPOINT. OpenAI-compatible providers use OPENAI_BASE_URL, OPENAI_MODEL, and OPENAI_API_KEY. Do not paste secrets into this page."];
-  showNotice(lines.join(" "), "info");
+function updateSlashMenu() {
+  const value = ui.textarea.value.trimStart();
+  const show = /^\/[a-z-]*$/i.test(value) && !state.running && !state.busy;
+  state.slashOpen = show;
+  ui.slashMenu.hidden = !show;
+  if (!show) return;
+  const goal = el("button", { class: "slash-option", type: "button", role: "option" },
+    el("strong", {}, "/goal"), el("span", {}, "Keep working until an independent review finds no issues"));
+  goal.addEventListener("click", () => {
+    ui.textarea.value = "/goal ";
+    state.slashOpen = false; ui.slashMenu.hidden = true; autoSize(); rememberDraft(); ui.textarea.focus();
+  });
+  ui.slashMenu.replaceChildren(goal);
 }
-
 document.querySelector("#new-chat").addEventListener("click", createConversation);
-ui.providerSelect.addEventListener("change", () => { state.provider = ui.providerSelect.value; state.model = ""; setupModels(); });
-ui.modelSelect.addEventListener("change", () => { state.model = ui.modelSelect.value; });
-ui.roomCheck.addEventListener("change", () => { state.mode = ui.roomCheck.checked ? "room" : "chat"; });
+ui.homeMode.addEventListener("click", () => setView("home", true)); ui.agentsMode.addEventListener("click", () => setView("agents", true));
+let switchPointer = null;
+let suppressModeClick = false;
+for (const button of [ui.homeMode, ui.agentsMode]) button.addEventListener("click", event => {
+  if (!suppressModeClick) return;
+  event.preventDefault(); event.stopImmediatePropagation(); suppressModeClick = false;
+});
+ui.modeSwitch.addEventListener("pointerdown", event => {
+  if (event.button !== undefined && event.button !== 0) return;
+  switchPointer = { id: event.pointerId, x: event.clientX, moved: false };
+});
+ui.modeSwitch.addEventListener("pointermove", event => {
+  if (!switchPointer || switchPointer.id !== event.pointerId) return;
+  const dx = event.clientX - switchPointer.x;
+  if (Math.abs(dx) > 8 && !switchPointer.moved) {
+    switchPointer.moved = true;
+    ui.modeSwitch.setPointerCapture(event.pointerId);
+  }
+  if (!switchPointer.moved) return;
+  const rect = ui.modeSwitch.getBoundingClientRect();
+  setView(event.clientX < rect.left + rect.width / 2 ? "home" : "agents", true);
+});
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) ui.modeSwitch.addEventListener(type, event => {
+  if (!switchPointer || event.pointerId !== switchPointer.id) return;
+  if (type === "lostpointercapture" && event.target !== ui.modeSwitch) return;
+  if (type === "pointerup" && switchPointer.moved) { suppressModeClick = true; setTimeout(() => { suppressModeClick = false; }, 0); }
+  if (type !== "lostpointercapture" || switchPointer.moved) switchPointer = null;
+});
+ui.modeSwitch.addEventListener("keydown", event => {
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault(); setView(event.key === "ArrowLeft" || event.key === "Home" ? "home" : "agents", true);
+  (state.view === "home" ? ui.homeMode : ui.agentsMode).focus();
+});
 ui.composerCard.addEventListener("submit", submitMessage);
-ui.textarea.addEventListener("input", autoSize);
-ui.textarea.addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); ui.composerCard.requestSubmit(); } });
+ui.textarea.addEventListener("input", () => { autoSize(); rememberDraft(); updateSlashMenu(); });
+ui.textarea.addEventListener("keydown", event => {
+  if (event.key === "Escape" && state.slashOpen) { state.slashOpen = false; ui.slashMenu.hidden = true; return; }
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (state.slashOpen) { ui.slashMenu.querySelector("button")?.click(); return; }
+    ui.composerCard.requestSubmit();
+  }
+});
 ui.stopButton.addEventListener("click", stopRun);
 document.querySelector("#context-toggle").addEventListener("click", () => setContextOpen(ui.context.classList.contains("is-hidden")));
 document.querySelector("#context-close").addEventListener("click", () => setContextOpen(false));
+ui.workspace.addEventListener("click", () => { setContextOpen(ui.context.classList.contains("is-hidden")); if (window.innerWidth <= 760) setSidebarOpen(false); });
 ui.tasksTab.addEventListener("click", () => { state.contextTab = "tasks"; renderContext(); tasks.configuration().catch(error => showNotice(error.message)); });
-ui.filesTab.addEventListener("click", () => { state.contextTab = "files"; renderContext(); if (!state.files.length) loadFiles(); });
-ui.memoriesTab.addEventListener("click", () => { state.contextTab = "memory"; renderContext(); loadMemories(); });
-ui.skillsTab.addEventListener("click", () => { state.contextTab = "skills"; loadSkills(); });
-document.querySelector("#provider-info").addEventListener("click", providerHelp);
-document.querySelector("#menu-toggle").addEventListener("click", () => document.querySelector("#sidebar").classList.toggle("is-open"));
-document.addEventListener("click", event => { if (window.innerWidth <= 760 && document.querySelector("#sidebar").classList.contains("is-open") && !event.target.closest("#sidebar") && !event.target.closest("#menu-toggle")) document.querySelector("#sidebar").classList.remove("is-open"); });
+ui.filesTab.addEventListener("click", () => { state.contextTab = "files"; renderContext(); if (!state.filesLoaded) loadFiles(); });
+ui.memoriesTab.addEventListener("click", () => { state.contextTab = "memory"; renderContext(); void loadMemories(); });
+ui.skillsTab.addEventListener("click", () => { state.contextTab = "skills"; renderContext(); loadSkills(); });
+ui.tasksTab.parentElement.addEventListener("keydown", event => {
+  const tabs = [ui.tasksTab, ui.filesTab, ui.memoriesTab, ui.skillsTab];
+  const index = tabs.indexOf(event.target);
+  if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+    : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+  tabs[next].focus();
+  tabs[next].click();
+});
+document.querySelector("#provider-info").addEventListener("click", settings.open);
+ui.menuBtn.addEventListener("click", () => setSidebarOpen(!ui.sidebar.classList.contains("is-open")));
+document.addEventListener("click", event => { if (window.innerWidth <= 760 && ui.sidebar.classList.contains("is-open") && !event.target.closest("#sidebar") && !event.target.closest("#menu-toggle")) setSidebarOpen(false); });
+window.addEventListener("resize", () => setSidebarOpen(ui.sidebar.classList.contains("is-open")));
 document.addEventListener("keydown", event => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); createConversation(); } });
 
-async function init() {
+async function refreshCurrentConversation(item) {
+  const id = item.id;
+  const navigation = state.navigationToken;
   try {
-    state.config = await api.config();
+    const data = await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE });
+    if (navigation !== state.navigationToken || state.currentId !== id || state.running || state.busy) return;
+    const stickToBottom = nearMessageBottom();
+    mergePersistedMessages(data.messages);
+    if (state.loadedOlderPages === 0) {
+      state.historyHasMore = data.pagedMessages && data.hasMoreMessages;
+      state.historyBefore = data.nextMessageBefore ?? data.messages[0]?.id ?? null;
+    }
+    state.historyEventCursor = data.historyEventCursor ?? state.historyEventCursor;
+    state.sharedUpdated = item.updated_at;
+    state.skillsLoaded = false;
+    restoreModel(data.modelSelection);
+    ui.currentTitle.textContent = item.title || data.conversation?.title || "Conversation";
+    renderMessages({ scrollToBottom: stickToBottom });
+    const latest = data.runs[0];
+    state.latestRun = latest?.id ?? null;
+    const members = conversationAgents(data.conversation).length ? conversationAgents(data.conversation) : conversationAgents(item);
+    state.currentAgents = members;
+    state.mode = members.length > 1 ? "room" : normalizeRunMode(latest?.mode ?? data.conversation?.mode);
+    if (latest && ["queued", "pending", "running", "started", "in_progress"].includes(String(latest.status ?? "").toLowerCase())) {
+      state.completedRun = null;
+      reconnectRun(latest, { messageCursor: data.historyEventCursor });
+    } else {
+      if (latest?.id) tasks.load(latest.id, { force: true });
+      const status = String(latest?.status ?? "").toLowerCase();
+      const completed = ["completed", "complete", "succeeded"].includes(status);
+      const failed = ["failed", "incomplete", "interrupted", "abandoned"].includes(status);
+      const stopped = ["cancelled", "canceled"].includes(status);
+      state.completedRun = completed && latest?.id ? { id: latest.id } : null;
+      state.activity = latest ? {
+        title: completed ? "Last run completed" : failed ? "Run did not complete" : stopped ? "Run stopped" : "Run in progress",
+        detail: failed ? latest.error || "The previous run ended before it completed." : stopped ? "The previous run was cancelled." : completed ? "The previous run completed." : "Run status refreshed.",
+        status: failed ? "failed" : completed || stopped ? "done" : "working",
+      } : null;
+      if (state.completedRun) {
+        const runId = state.completedRun.id;
+        api.runEpisode(runId).then(episode => {
+          if (state.currentId === id && state.completedRun?.id === runId && episode.outcome !== "unrated") {
+            state.completedRun.outcome = episode.outcome;
+            renderActivity();
+          }
+        }).catch(() => {});
+      }
+      renderActivity();
+    }
+  } catch { /* Keep the current transcript visible during a temporary sync failure. */ }
+}
+
+async function init() {
+  let savedView = null;
+  try { savedView = localStorage.getItem("horizon:view"); } catch { /* Local view preference is optional. */ }
+  try {
+    // Start provider discovery without holding the conversation list or first transcript paint.
+    const configRequest = api.config();
+    void tasks.configuration().catch(error => showNotice(`Could not load task setup: ${error.message}`));
+    const startupNavigation = state.navigationToken;
+    try {
+      const startup = await api.workspaceStartup();
+      if (startupNavigation === state.navigationToken) {
+        state.conversations = startup.conversations;
+        state.conversationRenderKey = "";
+        try {
+          const savedWorkflow = JSON.parse(sessionStorage.getItem(GOAL_SESSION_KEY) || "null");
+          if (savedWorkflow && startup.conversations.some(item => item.id === savedWorkflow.conversationId)) state.goalWorkflow = savedWorkflow;
+          else if (savedWorkflow) sessionStorage.removeItem(GOAL_SESSION_KEY);
+        } catch { /* Ignore an unavailable or invalid saved workflow. */ }
+        const selectedId = state.goalWorkflow?.conversationId ?? startup.selected?.conversation?.id;
+        if (selectedId) {
+          const preloaded = selectedId === startup.selected?.conversation?.id ? startup.selected : await api.conversation(selectedId, { messageLimit: MESSAGE_PAGE_SIZE });
+          await openConversation(selectedId, false, preloaded);
+        }
+        else { renderConversations(); renderMessages({ scrollToBottom: true }); }
+      }
+    } catch (error) {
+      if (startupNavigation === state.navigationToken) {
+        if (error.status !== 404) throw error;
+        await syncWorkspace(true);
+      }
+    }
+    state.config = await configRequest;
     const workspace = state.config.workspace || "Workspace";
-    ui.workspace.textContent = workspace.split(/[\\/]/).filter(Boolean).at(-1) || workspace;
+    ui.workspaceText.textContent = workspace.split(/[\\/]/).filter(Boolean).at(-1) || workspace;
     ui.workspace.title = workspace;
-    ui.workspace.setAttribute("aria-label", `Workspace path: ${workspace}`);
-    setupProviderSelects();
-    await syncWorkspace(true);
-    await tasks.configuration();
-    state.files = await api.files(".").catch(() => []); renderContext();
+    ui.workspace.setAttribute("aria-label", `Toggle workspace context · ${workspace}`);
+    restoreModel({ provider: state.provider, model: state.model });
+    if (["home", "agents"].includes(savedView) && savedView !== state.view) setView(savedView);
   } catch (error) {
     renderMessages(); renderConversations();
     showNotice(`Horizon could not reach its API: ${error.message}. Check that the server is running and serves this page at /.`);
@@ -656,24 +1401,32 @@ async function syncWorkspace(force = false) {
   if (state.sharedSync || document.hidden && !force) return;
   state.sharedSync = true;
   const navigation = state.navigationToken;
+  const selectionRevision = state.selectionWriteRevision;
+  const selectionPendingAtStart = state.selectionWritesPending > 0;
   try {
     const [conversations, selection] = await Promise.all([api.conversations(), api.selection()]);
-    if (navigation !== state.navigationToken) return;
+    if (navigation !== state.navigationToken || selectionPendingAtStart || selectionRevision !== state.selectionWriteRevision) return;
     state.conversations = conversations; renderConversations();
-    if (state.running || state.busy) return;
-    const desired = conversations.find(item => item.id === selection.conversation_id)
-      ?? conversations.find(item => item.id === state.currentId) ?? conversations[0];
+    if (state.view === "agents" && state.agentsLoaded && Date.now() - state.lastAgentRefresh > 15000) void loadAgents({ refresh: true });
+    if (state.running || state.busy || state.selectionWritesPending) return;
+    const compatible = conversations.filter(item => state.view === "agents" ? isAgentConversation(item) : !isAgentConversation(item));
+    const desired = compatible.find(item => item.id === selection.conversation_id)
+      ?? compatible.find(item => item.id === state.currentId)
+      ?? compatible.find(item => item.id === state.currentByView[state.view]);
     if (!desired) {
       if (state.currentId) {
-        state.currentId = null; state.messages = []; state.latestRun = null; state.completedRun = null;
+        state.currentId = null; state.currentAgents = []; state.messages = []; state.latestRun = null; state.completedRun = null;
+        restoreModel();
         state.activity = null; state.roomAgents = []; tasks.load(null); renderActivity();
-        ui.currentTitle.textContent = "New conversation";
+        ui.currentTitle.textContent = state.view === "agents" ? "Agents" : "New conversation";
+        renderConversations();
       }
       renderMessages(); return;
     }
-    if (desired.id !== state.currentId || desired.updated_at !== state.sharedUpdated) {
-      state.sharedUpdated = desired.updated_at;
+    if (desired.id !== state.currentId) {
       await openConversation(desired.id);
+    } else if (desired.updated_at !== state.sharedUpdated) {
+      await refreshCurrentConversation(desired);
     } else {
       ui.currentTitle.textContent = desired.title;
     }

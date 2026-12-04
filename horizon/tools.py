@@ -71,9 +71,10 @@ class Toolbox:
             return {"error": "arguments must be an object"}
         try:
             if name == "list_files":
-                return self._list_files(arguments.get("path", "."))
+                return await asyncio.to_thread(self._list_files, arguments.get("path", "."))
             if name == "read_file":
-                return self._read_file(arguments.get("path"), arguments.get("start_line"), arguments.get("line_count"))
+                return await asyncio.to_thread(self._read_file, arguments.get("path"),
+                                               arguments.get("start_line"), arguments.get("line_count"))
             if name == "search_code":
                 return self._search(arguments.get("query"), arguments.get("path", "."))
             if name == "write_file":
@@ -177,7 +178,7 @@ class Toolbox:
             pending.unlink(missing_ok=True)
         return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8"))}
 
-    async def _run_command(self, argv: Any, *, env=None, timeout=None) -> dict[str, Any]:
+    async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=()) -> dict[str, Any]:
         if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) for arg in argv):
             raise ValueError("argv must be a non-empty list of strings")
         if any("\x00" in arg for arg in argv):
@@ -185,7 +186,7 @@ class Toolbox:
         try:
             proc = await asyncio.create_subprocess_exec(*argv, cwd=self.workspace, start_new_session=True,
                 env=env if env is not None else {"PATH": os.defpath, "LANG": "C.UTF-8"},
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not start command: {exc}") from exc
         async def drain(stream):

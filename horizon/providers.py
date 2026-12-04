@@ -14,6 +14,7 @@ DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 DEFAULT_TIMEOUT = 90
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_CONTENT_CHARS = 100_000
+PROVIDER_LABELS = {"ollama": "Ollama", "openai": "OpenAI compatible", "codex": "Codex"}
 
 
 class ProviderError(RuntimeError):
@@ -63,16 +64,24 @@ class Provider:
 
     def __init__(self, provider_id: str | None = None, *, model: str | None = None,
                  env: Mapping[str, str] | None = None, timeout: int = DEFAULT_TIMEOUT,
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None, codex=None):
         self._env = dict(os.environ if env is None else env)
         self.provider_id = provider_id or _default_provider_id(self._env)
         self.timeout = timeout
         self._transport = transport
-        if self.provider_id not in ("ollama", "openai"):
+        if self.provider_id not in PROVIDER_LABELS:
             raise ValueError(f"Unknown provider: {self.provider_id}")
+        self._codex = None
         if self.provider_id == "ollama":
             self.endpoint = _clean_base_url(self._env.get("OLLAMA_ENDPOINT", DEFAULT_OLLAMA_ENDPOINT))
             self.model = model or self._env.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+            self.api_key = ""
+        elif self.provider_id == "codex":
+            from .codex import Codex
+
+            self._codex = codex if codex is not None else Codex(self._env)
+            self.endpoint = "stdio://"
+            self.model = model or self._codex.status.get("model") or self._codex.model
             self.api_key = ""
         else:
             self.endpoint = _clean_base_url(
@@ -88,6 +97,9 @@ class Provider:
                 raise ValueError("OPENAI_API_KEY is required for the OpenAI cloud endpoint")
 
     def get_profile(self) -> dict[str, Any]:
+        if self._codex:
+            return {"id": self.provider_id, "endpoint": self.endpoint, **self._codex.status,
+                    "model": self.model, "configured": bool(self._codex.status.get("configured"))}
         return {
             "id": self.provider_id,
             "endpoint": self.endpoint,
@@ -104,6 +116,8 @@ class Provider:
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict] | None = None,
                        model: str | None = None) -> dict[str, Any]:
         """Return an OpenAI-style assistant message, issuing one bounded chat request."""
+        if self._codex:
+            return await self._codex.complete(messages, tools, model or self.model, self.timeout)
         request: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,
@@ -177,6 +191,8 @@ class Provider:
 
     async def discover_models(self) -> list[str]:
         """Return model identifiers exposed by this provider, or [] on discovery failure."""
+        if self._codex:
+            return (await self._codex.describe())["models"]
         try:
             if self.provider_id == "ollama":
                 data = await _json_request(f"{self.endpoint}/api/tags", timeout=min(self.timeout, 10),
@@ -302,11 +318,14 @@ class ProviderRegistry:
     """Resolve named provider profiles from environment without persisting credentials."""
 
     def __init__(self, env: Mapping[str, str] | None = None, *, timeout: int = DEFAULT_TIMEOUT):
+        from .codex import Codex
+
         self._env = dict(os.environ if env is None else env)
         self.timeout = timeout
+        self.codex = Codex(self._env)
 
     def resolve(self, provider_id: str | None = None, model: str | None = None) -> Provider:
-        return Provider(provider_id, model=model, env=self._env, timeout=self.timeout)
+        return Provider(provider_id, model=model, env=self._env, timeout=self.timeout, codex=self.codex)
 
     def get_profile(self, provider_id: str | None = None) -> dict[str, Any]:
         return self.resolve(provider_id).get_profile()
@@ -322,7 +341,7 @@ class ProviderRegistry:
 
     def list_profiles(self) -> list[dict[str, Any]]:
         profiles = []
-        for provider_id in ("ollama", "openai"):
+        for provider_id in PROVIDER_LABELS:
             try:
                 profiles.append(self.get_config(provider_id))
             except ValueError:

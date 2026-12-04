@@ -1,3 +1,4 @@
+import asyncio
 import json
 import shutil
 import subprocess
@@ -6,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon.api import create_app
-from horizon.coding import ENV
+from horizon.coding import CodingTools, ENV
 from horizon.ledger import Ledger
 from horizon.providers import ProviderRegistry
 from horizon.runtime import Runtime
@@ -21,8 +22,10 @@ class ScriptedProvider(ProviderRegistry):
     def __init__(self, respond):
         self.respond = respond
         self.requests = []
+        self.resolutions = []
 
     def resolve(self, provider_id=None, model=None):
+        self.resolutions.append((provider_id, model))
         return self
 
     def get_profile(self, provider_id=None):
@@ -186,13 +189,29 @@ PATCH = """diff --git a/calc.py b/calc.py
 """
 
 
-@pytest.mark.skipif(not shutil.which("bwrap"), reason="Bubblewrap required for coding verification")
-def test_coding_accept_requires_review_digest_and_uses_verified_worktree(tmp_path, repo, monkeypatch):
-    monkeypatch.setenv("HORIZON_TEST_PRIVATE", "private")
+@pytest.fixture
+def bubblewrap():
+    if not shutil.which("bwrap"):
+        pytest.skip("Bubblewrap required for coding verification")
     probe = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr",
                             "--symlink", "usr/lib64", "/lib64", "--", "/usr/bin/true"], capture_output=True)
     if probe.returncode:
         pytest.skip("Bubblewrap namespaces unavailable")
+
+
+def test_verification_distinguishes_command_output_from_launch_failure(tmp_path, bubblewrap):
+    async def verify(argv):
+        return await CodingTools(tmp_path, argv).execute("run_verification", {"criteria": []})
+
+    passed = asyncio.run(verify(["/usr/bin/sh", "-c", "echo bwrap: fixture output >&2"]))
+    assert passed["command_completed"] and passed["returncode"] == 0
+
+    missing = asyncio.run(verify(["/workspace/nonexistent-test-program"]))
+    assert missing["command_completed"] is False and missing["returncode"] != 0
+
+
+def test_coding_accept_requires_review_digest_and_uses_verified_worktree(tmp_path, repo, monkeypatch, bubblewrap):
+    monkeypatch.setenv("HORIZON_TEST_PRIVATE", "private")
     def respond(turn, messages, _):
         system = messages[0]["content"]
         criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
@@ -346,6 +365,180 @@ def test_schema_validation_and_profile_permissions_prevent_execution(tmp_path):
         events = client.get(f"/api/runs/{run}/events").text
         assert "path must be string" in events and "Unknown or unavailable tool" in events
         assert not (tmp_path / "chat" / "forbidden.txt").exists()
+
+
+def test_saved_group_profiles_run_read_only_and_persist_named_replies(tmp_path):
+    prompts = []
+
+    def respond(_turn, messages, tools):
+        system = messages[0]["content"]
+        prompts.append((system, tools))
+        return text("alpha reply" if "ALPHA INSTRUCTIONS" in system else "beta reply")
+
+    provider = ScriptedProvider(respond)
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/alpha", json={
+            "provider": "ollama", "model": "alpha-model", "instructions": "ALPHA INSTRUCTIONS"}).status_code == 200
+        assert client.put("/api/agents/beta", json={
+            "provider": "openai", "model": "beta-model", "instructions": "BETA INSTRUCTIONS"}).status_code == 200
+        conversation = client.post("/api/conversations", json={"agents": ["alpha", "beta"]}).json()["conversation"]
+        coding = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Discuss the task", "mode": "coding"})
+        assert coding.status_code == 422 and "only supports mode 'agent_room'" in coding.json()["detail"]
+        task = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Discuss the task", "task_id": "00000000-0000-0000-0000-000000000001"})
+        assert task.status_code == 422 and "cannot use coding tasks" in task.json()["detail"]
+        response = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Discuss the task", "criteria": ["Discuss the task"], "mode": "agent_room",
+            "allow_writes": True, "provider": "openai", "model": "request-model"})
+        assert response.status_code == 200, response.text
+        detail = finish(client, response.json()["run"]["id"])
+        assert detail["run"]["status"] == "completed"
+        messages = client.get(f"/api/conversations/{conversation['id']}").json()["messages"]
+        assert {(message["agent"], message["content"]) for message in messages if message["role"] == "assistant"} == {
+            ("alpha", "alpha reply"), ("beta", "beta reply")}
+        assert len(prompts) == 2
+        assert {("ALPHA INSTRUCTIONS" in prompt, "BETA INSTRUCTIONS" in prompt) for prompt, _ in prompts} == {
+            (True, False), (False, True)}
+        assert all({tool["function"]["name"] for tool in tools}.isdisjoint(
+            {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory"})
+                   for _, tools in prompts)
+
+
+def test_bound_direct_chat_uses_and_attributes_saved_profile(tmp_path):
+    def respond(turn, messages, _tools):
+        if turn == 2:
+            assert any(message.get("role") == "assistant" and message.get("content") == "profile answer"
+                       for message in messages)
+        return text("profile answer" if turn == 1 else "follow-up answer")
+
+    provider = ScriptedProvider(respond)
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/specialist", json={
+            "provider": "ollama", "model": "profile-model", "instructions": "SPECIALIST RULES"}).status_code == 200
+        conversation = client.post("/api/conversations", json={"agents": ["specialist"]}).json()["conversation"]
+        mismatch = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Hello", "agent": "other"})
+        assert mismatch.status_code == 422
+        started = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Hello", "criteria": ["Hello"], "provider": "openai", "model": "request-model"})
+        assert started.status_code == 200, started.text
+        finish(client, started.json()["run"]["id"])
+        messages = client.get(f"/api/conversations/{conversation['id']}").json()["messages"]
+        assert [(item["role"], item["agent"], item["content"]) for item in messages
+                if item["role"] == "assistant"] == [("assistant", "specialist", "profile answer")]
+        assert provider.resolutions[-1] == ("ollama", "profile-model")
+        events = app.state.store.events(started.json()["run"]["id"])
+        assert next(event for event in events if event["kind"] == "run_started")["data"]["agent"] == "specialist"
+        follow_up = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Continue", "criteria": ["Continue"]})
+        assert follow_up.status_code == 200, follow_up.text
+        finish(client, follow_up.json()["run"]["id"])
+
+
+def test_home_provider_override_keeps_precedence_for_unbound_agent_runs(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("done"))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/saved", json={
+            "provider": "openai", "model": "saved-model"}).status_code == 200
+        thread = client.post("/api/conversations", json={}).json()["conversation"]
+        started = client.post(f"/api/conversations/{thread['id']}/runs", json={
+            "content": "Hello", "criteria": ["Hello"], "agent": "saved",
+            "provider": "ollama", "model": "home-model"})
+        assert started.status_code == 200, started.text
+        finish(client, started.json()["run"]["id"])
+        assert provider.resolutions[-1] == ("ollama", "home-model")
+
+
+def test_explicit_group_provider_ignores_unavailable_global_default(tmp_path):
+    class OfflineCodex:
+        async def describe(self, **_kwargs):
+            return {"configured": False, "detail": "Codex is disconnected"}
+
+        async def close(self):
+            pass
+
+    provider = ScriptedProvider(lambda *_: text("group result"))
+    provider.codex = OfflineCodex()
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/one", json={"provider": "ollama", "model": "one-model"}).status_code == 200
+        assert client.put("/api/agents/two", json={"provider": "ollama", "model": "two-model"}).status_code == 200
+        app.state.store._transaction(lambda conn: conn.execute(
+            "INSERT INTO app_preferences VALUES ('model',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ('{"provider":"codex","model":"offline-model"}',)))
+        conversation = client.post("/api/conversations", json={"agents": ["one", "two"]}).json()["conversation"]
+        started = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Discuss", "criteria": ["Discuss"]})
+        assert started.status_code == 200, started.text
+        finish(client, started.json()["run"]["id"])
+        assert all(provider_id == "ollama" for provider_id, _ in provider.resolutions)
+
+
+def test_group_uses_member_provider_without_resolving_unneeded_global_default(tmp_path):
+    class BrokenOpenAIRegistry(ScriptedProvider):
+        def resolve(self, provider_id=None, model=None):
+            self.resolutions.append((provider_id, model))
+            if provider_id == "openai":
+                raise ValueError("OpenAI is not configured")
+            return self
+
+    provider = BrokenOpenAIRegistry(lambda *_: text("group result"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        for name in ("one", "two"):
+            assert client.put(f"/api/agents/{name}", json={"provider": "ollama", "model": f"{name}-model"}).status_code == 200
+        app.state.store._transaction(lambda conn: conn.execute(
+            "INSERT INTO app_preferences VALUES ('model',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ('{"provider":"openai","model":"broken-model"}',)))
+        conversation = client.post("/api/conversations", json={"agents": ["one", "two"]}).json()["conversation"]
+        started = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Discuss", "criteria": ["Discuss"]})
+        assert started.status_code == 200, started.text
+        finish(client, started.json()["run"]["id"])
+        assert provider.resolutions and all(provider_id == "ollama" for provider_id, _ in provider.resolutions)
+
+
+def test_group_unset_member_uses_effective_global_provider_fallback(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("group result"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/openai_member", json={
+            "provider": "openai", "model": "member-model"}).status_code == 200
+        assert client.put("/api/agents/default_member", json={}).status_code == 200
+        app.state.store._transaction(lambda conn: conn.execute(
+            "INSERT INTO app_preferences VALUES ('model',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ('{"provider":"ollama","model":"global-model"}',)))
+        conversation = client.post("/api/conversations", json={
+            "agents": ["openai_member", "default_member"]}).json()["conversation"]
+        started = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Discuss", "criteria": ["Discuss"]})
+        assert started.status_code == 200, started.text
+        finish(client, started.json()["run"]["id"])
+        assert ("openai", "member-model") in provider.resolutions
+        assert ("ollama", "global-model") in provider.resolutions
+
+
+def test_group_default_tool_budget_scales_with_member_count(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("group result"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        names = [f"member{index}" for index in range(13)]
+        for name in names:
+            assert client.put(f"/api/agents/{name}", json={"provider": "ollama"}).status_code == 200
+        conversation = client.post("/api/conversations", json={"agents": names}).json()["conversation"]
+        started = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Discuss", "criteria": ["Discuss"]})
+        assert started.status_code == 200, started.text
+        run_id = started.json()["run"]["id"]
+        detail = finish(client, run_id)
+        assert detail["run"]["status"] == "completed"
+        messages = client.get(f"/api/conversations/{conversation['id']}").json()["messages"]
+        assert {item["agent"] for item in messages if item["role"] == "assistant"} == set(names)
+        budgets = app.state.ledger.inputs(run_id)["config"]["budgets"]
+        assert budgets["tool_calls"] >= len(names)
+        assert budgets["model_turns"] >= len(names) + 1
 
 
 def test_builtin_skill_is_discovered_then_loaded_in_pages(tmp_path):

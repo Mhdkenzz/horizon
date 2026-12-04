@@ -1,8 +1,13 @@
+import asyncio
 import json
+import subprocess
+from datetime import datetime, timedelta, timezone
+
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from horizon.api import _stream_run_events, create_app
+from horizon.ledger import Ledger
 from horizon.store import Store
 
 
@@ -60,6 +65,52 @@ def test_config_and_conversation_round_trip(tmp_path):
     assert room["mode"] == "agent_room"
 
 
+def test_saved_agent_membership_and_empty_thread_reuse(tmp_path):
+    client, app = setup_client(tmp_path)
+    assert client.put("/api/agents/alpha", json={"instructions": "Alpha"}).status_code == 200
+    assert client.put("/api/agents/beta", json={"instructions": "Beta"}).status_code == 200
+    direct = client.post("/api/conversations", json={"agents": ["alpha"]}).json()["conversation"]
+    group = client.post("/api/conversations", json={"agents": ["alpha", "beta"]}).json()["conversation"]
+    assert direct["mode"] == "chat" and direct["agents"] == ["alpha"]
+    assert group["mode"] == "agent_room" and group["agents"] == ["alpha", "beta"]
+    assert client.get("/api/conversations").json()["conversations"][0]["agents"] == ["alpha", "beta"]
+    assert client.get(f"/api/conversations/{group['id']}").json()["conversation"]["agents"] == ["alpha", "beta"]
+    assert client.put("/api/selection", json={"conversation_id": group["id"]}).json()["conversation"]["agents"] == ["alpha", "beta"]
+    assert client.get("/api/selection").json()["conversation"]["agents"] == ["alpha", "beta"]
+
+    reused = client.post("/api/conversations", json={"agents": ["alpha", "beta"], "reuse_empty": True})
+    assert reused.json()["conversation"]["id"] == group["id"]
+    assert client.post("/api/conversations", json={"agents": ["missing"]}).status_code == 422
+    assert client.post("/api/conversations", json={"reuse_empty": "yes"}).status_code == 422
+
+    app.state.store.add_message(group["id"], "user", "occupied")
+    fresh = client.post("/api/conversations", json={"agents": ["alpha", "beta"], "reuse_empty": True})
+    assert fresh.json()["conversation"]["id"] != group["id"]
+    assert client.delete("/api/agents/alpha").status_code == 200
+    assert client.get(f"/api/conversations/{direct['id']}").json()["conversation"]["agents"] == ["alpha"]
+
+
+def test_agent_monitor_settings_survive_older_profile_updates(tmp_path):
+    client, _ = setup_client(tmp_path)
+    created = client.put("/api/agents/triager", json={
+        "instructions": "Initial", "sources": ["github"], "scan_interval_minutes": 15})
+    assert created.status_code == 200
+    omitted = client.put("/api/agents/triager", json={"instructions": "Edited"})
+    assert omitted.status_code == 200
+    assert omitted.json()["config"]["sources"] == ["github"]
+    assert omitted.json()["config"]["scan_interval_minutes"] == 15
+
+    interval_only = client.put("/api/agents/triager", json={"scan_interval_minutes": 30})
+    assert interval_only.status_code == 200, interval_only.text
+    assert interval_only.json()["config"]["sources"] == ["github"]
+    assert interval_only.json()["config"]["scan_interval_minutes"] == 30
+
+    paused = client.put("/api/agents/triager", json={"sources": [], "scan_interval_minutes": 0})
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["config"]["sources"] == []
+    assert paused.json()["config"]["scan_interval_minutes"] == 0
+
+
 def test_run_and_sse_replay_with_last_event_id(tmp_path):
     client, _ = setup_client(tmp_path)
     conversation = client.post("/api/conversations", json={}).json()["conversation"]
@@ -77,6 +128,77 @@ def test_run_and_sse_replay_with_last_event_id(tmp_path):
     assert len([line for line in replay.text.splitlines() if line.startswith("data: ")]) == 1
     detail = client.get(f"/api/conversations/{conversation['id']}").json()
     assert detail["messages"][0]["content"] == "hello"
+
+
+def test_conversation_history_pages_preserve_order_and_tool_calls(tmp_path):
+    client, app = setup_client(tmp_path)
+    store = app.state.store
+    thread = store.create_conversation()["id"]
+    other = store.create_conversation()["id"]
+    history = [store.add_message(thread, role, text) for role, text in (
+        ("user", "First"),
+        ("assistant", "Second"),
+        ("assistant_tool_call", "Read file"),
+        ("tool", "File contents"),
+        ("assistant", "Last"),
+    )]
+    foreign = store.add_message(other, "user", "Other conversation")
+    with store._connection() as conn:
+        conn.execute("UPDATE messages SET created_at='2026-01-01T00:00:00.000Z'")
+    first_run = store.create_run(thread, "first")
+    latest = store.create_run(thread, "second")
+    with store._connection() as conn:
+        conn.execute("UPDATE runs SET created_at='2026-01-01T00:00:00.000Z'")
+        conn.execute("UPDATE runs SET id=? WHERE id=?", ("ffffffff-ffff-ffff-ffff-ffffffffffff", first_run["id"]))
+        conn.execute("UPDATE runs SET id=? WHERE id=?", ("00000000-0000-0000-0000-000000000001", latest["id"]))
+    path = f"/api/conversations/{thread}"
+
+    head = client.get(path, params={"message_limit": 2}).json()
+    assert [row["id"] for row in head["messages"]] == [row["id"] for row in history[2:]]
+    assert [run["model"] for run in head["runs"]] == ["second"]
+    assert head["history"] == {"has_more": True, "before": history[2]["id"], "event_cursor": 0}
+    older = client.get(path, params={"message_limit": 2, "before_message": head["history"]["before"]}).json()
+    assert [row["id"] for row in older["messages"]] == [row["id"] for row in history[:2]]
+    assert older["history"] == {"has_more": False, "before": None, "event_cursor": 0}
+    assert client.get(path, params={"message_limit": 2, "before_message": foreign["id"]}).status_code == 404
+    assert len(client.get(path).json()["runs"]) == 2
+    assert len(client.get(path).json()["messages"]) == 5
+    assert client.put("/api/selection", json={"conversation_id": thread}).status_code == 200
+    startup = client.get("/api/workspace/startup", params={"message_limit": 2}).json()
+    assert {conversation["id"] for conversation in startup["conversations"]} == {thread, other}
+    assert startup["selected"] == head
+
+
+def test_active_history_and_event_cursor_share_a_snapshot(tmp_path, monkeypatch):
+    client, app = setup_client(tmp_path)
+    store = app.state.store
+    ledger = app.state.ledger
+    with store._connection() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+    thread = store.create_conversation()["id"]
+    run = ledger.start(thread, "ollama", "fake-model", "chat", "hello", {})
+    start_cursor = store.events(run["id"])[0]["id"]
+    read_page = store.message_page
+
+    def finish_between_reads(connection, conversation_id, limit, before):
+        page = read_page(connection, conversation_id, limit, before)
+        answer = store.add_message(thread, "assistant", "finished")
+        store.add_event(run["id"], "message", answer)
+        ledger.finish(run["id"], "completed")
+        return page
+
+    path = f"/api/conversations/{thread}?message_limit=60"
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "message_page", finish_between_reads)
+        active = client.get(path).json()
+    assert [message["content"] for message in active["messages"]] == ["hello"]
+    assert active["runs"][0]["status"] == "running"
+    assert active["history"]["event_cursor"] == start_cursor
+    replay = client.get(f"/api/runs/{run['id']}/events", params={"after": start_cursor}).text
+    assert '"kind": "message"' in replay and '"kind": "run_completed"' in replay
+    terminal = client.get(path).json()
+    assert [message["content"] for message in terminal["messages"]] == ["hello", "finished"]
+    assert terminal["runs"][0]["status"] == "completed"
 
 
 def test_startup_interruption_is_replayable_after_last_event_id(tmp_path):
@@ -123,6 +245,32 @@ async def test_sse_drains_terminal_events_appended_between_yields(tmp_path):
         raise AssertionError("terminal stream should close after draining appended events")
 
 
+async def test_sse_wakes_all_subscribers_on_committed_run_events(tmp_path):
+    store = Store(tmp_path / "live.sqlite3")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()
+    run = ledger.start(conversation["id"], "ollama", "fake-model", "chat", "hello", {})
+    cursor = store.events(run["id"])[0]["id"]
+
+    class Connection:
+        def __init__(self):
+            self.waiting = asyncio.Event()
+
+        async def is_disconnected(self):
+            self.waiting.set()
+            return False
+
+    connections = [Connection(), Connection()]
+    streams = [_stream_run_events(store, connection, run["id"], cursor) for connection in connections]
+    receivers = [asyncio.create_task(anext(stream)) for stream in streams]
+    await asyncio.gather(*(connection.waiting.wait() for connection in connections))
+    await asyncio.to_thread(ledger.finish, run["id"], "cancelled")
+    replies = await asyncio.gather(*receivers)
+    assert all('"kind": "run_cancelled"' in reply for reply in replies)
+    await asyncio.gather(*(stream.aclose() for stream in streams))
+    assert not store._run_waiters
+
+
 def test_cancel_memory_and_workspace_files(tmp_path):
     client, _ = setup_client(tmp_path)
     conv = client.post("/api/conversations", json={}).json()["conversation"]
@@ -142,6 +290,86 @@ def test_cancel_memory_and_workspace_files(tmp_path):
     assert client.get("/api/files/content", params={"path": "../secret"}).status_code == 400
 
 
+def test_typed_memory_api_replacement_and_repo_fact_freshness(tmp_path):
+    client, app = setup_client(tmp_path)
+    repo_path = tmp_path / "source"
+    repo_path.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo_path)], check=True)
+    subprocess.run(["git", "-C", str(repo_path), "config", "user.name", "Horizon Test"], check=True)
+    subprocess.run(["git", "-C", str(repo_path), "config", "user.email", "test@localhost"], check=True)
+    (repo_path / "README.md").write_text("initial\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_path), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo_path), "commit", "-qm", "initial"], check=True)
+    repository = app.state.workspaces.register(repo_path)
+    head = subprocess.check_output(["git", "-C", str(repo_path), "rev-parse", "HEAD"], text=True).strip()
+
+    legacy = client.post("/api/memories", json={"content": "Old client memory"}).json()["memory"]
+    assert legacy["kind"] == "note" and legacy["key"] is None
+    assert client.post("/api/memories", json={"content": "No key", "kind": "preference"}).status_code == 422
+    assert client.post("/api/memories", json={"content": "Bad key", "key": 3}).status_code == 422
+    assert client.post("/api/memories", json={"content": "Overflow", "kind": "fact", "key": "overflow",
+                                               "checked_at": "9999-12-31T23:59:59Z"}).status_code == 422
+
+    (repo_path / "README.md").write_text("dirty\n", encoding="utf-8")
+    dirty_fact = client.post("/api/memories", json={"content": "Dirty source", "kind": "fact", "key": "dirty",
+                                                    "scope": "project", "repository_id": repository["id"]})
+    assert dirty_fact.status_code == 422 and "Commit source repository" in dirty_fact.json()["detail"]
+    (repo_path / "README.md").write_text("initial\n", encoding="utf-8")
+
+    saved = client.post("/api/memories", json={
+        "content": "The route is stable", "kind": "fact", "key": "route",
+        "scope": "project", "repository_id": repository["id"],
+    })
+    assert saved.status_code == 200, saved.text
+    fact = saved.json()["memory"]
+    assert fact["checked_at"].endswith("Z") and fact["repo_revision"] == head
+    fact_edit = client.patch(f"/api/memories/{fact['id']}", json={"content": "Changed without checking"})
+    assert fact_edit.status_code == 200
+    fact_edit = fact_edit.json()["memory"]
+    assert fact_edit["id"] != fact["id"] and fact_edit["checked_at"] is None
+    stale_edit = next(item for item in client.get("/api/memories", params={"q": "Changed"}).json()["memories"]
+                      if item["id"] == fact_edit["id"])
+    assert stale_edit["stale"] and stale_edit["stale_reason"] == "unknown_timestamp"
+    checked = datetime.fromisoformat(fact["checked_at"].replace("Z", "+00:00"))
+    expires = datetime.fromisoformat(fact["expires_at"].replace("Z", "+00:00"))
+    assert timedelta(minutes=59) < expires - checked <= timedelta(hours=1)
+    custom_expiry = client.post("/api/memories", json={
+        "content": "A manually timed fact", "kind": "fact", "key": "manual-expiry", "scope": "user",
+        "checked_at": "2029-12-31T23:00:00Z", "expires_at": "2030-01-01T00:00:00Z",
+    })
+    assert custom_expiry.json()["memory"]["expires_at"] == "2030-01-01T00:00:00.000Z"
+
+    preference = client.post("/api/memories", json={
+        "content": "Use the new route", "kind": "preference", "key": "route",
+        "scope": "project", "repository_id": repository["id"],
+        "supersedes_id": fact_edit["id"],
+    })
+    assert preference.status_code == 200
+    # A non-fact is not allowed to replace a fact with different metadata.
+    updated = client.patch(f"/api/memories/{fact['id']}", json={"content": "The route moved"})
+    assert updated.status_code == 422
+
+    edited = client.patch(f"/api/memories/{preference.json()['memory']['id']}",
+                          json={"content": "Use the stable route"})
+    assert edited.status_code == 200
+    successor = edited.json()["memory"]
+    assert successor["id"] != preference.json()["memory"]["id"]
+    history = client.get("/api/memories").json()["memories"]
+    by_id = {item["id"]: item for item in history}
+    assert by_id[fact["id"]]["superseded"] is True
+    assert by_id[preference.json()["memory"]["id"]]["superseded_by"] == successor["id"]
+    scoped_history = client.get("/api/memories", params={"repository_id": repository["id"]}).json()["memories"]
+    assert all(item["scope"] == "user" or item.get("repository_id") == repository["id"] for item in scoped_history)
+    assert len(client.get("/api/memories", params={"limit": 1}).json()["memories"]) == 1
+
+    (repo_path / "README.md").write_text("changed\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_path), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo_path), "commit", "-qm", "change"], check=True)
+    fact_rows = client.get("/api/memories", params={"q": "route", "repository_id": repository["id"]}).json()["memories"]
+    stale_fact = next(item for item in fact_rows if item["id"] == fact["id"])
+    assert stale_fact["stale"] is True and stale_fact["stale_reason"] == "dependency_changed"
+
+
 def test_write_endpoints_require_loopback_host_and_origin(tmp_path):
     client, _ = setup_client(tmp_path)
     assert client.post("/api/conversations", json={}, headers={"Host": "attacker.example"}).status_code in {400, 403}
@@ -158,4 +386,5 @@ def test_json_content_type_is_required(tmp_path):
 def test_request_validation_and_payload_limit(tmp_path):
     client, _ = setup_client(tmp_path)
     assert client.post("/api/memories", json={"content": "x", "scope": "private"}).status_code == 422
+    assert client.post("/api/memories", json={"content": "x", "kind": []}).status_code == 422
     assert client.post("/api/memories", content=b"x" * 1_000_001, headers={"Content-Type": "application/json"}).status_code == 413

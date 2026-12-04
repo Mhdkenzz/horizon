@@ -28,6 +28,23 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 
 Set provider configuration in the server's environment before launching. Provider secrets stay on the server. The browser receives model names and connection status.
 
+### Codex with a ChatGPT subscription
+
+Run Horizon under the same OS account as a recent Codex CLI. Open **Providers** to see whether Horizon picked up the CLI's ChatGPT login. If you are signed out, use **Connect**, open the official ChatGPT link, and finish signing in. Running `codex login` on the same machine also works. Codex stores and refreshes the login. Horizon calls its local app server and surfaces the available usage windows.
+
+Use the model picker in the conversation header to choose a Codex model or a local Ollama model. Horizon saves the choice per conversation. Codex works with chat, Agent Room, saved agent profiles, and Horizon's workspace tools. The picker reflects the Codex model catalog. Account access to a particular model is confirmed when a turn runs.
+
+```bash
+horizon model list
+horizon send "Review the release plan" --provider codex --wait
+horizon model select codex MODEL_ID --thread THREAD_ID
+horizon agent set reviewer --provider codex --model MODEL_ID
+```
+
+Set `HORIZON_PROVIDER=codex` to use Codex as the workspace default and `HORIZON_CODEX_MODEL` to override its default model. If the server's PATH does not include Codex, set `HORIZON_CODEX_BIN` to the executable path.
+
+### Local and API models
+
 ```bash
 # Existing local Ollama server
 export HORIZON_PROVIDER=ollama
@@ -43,7 +60,15 @@ For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_compl
 
 ## Memory
 
-Full conversation history is preserved separately from the bounded context sent to a model. Durable facts can be inspected, edited, or deleted in the Memory panel. Retrieved facts carry their scope, source, and timestamps. The initial store uses full-text retrieval; semantic/vector retrieval is a follow-up, not a claimed feature of this release.
+Use **Workspace → Memory** to save a scoped preference, decision, or fact. Give related entries the same key, such as `test-command`. Preferences and decisions stay current until replaced. Replacing one preserves the previous version in history. Notes and earlier versions are searchable from Memory.
+
+Facts carry a check time and an expiry. The default expiry is one hour after the check. Horizon leaves expired facts and facts from a different Git revision out of prompts.
+
+For coding tasks, Horizon runs the configured verification command automatically when the task lacks a fresh result for that command and Git revision. A completed check on a clean, matching revision saves a project fact with its outcome, expiry, and tool receipt. Timeouts, sandbox startup failures, and checks on modified worktrees are recorded in the task ledger.
+
+A run starts with its task context and open commitments, then loads a few relevant memories. The current request can override a saved default. Use **Override memory keys for next run** in Tasks or `--ignore-memory KEY` to skip a memory key for one run. If current memories disagree on an applicable key, Horizon asks which value to use.
+
+Use **Workspace → Tasks** to track commitments and resolve them. Completed actions keep their tool receipts in the run ledger. Resuming a run uses those receipts to avoid repeating successful mutations.
 
 ## Verify
 
@@ -104,3 +129,13 @@ Acceptance records the reviewed snapshot on a dedicated Git branch. Discard remo
 Set `--budgets '{"tool_calls":24,"model_turns":30,"seconds":360,"context_chars":24000,"verification_seconds":60}'` to override limits. Store a default profile with `horizon agent set NAME` or a workspace model default with `horizon model select PROVIDER MODEL`. Pass `--read-only` for an inspection run. The browser distinguishes a completed response from a user-confirmed task outcome. Coding runs require linked passing evidence for every criterion to complete.
 
 See [the ADE development board](docs/ADE_BOARD.md) for verification results and remaining work.
+
+## Saved-agent inbox monitoring
+
+Create or edit a profile in **Agents**. Select Gmail, GitHub, or both, and set an interval from 15 to 1440 minutes. Set the interval to `0` to pause scans. The Horizon server runs the read-only checks and writes plain-text summaries to a persistent chat for each profile.
+
+Gmail uses a server-side refresh token authorized for the `gmail.metadata` scope. It checks up to 25 recent Inbox messages per scan and requests the `From`, `Subject`, and `Date` headers. GitHub uses a classic personal access token with the `notifications` scope and reads up to 25 notifications. Both sources deduplicate stored items and retry failed checks on the configured interval.
+
+Set the optional credentials in the server environment using the keys in [.env.example](.env.example). The systemd user service on this laptop reads the checkout's `.env` at startup. Restart the service after adding credentials.
+
+The implementation follows Google's [Gmail messages list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list) and [message get](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get) APIs and GitHub's [notifications REST API](https://docs.github.com/en/rest/activity/notifications?apiVersion=2022-11-28).

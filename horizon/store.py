@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
+import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,8 @@ class Store:
             Path(self.path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         self._fts = False
         self._skills_fts = False
+        self._run_waiters_lock = threading.Lock()
+        self._run_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -70,17 +74,28 @@ class Store:
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS archived_conversations (
+                    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS conversation_agents (
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    profile_name TEXT NOT NULL,
+                    position INTEGER NOT NULL CHECK(position >= 0),
+                    PRIMARY KEY(conversation_id, profile_name), UNIQUE(conversation_id, position)
+                );
                 CREATE TABLE IF NOT EXISTS messages (
                     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                     role TEXT NOT NULL, content TEXT NOT NULL, agent TEXT, created_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages(conversation_id, created_at, id);
+                CREATE INDEX IF NOT EXISTS messages_conversation_time_idx ON messages(conversation_id, created_at);
+                DROP INDEX IF EXISTS messages_conversation_idx;
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                     model TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
                     error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS runs_conversation_idx ON runs(conversation_id, created_at, id);
+                CREATE INDEX IF NOT EXISTS runs_conversation_time_idx ON runs(conversation_id, created_at);
+                DROP INDEX IF EXISTS runs_conversation_idx;
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
                     kind TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL
@@ -106,6 +121,33 @@ class Store:
                 CREATE INDEX IF NOT EXISTS episodes_created_idx ON episodes(created_at DESC, id);
                 CREATE TABLE IF NOT EXISTS skills {SKILLS_DEFINITION};
                 CREATE INDEX IF NOT EXISTS skills_status_idx ON skills(status, created_at DESC, id);
+            """)
+            # Add typed memory metadata in place so existing databases and rows
+            # stay searchable. Existing rows deliberately remain legacy notes.
+            memory_columns = {row["name"] for row in conn.execute("PRAGMA table_info(memories)")}
+            for name, definition in (
+                ("kind", "TEXT NOT NULL DEFAULT 'note'"),
+                ("memory_key", "TEXT"),
+                ("memory_key_norm", "TEXT"),
+                ("checked_at", "TEXT"),
+                ("expires_at", "TEXT"),
+                ("repo_revision", "TEXT"),
+                ("supersedes_id", "TEXT"),
+                ("superseded_by", "TEXT"),
+            ):
+                if name not in memory_columns:
+                    conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
+            for row in conn.execute("SELECT id,memory_key FROM memories WHERE memory_key IS NOT NULL AND memory_key_norm IS NULL"):
+                conn.execute("UPDATE memories SET memory_key_norm=? WHERE id=?",
+                             (row["memory_key"].strip().casefold(), row["id"]))
+            conn.execute("CREATE INDEX IF NOT EXISTS memories_scope_key_idx ON memories(scope,kind,memory_key_norm)")
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS verification_provenance (
+                    memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                    command_id TEXT NOT NULL, receipt_step_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL CHECK(outcome IN ('passed','failed'))
+                );
+                CREATE INDEX IF NOT EXISTS verification_provenance_command ON verification_provenance(command_id);
             """)
             if any(row["name"] == "evidence_episode_id" and row["notnull"]
                    for row in conn.execute("PRAGMA table_info(skills)")):
@@ -133,6 +175,7 @@ class Store:
                         INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
                     END;
                 """)
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")
                 self._fts = True
             except sqlite3.OperationalError:
                 # Keep storage usable on SQLite builds without FTS5.
@@ -181,19 +224,69 @@ class Store:
     def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return dict(row) if row is not None else None
 
-    def create_conversation(self, title: str = "New conversation", mode: str = "chat") -> dict[str, Any]:
-        now, ident = _now(), str(uuid.uuid4())
-        item = {"id": ident, "title": title, "mode": mode, "created_at": now, "updated_at": now}
-        self._transaction(lambda c: c.execute("INSERT INTO conversations VALUES (?, ?, ?, ?, ?)", tuple(item.values())))
+    def create_conversation(self, title: str = "New conversation", mode: str = "chat",
+                            agents=(), *, connection=None, reuse_empty: bool = False) -> dict[str, Any]:
+        """Create a conversation and its ordered profile membership atomically.
+
+        A caller-supplied connection is used as-is, so callers can include this
+        insert in a larger transaction (for example, monitor deduplication).
+        """
+        agent_names = tuple(agents or ())
+        if len(set(agent_names)) != len(agent_names):
+            raise ValueError("Agent profiles must be unique")
+
+        def insert(c):
+            if agent_names:
+                found = {row[0] for row in c.execute(
+                    f"SELECT name FROM agent_profiles WHERE name IN ({','.join('?' for _ in agent_names)})",
+                    agent_names)}
+                missing = [name for name in agent_names if name not in found]
+                if missing:
+                    raise ValueError(f"Agent profile not found: {missing[0]}")
+            if reuse_empty and title == "New conversation":
+                archived = "AND NOT EXISTS (SELECT 1 FROM archived_conversations a WHERE a.conversation_id=c.id)"
+                candidates = c.execute(
+                    "SELECT c.id FROM conversations c WHERE c.title='New conversation' AND c.mode=? "
+                    "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id=c.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id=c.id) " + archived +
+                    " ORDER BY c.updated_at DESC,c.id", (mode,)).fetchall()
+                for candidate in candidates:
+                    members = tuple(row[0] for row in c.execute(
+                        "SELECT profile_name FROM conversation_agents WHERE conversation_id=? ORDER BY position",
+                        (candidate[0],)))
+                    if members == agent_names:
+                        return self.get_conversation(candidate[0], connection=c)
+            now, ident = _now(), str(uuid.uuid4())
+            c.execute("INSERT INTO conversations VALUES (?, ?, ?, ?, ?)",
+                      (ident, title, mode, now, now))
+            c.executemany("INSERT INTO conversation_agents VALUES (?,?,?)",
+                          ((ident, name, position) for position, name in enumerate(agent_names)))
+            return self.get_conversation(ident, connection=c)
+
+        if connection is not None:
+            return insert(connection)
+        return self._transaction(insert)
+
+    def conversation_agents(self, conversation_id: str, *, connection=None) -> list[str]:
+        with (nullcontext(connection) if connection is not None else self._connection()) as c:
+            return [row[0] for row in c.execute(
+                "SELECT profile_name FROM conversation_agents WHERE conversation_id=? ORDER BY position",
+                (conversation_id,))]
+
+    def _conversation_dict(self, row, connection) -> dict[str, Any] | None:
+        item = self._dict(row)
+        if item is not None:
+            item["agents"] = self.conversation_agents(item["id"], connection=connection)
         return item
 
     def list_conversations(self) -> list[dict[str, Any]]:
         with self._connection() as c:
-            return [dict(r) for r in c.execute("SELECT * FROM conversations ORDER BY updated_at DESC, id")]
+            return [self._conversation_dict(r, c) for r in c.execute(
+                "SELECT * FROM conversations ORDER BY updated_at DESC, id")]
 
-    def get_conversation(self, id: str) -> dict[str, Any] | None:
-        with self._connection() as c:
-            return self._dict(c.execute("SELECT * FROM conversations WHERE id = ?", (id,)).fetchone())
+    def get_conversation(self, id: str, *, connection=None) -> dict[str, Any] | None:
+        with (nullcontext(connection) if connection is not None else self._connection()) as c:
+            return self._conversation_dict(c.execute("SELECT * FROM conversations WHERE id = ?", (id,)).fetchone(), c)
 
     def set_conversation_title_if_default(self, id: str, title: str) -> dict[str, Any] | None:
         now = _now()
@@ -217,6 +310,36 @@ class Store:
         with self._connection() as c:
             return [dict(r) for r in c.execute("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid", (conversation_id,))]
 
+    def message_page(self, connection: sqlite3.Connection, conversation_id: str, limit: int,
+                     before: str | None = None) -> tuple[list[dict[str, Any]], bool]:
+        """Read one page newest-first via the index, then return it in display order."""
+        query = "SELECT * FROM messages WHERE conversation_id=?"
+        parameters: tuple = (conversation_id,)
+        tool_overlap = 32
+        if before is not None:
+            anchor = connection.execute(
+                "SELECT created_at,rowid FROM messages WHERE id=? AND conversation_id=?",
+                (before, conversation_id),
+            ).fetchone()
+            if anchor is None:
+                raise KeyError(before)
+            query += " AND (created_at,rowid) < (?,?)"
+            parameters += tuple(anchor)
+        cursor = connection.execute(query + " ORDER BY created_at DESC,rowid DESC LIMIT ?",
+                                    (*parameters, limit + tool_overlap + 1))
+        rows = cursor.fetchmany(limit)
+        next_row = cursor.fetchone()
+        # Keep a contiguous tool call and its results together at the older edge.
+        if rows and rows[-1]["role"] == "tool":
+            for _ in range(tool_overlap):
+                if next_row is None or next_row["role"] not in ("tool", "assistant_tool_call"):
+                    break
+                rows.append(next_row)
+                next_row = cursor.fetchone()
+                if rows[-1]["role"] == "assistant_tool_call":
+                    break
+        return [dict(row) for row in reversed(rows)], next_row is not None
+
     def create_run(self, conversation_id: str, model: str, mode: str = "chat") -> dict[str, Any] | None:
         now, ident = _now(), str(uuid.uuid4())
         item = {"id": ident, "conversation_id": conversation_id, "model": model, "mode": mode, "status": "running", "error": None, "created_at": now, "updated_at": now}
@@ -232,11 +355,19 @@ class Store:
         def update(c):
             cur = c.execute("UPDATE runs SET status = ?, error = ?, updated_at = ? WHERE id = ?", (status, error, now, id))
             return self._dict(c.execute("SELECT * FROM runs WHERE id = ?", (id,)).fetchone()) if cur.rowcount else None
-        return self._transaction(update)
+        result = self._transaction(update)
+        if result is not None:
+            self._notify_run(id)
+        return result
 
     def runs(self, conversation_id: str) -> list[dict[str, Any]]:
         with self._connection() as c:
-            return [dict(r) for r in c.execute("SELECT * FROM runs WHERE conversation_id = ? ORDER BY created_at, id", (conversation_id,))]
+            return [dict(r) for r in c.execute("SELECT * FROM runs WHERE conversation_id = ? ORDER BY created_at, rowid", (conversation_id,))]
+
+    def latest_run(self, conversation_id: str, *, connection=None) -> dict[str, Any] | None:
+        with (nullcontext(connection) if connection is not None else self._connection()) as c:
+            return self._dict(c.execute("SELECT * FROM runs WHERE conversation_id=? "
+                                        "ORDER BY created_at DESC,rowid DESC LIMIT 1", (conversation_id,)).fetchone())
 
     def get_run(self, id: str) -> dict[str, Any] | None:
         with self._connection() as c:
@@ -258,9 +389,12 @@ class Store:
                     "INSERT INTO events(run_id, kind, data, created_at) VALUES (?, 'run_failed', ?, ?)",
                     (run_id, data, now),
                 )
-            return len(run_ids)
+            return run_ids
 
-        return self._transaction(interrupt)
+        interrupted = self._transaction(interrupt)
+        for run_id in interrupted:
+            self._notify_run(run_id)
+        return len(interrupted)
 
     def add_event(self, run_id: str, kind: str, data: Any) -> dict[str, Any] | None:
         now, encoded = _now(), json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -269,28 +403,187 @@ class Store:
                 return None
             cur = c.execute("INSERT INTO events(run_id, kind, data, created_at) VALUES (?, ?, ?, ?)", (run_id, kind, encoded, now))
             return {"id": cur.lastrowid, "run_id": run_id, "kind": kind, "data": json.loads(encoded), "created_at": now}
-        return self._transaction(insert)
+        result = self._transaction(insert)
+        if result is not None:
+            self._notify_run(run_id)
+        return result
 
-    def events(self, run_id: str, after: int = 0) -> list[dict[str, Any]]:
+    def events(self, run_id: str, after: int = 0, *, kind: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM events WHERE run_id=? AND id>?"
+        parameters: tuple = (run_id, after)
+        if kind is not None:
+            query += " AND kind=?"
+            parameters += (kind,)
         with self._connection() as c:
-            rows = c.execute("SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id", (run_id, after))
+            rows = c.execute(query + " ORDER BY id", parameters)
             return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
 
+    @contextmanager
+    def run_event_notifications(self, run_id: str):
+        """Wake a stream after a committed event or run status update."""
+        wake = asyncio.Event()
+        waiter = (asyncio.get_running_loop(), wake)
+        with self._run_waiters_lock:
+            self._run_waiters.setdefault(run_id, set()).add(waiter)
+        try:
+            yield wake
+        finally:
+            with self._run_waiters_lock:
+                waiters = self._run_waiters[run_id]
+                waiters.remove(waiter)
+                if not waiters:
+                    del self._run_waiters[run_id]
+
+    def _notify_run(self, run_id: str) -> None:
+        with self._run_waiters_lock:
+            waiters = tuple(self._run_waiters.get(run_id, ()))
+        for loop, wake in waiters:
+            try:
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:
+                # A subscriber can disconnect and close its loop during a write.
+                pass
+
     def add_memory(self, content: str, scope: str = "project", source: str = "user",
-                   repository_id: str | None = None) -> dict[str, Any]:
+                   repository_id: str | None = None, *, kind: str = "note", key: str | None = None,
+                   checked_at: str | None = None, expires_at: str | None = None,
+                   repo_revision: str | None = None, supersedes_id: str | None = None) -> dict[str, Any]:
         now, ident = _now(), str(uuid.uuid4())
-        item = {"id": ident, "content": content, "scope": scope, "source": source, "created_at": now, "updated_at": now}
+        if not isinstance(kind, str) or kind not in {"note", "preference", "decision", "fact"}:
+            raise ValueError("Invalid memory kind")
+        if not isinstance(scope, str) or scope not in {"user", "project"}:
+            raise ValueError("Invalid memory scope")
+        if key is not None and (not isinstance(key, str) or len(key.strip()) > 300):
+            raise ValueError("Memory key must be text up to 300 characters")
+        if kind != "note" and (not isinstance(key, str) or not key.strip()):
+            raise ValueError("Structured memories require a key")
+        if scope == "user" and repository_id is not None:
+            raise ValueError("User memories cannot have a repository")
+        if kind == "fact" and (not checked_at or not expires_at):
+            raise ValueError("Facts require checked_at and expires_at")
+        if kind == "fact" and scope == "project" and repository_id and not repo_revision:
+            raise ValueError("Repository facts require repo_revision")
+        if kind != "fact" and any(value is not None for value in (checked_at, expires_at, repo_revision)):
+            raise ValueError("Fact metadata is only valid for facts")
+        if repo_revision is not None and (kind != "fact" or scope != "project" or repository_id is None):
+            raise ValueError("repo_revision requires a repository fact")
+        item = {"id": ident, "content": content, "scope": scope, "source": source,
+                "created_at": now, "updated_at": now, "kind": kind,
+                "memory_key": key.strip() if key else None, "checked_at": checked_at,
+                "expires_at": expires_at, "repo_revision": repo_revision,
+                "supersedes_id": supersedes_id, "superseded_by": None,
+                "repository_id": repository_id}
+
         def add(conn):
-            conn.execute("INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?)", tuple(item.values()))
+            previous = None
+            if supersedes_id:
+                previous = conn.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
+                                        "ON p.memory_id=m.id WHERE m.id=?", (supersedes_id,)).fetchone()
+                if previous is None:
+                    raise ValueError("Memory to replace was not found")
+                if previous["superseded_by"]:
+                    raise ValueError("Memory has already been replaced")
+                if conn.execute("SELECT 1 FROM verification_provenance WHERE memory_id=?", (supersedes_id,)).fetchone():
+                    raise ValueError("Repository verification facts are managed from verification receipts")
+                if (previous["scope"], previous["repository_id"]) != (scope, repository_id):
+                    raise ValueError("Replacement must have the same scope and repository")
+            conn.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,memory_key_norm,"
+                         "checked_at,expires_at,repo_revision,supersedes_id,superseded_by) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                         (ident, content, scope, source, now, now, kind, item["memory_key"],
+                          item["memory_key"].strip().casefold() if item["memory_key"] else None, checked_at,
+                          expires_at, repo_revision, supersedes_id))
             if repository_id:
                 conn.execute("INSERT INTO memory_projects VALUES (?,?)", (ident, repository_id))
+            if previous:
+                conn.execute("UPDATE memories SET superseded_by=? WHERE id=?", (ident, supersedes_id))
         self._transaction(add)
-        return {**item, "repository_id": repository_id} if repository_id else item
+        item["key"] = item.pop("memory_key")
+        return item
+
+    def record_verification_fact(self, *, content, repository_id, key, command_id, revision,
+                                 checked_at, expires_at, receipt_step_id, passed):
+        now, ident = _now(), str(uuid.uuid4())
+        outcome = "passed" if passed else "failed"
+        def write(conn):
+            previous = conn.execute("SELECT v.memory_id FROM verification_provenance v "
+                "JOIN memory_projects p ON p.memory_id=v.memory_id JOIN memories m ON m.id=v.memory_id "
+                "WHERE p.repository_id=? AND v.command_id=? AND m.superseded_by IS NULL "
+                "ORDER BY m.created_at DESC LIMIT 1", (repository_id, command_id)).fetchone()
+            if previous:
+                current = conn.execute("SELECT checked_at FROM memories WHERE id=?", (previous["memory_id"],)).fetchone()
+                if current and current["checked_at"] and current["checked_at"] >= checked_at:
+                    return {"stale": True}
+            conn.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,"
+                "memory_key_norm,checked_at,expires_at,repo_revision,supersedes_id) "
+                "VALUES (?,?, 'project','repository_verification',?,?,'fact',?,?,?,?,?,?)",
+                (ident, content, now, now, key, key.strip().casefold(), checked_at, expires_at, revision,
+                 previous["memory_id"] if previous else None))
+            conn.execute("INSERT INTO memory_projects VALUES (?,?)", (ident, repository_id))
+            conn.execute("INSERT INTO verification_provenance VALUES (?,?,?,?)",
+                         (ident, command_id, receipt_step_id, outcome))
+            if previous:
+                conn.execute("UPDATE memories SET superseded_by=? WHERE id=?", (ident, previous["memory_id"]))
+            return previous["memory_id"] if previous else None
+        supersedes_id = self._transaction(write)
+        if isinstance(supersedes_id, dict) and supersedes_id.get("stale"):
+            return None
+        if supersedes_id is None:
+            existing = self.verification_fact(repository_id, command_id, revision)
+            if existing and existing.get("provenance", {}).get("receipt_step_id") != receipt_step_id:
+                return existing
+        return {"id": ident, "content": content, "scope": "project", "source": "repository_verification",
+            "created_at": now, "updated_at": now, "kind": "fact", "key": key,
+            "checked_at": checked_at, "expires_at": expires_at, "repo_revision": revision,
+            "supersedes_id": supersedes_id, "superseded_by": None, "repository_id": repository_id,
+            "provenance": {"kind": "repository_verification", "command_id": command_id,
+                "revision": revision, "receipt_step_id": receipt_step_id, "outcome": outcome}}
+
+    def verification_fact(self, repository_id, command_id, revision):
+        with self._connection() as conn:
+            row = conn.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome "
+                "FROM verification_provenance v JOIN memories m ON m.id=v.memory_id "
+                "JOIN memory_projects p ON p.memory_id=m.id WHERE p.repository_id=? AND v.command_id=? "
+                "AND m.repo_revision=? AND m.superseded_by IS NULL ORDER BY m.created_at DESC LIMIT 1",
+                (repository_id, command_id, revision)).fetchone()
+        if not row:
+            return None
+        item = self._memory_dict(row)
+        item["provenance"] = {"kind": "repository_verification", "command_id": row["command_id"],
+            "revision": row["repo_revision"], "receipt_step_id": row["receipt_step_id"], "outcome": row["outcome"]}
+        return item
+
+    def invalidate_verification_facts(self, repository_id, command_id, revision, checked_at):
+        now = _now()
+        self._transaction(lambda conn: conn.execute(
+            "UPDATE memories SET expires_at=?,updated_at=? WHERE repo_revision=? AND checked_at<=? AND id IN (SELECT v.memory_id "
+            "FROM verification_provenance v JOIN memory_projects p ON p.memory_id=v.memory_id "
+            "WHERE p.repository_id=? AND v.command_id=?) AND expires_at>?",
+            (now, now, revision, checked_at, repository_id, command_id, now)))
+
+    @staticmethod
+    def _memory_dict(row) -> dict[str, Any]:
+        item = dict(row)
+        item["key"] = item.pop("memory_key", None)
+        item.pop("memory_key_norm", None)
+        if item.get("command_id"):
+            item["provenance"] = {"kind": "repository_verification", "command_id": item.pop("command_id"),
+                "revision": item.get("repo_revision"), "receipt_step_id": item.pop("receipt_step_id"),
+                "outcome": item.pop("outcome")}
+        return item
 
     def list_memories(self) -> list[dict[str, Any]]:
         with self._connection() as c:
-            return [dict(r) for r in c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN "
-                                                "memory_projects p ON p.memory_id=m.id ORDER BY m.created_at,m.id")]
+            rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m "
+                "LEFT JOIN memory_projects p ON p.memory_id=m.id LEFT JOIN verification_provenance v ON v.memory_id=m.id "
+                "ORDER BY m.created_at,m.id")
+            items = [self._memory_dict(r) for r in rows]
+            for item in items:
+                if item.get("command_id"):
+                    item["provenance"] = {"kind": "repository_verification", "command_id": item.pop("command_id"),
+                        "revision": item.get("repo_revision"), "receipt_step_id": item.pop("receipt_step_id"),
+                        "outcome": item.pop("outcome")}
+            return items
 
     def search_memories(self, query: str, limit: int = 5, repository_id: str | None = None) -> list[dict[str, Any]]:
         limit = max(0, min(int(limit), 100))
@@ -300,30 +593,182 @@ class Store:
         meaningful = [term for term in terms if term not in MEMORY_STOP_WORDS][:24]
         if not meaningful:
             return []
-        scope = "(m.scope='user' OR coalesce(p.repository_id,'')=?)"
-        join = " LEFT JOIN memory_projects p ON p.memory_id=m.id "
+        join = (" LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                "LEFT JOIN verification_provenance v ON v.memory_id=m.id ")
         with self._connection() as c:
             if self._fts:
                 expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in meaningful)
                 try:
-                    rows = c.execute("SELECT m.*,p.repository_id FROM memories_fts f JOIN memories m ON m.rowid=f.rowid"
-                                     + join + "WHERE memories_fts MATCH ? AND " + scope
+                    rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories_fts f JOIN memories m ON m.rowid=f.rowid"
+                                     + join + "WHERE memories_fts MATCH ?"
+                                     + (" AND (m.scope='user' OR p.repository_id=?)" if repository_id else "")
                                      + " ORDER BY bm25(memories_fts),m.created_at DESC LIMIT ?",
-                                     (expression, repository_id or "", limit))
-                    return [dict(r) for r in rows]
+                                     ((expression, repository_id, limit) if repository_id else (expression, limit)))
+                    return [self._memory_dict(r) for r in rows]
                 except sqlite3.OperationalError:
                     pass
             matches = " OR ".join("m.content LIKE ? ESCAPE '\\'" for _ in meaningful)
             needles = ["%" + term.replace("_", "\\_") + "%" for term in meaningful]
-            return [dict(r) for r in c.execute("SELECT m.*,p.repository_id FROM memories m" + join
-                        + "WHERE " + scope + " AND (" + matches + ") ORDER BY m.created_at DESC LIMIT ?",
-                        (repository_id or "", *needles, limit))]
+            return [self._memory_dict(r) for r in c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m" + join
+                        + "WHERE " + (("(m.scope='user' OR p.repository_id=?) AND ") if repository_id else "")
+                        + "(" + matches + ") ORDER BY m.created_at DESC LIMIT ?",
+                        ((*((repository_id,) if repository_id else ()), *needles, limit)))]
+
+    def prompt_memories(self, query: str, *, repository_id: str | None = None,
+                        repo_revision: str | None = None, limit: int = 4) -> dict[str, list[dict[str, Any]]]:
+        """Return fresh, applicable typed memories and value-free conflict keys."""
+        limit = max(0, min(int(limit), 100))
+        if limit == 0:
+            return {"memories": [], "conflicts": []}
+        terms = list(dict.fromkeys(term for term in re.findall(r"[\w]+", query.lower())
+                                   if len(term) > 1 and term not in MEMORY_STOP_WORDS))[:24]
+        if not terms:
+            return {"memories": [], "conflicts": []}
+        if repository_id:
+            scope_clause = " AND (m.scope='user' OR (m.scope='project' AND p.repository_id=?))"
+            scope_args = (repository_id,)
+        else:
+            scope_clause = " AND (m.scope='user' OR (m.scope='project' AND p.repository_id IS NULL))"
+            scope_args = ()
+        with self._connection() as conn:
+            if self._fts:
+                expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+                try:
+                    relevant = [dict(row) for row in conn.execute(
+                        "SELECT m.*,p.repository_id FROM memories_fts f JOIN memories m ON m.rowid=f.rowid "
+                        "LEFT JOIN memory_projects p ON p.memory_id=m.id WHERE memories_fts MATCH ? "
+                        "AND m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
+                        + scope_clause + " ORDER BY bm25(memories_fts),m.created_at DESC LIMIT 500",
+                        (expression, *scope_args))]
+                    if terms:
+                        key_hits = conn.execute(
+                            "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                            "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
+                            "AND (" + " OR ".join("m.memory_key_norm LIKE ?" for _ in terms) + ") "
+                            + scope_clause + " ORDER BY m.created_at DESC,m.id LIMIT 500",
+                            (*tuple(f"%{term}%" for term in terms), *scope_args))
+                        relevant.extend(dict(row) for row in key_hits)
+                except sqlite3.OperationalError:
+                    relevant = []
+            else:
+                token_conditions = " OR ".join("m.content LIKE ? OR m.memory_key LIKE ?" for _ in terms)
+                like_params = tuple(value for term in terms for value in (f"%{term}%", f"%{term}%"))
+                relevant = [dict(row) for row in conn.execute(
+                    "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                    "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL AND (" +
+                    token_conditions + ")" + scope_clause + " ORDER BY m.created_at DESC,m.id LIMIT 500",
+                    (*like_params, *scope_args))]
+            # Expand each bounded search hit to every active sibling key before
+            # applying freshness, scope, relevance, or output-limit checks.
+            keys = list(dict.fromkeys(row["memory_key"].strip().casefold() for row in relevant
+                                      if row.get("memory_key") and row["memory_key"].strip()))
+            if keys:
+                placeholders = ",".join("?" for _ in keys)
+                siblings = [dict(row) for row in conn.execute(
+                    "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                    "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
+                    f"AND m.memory_key_norm IN ({placeholders})" + scope_clause,
+                    (*keys, *scope_args))]
+                # The same row can be selected both as a hit and as a sibling.
+                rows_by_id = {row["id"]: row for row in relevant}
+                rows_by_id.update({row["id"]: row for row in siblings})
+                rows = list(rows_by_id.values())
+            else:
+                rows = []
+
+        now = datetime.now(timezone.utc)
+        candidates = []
+        for row in rows:
+            if row["kind"] not in {"preference", "decision", "fact"} or not row.get("memory_key"):
+                continue
+            if row["scope"] == "user":
+                if row.get("repository_id"):
+                    continue
+            elif repository_id:
+                # Generic project memories and memories from every other repo
+                # are ambiguous once the active repository is known.
+                if row.get("repository_id") != repository_id:
+                    continue
+            elif row.get("repository_id"):
+                continue
+            if row["kind"] == "fact":
+                if not row.get("checked_at") or not row.get("expires_at"):
+                    continue
+                try:
+                    checked = datetime.fromisoformat(row["checked_at"].replace("Z", "+00:00"))
+                    expires = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+                    if checked.tzinfo is None or expires.tzinfo is None or checked > now or expires <= now:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                if row.get("repository_id") and (not row.get("repo_revision")
+                                                  or not repo_revision
+                                                  or row["repo_revision"] != repo_revision):
+                    continue
+            row["key"] = row.pop("memory_key")
+            row.pop("memory_key_norm", None)
+            row["status"] = "current"
+            candidates.append(row)
+
+        # Group before search filtering so an unranked sibling value cannot
+        # leak into the prompt merely because it fell beyond a result cutoff.
+        ranked: dict[str, list[dict[str, Any]]] = {}
+        for row in candidates:
+            ranked.setdefault(row["key"].strip().casefold(), []).append(row)
+        selected, conflicts = [], []
+        for normalized_key, group in ranked.items():
+            project_rows = [row for row in group if row["scope"] == "project"]
+            chosen = project_rows or [row for row in group if row["scope"] == "user"]
+            haystack = set(re.findall(r"[\w]+", " ".join(
+                f"{row['key']} {row['content']}" for row in group).casefold()))
+            if not any(term in haystack for term in terms):
+                continue
+            values: dict[str, dict[str, Any]] = {}
+            for row in chosen:
+                values.setdefault(row["content"].strip(), row)
+            if len(values) > 1:
+                conflicts.append(normalized_key)
+                continue
+            # Equivalent values collapse to the most recent single record.
+            selected.append(max(values.values(), key=lambda row: (row["created_at"], row["id"])))
+
+        # Prefer exact term coverage, then recency; deterministic IDs break ties.
+        def relevance(row):
+            value = set(re.findall(r"[\w]+", f"{row['key']} {row['content']}".casefold()))
+            return (-sum(term in value for term in terms), row["created_at"], row["id"])
+        selected.sort(key=relevance)
+        conflicts.sort()
+        return {"memories": selected[:limit], "conflicts": conflicts}
 
     def update_memory(self, id: str, content: str) -> dict[str, Any] | None:
         now = _now()
         def update(c):
-            cur = c.execute("UPDATE memories SET content = ?, updated_at = ? WHERE id = ?", (content, now, id))
-            return self._dict(c.execute("SELECT * FROM memories WHERE id = ?", (id,)).fetchone()) if cur.rowcount else None
+            previous = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
+                                 "ON p.memory_id=m.id WHERE m.id=?", (id,)).fetchone()
+            if previous is None:
+                return None
+            if previous["superseded_by"]:
+                raise ValueError("Memory has already been replaced")
+            if c.execute("SELECT 1 FROM verification_provenance WHERE memory_id=?", (id,)).fetchone():
+                raise ValueError("Repository verification facts are managed from verification receipts")
+            if previous["kind"] == "note":
+                c.execute("UPDATE memories SET content=?,updated_at=? WHERE id=?", (content, now, id))
+                row = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
+                                "ON p.memory_id=m.id WHERE m.id=?", (id,)).fetchone()
+                return self._memory_dict(row)
+            ident = str(uuid.uuid4())
+            checked_at = None if previous["kind"] == "fact" else previous["checked_at"]
+            c.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,memory_key_norm,"
+                      "checked_at,expires_at,repo_revision,supersedes_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (ident, content, previous["scope"], previous["source"], now, now, previous["kind"],
+                       previous["memory_key"], previous["memory_key_norm"], checked_at, previous["expires_at"],
+                       previous["repo_revision"], id))
+            if previous["repository_id"]:
+                c.execute("INSERT INTO memory_projects VALUES (?,?)", (ident, previous["repository_id"]))
+            c.execute("UPDATE memories SET superseded_by=? WHERE id=?", (ident, id))
+            row = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
+                            "ON p.memory_id=m.id WHERE m.id=?", (ident,)).fetchone()
+            return self._memory_dict(row)
         return self._transaction(update)
 
     def delete_memory(self, id: str) -> bool:

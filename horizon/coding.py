@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -209,10 +210,22 @@ class CodingTools(Toolbox):
                         "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                         "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
                         "--tmpfs", "/tmp", "--ro-bind", str(self.workspace), "/workspace", "--chdir", "/workspace",
-                        "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--", *self.verification]
-                result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-                                                            "PYTHONDONTWRITEBYTECODE": "1"},
-                                                 timeout=self.verification_seconds)
+                        "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+                # Bubblewrap reports a command's exit separately from setup and exec failures.
+                with tempfile.TemporaryFile() as status_file:
+                    fd = status_file.fileno()
+                    argv.extend(["--json-status-fd", str(fd), "--", *self.verification])
+                    result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                                                                "PYTHONDONTWRITEBYTECODE": "1"},
+                                                     timeout=self.verification_seconds, pass_fds=(fd,))
+                    status_file.seek(0)
+                    try:
+                        reports = [json.loads(line) for line in status_file.read(8192).splitlines()]
+                    except ValueError:
+                        reports = []
+                result["command_completed"] = any(
+                    isinstance(report, dict) and type(report.get("exit-code")) is int
+                    and report["exit-code"] == result["returncode"] for report in reports)
                 result["argv"] = self.verification
                 return result
             return await super().execute(name, arguments) if name in {"list_files", "read_file", "search_code"} else {

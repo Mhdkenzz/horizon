@@ -322,8 +322,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.memories[0]["source"], "conversation:c1")
         second = runtime.start("c2", "Hello")
         await self.finish(runtime, second)
-        self.assertIn("prefers concise answers", json.dumps(provider.requests[-1][0]))
-        self.assertIn("m1", json.dumps(self.store.events(second["id"])))
+        # Legacy content-only saves remain searchable but never become defaults.
+        self.assertNotIn("prefers concise answers", json.dumps(provider.requests[-1][0]))
+        self.assertNotIn("memory_retrieved", [event["kind"] for event in self.store.events(second["id"])])
 
     async def test_readonly_room_does_not_advertise_memory_or_write_tools(self):
         provider = QueueProvider([assistant("a"), assistant("c"), assistant("s")])
