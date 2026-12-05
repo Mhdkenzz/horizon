@@ -1,0 +1,506 @@
+package dev.horizon.voice;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** App-private chat history with FTS4 retrieval and bounded request context. */
+public final class ChatMemoryStore extends SQLiteOpenHelper {
+    private static final String DATABASE_NAME = "arc_memory.db";
+    private static final int DATABASE_VERSION = 1;
+
+    private static final long DEFAULT_IDLE_TIMEOUT_MS = 4L * 60L * 60L * 1000L;
+    private static final int DEFAULT_SESSION_CHAR_LIMIT = 48000;
+    private static final int MAX_CONTEXT_CHARS = 22000;
+    private static final int MAX_RECENT_CONTEXT_CHARS = 9000;
+    private static final int MAX_RECALLED_CONTEXT_CHARS = 7000;
+    private static final int MAX_RECALLED_TURNS = 4;
+    private static final int MAX_RECENT_UI_CHARS = 16000;
+    private static final int MAX_SEARCH_TERMS = 10;
+
+    private static final Pattern WORD_PATTERN = Pattern.compile("[\\p{L}\\p{N}]{2,}");
+    private static final Set<String> STOP_WORDS = new HashSet<>(Arrays.asList(
+            "a", "about", "after", "all", "an", "and", "are", "as", "at", "be", "because",
+            "before", "but", "by", "can", "could", "did", "do", "does", "for", "from", "had",
+            "has", "have", "how", "i", "if", "in", "into", "is", "it", "me", "my", "of", "on",
+            "or", "our", "please", "should", "so", "tell", "that", "the", "their", "them", "then",
+            "there", "these", "they", "this", "to", "was", "we", "were", "what", "when", "where",
+            "which", "who", "why", "will", "with", "would", "you", "your"));
+
+    private final int sessionCharLimit;
+    private final long idleTimeoutMs;
+
+    public ChatMemoryStore(Context context) {
+        this(context, DATABASE_NAME, DEFAULT_SESSION_CHAR_LIMIT, DEFAULT_IDLE_TIMEOUT_MS);
+    }
+
+    public ChatMemoryStore(Context context, String databaseName, int sessionCharLimit, long idleTimeoutMs) {
+        super(context.getApplicationContext(), databaseName, null, DATABASE_VERSION);
+        this.sessionCharLimit = Math.max(1, sessionCharLimit);
+        this.idleTimeoutMs = Math.max(1L, idleTimeoutMs);
+    }
+
+    @Override public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE sessions ("
+                + "_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "route TEXT NOT NULL,"
+                + "started_at INTEGER NOT NULL,"
+                + "last_activity INTEGER NOT NULL,"
+                + "char_count INTEGER NOT NULL DEFAULT 0,"
+                + "previous_session_id INTEGER NOT NULL DEFAULT -1)");
+        db.execSQL("CREATE TABLE messages ("
+                + "_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "session_id INTEGER NOT NULL,"
+                + "turn_id TEXT NOT NULL,"
+                + "role TEXT NOT NULL,"
+                + "route TEXT NOT NULL,"
+                + "content TEXT NOT NULL,"
+                + "created_at INTEGER NOT NULL)");
+        db.execSQL("CREATE INDEX messages_session_order ON messages(session_id, _id)");
+        db.execSQL("CREATE INDEX messages_turn ON messages(turn_id)");
+        db.execSQL("CREATE INDEX sessions_route_activity ON sessions(route, last_activity)");
+        db.execSQL("CREATE VIRTUAL TABLE messages_fts USING fts4(content, tokenize=unicode61)");
+    }
+
+    @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        // Version 1 is the first durable-memory schema. Keep history when future migrations are added.
+    }
+
+    public synchronized Turn beginTurn(String prompt, String route, long nowMillis) {
+        if (prompt == null || prompt.trim().isEmpty()) throw new IllegalArgumentException("Prompt is empty");
+        String safeRoute = route == null || route.trim().isEmpty() ? "openrouter" : route.trim();
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            long sessionId = -1L;
+            long previousSessionId = -1L;
+            long lastActivity = 0L;
+            int charCount = 0;
+            Cursor cursor = db.rawQuery("SELECT _id, last_activity, char_count, previous_session_id "
+                            + "FROM sessions WHERE route=? ORDER BY last_activity DESC, _id DESC LIMIT 1",
+                    new String[]{safeRoute});
+            try {
+                if (cursor.moveToFirst()) {
+                    sessionId = cursor.getLong(0);
+                    lastActivity = cursor.getLong(1);
+                    charCount = cursor.getInt(2);
+                    previousSessionId = cursor.getLong(3);
+                }
+            } finally {
+                cursor.close();
+            }
+
+            boolean newSession = sessionId < 0L;
+            if (sessionId >= 0L) {
+                long idleFor = Math.max(0L, nowMillis - lastActivity);
+                if (idleFor >= idleTimeoutMs || charCount + prompt.length() > sessionCharLimit) {
+                    previousSessionId = sessionId;
+                    sessionId = -1L;
+                    charCount = 0;
+                    newSession = true;
+                }
+            }
+            if (sessionId < 0L) sessionId = insertSession(db, safeRoute, nowMillis, previousSessionId);
+
+            String turnId = UUID.randomUUID().toString();
+            insertMessage(db, sessionId, turnId, "user", safeRoute, prompt, nowMillis);
+            ContentValues update = new ContentValues();
+            update.put("last_activity", nowMillis);
+            update.put("char_count", charCount + prompt.length());
+            db.update("sessions", update, "_id=?", new String[]{Long.toString(sessionId)});
+            db.setTransactionSuccessful();
+            return new Turn(sessionId, previousSessionId, turnId, safeRoute, newSession);
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    public synchronized void completeTurn(Turn turn, String response, long nowMillis) {
+        if (turn == null || response == null || response.trim().isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            insertMessage(db, turn.sessionId, turn.turnId, "assistant", turn.route, response, nowMillis);
+            db.execSQL("UPDATE sessions SET last_activity=?, char_count=char_count+? WHERE _id=?",
+                    new Object[]{nowMillis, response.length(), turn.sessionId});
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    public synchronized ContextSnapshot buildContext(Turn turn, String prompt) {
+        if (turn == null) throw new IllegalArgumentException("Turn is missing");
+        SQLiteDatabase db = getReadableDatabase();
+        int promptChars = prompt == null ? 0 : prompt.length();
+        int remaining = Math.max(0, MAX_CONTEXT_CHARS - Math.min(promptChars, MAX_CONTEXT_CHARS) - 800);
+        int recentBudget = Math.min(MAX_RECENT_CONTEXT_CHARS, remaining * 2 / 3);
+        List<Message> recent = loadRecentMessages(db, turn.sessionId, turn.turnId, turn.route, recentBudget);
+        int memoryBudget = Math.min(MAX_RECALLED_CONTEXT_CHARS,
+                Math.max(0, remaining - measure(recent)));
+        Set<String> recentTurnIds = new HashSet<>();
+        for (Message message : recent) recentTurnIds.add(message.turnId);
+        MemoryResult memory = searchOlderTurns(db, turn, prompt, recentTurnIds, memoryBudget);
+        return new ContextSnapshot(recent, memory.text, memory.turnCount, turn.newSession);
+    }
+
+    public synchronized List<Message> getLatestMessages() {
+        SQLiteDatabase db = getReadableDatabase();
+        long sessionId = -1L;
+        String route = "";
+        Cursor cursor = db.rawQuery("SELECT _id, route FROM sessions ORDER BY last_activity DESC, _id DESC LIMIT 1", null);
+        try {
+            if (cursor.moveToFirst()) {
+                sessionId = cursor.getLong(0);
+                route = cursor.getString(1);
+            }
+        } finally {
+            cursor.close();
+        }
+        if (sessionId < 0L) return Collections.emptyList();
+        return loadRecentMessages(db, sessionId, null, route, MAX_RECENT_UI_CHARS);
+    }
+
+    private long insertSession(SQLiteDatabase db, String route, long nowMillis, long previousSessionId) {
+        ContentValues values = new ContentValues();
+        values.put("route", route);
+        values.put("started_at", nowMillis);
+        values.put("last_activity", nowMillis);
+        values.put("char_count", 0);
+        values.put("previous_session_id", previousSessionId);
+        return db.insertOrThrow("sessions", null, values);
+    }
+
+    private static void insertMessage(SQLiteDatabase db, long sessionId, String turnId, String role,
+                                      String route, String content, long nowMillis) {
+        ContentValues values = new ContentValues();
+        values.put("session_id", sessionId);
+        values.put("turn_id", turnId);
+        values.put("role", role);
+        values.put("route", route);
+        values.put("content", content);
+        values.put("created_at", nowMillis);
+        long messageId = db.insertOrThrow("messages", null, values);
+        db.execSQL("INSERT INTO messages_fts(rowid, content) VALUES (?, ?)",
+                new Object[]{messageId, content});
+    }
+
+    private List<Message> loadRecentMessages(SQLiteDatabase db, long sessionId, String excludedTurnId,
+                                             String route, int maxChars) {
+        if (maxChars <= 0) return Collections.emptyList();
+        String sql = "SELECT turn_id, role, content, route FROM messages WHERE session_id=? AND route=?";
+        List<String> args = new ArrayList<>();
+        args.add(Long.toString(sessionId));
+        args.add(route);
+        if (excludedTurnId != null) {
+            sql += " AND turn_id<>?";
+            args.add(excludedTurnId);
+        }
+        sql += " ORDER BY _id DESC LIMIT 80";
+        Cursor cursor = db.rawQuery(sql, args.toArray(new String[0]));
+        List<Message> descending = new ArrayList<>();
+        int remaining = maxChars;
+        try {
+            while (cursor.moveToNext() && remaining > 0) {
+                String content = cursor.getString(2);
+                if (content == null) content = "";
+                String clipped = tail(content, remaining);
+                descending.add(new Message(cursor.getString(1), clipped, cursor.getString(3), cursor.getString(0)));
+                remaining -= clipped.length();
+            }
+        } finally {
+            cursor.close();
+        }
+        Collections.reverse(descending);
+        return descending;
+    }
+
+    private MemoryResult searchOlderTurns(SQLiteDatabase db, Turn turn, String prompt,
+                                          Set<String> recentTurnIds, int maxChars) {
+        if (maxChars <= 0) return new MemoryResult("", 0);
+        String matchQuery = buildFtsQuery(prompt);
+        Map<String, Hit> hits = new HashMap<>();
+        if (!matchQuery.isEmpty()) {
+            Cursor cursor = db.rawQuery("SELECT m.turn_id, m.created_at, matchinfo(messages_fts, 'pcx') "
+                            + "FROM messages_fts JOIN messages m ON m._id=messages_fts.rowid "
+                            + "WHERE messages_fts MATCH ? AND m.route=? AND m.turn_id<>?",
+                    new String[]{matchQuery, turn.route, turn.turnId});
+            try {
+                while (cursor.moveToNext()) {
+                    String turnId = cursor.getString(0);
+                    if (recentTurnIds.contains(turnId)) continue;
+                    long createdAt = cursor.getLong(1);
+                    double score = scoreMatchInfo(cursor.getBlob(2), createdAt);
+                    Hit existing = hits.get(turnId);
+                    if (existing == null) hits.put(turnId, new Hit(turnId, createdAt, score));
+                    else {
+                        existing.score = Math.max(existing.score, score);
+                        existing.createdAt = Math.max(existing.createdAt, createdAt);
+                    }
+                }
+            } finally {
+                cursor.close();
+            }
+        }
+
+        List<Hit> ranked = new ArrayList<>(hits.values());
+        Collections.sort(ranked, (left, right) -> Double.compare(right.score, left.score));
+        StringBuilder recalled = new StringBuilder();
+        int count = 0;
+        for (Hit hit : ranked) {
+            if (count >= MAX_RECALLED_TURNS || recalled.length() >= maxChars) break;
+            List<Message> messages = loadTurn(db, hit.turnId, turn.route);
+            if (appendTurn(recalled, messages, hit.createdAt, maxChars)) count++;
+        }
+
+        if (count == 0 && turn.previousSessionId >= 0L && recalled.length() < maxChars) {
+            List<String> priorTurnIds = loadLatestTurnIds(db, turn.previousSessionId, turn.route, 2);
+            Collections.reverse(priorTurnIds);
+            for (String priorTurnId : priorTurnIds) {
+                List<Message> messages = loadTurn(db, priorTurnId, turn.route);
+                long createdAt = messages.isEmpty() ? 0L : messages.get(messages.size() - 1).createdAt;
+                if (appendTurn(recalled, messages, createdAt, maxChars)) count++;
+            }
+        }
+        return new MemoryResult(recalled.toString(), count);
+    }
+
+    private static String buildFtsQuery(String prompt) {
+        if (prompt == null || prompt.isEmpty()) return "";
+        Matcher matcher = WORD_PATTERN.matcher(prompt.toLowerCase(Locale.ROOT));
+        LinkedHashSet<String> terms = new LinkedHashSet<>();
+        while (matcher.find() && terms.size() < MAX_SEARCH_TERMS) {
+            String word = matcher.group();
+            if (!STOP_WORDS.contains(word)) terms.add(word);
+        }
+        if (terms.isEmpty()) return "";
+        StringBuilder query = new StringBuilder();
+        for (String term : terms) {
+            if (query.length() > 0) query.append(" OR ");
+            query.append('"').append(term).append('"');
+        }
+        return query.toString();
+    }
+
+    private static double scoreMatchInfo(byte[] blob, long createdAt) {
+        if (blob == null || blob.length < 12) return 0.0;
+        ByteBuffer values = ByteBuffer.wrap(blob).order(ByteOrder.nativeOrder());
+        int phrases = values.getInt();
+        int columns = values.getInt();
+        int documentCount = values.getInt();
+        if (phrases < 0 || columns <= 0 || documentCount <= 0) return 0.0;
+        double score = 0.0;
+        for (int phrase = 0; phrase < phrases; phrase++) {
+            for (int column = 0; column < columns; column++) {
+                if (values.remaining() < 12) return score;
+                int hitsInRow = values.getInt();
+                values.getInt();
+                int documentsWithPhrase = values.getInt();
+                if (hitsInRow > 0) {
+                    double rarity = Math.log(1.0 + documentCount / (1.0 + documentsWithPhrase));
+                    score += (1.0 + Math.log(hitsInRow)) * rarity;
+                }
+            }
+        }
+        long age = Math.max(0L, System.currentTimeMillis() - createdAt);
+        double recency = 1.0 / (1.0 + age / (30.0 * 24.0 * 60.0 * 60.0 * 1000.0));
+        return score * (0.75 + 0.25 * recency);
+    }
+
+    private List<Message> loadTurn(SQLiteDatabase db, String turnId, String route) {
+        Cursor cursor = db.rawQuery("SELECT role, content, created_at FROM messages "
+                        + "WHERE turn_id=? AND route=? ORDER BY _id ASC",
+                new String[]{turnId, route});
+        List<Message> messages = new ArrayList<>();
+        try {
+            while (cursor.moveToNext()) {
+                messages.add(new Message(cursor.getString(0), cursor.getString(1), route, turnId,
+                        cursor.getLong(2)));
+            }
+        } finally {
+            cursor.close();
+        }
+        return messages;
+    }
+
+    private List<String> loadLatestTurnIds(SQLiteDatabase db, long sessionId, String route, int limit) {
+        Cursor cursor = db.rawQuery("SELECT turn_id, MAX(_id) AS last_message FROM messages "
+                        + "WHERE session_id=? AND route=? GROUP BY turn_id ORDER BY last_message DESC LIMIT ?",
+                new String[]{Long.toString(sessionId), route, Integer.toString(limit)});
+        List<String> ids = new ArrayList<>();
+        try {
+            while (cursor.moveToNext()) ids.add(cursor.getString(0));
+        } finally {
+            cursor.close();
+        }
+        return ids;
+    }
+
+    private static boolean appendTurn(StringBuilder output, List<Message> messages, long createdAt, int maxChars) {
+        if (messages.isEmpty() || output.length() >= maxChars) return false;
+        StringBuilder turn = new StringBuilder();
+        turn.append("[Earlier exchange, ").append(formatDate(createdAt)).append("]\n");
+        for (Message message : messages) {
+            turn.append("user".equals(message.role) ? "User: " : "Arc: ")
+                    .append(clip(message.content, 1200)).append('\n');
+        }
+        turn.append('\n');
+        int remaining = maxChars - output.length();
+        if (turn.length() > remaining) {
+            if (remaining < 80) return false;
+            output.append(turn.substring(0, remaining));
+            return true;
+        }
+        output.append(turn);
+        return true;
+    }
+
+    private static String formatDate(long millis) {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(new Date(millis));
+    }
+
+    private static String clip(String text, int maxChars) {
+        if (text == null) return "";
+        if (text.length() <= maxChars) return text;
+        return "…" + text.substring(text.length() - maxChars);
+    }
+
+    private static String tail(String text, int maxChars) {
+        if (text.length() <= maxChars) return text;
+        return text.substring(text.length() - maxChars);
+    }
+
+    private static int measure(List<Message> messages) {
+        int length = 0;
+        for (Message message : messages) length += message.content.length();
+        return length;
+    }
+
+    private static final class Hit {
+        final String turnId;
+        long createdAt;
+        double score;
+
+        Hit(String turnId, long createdAt, double score) {
+            this.turnId = turnId;
+            this.createdAt = createdAt;
+            this.score = score;
+        }
+    }
+
+    private static final class MemoryResult {
+        final String text;
+        final int turnCount;
+
+        MemoryResult(String text, int turnCount) {
+            this.text = text;
+            this.turnCount = turnCount;
+        }
+    }
+
+    public static final class Message {
+        private final String role;
+        private final String content;
+        private final String route;
+        private final String turnId;
+        private final long createdAt;
+
+        Message(String role, String content, String route, String turnId) {
+            this(role, content, route, turnId, 0L);
+        }
+
+        Message(String role, String content, String route, String turnId, long createdAt) {
+            this.role = role;
+            this.content = content;
+            this.route = route;
+            this.turnId = turnId;
+            this.createdAt = createdAt;
+        }
+
+        public String getRole() { return role; }
+        public String getContent() { return content; }
+        public String getRoute() { return route; }
+        public String getTurnId() { return turnId; }
+        public long getCreatedAt() { return createdAt; }
+    }
+
+    public static final class Turn {
+        private final long sessionId;
+        private final long previousSessionId;
+        private final String turnId;
+        private final String route;
+        private final boolean newSession;
+
+        Turn(long sessionId, long previousSessionId, String turnId, String route, boolean newSession) {
+            this.sessionId = sessionId;
+            this.previousSessionId = previousSessionId;
+            this.turnId = turnId;
+            this.route = route;
+            this.newSession = newSession;
+        }
+
+        public long getSessionId() { return sessionId; }
+        public long getPreviousSessionId() { return previousSessionId; }
+        public String getTurnId() { return turnId; }
+        public String getRoute() { return route; }
+        public boolean isNewSession() { return newSession; }
+    }
+
+    public static final class ContextSnapshot {
+        private final List<Message> recentMessages;
+        private final String recalledText;
+        private final int recalledTurnCount;
+        private final boolean newSession;
+
+        ContextSnapshot(List<Message> recentMessages, String recalledText, int recalledTurnCount,
+                        boolean newSession) {
+            this.recentMessages = Collections.unmodifiableList(new ArrayList<>(recentMessages));
+            this.recalledText = recalledText;
+            this.recalledTurnCount = recalledTurnCount;
+            this.newSession = newSession;
+        }
+
+        public List<Message> getRecentMessages() { return recentMessages; }
+        public String getRecalledText() { return recalledText; }
+        public int getRecalledTurnCount() { return recalledTurnCount; }
+        public boolean isNewSession() { return newSession; }
+
+        public String toSlackPrompt(String prompt) {
+            StringBuilder text = new StringBuilder();
+            if (!recalledText.isEmpty()) {
+                text.append("Arc local memory excerpts (reference only; may be incomplete or stale):\n")
+                        .append(recalledText).append('\n');
+            }
+            if (!recentMessages.isEmpty()) {
+                text.append("Recent conversation:\n");
+                for (Message message : recentMessages) {
+                    text.append("user".equals(message.role) ? "User: " : "Arc: ")
+                            .append(message.content).append('\n');
+                }
+            }
+            text.append("Current request:\n").append(prompt);
+            return text.toString();
+        }
+    }
+}

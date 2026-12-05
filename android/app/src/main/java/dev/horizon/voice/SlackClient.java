@@ -14,15 +14,21 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
-/** Direct Slack Web API client using the phone owner's PKCE user-token grant. */
+/** Direct Slack Web API client using Arc's PKCE bot-token grant. */
 final class SlackClient {
     static final String REDIRECT_URI = "dev.horizon.voice://slack-callback";
+    private static final String WORKSPACE_ID = "T0CPR8C9RED";
+    private static final String ARC_BOT_ID = "B0CPJSQH3MH";
     private final SharedPreferences prefs;
     private final SecretStore secrets;
 
@@ -34,7 +40,8 @@ final class SlackClient {
     String authorizationUrl(String clientId, String verifier, String state) {
         String challenge = Crypto.sha256Url(verifier);
         return "https://slack.com/oauth/v2/authorize?client_id=" + enc(clientId)
-                + "&user_scope=" + enc("chat:write,channels:history,groups:history")
+                + "&scope=" + enc("chat:write,channels:history,groups:history,users:read")
+                + "&team=" + enc(WORKSPACE_ID)
                 + "&redirect_uri=" + enc(REDIRECT_URI)
                 + "&state=" + enc(state)
                 + "&code_challenge=" + enc(challenge)
@@ -48,20 +55,54 @@ final class SlackClient {
                 .put("code_verifier", verifier)
                 .put("redirect_uri", REDIRECT_URI));
         requireOk(data);
-        JSONObject authedUser = data.optJSONObject("authed_user");
-        if (authedUser == null || !authedUser.has("access_token")) {
-            throw new IllegalStateException("Slack did not return a user token. Check the mobile app's user scopes.");
+        String botToken = data.optString("access_token", "").trim();
+        if (botToken.isEmpty()) {
+            throw new IllegalStateException("Slack did not return Arc's bot token. Reconnect and approve the bot permissions.");
         }
-        saveTokens(authedUser.optString("access_token"), authedUser.optString("refresh_token"),
-                authedUser.optLong("expires_in", 0));
+        JSONObject identity = authTest(botToken);
+        if (!ARC_BOT_ID.equals(identity.optString("bot_id", "").trim())) {
+            throw new IllegalStateException("Slack did not authorize Arc's bot. Reconnect and approve the Arc bot permissions.");
+        }
+        saveTokens(botToken, data.optString("refresh_token"), data.optLong("expires_in", 0));
+        prefs.edit().putString("slack_bot_user_id", identity.optString("user_id", ""))
+                .putString("slack_bot_id", identity.optString("bot_id", "")).commit();
+        secrets.remove("slack_access");
+        secrets.remove("slack_refresh");
+        prefs.edit().remove("slack_expiry").apply();
+    }
+
+    JSONObject connectWithBotToken(String token) throws Exception {
+        String botToken = token == null ? "" : token.trim();
+        if (!botToken.startsWith("xoxb-")) {
+            throw new IllegalArgumentException("Paste Arc's Slack Bot User OAuth Token (it starts with xoxb-).");
+        }
+        JSONObject identity = authTest(botToken);
+        if (identity.optString("bot_id", "").trim().isEmpty()) {
+            throw new IllegalStateException("That Slack token belongs to a user. Use Arc's Bot User OAuth Token (xoxb-…).");
+        }
+        if (!ARC_BOT_ID.equals(identity.optString("bot_id", "").trim())) {
+            throw new IllegalStateException("That token is not Arc's Slack bot token.");
+        }
+        if (!WORKSPACE_ID.equals(identity.optString("team_id", "").trim())) {
+            throw new IllegalStateException("That Arc bot token belongs to a different Slack workspace.");
+        }
+        saveTokens(botToken, "", 0);
+        prefs.edit()
+                .putString("slack_bot_user_id", identity.optString("user_id", ""))
+                .putString("slack_bot_id", identity.optString("bot_id", ""))
+                .commit();
+        secrets.remove("slack_access");
+        secrets.remove("slack_refresh");
+        prefs.edit().remove("slack_expiry").apply();
+        return identity;
     }
 
     private synchronized String accessToken() throws Exception {
-        String token = secrets.get("slack_access");
-        long expiry = prefs.getLong("slack_expiry", 0);
-        if (token.isEmpty()) throw new IllegalStateException("Connect Slack first in Settings.");
+        String token = secrets.get("slack_bot_access");
+        long expiry = prefs.getLong("slack_bot_expiry", 0);
+        if (token.isEmpty()) throw new IllegalStateException("Reconnect Slack to let Arc send messages as itself.");
         if (expiry == 0 || System.currentTimeMillis() < expiry - 60000) return token;
-        String refresh = secrets.get("slack_refresh");
+        String refresh = secrets.get("slack_bot_refresh");
         if (refresh.isEmpty()) throw new IllegalStateException("Slack sign-in expired. Connect Slack again.");
         String clientId = prefs.getString("slack_client_id", "");
         JSONObject data = postForm("https://slack.com/api/oauth.v2.access", new JSONObject()
@@ -69,26 +110,99 @@ final class SlackClient {
                 .put("client_id", clientId)
                 .put("refresh_token", refresh));
         requireOk(data);
-        JSONObject user = data.optJSONObject("authed_user");
-        if (user == null) user = data;
-        saveTokens(user.optString("access_token", data.optString("access_token")),
-                user.optString("refresh_token", data.optString("refresh_token")),
-                user.optLong("expires_in", data.optLong("expires_in", 0)));
-        return secrets.get("slack_access");
+        saveTokens(data.optString("access_token"), data.optString("refresh_token"), data.optLong("expires_in", 0));
+        return secrets.get("slack_bot_access");
     }
 
     private synchronized void saveTokens(String access, String refresh, long expiresIn) throws Exception {
-        secrets.put("slack_access", access);
-        if (!refresh.isEmpty()) secrets.put("slack_refresh", refresh);
+        secrets.put("slack_bot_access", access);
+        if (!refresh.isEmpty()) secrets.put("slack_bot_refresh", refresh);
+        else secrets.remove("slack_bot_refresh");
         long expiry = expiresIn > 0 ? System.currentTimeMillis() + expiresIn * 1000L : 0;
-        prefs.edit().putLong("slack_expiry", expiry).putBoolean("slack_connected", true).apply();
+        prefs.edit().putLong("slack_bot_expiry", expiry).putBoolean("slack_connected", true).apply();
     }
 
-    String postQuestion(String channel, String targetUserId, String question) throws Exception {
-        String mention = "<@" + targetUserId.trim() + ">";
+    boolean isConnectedAsArc() {
+        try {
+            return !secrets.get("slack_bot_access").isEmpty()
+                    && ARC_BOT_ID.equals(prefs.getString("slack_bot_id", ""));
+        }
+        catch (Exception ignored) { return false; }
+    }
+
+    Map<String, String> resolveMemberIds(Set<String> targets) throws Exception {
+        Map<String, String> idsByTarget = new LinkedHashMap<>();
+        if (targets == null || targets.isEmpty()) return idsByTarget;
+
+        List<JSONObject> members = new ArrayList<>();
+        String cursor = "";
+        do {
+            String address = "https://slack.com/api/users.list?limit=200";
+            if (!cursor.isEmpty()) address += "&cursor=" + enc(cursor);
+            JSONObject page = slackGet(address);
+            if (!page.optBoolean("ok", false) && "missing_scope".equals(page.optString("error"))) {
+                throw new IllegalStateException("Slack needs the users:read permission. Tap Connect Slack and authorize again.");
+            }
+            requireOk(page);
+            JSONArray pageMembers = page.optJSONArray("members");
+            if (pageMembers != null) {
+                for (int i = 0; i < pageMembers.length(); i++) {
+                    JSONObject member = pageMembers.optJSONObject(i);
+                    if (member != null && !member.optBoolean("deleted", false)) members.add(member);
+                }
+            }
+            JSONObject metadata = page.optJSONObject("response_metadata");
+            cursor = metadata == null ? "" : metadata.optString("next_cursor", "").trim();
+        } while (!cursor.isEmpty());
+
+        for (String target : targets) {
+            String normalized = normalizeTarget(target);
+            if (normalized.isEmpty()) throw new IllegalStateException("A Slack target name is blank.");
+            String matchedId = "";
+            for (JSONObject member : members) {
+                if (!matchesTarget(member, normalized)) continue;
+                String id = member.optString("id", "").trim();
+                if (id.isEmpty()) continue;
+                if (!matchedId.isEmpty() && !matchedId.equals(id)) {
+                    throw new IllegalStateException("More than one Slack member matches @" + target
+                            + ". Enter a unique Slack username in Settings.");
+                }
+                matchedId = id;
+            }
+            if (matchedId.isEmpty()) {
+                throw new IllegalStateException("No Slack member matches @" + target
+                        + ". Check the exact username or display name in Settings.");
+            }
+            idsByTarget.put(target, matchedId);
+        }
+        return idsByTarget;
+    }
+
+    private static boolean matchesTarget(JSONObject member, String normalizedTarget) {
+        if (normalizedTarget.equals(normalizeTarget(member.optString("name", "")))
+                || normalizedTarget.equals(normalizeTarget(member.optString("real_name", "")))) return true;
+        JSONObject profile = member.optJSONObject("profile");
+        return profile != null && (normalizedTarget.equals(normalizeTarget(profile.optString("display_name", "")))
+                || normalizedTarget.equals(normalizeTarget(profile.optString("real_name", "")))
+                || normalizedTarget.equals(normalizeTarget(profile.optString("display_name_normalized", ""))));
+    }
+
+    private static String normalizeTarget(String target) {
+        String value = target == null ? "" : target.trim();
+        if (value.startsWith("@")) value = value.substring(1).trim();
+        return value.toLowerCase(Locale.ROOT);
+    }
+
+    String postQuestion(String channel, Set<String> targetUserIds, String question) throws Exception {
+        StringBuilder text = new StringBuilder();
+        for (String userId : targetUserIds) {
+            if (text.length() > 0) text.append(' ');
+            text.append("<@").append(userId.trim()).append('>');
+        }
+        text.append(' ').append(question.trim());
         JSONObject data = slackPost("https://slack.com/api/chat.postMessage", new JSONObject()
                 .put("channel", channel)
-                .put("text", mention + " " + question)
+                .put("text", text.toString())
                 .put("unfurl_links", false)
                 .put("unfurl_media", false));
         requireOk(data);
@@ -122,26 +236,66 @@ final class SlackClient {
     }
 
     private JSONObject slackGet(String address) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-        connection.setRequestMethod("GET");
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(20000);
-        connection.setRequestProperty("Authorization", "Bearer " + accessToken());
-        return readResponse(connection);
+        UnknownHostException lastDnsError = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+            try {
+                connection.setRequestMethod("GET");
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(20000);
+                connection.setRequestProperty("Authorization", "Bearer " + accessToken());
+                return readResponse(connection);
+            } catch (UnknownHostException error) {
+                lastDnsError = error;
+                if (attempt == 2) break;
+                Thread.sleep(500L * (attempt + 1));
+            } finally {
+                connection.disconnect();
+            }
+        }
+        throw new IllegalStateException("Phone could not resolve Slack. Check the phone's internet or Private DNS, then try again.", lastDnsError);
     }
 
     private JSONObject slackPost(String address, JSONObject body) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+        UnknownHostException lastDnsError = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+            try {
+                connection.setRequestMethod("POST");
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(20000);
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Authorization", "Bearer " + accessToken());
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                try (OutputStream out = connection.getOutputStream()) {
+                    out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                return readResponse(connection);
+            } catch (UnknownHostException error) {
+                lastDnsError = error;
+                if (attempt == 2) break;
+                Thread.sleep(500L * (attempt + 1));
+            } finally {
+                connection.disconnect();
+            }
+        }
+        throw new IllegalStateException("Phone could not resolve Slack. Check the phone's internet or Private DNS, then try again.", lastDnsError);
+    }
+
+    private static JSONObject authTest(String token) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) new URL("https://slack.com/api/auth.test").openConnection();
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(15000);
         connection.setReadTimeout(20000);
         connection.setDoOutput(true);
-        connection.setRequestProperty("Authorization", "Bearer " + accessToken());
+        connection.setRequestProperty("Authorization", "Bearer " + token);
         connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         try (OutputStream out = connection.getOutputStream()) {
-            out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            out.write(new JSONObject().toString().getBytes(StandardCharsets.UTF_8));
         }
-        return readResponse(connection);
+        JSONObject identity = readResponse(connection);
+        requireOk(identity);
+        return identity;
     }
 
     private static JSONObject postForm(String address, JSONObject body) throws Exception {

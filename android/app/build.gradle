@@ -12,5 +12,12 @@ android {
         targetSdk 35
         versionCode 1
         versionName '0.1.0'
+        testInstrumentationRunner 'android.test.InstrumentationTestRunner'
     }
+}
+
+dependencies {
+    androidTestImplementation files(
+            "${android.sdkDirectory}/platforms/android-36/optional/android.test.base.jar",
+            "${android.sdkDirectory}/platforms/android-36/optional/android.test.runner.jar")
 }

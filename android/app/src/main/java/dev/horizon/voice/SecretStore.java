@@ -39,10 +39,15 @@ final class SecretStore {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, (Key) keyStore.getKey(KEY_ALIAS, null));
         byte[] encrypted = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
-        prefs.edit()
+        boolean committed = prefs.edit()
                 .putString(name + ".iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
                 .putString(name + ".value", Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                .apply();
+                .commit();
+        if (!committed) throw new IllegalStateException("Encrypted credentials could not be written to device storage.");
+        if (!value.equals(get(name))) {
+            remove(name);
+            throw new IllegalStateException("Saved credential could not be verified on this phone.");
+        }
     }
 
     synchronized String get(String name) throws Exception {

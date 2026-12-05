@@ -1,0 +1,9 @@
+<resources>
+    <item name="setup_toggle" type="id" />
+    <item name="setup_panel" type="id" />
+    <item name="route_openrouter" type="id" />
+    <item name="route_auto" type="id" />
+    <item name="route_hermes" type="id" />
+    <item name="route_boris" type="id" />
+    <item name="route_both" type="id" />
+</resources>
