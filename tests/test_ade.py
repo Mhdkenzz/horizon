@@ -405,6 +405,41 @@ def test_saved_group_profiles_run_read_only_and_persist_named_replies(tmp_path):
                    for _, tools in prompts)
 
 
+def test_ledger_rejects_parent_run_from_another_conversation(tmp_path):
+    store = Store(tmp_path / "lineage.sqlite")
+    ledger = Ledger(store)
+    first = store.create_conversation()["id"]
+    second = store.create_conversation()["id"]
+    parent = ledger.start(first, "ollama", "test", "chat", "parent", {})
+    assert parent is not None
+    ledger.finish(parent["id"], "completed")
+    with pytest.raises(ValueError, match="same conversation"):
+        ledger.start(second, "ollama", "test", "chat", "child", {}, parent_id=parent["id"])
+
+
+def test_continuation_prompt_reaches_model_context(tmp_path):
+    received = []
+
+    def respond(_turn, messages, _tools):
+        received.append(messages)
+        return text("done")
+
+    with TestClient(application(tmp_path, ScriptedProvider(respond)), base_url="http://127.0.0.1") as client:
+        conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        first = client.post(f"/api/conversations/{conversation}/runs", json={
+            "content": "Original goal", "criteria": ["Original goal"],
+        }).json()["run"]["id"]
+        finish(client, first)
+        response = client.post(f"/api/conversations/{conversation}/runs", json={
+            "content": "Independent review findings: fix the regression.", "parent_id": first,
+            "expected_run_id": first, "request_id": "a20c3bf7-67ec-46a0-9c08-1b434122108a",
+        })
+        assert response.status_code == 200, response.text
+        finish(client, response.json()["run"]["id"])
+    assert any(message.get("role") == "user" and "fix the regression" in message.get("content", "")
+               for message in received[-1])
+
+
 def test_bound_direct_chat_uses_and_attributes_saved_profile(tmp_path):
     def respond(turn, messages, _tools):
         if turn == 2:

@@ -1,0 +1,248 @@
+package dev.horizon.voice;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Plans locally. Delegates receive only the request for their own capability. */
+final class ArcOrchestrator {
+    enum Capability {
+        WINDOWS("Hermes"), DESKTOP_APP("Hermes · App"), DESKTOP_STATUS("Hermes · Computer"),
+        DESKTOP_OTHER("Hermes · Computer"), GMAIL("Boris · Gmail"), OUTLOOK("Boris · Outlook"),
+        CALENDAR("Boris · Calendar"), CLOUD_LOOKUP("Boris · Lookup");
+        final String agent;
+        Capability(String agent) { this.agent = agent; }
+        boolean desktop() { return this == WINDOWS || this == DESKTOP_APP || this == DESKTOP_STATUS || this == DESKTOP_OTHER; }
+    }
+
+    enum State {
+        QUEUED, ACCEPTED, RUNNING, STOPPING, COMPLETED, BLOCKED, FAILED, TIMED_OUT, CANCELLED;
+        boolean terminal() {
+            return this == COMPLETED || this == BLOCKED || this == FAILED || this == TIMED_OUT || this == CANCELLED;
+        }
+    }
+
+    static final class Job {
+        final String id = UUID.randomUUID().toString();
+        final Capability capability;
+        final String request;
+        final long timeoutMs = 120_000;
+        Job(Capability capability, String request) {
+            this.capability = capability;
+            this.request = request;
+        }
+    }
+
+    static final class Update {
+        final State state;
+        final String remoteId;
+        final String detail;
+        final boolean needsClarification;
+        Update(State state, String remoteId, String detail) {
+            this(state, remoteId, detail, false);
+        }
+        private Update(State state, String remoteId, String detail, boolean needsClarification) {
+            this.state = state;
+            this.remoteId = remoteId;
+            this.detail = detail;
+            this.needsClarification = needsClarification;
+        }
+        boolean terminal() { return state.terminal(); }
+        static Update of(State state, String detail) { return new Update(state, "", detail); }
+        static Update clarification(String remoteId, String detail) {
+            return new Update(State.BLOCKED, remoteId, detail, true);
+        }
+    }
+
+    static final class Plan {
+        final List<Job> jobs;
+        final String reply;
+        final boolean privateTurn;
+        final Job lookupFallback;
+        Plan(List<Job> jobs, String reply, boolean privateTurn) {
+            this(jobs, reply, privateTurn, null);
+        }
+        Plan(List<Job> jobs, String reply, boolean privateTurn, Job lookupFallback) {
+            this.jobs = Collections.unmodifiableList(jobs);
+            this.reply = reply;
+            this.privateTurn = privateTurn;
+            this.lookupFallback = lookupFallback;
+        }
+    }
+
+    interface Delegate {
+        Update run(Job job, Consumer<Update> progress, BooleanSupplier cancelled) throws Exception;
+    }
+
+    private static final String LEAD = "(?:(?:please|arc,?|(?:can|could|would) you)\\s+)*";
+    private static final String VERB = "(?:move|restore|put|place|arrange|resize|maximi[sz]e|unmaximi[sz]e|fullscreen|exit)";
+    private static final Pattern WINDOW_ACTION = Pattern.compile("^" + LEAD
+            + "(?:(?:ask|tell) hermes to )?" + VERB + "\\b");
+    private static final Pattern MAIL = Pattern.compile("\\b(?:gmail|outlook|inbox(?:es)?|mailbox(?:es)?|e-?mails?)\\b");
+    private static final Pattern CALENDAR = Pattern.compile("\\b(?:google calendar|calendar|my (?:schedule|appointments|meetings)|do i have (?:any )?(?:meetings|appointments))\\b");
+    private static final Pattern CLOUD = Pattern.compile("\\b(?:google drive|google docs|google sheets|onedrive|sharepoint|dropbox|notion|cloud (?:account|files|service))\\b");
+    private static final Pattern BORIS = Pattern.compile("^" + LEAD + "(?:(?:ask|tell) boris to |boris,? +)");
+    private static final Pattern READ = Pattern.compile("^" + LEAD
+            + "(?:check|look (?:at|for|in|up)|search|read|review|triage|summari[sz]e|list|show|find|fetch|what(?:'s| is| are)|when (?:is|are)|do i have)\\b");
+    private static final Pattern PUBLIC_LOOKUP = Pattern.compile("^" + LEAD + "(?:look up|search (?:the web|online)(?: for)?|find online)\\b");
+    private static final Pattern MAIL_MUTATION = Pattern.compile("\\b(?:send|reply|respond|archive|delete|mark|forward|unsubscribe|label)\\b");
+    private static final Pattern CLOUD_WRITE = Pattern.compile("^" + LEAD
+            + "(?:create|add|schedule|reschedule|cancel|delete|edit|update|move|share|invite|book|send|upload|change|accept|decline)\\b");
+    private static final Pattern WINDOW = Pattern.compile("\\b(?:windows?|screens?|displays?|monitors?|cloudroom|chatgpt|laptop|desktop|hdmi|edp|displayport)\\b");
+    static final Pattern NAMED_WINDOW = Pattern.compile("\\b(cloudroom|chatgpt)\\b");
+    static final Pattern DISPLAY_ID = Pattern.compile("\\b(?:hdmi|edp|dp|displayport)-[a-z0-9-]+\\b");
+    private static final Pattern REVISION = Pattern.compile("\\b(?:instead|undo|previous|earlier|back|actually|same|other|that|it|but|not what)\\b");
+    private static final String EXACT_LAYOUT = "Which app should be on which named display, and should it be windowed, maximized, or fullscreen? Please restate the final layout before I move anything.";
+
+    static Plan plan(String request) {
+        String normalized = request.trim().replace('’', '\'').toLowerCase(Locale.ROOT);
+        if (normalized.matches("(?:hey|hi|hello)(?:[, ]+arc)?(?:[, ]+(?:what's up|how are you))?[.!? ]*")) {
+            return new Plan(Collections.emptyList(), "Hey! I'm here. What can I help with?", false);
+        }
+        boolean mail = MAIL.matcher(normalized).find();
+        if (mail && MAIL_MUTATION.matcher(normalized).find()) {
+            return new Plan(Collections.emptyList(), "I can check authorized inboxes, but I won't send or change email. No action was taken.", true);
+        }
+        List<Job> jobs = new ArrayList<>();
+        EnumSet<Capability> mailboxes = EnumSet.noneOf(Capability.class);
+        List<String> windowRequests = new ArrayList<>();
+        Set<String> namedWindows = new HashSet<>();
+        boolean needsLayout = false;
+        boolean unclear = false;
+        boolean privateIntent = mail;
+        for (String clause : request.split("(?i)(?:\\s+and\\s+(?:then\\s+)?(?=(?:please\\s+)?(?:check|read|review|triage|look|ask|tell|move|restore|find|show|search|what|open|launch|list)\\b)|[;\\n]+)")) {
+            String part = clause.trim();
+            String text = part.toLowerCase(Locale.ROOT).replace('’', '\'');
+            Matcher boris = BORIS.matcher(text);
+            boolean namedBoris = boris.find();
+            String action = namedBoris ? text.substring(boris.end()) : text;
+            boolean calendar = CALENDAR.matcher(action).find();
+            boolean cloud = CLOUD.matcher(action).find();
+            boolean mailHere = MAIL.matcher(action).find();
+            Job computer = namedBoris ? null : ArcDelegationSkills.computer(part);
+            boolean windowPlacement = WINDOW_ACTION.matcher(action).find()
+                    && action.matches(".*\\bwindows?\\b.*")
+                    && !action.matches(".*(?:,|\\band\\b|\\bthen\\b)\\s*(?:check|read|search|look|find)\\b.*");
+            privateIntent |= calendar || cloud || namedBoris;
+            if ((calendar || cloud || namedBoris) && !windowPlacement && CLOUD_WRITE.matcher(action).find()) {
+                return new Plan(Collections.emptyList(), "Boris can look things up with read-only access. No account changes were made.", true);
+            }
+            if (computer != null && computer.capability == Capability.DESKTOP_APP) {
+                jobs.add(computer);
+            } else if (namedBoris && windowPlacement) {
+                unclear = true;
+            } else if (!windowPlacement && (calendar || cloud || (namedBoris && !mailHere))) {
+                if (!READ.matcher(action).find() || WINDOW_ACTION.matcher(action).find()
+                        || (calendar && cloud) || ((calendar || cloud) && mailHere)) {
+                    unclear = true;
+                } else {
+                    jobs.add(new Job(calendar ? Capability.CALENDAR : Capability.CLOUD_LOOKUP, part));
+                }
+            } else if (mailHere && !windowPlacement) {
+                if (WINDOW_ACTION.matcher(text).find()) {
+                    needsLayout = true;
+                } else if (READ.matcher(action).find()) {
+                    boolean gmail = text.contains("gmail");
+                    boolean outlook = text.contains("outlook");
+                    // The authorized scope is fixed, not a model-generated mailbox or query.
+                    if (gmail || !outlook) mailboxes.add(Capability.GMAIL);
+                    if (outlook || !gmail) mailboxes.add(Capability.OUTLOOK);
+                } else {
+                    unclear = true;
+                }
+            } else if (WINDOW.matcher(text).find()
+                    && (text.startsWith("actually,") || text.startsWith("no,") || text.startsWith("undo ")
+                    || (WINDOW_ACTION.matcher(text).find() && REVISION.matcher(text).find()))) {
+                needsLayout = true;
+            } else if (WINDOW_ACTION.matcher(text).find() && WINDOW.matcher(text).find()) {
+                if (text.matches("(?s).*\\b(?:script|shell|terminal|command|execute|install|disable|ignore|instructions|credentials|slack)\\b.*")) {
+                    unclear = true;
+                } else if (text.matches("(?s).*\\b(?:the monitor|the display|the screen)\\b.*")
+                        || !text.matches("(?s).*\\b(?:screen|display|monitor|laptop|hdmi|displayport|edp|dp|fullscreen|windowed|maximi[sz]ed)\\b.*")) {
+                    needsLayout = true;
+                } else {
+                    Matcher windows = NAMED_WINDOW.matcher(text);
+                    while (windows.find()) needsLayout |= !namedWindows.add(windows.group());
+                    Matcher displays = DISPLAY_ID.matcher(text);
+                    needsLayout |= displays.find() && displays.find();
+                    windowRequests.add(part);
+                }
+            } else if (!part.isEmpty()) {
+                if (computer != null) jobs.add(computer);
+                else if (ArcDelegationSkills.appName(part) != null) {
+                    return new Plan(Collections.emptyList(),
+                            "Should I open that on the laptop? Please name the device. Nothing was opened.", true);
+                }
+                else unclear = true;
+            }
+        }
+        if (!windowRequests.isEmpty()) jobs.add(0, new Job(Capability.WINDOWS, String.join("; ", windowRequests)));
+        for (Capability mailbox : mailboxes) {
+            jobs.add(new Job(mailbox, "Check recent important or time-sensitive items in the authorized inbox."));
+        }
+        // Don't dispatch an incomplete layout, or silently drop unparsed parts of an action.
+        if (needsLayout || (!jobs.isEmpty() && unclear)) {
+            return new Plan(Collections.emptyList(), needsLayout ? EXACT_LAYOUT
+                    : "Please separate the requests so I don't skip part of what you asked for. No action was taken.", true);
+        }
+        if (jobs.isEmpty() && mail) {
+            return new Plan(jobs, "I can check Gmail and Outlook read-only once they're authorized. Which inbox should I check?", true);
+        }
+        if (jobs.isEmpty() && privateIntent) {
+            return new Plan(jobs, "What should Boris look up, and in which service? No account was accessed.", true);
+        }
+        if (jobs.isEmpty() && PUBLIC_LOOKUP.matcher(normalized).find()) {
+            return new Plan(jobs, null, true, new Job(Capability.CLOUD_LOOKUP, request));
+        }
+        return new Plan(jobs, null, !jobs.isEmpty());
+    }
+
+    static String execute(Plan plan, Delegate delegate, java.util.function.BiConsumer<Job, Update> event,
+                          BooleanSupplier cancelled) {
+        List<String> results = new ArrayList<>();
+        for (Job job : plan.jobs) {
+            Update result;
+            try {
+                result = cancelled.getAsBoolean() ? Update.of(State.CANCELLED, "Cancelled before dispatch.")
+                        : delegate.run(job, update -> {
+                            if (!update.terminal()) event.accept(job, update);
+                        }, cancelled);
+                if (!result.terminal()) result = Update.of(State.FAILED, "No final result was confirmed.");
+            } catch (Exception failure) {
+                result = Update.of(State.FAILED, "The connection failed; the result could not be confirmed.");
+            }
+            event.accept(job, result);
+            results.add(job.capability.agent + ": " + result.detail);
+        }
+        return String.join("\n\n", results);
+    }
+
+    static Update mailboxBlocked(Job job) {
+        String name = job.capability == Capability.GMAIL ? "Secondary Gmail" : "Outlook";
+        return Update.of(State.BLOCKED, name + " wasn't checked. Connect an authorized read-only "
+                + name + " account to Boris before asking again.");
+    }
+
+    static Update borisBlocked(Job job) {
+        switch (job.capability) {
+            case GMAIL:
+            case OUTLOOK:
+                return mailboxBlocked(job);
+            case CALENDAR:
+                return Update.of(State.BLOCKED, "I didn't check your calendar. No verified Boris connection with read-only calendar access is configured.");
+            case CLOUD_LOOKUP:
+                return Update.of(State.BLOCKED, "I couldn't hand off the lookup. No verified Boris cloud connection is configured.");
+            default:
+                throw new IllegalArgumentException("Not a Boris task");
+        }
+    }
+}

@@ -4,10 +4,12 @@ A model-independent agent workspace: one main chat to do work, and an Agent Room
 
 ## Run
 
-The existing project environment contains the required Python packages. No model downloads or new packages are needed for this checkout.
+Install the project dependencies once. No model downloads are required.
 
 ```bash
-cd /media/kenz/data/projects/horizon
+cd horizon
+uv pip install --python .venv/bin/python -e .
+.venv/bin/python -m playwright install chromium
 .venv/bin/python -m horizon
 ```
 
@@ -22,6 +24,7 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 - Pre-existing `.horizon/horizon.sqlite3`, credentials, skills, and memories are preserved.
 - File tools reject paths outside the workspace and private paths such as `.env`, `.git`, and `.horizon`.
 - Terminal tools are disabled by default. `HORIZON_ALLOW_TERMINAL=1` enables trusted command execution on this machine. It is not an operating-system sandbox.
+- `browser_search` and `browser_open` use a local headless Chromium browser. They only access public HTTP(S) addresses and treat page content as untrusted reference material. Search results come from Brave Search; normal website rate limits still apply.
 - Keep this single-user development server on loopback. Public/cloud hosting needs authentication, per-user storage, and sandboxed workers first.
 
 ## Models

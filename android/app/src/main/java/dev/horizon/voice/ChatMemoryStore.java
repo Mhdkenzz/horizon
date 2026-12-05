@@ -218,7 +218,17 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
             args.add(excludedTurnId);
         }
         sql += " ORDER BY _id DESC LIMIT 80";
-        Cursor cursor = db.rawQuery(sql, args.toArray(new String[0]));
+        return readMessages(db, sql, args.toArray(new String[0]), maxChars);
+    }
+
+    /** Unified on-device transcript. Model retrieval still uses only its original route. */
+    synchronized List<Message> getArcMessages() {
+        return readMessages(getReadableDatabase(), "SELECT turn_id, role, content, route FROM messages "
+                + "ORDER BY _id DESC LIMIT 80", null, MAX_RECENT_UI_CHARS);
+    }
+
+    private List<Message> readMessages(SQLiteDatabase db, String sql, String[] args, int maxChars) {
+        Cursor cursor = db.rawQuery(sql, args);
         List<Message> descending = new ArrayList<>();
         int remaining = maxChars;
         try {

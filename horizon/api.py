@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -59,6 +60,12 @@ def _valid_id(value: str) -> str:
         return str(uuid.UUID(value))
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(400, "Invalid id") from None
+
+
+def _run_request_fingerprint(body: dict[str, Any]) -> str:
+    payload = {key: value for key, value in body.items() if key != "request_id"}
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _memory_timestamp(value: Any, field: str) -> str:
@@ -400,6 +407,19 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(404, "Conversation not found")
         body = await _body(request)
         content = body.get("content")
+        request_id = _valid_id(body["request_id"]) if body.get("request_id") is not None else None
+        request_fingerprint = _run_request_fingerprint(body) if request_id else None
+        expected_run_id = _valid_id(body["expected_run_id"]) if body.get("expected_run_id") is not None else None
+        if expected_run_id and not request_id:
+            raise HTTPException(422, "expected_run_id requires request_id")
+        if request_id and getattr(runtime, "ledger", None):
+            try:
+                existing = runtime.ledger.request_run(request_id, conversation_id, request_fingerprint)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            if existing is not None:
+                return {"run": existing}
+        parent_id = _valid_id(body["parent_id"]) if body.get("parent_id") is not None else None
         provider_id, model = body.get("provider"), body.get("model")
         members = conversation.get("agents", [])
         if members:
@@ -485,10 +505,19 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     if not profile["configured"]:
                         raise ValueError(profile["detail"])
                     selected_model = selected_model or profile["model"] or codex.model
+                request_options = {}
+                if request_id:
+                    request_options = {"request_id": request_id, "request_fingerprint": request_fingerprint,
+                                       "expected_run_id": expected_run_id}
+                if parent_id:
+                    request_options["parent_id"] = parent_id
                 result = runtime.start(conversation_id, content, model=selected_model, mode=mode,
-                                       provider_id=selected_provider, config=config, task_id=task_id)
+                                       provider_id=selected_provider, config=config, task_id=task_id,
+                                       **request_options)
             else:
-                result = runtime.start(conversation_id, content, model=model, mode=mode, provider_id=provider_id)
+                request_options = {"request_id": request_id} if request_id else {}
+                result = runtime.start(conversation_id, content, model=model, mode=mode,
+                                       provider_id=provider_id, **request_options)
             if hasattr(result, "__await__"):
                 result = await result
         except RuntimeError:
@@ -522,6 +551,22 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(404, "Run not found")
 
         return StreamingResponse(_stream_run_events(store, request, run_id, cursor), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/runs/{run_id}/steps")
+    async def get_run_steps(run_id: str):
+        run_id = _valid_id(run_id)
+        if store.get_run(run_id) is None:
+            raise HTTPException(404, "Run not found")
+        safe_fields = {"returncode", "timed_out", "error", "outcome"}
+        steps = []
+        for step in ledger.steps(run_id):
+            if step["kind"] != "tool":
+                continue
+            result = step["result"] if isinstance(step["result"], dict) else {}
+            steps.append({"id": step["id"], "name": step["name"], "agent": step["agent"],
+                          "status": step["status"],
+                          "result": {key: value for key, value in result.items() if key in safe_fields}})
+        return {"steps": steps}
 
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel_run(run_id: str, request: Request):

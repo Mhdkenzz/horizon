@@ -57,9 +57,14 @@ export const api = {
     });
   },
   async createRun(id, payload) { const b = await request(`/conversations/${encodeURIComponent(id)}/runs`, { method: "POST", body: JSON.stringify(payload) }); return b?.run ?? b; },
-  events(id) { return new EventSource(`${API}/runs/${encodeURIComponent(id)}/events`); },
+  events(id, after = 0) {
+    const cursor = Number(after);
+    const suffix = Number.isInteger(cursor) && cursor > 0 ? `?after=${cursor}` : "";
+    return new EventSource(`${API}/runs/${encodeURIComponent(id)}/events${suffix}`);
+  },
   async cancelRun(id) { return request(`/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }); },
   run(id) { return request(`/runs/${encodeURIComponent(id)}`); },
+  async runSteps(id) { return listFrom(await request(`/runs/${encodeURIComponent(id)}/steps`), "steps"); },
   artifact(id, step) { return request(`/runs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(step)}`); },
   resumeRun(id) { return request(`/runs/${encodeURIComponent(id)}/resume`, { method: "POST" }); },
   async agents() {

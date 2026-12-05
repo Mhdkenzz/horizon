@@ -1,6 +1,7 @@
 """Durable inputs, tool receipts and acceptance criteria for a run."""
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from contextlib import nullcontext
@@ -13,6 +14,12 @@ CREATE TABLE IF NOT EXISTS run_inputs (
     run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
     provider TEXT NOT NULL, goal TEXT NOT NULL, config TEXT NOT NULL,
     parent_id TEXT REFERENCES runs(id), task_id TEXT
+);
+CREATE TABLE IF NOT EXISTS run_requests (
+    request_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS run_steps (
     id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -106,9 +113,36 @@ class Ledger:
         with store._connection() as conn:
             conn.executescript(SCHEMA)
 
-    def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None):
+    def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None,
+              request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False):
         run_id, now = str(uuid.uuid4()), _now()
+        fingerprint = request_fingerprint or hashlib.sha256(encode({
+            "conversation_id": conversation_id, "provider": provider, "model": model, "mode": mode,
+            "goal": goal, "config": config, "parent_id": parent_id, "task_id": task_id,
+        }).encode("utf-8")).hexdigest()
+        result = {"run_id": run_id, "created": True}
         def insert(conn):
+            if request_id:
+                existing = conn.execute(
+                    "SELECT conversation_id,run_id,fingerprint FROM run_requests WHERE request_id=?",
+                    (request_id,)
+                ).fetchone()
+                if existing:
+                    if existing["conversation_id"] != conversation_id or existing["fingerprint"] != fingerprint:
+                        raise ValueError("Run request ID was already used for a different request")
+                    result.update(run_id=existing["run_id"], created=False)
+                    return
+            if expected_run_id:
+                latest = conn.execute(
+                    "SELECT id FROM runs WHERE conversation_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                    (conversation_id,)
+                ).fetchone()
+                if not latest or latest["id"] != expected_run_id:
+                    raise ValueError("Continuation was not started because this conversation has a newer run")
+            if parent_id:
+                parent = conn.execute("SELECT conversation_id FROM runs WHERE id=?", (parent_id,)).fetchone()
+                if not parent or parent["conversation_id"] != conversation_id:
+                    raise ValueError("Parent run must belong to the same conversation")
             if conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
                             (conversation_id,)).fetchone():
                 raise ValueError("Restore the archived thread before starting a run")
@@ -131,6 +165,9 @@ class Ledger:
                          (run_id, conversation_id, model, mode, now, now))
             conn.execute("INSERT INTO run_inputs VALUES (?, ?, ?, ?, ?, ?)",
                          (run_id, provider, goal, encode(config), parent_id, task_id))
+            if request_id:
+                conn.execute("INSERT INTO run_requests VALUES (?, ?, ?, ?)",
+                             (request_id, conversation_id, run_id, fingerprint))
             if not parent_id:
                 conn.execute("INSERT INTO messages VALUES (?, ?, 'user', ?, NULL, ?)",
                              (str(uuid.uuid4()), conversation_id, goal, now))
@@ -149,7 +186,20 @@ class Ledger:
                 run_data["agents"] = [member["name"] for member in config["agent_profiles"]]
             event(conn, run_id, "run_started", run_data, now)
         self.store._transaction(insert)
-        return self.store.get_run(run_id)
+        run = self.store.get_run(result["run_id"])
+        return (run, result["created"]) if return_created else run
+
+    def request_run(self, request_id, conversation_id, fingerprint):
+        with self.store._connection() as conn:
+            existing = conn.execute(
+                "SELECT conversation_id,run_id,fingerprint FROM run_requests WHERE request_id=?",
+                (request_id,)
+            ).fetchone()
+        if not existing:
+            return None
+        if existing["conversation_id"] != conversation_id or existing["fingerprint"] != fingerprint:
+            raise ValueError("Run request ID was already used for a different request")
+        return self.store.get_run(existing["run_id"])
 
     def finish(self, run_id, status, *, error=None, episode=None):
         now = _now()

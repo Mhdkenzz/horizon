@@ -228,7 +228,8 @@ class CodingTools(Toolbox):
                     and report["exit-code"] == result["returncode"] for report in reports)
                 result["argv"] = self.verification
                 return result
-            return await super().execute(name, arguments) if name in {"list_files", "read_file", "search_code"} else {
+            return await super().execute(name, arguments) if name in {
+                "list_files", "read_file", "search_code", "browser_search", "browser_open"} else {
                 "error": "Tool is disabled in the coding workspace"}
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}

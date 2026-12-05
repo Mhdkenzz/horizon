@@ -86,3 +86,33 @@ def test_command_timeout_and_cancellation_clean_up_process_group(tmp_path):
         asyncio.run(cancel_run())
     finally:
         tools_module.MAX_COMMAND_SECONDS = previous
+
+
+def test_coding_browser_tools_are_executable(tmp_path, monkeypatch):
+    from horizon.coding import CodingTools
+
+    toolbox = CodingTools(tmp_path, [])
+    async def fake_open(url):
+        return {"url": url}
+    monkeypatch.setattr(toolbox, "_browser_open", fake_open)
+    names = {item["function"]["name"] for item in toolbox.schemas()}
+    assert "browser_open" in names
+    result = asyncio.run(toolbox.execute("browser_open", {"url": "https://example.com"}))
+    assert result == {"url": "https://example.com"}
+
+
+def test_browser_proxy_rejects_private_connect_targets():
+    from horizon.tools import _PublicBrowserProxy
+
+    async def check():
+        async with _PublicBrowserProxy() as proxy:
+            host, port = proxy.url.removeprefix("http://").rsplit(":", 1)
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            await writer.drain()
+            response = await reader.readline()
+            writer.close()
+            await writer.wait_closed()
+            assert response == b"HTTP/1.1 403 Forbidden\r\n"
+
+    asyncio.run(check())

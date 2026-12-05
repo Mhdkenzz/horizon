@@ -388,3 +388,13 @@ def test_request_validation_and_payload_limit(tmp_path):
     assert client.post("/api/memories", json={"content": "x", "scope": "private"}).status_code == 422
     assert client.post("/api/memories", json={"content": "x", "kind": []}).status_code == 422
     assert client.post("/api/memories", content=b"x" * 1_000_001, headers={"Content-Type": "application/json"}).status_code == 413
+
+
+def test_expected_predecessor_requires_idempotency_request_id(tmp_path):
+    client, _ = setup_client(tmp_path)
+    conversation = client.post("/api/conversations", json={}).json()["conversation"]
+    response = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+        "content": "Continue", "expected_run_id": "00000000-0000-0000-0000-000000000001",
+    })
+    assert response.status_code == 422
+    assert "request_id" in response.json()["detail"]

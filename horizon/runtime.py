@@ -59,11 +59,12 @@ class Runtime:
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
               mode: str = "chat", provider_id: str | None = None, *,
-              config=None, task_id=None, parent_id=None) -> dict[str, Any]:
+              config=None, task_id=None, parent_id=None, request_id=None,
+              request_fingerprint=None, expected_run_id=None) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("content must be a non-empty string")
         active = self._active_conversations.get(conversation_id)
-        if active and self._is_running(active):
+        if not (self.ledger and request_id) and active and self._is_running(active):
             raise RuntimeError("A run is already active for this conversation")
         selected = self._resolve_provider(provider_id, model)
         config = dict(config or {})
@@ -81,8 +82,13 @@ class Runtime:
             config["budgets"]["model_turns"] = max(config["budgets"]["model_turns"],
                                                      len(config["agent_profiles"]) + 1)
         if self.ledger:
-            run = self.ledger.start(conversation_id, selected.provider_id, selected.model, mode, content,
-                                    config, parent_id=parent_id, task_id=task_id)
+            run, created = self.ledger.start(
+                conversation_id, selected.provider_id, selected.model, mode, content, config,
+                parent_id=parent_id, task_id=task_id, request_id=request_id,
+                request_fingerprint=request_fingerprint, expected_run_id=expected_run_id,
+                return_created=True)
+            if not created:
+                return run
         else:
             run = self.store.create_run(conversation_id, selected.model, mode=mode)
         run_id = run["id"]
@@ -431,6 +437,9 @@ class Runtime:
         memories = self._run_memories(run_id)
         context = _bounded_history(history, [],
                                    [] if self.ledger else skills, agent=agent)
+        run_inputs = self.ledger.inputs(run_id) if self.ledger else None
+        if run_inputs and run_inputs.get("parent_id"):
+            context.append({"role": "user", "content": content})
         context[0]["content"] += "\n" + BLOCKER_RECOVERY_GUIDANCE
         if self.ledger:
             if agent:
@@ -498,10 +507,12 @@ class Runtime:
                          "\nThis group profile is read-only. Use available file tools only to read.\n" +
                          BLOCKER_RECOVERY_GUIDANCE},
                         {"role": "user", "content": content}]
+            self._event(run_id, "agent_started", {"agent": name})
             answer = await self._agent_loop(
                 run_id, conversation_id, provider, messages, agent=name, writable=False,
                 max_calls=min(2, member_config["budgets"]["tool_calls"]),
                 config=member_config, toolbox=self.toolbox)
+            self._event(run_id, "agent_completed", {"agent": name})
             return name, answer
 
         members = config["agent_profiles"]
@@ -669,11 +680,15 @@ class Runtime:
                     tool_message["name"] = name
                 messages.append(tool_message)
                 persisted_tool = self._persist_message(conversation_id, tool_message, agent)
-                tool_status = "skipped" if not started else "failed" if isinstance(result, dict) and result.get("error") else "done"
+                failed = isinstance(result, dict) and (
+                    result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0
+                )
+                tool_status = "skipped" if not started else "failed" if failed else "done"
                 self._event(run_id, "tool_result", {
                     "agent": agent, "id": persisted_tool.get("id") if isinstance(persisted_tool, dict) else None,
                     "activity_id": activity_id, "tool_call_id": call_id, "tool": name,
                     "status": tool_status, "result": output,
+                    **({"step_id": result["step_id"]} if isinstance(result, dict) and result.get("step_id") else {}),
                 })
                 if self.ledger and writable:
                     self._plan_event(run_id)
@@ -967,9 +982,9 @@ class Runtime:
                             if isinstance(item, dict) and isinstance(item.get("function"), dict)
                             and isinstance(item["function"].get("name"), str)})
             aliases = {
-                "browser_host": {"browser_host", "browser", "computer_use", "playwright"},
-                "public_web_search": {"public_web_search", "web_search", "search_web"},
-                "public_web_fetch": {"public_web_fetch", "web_fetch", "fetch_url"},
+                "browser_host": {"browser_host", "browser", "computer_use", "playwright", "browser_search", "browser_open"},
+                "public_web_search": {"public_web_search", "web_search", "search_web", "browser_search"},
+                "public_web_fetch": {"public_web_fetch", "web_fetch", "fetch_url", "browser_open"},
                 "slack_setup": {"slack_setup", "setup_slack"},
             }
             requested = args.get("requested", [])

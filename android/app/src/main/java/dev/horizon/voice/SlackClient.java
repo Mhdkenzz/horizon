@@ -2,8 +2,6 @@ package dev.horizon.voice;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.net.Uri;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -24,9 +22,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** Direct Slack Web API client using Arc's PKCE bot-token grant. */
+/** Direct Slack Web API client using Arc's validated bot token. */
 final class SlackClient {
-    static final String REDIRECT_URI = "dev.horizon.voice://slack-callback";
     private static final String WORKSPACE_ID = "T0CPR8C9RED";
     private static final String ARC_BOT_ID = "B0CPJSQH3MH";
     private final SharedPreferences prefs;
@@ -37,39 +34,6 @@ final class SlackClient {
         this.secrets = secrets;
     }
 
-    String authorizationUrl(String clientId, String verifier, String state) {
-        String challenge = Crypto.sha256Url(verifier);
-        return "https://slack.com/oauth/v2/authorize?client_id=" + enc(clientId)
-                + "&scope=" + enc("chat:write,channels:history,groups:history,users:read")
-                + "&team=" + enc(WORKSPACE_ID)
-                + "&redirect_uri=" + enc(REDIRECT_URI)
-                + "&state=" + enc(state)
-                + "&code_challenge=" + enc(challenge)
-                + "&code_challenge_method=S256";
-    }
-
-    void exchangeCode(String clientId, String code, String verifier) throws Exception {
-        JSONObject data = postForm("https://slack.com/api/oauth.v2.access", new JSONObject()
-                .put("client_id", clientId)
-                .put("code", code)
-                .put("code_verifier", verifier)
-                .put("redirect_uri", REDIRECT_URI));
-        requireOk(data);
-        String botToken = data.optString("access_token", "").trim();
-        if (botToken.isEmpty()) {
-            throw new IllegalStateException("Slack did not return Arc's bot token. Reconnect and approve the bot permissions.");
-        }
-        JSONObject identity = authTest(botToken);
-        if (!ARC_BOT_ID.equals(identity.optString("bot_id", "").trim())) {
-            throw new IllegalStateException("Slack did not authorize Arc's bot. Reconnect and approve the Arc bot permissions.");
-        }
-        saveTokens(botToken, data.optString("refresh_token"), data.optLong("expires_in", 0));
-        prefs.edit().putString("slack_bot_user_id", identity.optString("user_id", ""))
-                .putString("slack_bot_id", identity.optString("bot_id", "")).commit();
-        secrets.remove("slack_access");
-        secrets.remove("slack_refresh");
-        prefs.edit().remove("slack_expiry").apply();
-    }
 
     JSONObject connectWithBotToken(String token) throws Exception {
         String botToken = token == null ? "" : token.trim();
@@ -344,23 +308,5 @@ final class SlackClient {
     static String enc(String value) {
         try { return URLEncoder.encode(value, "UTF-8"); }
         catch (Exception ignored) { return ""; }
-    }
-}
-
-final class Crypto {
-    static String sha256Url(String value) {
-        try {
-            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.US_ASCII));
-            return android.util.Base64.encodeToString(digest,
-                    android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
-        } catch (Exception error) { throw new IllegalStateException(error); }
-    }
-
-    static String randomVerifier() {
-        byte[] bytes = new byte[32];
-        new java.security.SecureRandom().nextBytes(bytes);
-        return android.util.Base64.encodeToString(bytes,
-                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
     }
 }
