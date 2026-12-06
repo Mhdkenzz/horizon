@@ -199,12 +199,13 @@ final class SlackClient {
         throw new IllegalStateException("Slack agents did not reply before the 90-second wait ended.");
     }
 
-    private JSONObject slackGet(String address) throws Exception {
+    JSONObject slackGet(String address) throws Exception {
         UnknownHostException lastDnsError = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
             try {
                 connection.setRequestMethod("GET");
+                connection.setInstanceFollowRedirects(false);
                 connection.setConnectTimeout(15000);
                 connection.setReadTimeout(20000);
                 connection.setRequestProperty("Authorization", "Bearer " + accessToken());
@@ -220,12 +221,13 @@ final class SlackClient {
         throw new IllegalStateException("Phone could not resolve Slack. Check the phone's internet or Private DNS, then try again.", lastDnsError);
     }
 
-    private JSONObject slackPost(String address, JSONObject body) throws Exception {
+    JSONObject slackPost(String address, JSONObject body) throws Exception {
         UnknownHostException lastDnsError = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
             try {
                 connection.setRequestMethod("POST");
+                connection.setInstanceFollowRedirects(false);
                 connection.setConnectTimeout(15000);
                 connection.setReadTimeout(20000);
                 connection.setDoOutput(true);
@@ -248,6 +250,7 @@ final class SlackClient {
 
     private static JSONObject authTest(String token) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL("https://slack.com/api/auth.test").openConnection();
+        connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(15000);
         connection.setReadTimeout(20000);
@@ -264,6 +267,7 @@ final class SlackClient {
 
     private static JSONObject postForm(String address, JSONObject body) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+        connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(15000);
         connection.setReadTimeout(20000);
@@ -284,12 +288,20 @@ final class SlackClient {
 
     private static JSONObject readResponse(HttpURLConnection connection) throws Exception {
         int code = connection.getResponseCode();
+        if (code == 429) {
+            String retry = connection.getHeaderField("Retry-After");
+            long seconds = retry != null && retry.matches("[0-9]{1,5}") ? Long.parseLong(retry) : 60;
+            throw new RateLimit(Math.max(1, seconds) * 1000);
+        }
         InputStream stream = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
         String response;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
             StringBuilder text = new StringBuilder();
             String line;
-            while ((line = reader.readLine()) != null) text.append(line);
+            while ((line = reader.readLine()) != null) {
+                if (text.length() + line.length() > 262144) throw new IllegalStateException("Slack response too large");
+                text.append(line);
+            }
             response = text.toString();
         } finally {
             connection.disconnect();
@@ -299,9 +311,22 @@ final class SlackClient {
         return data;
     }
 
-    private static void requireOk(JSONObject data) {
+    static final class RateLimit extends Exception {
+        final long delayMs;
+        RateLimit(long delayMs) { this.delayMs = delayMs; }
+    }
+
+    static void requireOk(JSONObject data) {
         if (!data.optBoolean("ok", false)) {
-            throw new IllegalStateException("Slack error: " + data.optString("error", "unknown_error"));
+            throw new ApiRejected(data.optString("error", "unknown_error"));
+        }
+    }
+
+    static final class ApiRejected extends IllegalStateException {
+        final String code;
+        ApiRejected(String code) {
+            super("Slack rejected the request");
+            this.code = code;
         }
     }
 

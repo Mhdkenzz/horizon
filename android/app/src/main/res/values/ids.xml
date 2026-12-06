@@ -2,7 +2,7 @@
     <item name="setup_toggle" type="id" />
     <item name="setup_panel" type="id" />
     <item name="wake_word_toggle" type="id" />
-    <item name="hermes_api_token" type="id" />
+    <item name="slack_bot_token" type="id" />
     <item name="arc_task_activity" type="id" />
     <item name="composer" type="id" />
     <item name="message_input" type="id" />

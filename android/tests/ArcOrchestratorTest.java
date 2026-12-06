@@ -36,7 +36,44 @@ public final class ArcOrchestratorTest {
         repeatsClarificationInsteadOfRepeatingTheRemoteMistake();
         voiceCanTeachAShortcut();
         ambiguousAppOpenAsksForTheDevice();
-        System.out.println("Arc: 23 host tests passed");
+        coordinatesBothSpecialistsWithoutNamingThem();
+        leavesPrivateLookupOutOfPublicHandoff();
+        dependentHandoffRequiresSeparateRequests();
+        System.out.println("Arc: 26 host tests passed");
+    }
+
+    private static void coordinatesBothSpecialistsWithoutNamingThem() {
+        ArcOrchestrator.Plan plan = ArcDelegationSkills.plan(
+                "What's open on my laptop? Also, look up the current weather in Chicago",
+                new ArcDelegationSkills.Lessons());
+        check(plan.jobs.size() == 2, "One request should create both a Hermes task and a Boris task");
+        check(plan.jobs.get(0).capability == Capability.DESKTOP_STATUS && plan.jobs.get(1).publicLookup,
+                "Route computer inspection to Hermes and the public lookup to Boris");
+        String result = ArcOrchestrator.execute(plan, (job, notify, stop) -> {
+            if (job.capability.desktop()) {
+                check(!job.request.contains("Chicago"), "Hermes gets only the desktop request");
+                return Update.of(State.TIMED_OUT, "No result within the deadline.");
+            }
+            check(!job.request.contains("laptop"), "Boris gets only the lookup");
+            return Update.of(State.COMPLETED, "Public forecast found.");
+        }, (job, update) -> { }, () -> false);
+        check(result.contains("Hermes") && result.contains("No result within the deadline")
+                        && result.contains("Boris") && result.contains("Public forecast found"),
+                "Arc reports each outcome, even if the first specialist times out");
+    }
+
+    private static void leavesPrivateLookupOutOfPublicHandoff() {
+        ArcOrchestrator.Plan plan = ArcOrchestrator.plan(
+                "What's open on my laptop and look up my reservation online");
+        check(plan.privateTurn && plan.jobs.stream().noneMatch(job -> job.publicLookup),
+                "A mixed request never turns a private lookup into a public Slack handoff");
+    }
+
+    private static void dependentHandoffRequiresSeparateRequests() {
+        ArcOrchestrator.Plan plan = ArcOrchestrator.plan(
+                "What's open on my laptop and then look up the first app online");
+        check(plan.jobs.isEmpty() && plan.reply != null && plan.privateTurn,
+                "Do not dispatch an inter-agent dependency the coordinator cannot resolve");
     }
 
     private static void greetingStaysLocal() {

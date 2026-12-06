@@ -1,0 +1,42 @@
+package dev.horizon.voice;
+
+import android.test.AndroidTestCase;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import static dev.horizon.voice.ArcOrchestrator.State;
+
+public final class DesktopResultTest extends AndroidTestCase {
+    private static final String TASK_ID = "1234567890.001";
+
+    public void testDesktopMismatchAndUnstructuredClaimAreNotCompletion() throws Exception {
+        ArcOrchestrator.Update mismatch = DesktopResult.observed(TASK_ID, placement("eDP-1"), windowJob().request);
+        assertEquals(State.FAILED, mismatch.state);
+        assertTrue(mismatch.detail.contains("eDP-1"));
+        assertTrue(mismatch.detail.contains("Requested: HDMI-1"));
+        assertEquals(State.FAILED, DesktopResult.observed(TASK_ID, "Done.", windowJob().request).state);
+        assertEquals(State.FAILED, DesktopResult.observed(TASK_ID, placement("HDMI-1"),
+                "Move Cloudroom to HDMI-2").state);
+        assertEquals(State.FAILED, DesktopResult.observed(TASK_ID, placement("HDMI-1"),
+                "Move Cloudroom to HDMI-1; move ChatGPT to eDP-1").state);
+    }
+
+    public void testDesktopAppResultMustMatchTheRequestedApp() {
+        ArcOrchestrator.Job job = ArcOrchestrator.plan("Open Calculator on my laptop").jobs.get(0);
+        assertEquals(State.COMPLETED, DesktopResult.observedDesktop(TASK_ID,
+                "{\"status\":\"app_visible\",\"app\":\"Calculator\"}", job).state);
+        assertEquals(State.FAILED, DesktopResult.observedDesktop(TASK_ID,
+                "{\"status\":\"app_visible\",\"app\":\"Notes\"}", job).state);
+    }
+
+    private static ArcOrchestrator.Job windowJob() {
+        return new ArcOrchestrator.Job(ArcOrchestrator.Capability.WINDOWS, "Move Cloudroom to HDMI-1 in windowed mode");
+    }
+
+    private static String placement(String actual) throws Exception {
+        return new JSONObject().put("status", "observed").put("placements", new JSONArray().put(
+                new JSONObject().put("app", "Cloudroom").put("target_display", "HDMI-1").put("actual_display", actual)
+                        .put("target_mode", "windowed").put("actual_mode", "windowed"))).toString();
+    }
+}

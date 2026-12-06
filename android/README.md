@@ -1,12 +1,20 @@
 # Arc for Android
 
-Arc has one chat and voice composer. Greetings can be answered on-device; ordinary conversation uses the existing OpenRouter connection. Arc plans supported desktop and cloud requests locally. It never uses Slack mentions as delegation, and does not send to Slack. Existing Slack credentials and settings are left in place, unused.
+Arc has one chat and voice composer. Greetings can be answered on-device; ordinary conversation uses the existing OpenRouter connection. Arc plans supported desktop and cloud requests locally and hands them off through an approved Slack channel. Posting a mention does not count as an agent accepting or finishing a task.
 
 ## Connections
 
 - **OpenRouter:** Set an API key and a model with web search/fetch support in **Settings**. Existing settings still work.
-- **Hermes:** In **Settings**, enter the HTTPS base URL and bearer token for an authorized private Hermes Runs API profile on the laptop. A profile prefix such as `/p/arc-desktop` is supported. The client uses `POST /v1/runs`, `GET /v1/runs/{run_id}`, and `POST /v1/runs/{run_id}/stop`. It acknowledges only a returned run ID and never retries an uncertain desktop submission automatically. Use a restricted desktop-control profile over a private network; do not expose a tool-capable gateway publicly. Arc cannot provision a profile, grant desktop access, or enforce the server's tool policy. No phone-reachable private Hermes Runs endpoint was verified on the current machine.
-- **Boris:** The cloud specialist for read-only Google Calendar, inbox checks, and other cloud lookups. Explicit public web lookups use Arc's existing web tools first; if those fail or return unavailable, Arc treats Boris as the fallback. No verified Boris dispatch is configured, so Arc reports a blocker instead of claiming a handoff. Personal calendar, inbox, and supported connected-service requests stay out of OpenRouter. No mail or calendar writes are allowed.
+- **Hermes:** Handles supported tasks on the laptop. Configure its Slack member ID below. Arc 0.6.1 removes the direct gateway connection; old gateway settings and credentials are not used.
+- **Boris:** The cloud specialist for public lookups and, once authorized, read-only personal services. A standalone public lookup uses Arc's web tools first unless the user asks Boris. In a combined laptop and public lookup request, Arc assigns the lookup to Boris. Personal calendar, inbox and connected-account requests require a separate verified connector; Arc does not send them to Slack or OpenRouter.
+
+### Slack handoffs
+
+In **Settings → Slack handoffs**, enter the channel ID and the distinct Slack member IDs for Hermes and Boris, and opt in. An additional opt-in, tied to that channel, allows only simple city lookups and read-only Calculator or Clock checks in a workspace-wide channel. Arc refuses Slack Connect and externally shared channels. The existing Arc bot token is reused; a replacement is verified with `auth.test` before saving to Android Keystore. Public channels need `chat:write`, `channels:read`, and `channels:history`; private channels use `groups:read` and `groups:history` instead of the `channels:*` scopes. Arc checks channel metadata and bot membership before posting.
+
+If Slack handoffs are off or not configured, Arc reports a blocker without sending a task. Both agents must accept a direct mention from the Arc bot and follow the status protocol provided in the task message. For Hermes Slack gateways, restrict the channel and use `allow_bots: mentions`, not `all`. Each request gets its own thread and task ID. Arc only accepts status or result replies matching the configured agent, thread and task ID. **Cancel** stops waiting; it does not retract the message or stop remote work. Live workspace delivery and both agents' replies have not been verified.
+
+Example: **“Is Calculator open on my laptop? Also, look up the weather in Chicago.”** Arc sends only the relevant part to each specialist. It confirms posting in chat, waits for matched replies, and posts a follow-up and notification with the outcome. One timeout does not hide the other result. Arc does not automatically forward an agent's output as instructions to another agent.
 
 ## Delegation skills
 
@@ -19,8 +27,8 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 ## Background work and privacy
 
 - An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. The result is saved in the conversation and read by Android TTS when an offline voice is installed. Lock-screen notifications contain no request or result text.
-- Hermes has a two-minute deadline, followed by a bounded stop-and-confirm window. An unconfirmed stop does not mean the laptop task stopped. If Android kills the whole app process, Arc surfaces interruption rather than replaying the request or claiming success.
-- Credentials remain Keystore-backed. Conversation history stays in the existing app-private SQLite database; it is not separately encrypted. The unified transcript includes old route history, but only `openrouter` history can be recalled into OpenRouter. Delegation sends only the desktop request to the configured Hermes gateway, not prior chat or mailbox clauses.
+- Slack handoffs wait up to two minutes for replies, without claiming remote cancellation. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
+- Credentials remain Keystore-backed. Conversation history stays in the existing app-private SQLite database; it is not separately encrypted. The unified transcript includes old route history, but only `openrouter` history can be recalled into OpenRouter. Arc sends only the relevant task to the approved Slack channel, not prior chat or mailbox clauses.
 
 ## Build and test
 
@@ -29,15 +37,16 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/ArcOrchestrator.java \
-  app/src/main/java/dev/horizon/voice/ArcDelegationSkills.java tests/ArcOrchestratorTest.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
+java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 ```
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.
 
 ## Arc wake word
 
-Tap **Wake** while Arc is open to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Arc or its notification. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting. If Arc is minimized, tap the notification to open it and give the follow-up request. The follow-up uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, listening resumes the next time Arc opens.
+Open **Settings → Voice → Turn on wake word** to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Settings or its notification. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting. If Arc is minimized, tap the notification to open it and give the follow-up request. The follow-up uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, listening resumes the next time Arc opens.
 
 The wake runtime and model are Apache-2.0 licensed. Model: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`.

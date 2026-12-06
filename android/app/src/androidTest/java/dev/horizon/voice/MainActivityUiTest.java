@@ -39,18 +39,19 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertEquals(View.GONE, panel.getVisibility());
         getInstrumentation().runOnMainSync(toggle::performClick);
         assertEquals(View.VISIBLE, panel.getVisibility());
-        assertEquals(View.GONE, composer.getVisibility());
+        assertFalse(composer.isShown());
         getInstrumentation().runOnMainSync(toggle::performClick);
         assertEquals(View.GONE, panel.getVisibility());
-        assertEquals(View.VISIBLE, composer.getVisibility());
+        assertTrue(composer.isShown());
     }
 
-    public void testWakeWordControlIsVisible() {
+    public void testWakeWordControlLivesInSettings() {
         Button wakeWord = activity.findViewById(R.id.wake_word_toggle);
-        View composer = activity.findViewById(R.id.composer);
         assertNotNull(wakeWord);
         assertNotNull(wakeWord.getContentDescription());
-        assertEquals(composer, wakeWord.getParent());
+        assertFalse(wakeWord.isShown());
+        getInstrumentation().runOnMainSync(activity.findViewById(R.id.setup_toggle)::performClick);
+        assertTrue(wakeWord.isShown());
         assertTrue(wakeWord.getMinimumHeight() >= 48 * activity.getResources().getDisplayMetrics().density);
     }
 
@@ -64,10 +65,27 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertTrue(send.getMinimumWidth() >= 48 * density);
     }
 
-    public void testHermesTokenIsMaskedAndNotSavedInViewState() throws Exception {
+    public void testComposerShowsMicOrSendWithoutAnExtraButton() {
+        EditText draft = activity.findViewById(R.id.message_input);
+        View mic = activity.findViewById(R.id.mic_button);
+        View send = activity.findViewById(R.id.send_button);
+        assertTrue(mic.isShown());
+        assertFalse(send.isShown());
+        getInstrumentation().runOnMainSync(() -> draft.setText("Draft"));
+        assertFalse(mic.isShown());
+        assertTrue(send.isShown());
+        getInstrumentation().runOnMainSync(() -> draft.setText("  "));
+        assertTrue(mic.isShown());
+        assertFalse(send.isShown());
+    }
+
+    public void testSettingsOnlyOfferSlackForAgentHandoffs() throws Exception {
         Button toggle = activity.findViewById(R.id.setup_toggle);
         getInstrumentation().runOnMainSync(toggle::performClick);
-        EditText token = activity.findViewById(R.id.hermes_api_token);
+        int oldTokenId = activity.getResources().getIdentifier("hermes_api_token", "id", activity.getPackageName());
+        assertTrue("No direct Hermes gateway settings", oldTokenId == 0 || activity.findViewById(oldTokenId) == null);
+        EditText token = activity.findViewById(R.id.slack_bot_token);
+        assertNotNull(token);
         assertEquals(InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 token.getInputType() & InputType.TYPE_TEXT_VARIATION_PASSWORD);
         assertFalse(token.isSaveEnabled());

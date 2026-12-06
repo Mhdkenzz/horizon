@@ -25,7 +25,7 @@ final class ArcOrchestrator {
     }
 
     enum State {
-        QUEUED, ACCEPTED, RUNNING, STOPPING, COMPLETED, BLOCKED, FAILED, TIMED_OUT, CANCELLED;
+        QUEUED, SENT, ACCEPTED, RUNNING, STOPPING, COMPLETED, BLOCKED, FAILED, TIMED_OUT, CANCELLED;
         boolean terminal() {
             return this == COMPLETED || this == BLOCKED || this == FAILED || this == TIMED_OUT || this == CANCELLED;
         }
@@ -35,10 +35,15 @@ final class ArcOrchestrator {
         final String id = UUID.randomUUID().toString();
         final Capability capability;
         final String request;
+        final boolean publicLookup;
         final long timeoutMs = 120_000;
         Job(Capability capability, String request) {
+            this(capability, request, false);
+        }
+        Job(Capability capability, String request, boolean publicLookup) {
             this.capability = capability;
             this.request = request;
+            this.publicLookup = publicLookup;
         }
     }
 
@@ -94,6 +99,11 @@ final class ArcOrchestrator {
     private static final Pattern READ = Pattern.compile("^" + LEAD
             + "(?:check|look (?:at|for|in|up)|search|read|review|triage|summari[sz]e|list|show|find|fetch|what(?:'s| is| are)|when (?:is|are)|do i have)\\b");
     private static final Pattern PUBLIC_LOOKUP = Pattern.compile("^" + LEAD + "(?:look up|search (?:the web|online)(?: for)?|find online)\\b");
+    private static final Pattern CLAUSE_BREAK = Pattern.compile(
+            "(?i)\\s+and\\s+(?:then\\s+)?(?=(?:please\\s+)?(?:check|read|review|triage|look|ask|tell|move|restore|find|show|search|what|open|launch|list)\\b)"
+                    + "|[.!?]\\s+(?:and\\s+)?also(?:,\\s*|\\s+)|[;\\n]+");
+    private static final Pattern DEPENDENT_LOOKUP = Pattern.compile(
+            "\\b(?:the (?:first|last|open|running) (?:app|window|program)|(?:that|those|these) (?:apps?|windows?|programs?)|(?:it|them) (?:up|online)|(?:their|its) (?:result|findings)|(?:whatever|what) (?:hermes|boris) (?:finds|reports))\\b");
     private static final Pattern MAIL_MUTATION = Pattern.compile("\\b(?:send|reply|respond|archive|delete|mark|forward|unsubscribe|label)\\b");
     private static final Pattern CLOUD_WRITE = Pattern.compile("^" + LEAD
             + "(?:create|add|schedule|reschedule|cancel|delete|edit|update|move|share|invite|book|send|upload|change|accept|decline)\\b");
@@ -113,13 +123,14 @@ final class ArcOrchestrator {
             return new Plan(Collections.emptyList(), "I can check authorized inboxes, but I won't send or change email. No action was taken.", true);
         }
         List<Job> jobs = new ArrayList<>();
+        List<Job> publicLookups = new ArrayList<>();
         EnumSet<Capability> mailboxes = EnumSet.noneOf(Capability.class);
         List<String> windowRequests = new ArrayList<>();
         Set<String> namedWindows = new HashSet<>();
         boolean needsLayout = false;
         boolean unclear = false;
         boolean privateIntent = mail;
-        for (String clause : request.split("(?i)(?:\\s+and\\s+(?:then\\s+)?(?=(?:please\\s+)?(?:check|read|review|triage|look|ask|tell|move|restore|find|show|search|what|open|launch|list)\\b)|[;\\n]+)")) {
+        for (String clause : CLAUSE_BREAK.split(request)) {
             String part = clause.trim();
             String text = part.toLowerCase(Locale.ROOT).replace('’', '\'');
             Matcher boris = BORIS.matcher(text);
@@ -136,7 +147,11 @@ final class ArcOrchestrator {
             if ((calendar || cloud || namedBoris) && !windowPlacement && CLOUD_WRITE.matcher(action).find()) {
                 return new Plan(Collections.emptyList(), "Boris can look things up with read-only access. No account changes were made.", true);
             }
-            if (computer != null && computer.capability == Capability.DESKTOP_APP) {
+            if (!namedBoris && !calendar && !cloud && !mailHere && PUBLIC_LOOKUP.matcher(action).find()) {
+                privateIntent = true;
+                if (publicLookup(action)) publicLookups.add(new Job(Capability.CLOUD_LOOKUP, part, true));
+                else unclear = true;
+            } else if (computer != null && computer.capability == Capability.DESKTOP_APP) {
                 jobs.add(computer);
             } else if (namedBoris && windowPlacement) {
                 unclear = true;
@@ -145,7 +160,8 @@ final class ArcOrchestrator {
                         || (calendar && cloud) || ((calendar || cloud) && mailHere)) {
                     unclear = true;
                 } else {
-                    jobs.add(new Job(calendar ? Capability.CALENDAR : Capability.CLOUD_LOOKUP, part));
+                    jobs.add(new Job(calendar ? Capability.CALENDAR : Capability.CLOUD_LOOKUP, part,
+                            namedBoris && !calendar && !cloud && publicLookup(action)));
                 }
             } else if (mailHere && !windowPlacement) {
                 if (WINDOW_ACTION.matcher(text).find()) {
@@ -190,20 +206,26 @@ final class ArcOrchestrator {
             jobs.add(new Job(mailbox, "Check recent important or time-sensitive items in the authorized inbox."));
         }
         // Don't dispatch an incomplete layout, or silently drop unparsed parts of an action.
-        if (needsLayout || (!jobs.isEmpty() && unclear)) {
+        if (needsLayout || ((!jobs.isEmpty() || !publicLookups.isEmpty()) && unclear)) {
             return new Plan(Collections.emptyList(), needsLayout ? EXACT_LAYOUT
                     : "Please separate the requests so I don't skip part of what you asked for. No action was taken.", true);
         }
+        if (jobs.isEmpty() && publicLookups.size() == 1) {
+            return new Plan(jobs, null, true, publicLookups.get(0));
+        }
+        jobs.addAll(publicLookups);
         if (jobs.isEmpty() && mail) {
             return new Plan(jobs, "I can check Gmail and Outlook read-only once they're authorized. Which inbox should I check?", true);
         }
         if (jobs.isEmpty() && privateIntent) {
             return new Plan(jobs, "What should Boris look up, and in which service? No account was accessed.", true);
         }
-        if (jobs.isEmpty() && PUBLIC_LOOKUP.matcher(normalized).find()) {
-            return new Plan(jobs, null, true, new Job(Capability.CLOUD_LOOKUP, request));
-        }
         return new Plan(jobs, null, !jobs.isEmpty());
+    }
+
+    private static boolean publicLookup(String action) {
+        return PUBLIC_LOOKUP.matcher(action).find() && !DEPENDENT_LOOKUP.matcher(action).find()
+                && !action.matches("(?s).*\\b(?:my|our|private|account|password|token|credentials|inbox|dms?|slack)\\b.*");
     }
 
     static String execute(Plan plan, Delegate delegate, java.util.function.BiConsumer<Job, Update> event,
@@ -221,9 +243,14 @@ final class ArcOrchestrator {
                 result = Update.of(State.FAILED, "The connection failed; the result could not be confirmed.");
             }
             event.accept(job, result);
-            results.add(job.capability.agent + ": " + result.detail);
+            results.add(report(job, result));
         }
         return String.join("\n\n", results);
+    }
+
+    static String report(Job job, Update result) {
+        if (result.state == State.COMPLETED) return (job.capability.desktop() ? "Hermes" : "Boris") + " replied: " + result.detail;
+        return job.capability.agent + ": " + result.detail;
     }
 
     static Update mailboxBlocked(Job job) {

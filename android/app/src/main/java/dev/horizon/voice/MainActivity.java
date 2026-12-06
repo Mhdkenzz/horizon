@@ -1,6 +1,7 @@
 package dev.horizon.voice;
 
 import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
@@ -10,7 +11,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.content.res.Configuration;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -26,17 +26,22 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.text.util.Linkify;
 import android.view.Gravity;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.Window;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -69,15 +74,21 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private SpeechRecognizer speech;
     private TextView status;
     private TextView titleView;
+    private ImageView avatar;
     private Button settingsButton;
     private LinearLayout transcript;
     private LinearLayout page;
     private LinearLayout composer;
+    private LinearLayout chatFooter;
     private View emptyState;
     private EditText apiKeyField;
     private EditText modelField;
-    private EditText hermesBaseField;
-    private EditText hermesTokenField;
+    private EditText slackChannelField;
+    private EditText slackHermesField;
+    private EditText slackBorisField;
+    private EditText slackTokenField;
+    private android.widget.CheckBox slackOptIn;
+    private android.widget.CheckBox slackPublicOptIn;
     private EditText questionField;
     private ScrollView setupPanel;
     private ScrollView conversationScroll;
@@ -88,6 +99,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private UiPalette ui;
     private boolean settingsOpen;
     private boolean tabletLayout;
+    private boolean scrollQueued;
+    private boolean smoothScrollQueued;
 
     private Button sendButton;
     private Button micButton;
@@ -135,7 +148,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         super.onCreate(saved);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
-        ui = new UiPalette(this);
+        ui = new UiPalette();
         styleSystemBars();
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         memory = new ChatMemoryStore(this);
@@ -163,23 +176,32 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 contentWidth, -1, Gravity.CENTER);
         root.addView(page, pageParams);
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout header = new FrameLayout(this);
+        LinearLayout identity = new LinearLayout(this);
+        identity.setOrientation(LinearLayout.VERTICAL);
+        identity.setGravity(Gravity.CENTER_HORIZONTAL);
+        avatar = new ImageView(this);
+        avatar.setImageResource(R.drawable.ic_arc_avatar);
+        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        int avatarDp = getResources().getConfiguration().screenHeightDp < 480 ? 38 : 66;
+        identity.addView(avatar, new LinearLayout.LayoutParams(dp(avatarDp), dp(avatarDp)));
         titleView = new TextView(this);
         titleView.setText("Arc");
-        titleView.setTextSize(24);
+        titleView.setTextSize(17);
         titleView.setTextColor(ui.onSurface);
         titleView.setTypeface(null, android.graphics.Typeface.BOLD);
-        header.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1));
-        settingsButton = button("Settings");
+        if (Build.VERSION.SDK_INT >= 28) titleView.setAccessibilityHeading(true);
+        titleView.setPadding(dp(16), dp(5), dp(16), dp(5));
+        titleView.setBackground(outlined(ui.surfaceContainer, 22, ui.outline));
+        identity.addView(titleView);
+        header.addView(identity, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        settingsButton = iconButton("Settings", R.drawable.ic_arc_menu, ui.onSurface);
         settingsButton.setId(R.id.setup_toggle);
-        settingsButton.setMinHeight(dp(48));
-        settingsButton.setMinWidth(dp(88));
-        settingsButton.setBackground(rippleBackground(ui.secondaryContainer, 24));
-        settingsButton.setTextColor(ui.onSecondaryContainer);
-        header.addView(settingsButton);
-        page.addView(header, new LinearLayout.LayoutParams(-1, dp(48)));
+        FrameLayout.LayoutParams menuSize = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.START);
+        menuSize.topMargin = dp(5);
+        header.addView(settingsButton, menuSize);
+        header.setMinimumHeight(dp(58));
+        page.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
         setupPanel = new ScrollView(this);
         setupPanel.setId(R.id.setup_panel);
@@ -201,24 +223,59 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         modelField = field("OpenRouter model", false);
         modelField.setText(prefs.getString("model", "nvidia/nemotron-3-ultra-550b-a55b:free"));
         setupContent.addView(modelField);
-        setupContent.addView(section("Hermes desktop"));
-        hermesBaseField = field("Private Hermes gateway HTTPS URL", false);
-        hermesBaseField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        hermesBaseField.setText(prefs.getString("hermes_api_base", ""));
-        setupContent.addView(hermesBaseField);
-        hermesTokenField = field("Hermes gateway token (leave blank to keep saved)", true);
-        hermesTokenField.setId(R.id.hermes_api_token);
-        setupContent.addView(hermesTokenField);
+        setupContent.addView(section("Slack handoffs"));
         TextView connectionsHint = new TextView(this);
         connectionsHint.setTextColor(ui.onSurfaceVariant);
-        connectionsHint.setText("Hermes handles work on the laptop. Boris handles cloud lookups, calendar and inboxes with read-only access to personal accounts.");
+        connectionsHint.setText("Arc uses Slack for Hermes and Boris. Personal inbox and calendar requests never go to Slack.");
         connectionsHint.setPadding(dp(4), dp(4), dp(4), dp(12));
         setupContent.addView(connectionsHint);
+
+        slackOptIn = new android.widget.CheckBox(this);
+        slackOptIn.setText("Send allowed tasks to this Slack channel");
+        slackOptIn.setMinHeight(dp(48));
+        slackOptIn.setChecked(prefs.getBoolean("slack_delegation_enabled", false));
+        slackOptIn.setButtonTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{ui.primary, ui.onSurfaceVariant}));
+        ArcMotion.press(slackOptIn);
+        setupContent.addView(slackOptIn);
+        slackChannelField = field("Slack channel ID", false);
+        slackChannelField.setText(prefs.getString("slack_channel", ""));
+        setupContent.addView(slackChannelField);
+        slackPublicOptIn = new android.widget.CheckBox(this);
+        slackPublicOptIn.setText("Allow limited, non-sensitive tasks in this workspace-wide channel");
+        slackPublicOptIn.setMinHeight(dp(48));
+        slackPublicOptIn.setChecked(!slackChannelField.getText().toString().isEmpty()
+                && slackChannelField.getText().toString().equals(prefs.getString("slack_public_channel", "")));
+        slackPublicOptIn.setButtonTintList(slackOptIn.getButtonTintList());
+        ArcMotion.press(slackPublicOptIn);
+        setupContent.addView(slackPublicOptIn);
+        slackChannelField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { slackPublicOptIn.setChecked(false); }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+        slackHermesField = field("Hermes Slack member ID", false);
+        slackHermesField.setText(prefs.getString("slack_hermes_member", ""));
+        setupContent.addView(slackHermesField);
+        slackBorisField = field("Boris Slack member ID", false);
+        slackBorisField.setText(prefs.getString("slack_boris_member", ""));
+        setupContent.addView(slackBorisField);
+        slackTokenField = field("Arc Slack bot token (leave blank to keep saved)", true);
+        slackTokenField.setId(R.id.slack_bot_token);
+        setupContent.addView(slackTokenField);
 
         Button save = button("Save settings");
         stylePrimaryButton(save);
         save.setOnClickListener(v -> saveSettings());
         setupContent.addView(save);
+
+        setupContent.addView(section("Voice"));
+        wakeWordButton = button("Wake word");
+        wakeWordButton.setId(R.id.wake_word_toggle);
+        wakeWordButton.setOnClickListener(v -> toggleWakeWord());
+        setupContent.addView(wakeWordButton);
+        updateWakeWordButton();
 
         setupPanel.addView(setupContent);
         LinearLayout.LayoutParams setupParams = new LinearLayout.LayoutParams(-1, 0, 1f);
@@ -229,22 +286,32 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         conversationScroll.setFillViewport(true);
         conversationScroll.setClipToPadding(false);
         conversationScroll.setVerticalScrollBarEnabled(false);
+        conversationScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         transcript = new LinearLayout(this);
         transcript.setOrientation(LinearLayout.VERTICAL);
+        transcript.setGravity(Gravity.BOTTOM);
         transcript.setPadding(dp(2), dp(12), dp(2), dp(16));
         emptyState = createEmptyState();
         transcript.addView(emptyState, new LinearLayout.LayoutParams(-1, -1));
         conversationScroll.addView(transcript);
         page.addView(conversationScroll, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        chatFooter = new LinearLayout(this);
+        chatFooter.setOrientation(LinearLayout.VERTICAL);
+        chatFooter.setPadding(0, dp(4), 0, 0);
+        page.addView(chatFooter, new LinearLayout.LayoutParams(-1, -2));
         status = new TextView(this);
         status.setTextColor(ui.onSurfaceVariant);
         status.setTextSize(12);
         status.setMaxLines(2);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        status.setPadding(dp(4), dp(8), dp(4), dp(4));
-        status.setText("Ready");
-        page.addView(status);
+        status.setPadding(dp(12), dp(7), dp(12), dp(7));
+        status.setBackground(roundedBackground(ui.secondaryContainer, 18));
+        status.setVisibility(View.GONE);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        LinearLayout.LayoutParams statusSize = new LinearLayout.LayoutParams(-2, -2);
+        statusSize.bottomMargin = dp(8);
+        chatFooter.addView(status, statusSize);
 
         activityCard = new LinearLayout(this);
         activityCard.setId(R.id.arc_task_activity);
@@ -263,70 +330,48 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             ArcTaskService.cancel(this);
         });
         activityCard.addView(cancelTask, new LinearLayout.LayoutParams(-2, dp(48)));
-        page.addView(activityCard, new LinearLayout.LayoutParams(-1, -2));
-
-        wakeWordButton = button("Wake");
-        wakeWordButton.setId(R.id.wake_word_toggle);
-        wakeWordButton.setContentDescription(prefs.getBoolean("wake_enabled", false)
-                ? "Stop listening for Arc" : "Start listening for Arc");
-        wakeWordButton.setTextSize(12);
-        wakeWordButton.setPadding(0, 0, 0, 0);
-        wakeWordButton.setMinWidth(dp(48));
-        wakeWordButton.setMinHeight(dp(48));
-        wakeWordButton.setBackground(roundedBackground(ui.surfaceContainer, 24));
-        wakeWordButton.setTextColor(ui.onSurfaceVariant);
-        wakeWordButton.setOnClickListener(v -> toggleWakeWord());
-        updateWakeWordButton();
+        LinearLayout.LayoutParams cardSize = new LinearLayout.LayoutParams(-1, -2);
+        cardSize.bottomMargin = dp(8);
+        chatFooter.addView(activityCard, cardSize);
 
         composer = new LinearLayout(this);
         composer.setId(R.id.composer);
         composer.setOrientation(LinearLayout.HORIZONTAL);
         composer.setGravity(Gravity.CENTER_VERTICAL);
-        composer.setPadding(0, dp(4), 0, dp(4));
-        questionField = field("Message Arc…", false);
+        composer.setPadding(dp(6), dp(3), dp(4), dp(3));
+        composer.setBackground(outlined(ui.surfaceContainer, 30, ui.outline));
+        questionField = field("Message Arc", false);
+        questionField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         questionField.setMinLines(1);
         questionField.setMaxLines(4);
-        questionField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        questionField.setImeOptions(EditorInfo.IME_ACTION_SEND);
-        questionField.setBackground(roundedBackground(ui.surfaceContainer, 24));
-        questionField.setPadding(dp(16), dp(12), dp(16), dp(12));
-        questionField.setTextSize(16);
+        questionField.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        questionField.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        questionField.setBackground(null);
+        questionField.setPadding(dp(14), dp(11), dp(6), dp(11));
         questionField.setMinHeight(dp(52));
         questionField.setId(R.id.message_input);
-        LinearLayout.LayoutParams composerFieldParams = new LinearLayout.LayoutParams(0, -2, 1);
-        composerFieldParams.rightMargin = dp(6);
-        composer.addView(questionField, composerFieldParams);
-        LinearLayout.LayoutParams wakeParams = new LinearLayout.LayoutParams(dp(56), dp(48));
-        wakeParams.rightMargin = dp(8);
-        composer.addView(wakeWordButton, wakeParams);
-        micButton = button("");
-        micButton.setContentDescription("Speak");
+        composer.addView(questionField, new LinearLayout.LayoutParams(0, -2, 1));
+        FrameLayout composerAction = new FrameLayout(this);
+        micButton = iconButton("Speak", R.drawable.ic_mic, ui.onSurface);
         micButton.setId(R.id.mic_button);
-        micButton.setBackground(roundedBackground(ui.secondaryContainer, 24));
-        micButton.setTextColor(ui.onSecondaryContainer);
-        micButton.setMinWidth(dp(48));
-        micButton.setMinHeight(dp(48));
-        micButton.setPadding(0, 0, 0, 0);
-        android.graphics.drawable.Drawable micIcon = getDrawable(R.drawable.ic_mic);
-        if (micIcon != null) micIcon.setTint(ui.onSecondaryContainer);
-        micButton.setCompoundDrawablesWithIntrinsicBounds(micIcon, null, null, null);
-        sendButton = button("");
+        micButton.setBackground(rippleBackground(Color.TRANSPARENT, 24));
+        sendButton = iconButton("Send message", R.drawable.ic_send, ui.onPrimary);
         sendButton.setId(R.id.send_button);
-        sendButton.setContentDescription("Send message");
-        sendButton.setMinWidth(dp(48));
-        sendButton.setMinHeight(dp(48));
-        sendButton.setPadding(0, 0, 0, 0);
         stylePrimaryButton(sendButton);
-        android.graphics.drawable.Drawable sendIcon = getDrawable(R.drawable.ic_send);
-        if (sendIcon != null) sendIcon.setTint(ui.onPrimary);
-        sendButton.setCompoundDrawablesWithIntrinsicBounds(sendIcon, null, null, null);
-        composer.addView(micButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(dp(48), dp(48));
-        sendParams.leftMargin = dp(6);
-        composer.addView(sendButton, sendParams);
-        page.addView(composer);
+        composerAction.addView(micButton, new FrameLayout.LayoutParams(-1, -1));
+        composerAction.addView(sendButton, new FrameLayout.LayoutParams(-1, -1));
+        composer.addView(composerAction, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        chatFooter.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        updateComposerAction(false);
         micButton.setOnClickListener(v -> startSpeechInput());
         sendButton.setOnClickListener(v -> submitQuestion());
+        questionField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { updateComposerAction(true); }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+        questionField.setOnFocusChangeListener((view, focused) ->
+                composer.setBackground(outlined(ui.surfaceContainer, 30, focused ? ui.focusOutline : ui.outline)));
         questionField.setOnEditorActionListener((view, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) { submitQuestion(); return true; }
             return false;
@@ -335,13 +380,16 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             Window window = getWindow();
             window.setDecorFitsSystemWindows(false);
             root.setOnApplyWindowInsetsListener((view, insets) -> {
+                boolean atBottom = !conversationScroll.canScrollVertically(1);
                 Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
                         | WindowInsets.Type.displayCutout());
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 page.setPadding(dp(16) + bars.left, dp(8) + bars.top, dp(16) + bars.right,
                         dp(8) + Math.max(bars.bottom, ime.bottom));
+                if (atBottom) scrollToLatest(false);
                 return insets;
             });
+            animateKeyboard(root);
         } else {
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 page.setPadding(dp(16) + insets.getSystemWindowInsetLeft(),
@@ -352,7 +400,79 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             });
         }
         setContentView(root);
+        page.setFocusableInTouchMode(true);
+        page.requestFocus();
         root.requestApplyInsets();
+    }
+
+    private void updateComposerAction(boolean animate) {
+        boolean hasDraft = !questionField.getText().toString().trim().isEmpty();
+        Button show = hasDraft ? sendButton : micButton;
+        Button hide = hasDraft ? micButton : sendButton;
+        boolean changed = hide.getVisibility() == View.VISIBLE;
+        hide.animate().cancel();
+        hide.setVisibility(View.GONE);
+        show.setVisibility(View.VISIBLE);
+        if (changed && animate) ArcMotion.enter(show, dp(3), 150);
+    }
+
+    @TargetApi(30)
+    private void animateKeyboard(View root) {
+        root.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
+                WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            private int finalBottom;
+
+            @Override public WindowInsetsAnimation.Bounds onStart(WindowInsetsAnimation animation,
+                    WindowInsetsAnimation.Bounds bounds) {
+                if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) {
+                    finalBottom = page.getPaddingBottom() - dp(8);
+                }
+                return bounds;
+            }
+
+            @Override public WindowInsets onProgress(WindowInsets insets, List<WindowInsetsAnimation> running) {
+                for (WindowInsetsAnimation animation : running) {
+                    if ((animation.getTypeMask() & WindowInsets.Type.ime()) == 0) continue;
+                    int bottom = insets.getInsets(WindowInsets.Type.ime() | WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout()).bottom;
+                    if (!settingsOpen && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                        chatFooter.setTranslationY(finalBottom - bottom);
+                    }
+                    break;
+                }
+                return insets;
+            }
+
+            @Override public void onEnd(WindowInsetsAnimation animation) {
+                if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) chatFooter.setTranslationY(0);
+            }
+        });
+    }
+
+    private void scrollToLatest(boolean animate) {
+        smoothScrollQueued |= animate;
+        if (scrollQueued) return;
+        scrollQueued = true;
+        ViewTreeObserver observer = conversationScroll.getViewTreeObserver();
+        observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                conversationScroll.getViewTreeObserver().removeOnPreDrawListener(this);
+                scrollQueued = false;
+                boolean smooth = smoothScrollQueued;
+                smoothScrollQueued = false;
+                finishScrollToLatest(smooth);
+                return true;
+            }
+        });
+        conversationScroll.invalidate();
+    }
+
+    private void finishScrollToLatest(boolean animate) {
+        if (settingsOpen || isDestroyed()) return;
+        int bottom = Math.max(0, transcript.getHeight() - conversationScroll.getHeight());
+        if (animate && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            conversationScroll.smoothScrollTo(0, bottom);
+        } else conversationScroll.scrollTo(0, bottom);
     }
 
     private void restoreLatestConversation() {
@@ -361,6 +481,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 List<ChatMemoryStore.Message> saved = memory.getArcMessages();
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
+                    boolean initial = rendered.isEmpty();
+                    boolean follow = initial || !conversationScroll.canScrollVertically(1);
                     int start = 0;
                     while (start < rendered.size() && start < saved.size()) {
                         ChatMemoryStore.Message a = rendered.get(start), b = saved.get(start);
@@ -374,12 +496,10 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                     }
                     for (int i = start; i < saved.size(); i++) {
                         ChatMemoryStore.Message message = saved.get(i);
-                        addMessageBubble(message.getRole(), message.getContent(), !rendered.isEmpty() && i == saved.size() - 1);
+                        addMessageBubble(message.getRole(), message.getContent(), !initial && follow && i == saved.size() - 1);
                     }
                     rendered = saved;
-                    if (start < saved.size()) {
-                        conversationScroll.post(() -> conversationScroll.smoothScrollTo(0, transcript.getHeight()));
-                    }
+                    if (follow && start < saved.size()) scrollToLatest(!initial);
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> setStatus("Local chat memory could not be loaded."));
@@ -389,8 +509,11 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
 
     private void updateTaskUi() {
         boolean busy = ArcTaskService.isActive();
+        boolean follow = !conversationScroll.canScrollVertically(1);
         sendButton.setEnabled(!busy);
         micButton.setEnabled(!busy);
+        sendButton.setAlpha(busy ? .45f : 1f);
+        micButton.setAlpha(busy ? .45f : 1f);
         wakeWordButton.setEnabled(!busy);
         SharedPreferences journal = ArcTaskService.journal(this);
         StringBuilder summary = new StringBuilder();
@@ -403,7 +526,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                     JSONObject row = rows.getJSONObject(i);
                     ArcOrchestrator.State state = ArcOrchestrator.State.valueOf(row.getString("state"));
                     running |= !state.terminal();
-                    canCancel |= state == ArcOrchestrator.State.QUEUED || state == ArcOrchestrator.State.ACCEPTED
+                    canCancel |= state == ArcOrchestrator.State.QUEUED || state == ArcOrchestrator.State.SENT
+                            || state == ArcOrchestrator.State.ACCEPTED
                             || state == ArcOrchestrator.State.RUNNING;
                     if (summary.length() > 0) summary.append('\n');
                     summary.append(row.getString("agent")).append(" · ")
@@ -411,12 +535,13 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 }
             } catch (Exception ignored) { /* The conversation remains usable if the journal is unreadable. */ }
         }
-        taskRows.setText(summary);
-        activityCard.setVisibility(!settingsOpen && running ? View.VISIBLE : View.GONE);
+        if (!android.text.TextUtils.equals(taskRows.getText(), summary)) taskRows.setText(summary);
+        ArcMotion.show(activityCard, !settingsOpen && running, dp(4));
         cancelTask.setEnabled(canCancel);
-        setStatus(busy ? (running ? "Working on your request" : "Arc is responding…") :
+        setStatus(busy ? (running ? "" : "Arc is responding…") :
                 journal.getBoolean("in_flight", false) ? "Arc was interrupted. Check the laptop before retrying a desktop request."
                 : journal.getBoolean("service_failed", false) ? "Android couldn't start Arc's task. Please try again." : "Ready");
+        if (follow && !settingsOpen) scrollToLatest(false);
     }
 
     private TextView section(String value) {
@@ -440,6 +565,12 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         return drawable(color, radiusDp);
     }
 
+    private GradientDrawable outlined(int color, int radiusDp, int border) {
+        GradientDrawable shape = drawable(color, radiusDp);
+        shape.setStroke(dp(1), border);
+        return shape;
+    }
+
     private RippleDrawable rippleBackground(int color, int radiusDp) {
         GradientDrawable shape = roundedBackground(color, radiusDp);
         GradientDrawable mask = roundedBackground(Color.WHITE, radiusDp);
@@ -459,33 +590,34 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             window.setNavigationBarColor(Color.TRANSPARENT);
             window.setDecorFitsSystemWindows(false);
             if (Build.VERSION.SDK_INT >= 29) window.setNavigationBarContrastEnforced(false);
-            window.getDecorView().setSystemUiVisibility(ui.dark
-                    ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            window.getDecorView().setSystemUiVisibility(0);
         } else {
             window.setStatusBarColor(ui.surface);
             window.setNavigationBarColor(ui.surface);
-            window.getDecorView().setSystemUiVisibility(ui.dark
-                    ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            window.getDecorView().setSystemUiVisibility(0);
         }
     }
 
     private void setSettingsOpen(boolean open) {
         if (settingsOpen == open) return;
+        boolean follow = !conversationScroll.canScrollVertically(1);
+        View focus = getCurrentFocus();
+        android.view.inputmethod.InputMethodManager keyboard =
+                getSystemService(android.view.inputmethod.InputMethodManager.class);
+        if (keyboard != null && focus != null) keyboard.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+        page.requestFocus();
         settingsOpen = open;
-        setupPanel.setVisibility(open ? View.VISIBLE : View.GONE);
-        conversationScroll.setVisibility(open ? View.GONE : View.VISIBLE);
-        status.setVisibility(open ? View.GONE : View.VISIBLE);
-        composer.setVisibility(open ? View.GONE : View.VISIBLE);
+        ArcMotion.show(setupPanel, open, dp(8));
+        ArcMotion.show(conversationScroll, !open, dp(5));
+        chatFooter.setTranslationY(0);
+        ArcMotion.show(chatFooter, !open, 0);
+        avatar.setVisibility(open ? View.GONE : View.VISIBLE);
+        if (!open) ArcMotion.enter(avatar, dp(4), 180);
         titleView.setText(open ? "Settings" : "Arc");
-        settingsButton.setText(open ? "Back" : "Settings");
+        settingsButton.setContentDescription(open ? "Back to chat" : "Settings");
+        setButtonIcon(settingsButton, open ? R.drawable.ic_arc_back : R.drawable.ic_arc_menu, ui.onSurface);
         updateTaskUi();
-        if (open) {
-            android.view.inputmethod.InputMethodManager keyboard =
-                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (keyboard != null) keyboard.hideSoftInputFromWindow(questionField.getWindowToken(), 0);
-            setupPanel.setAlpha(0f);
-            setupPanel.animate().alpha(1f).setDuration(160).start();
-        }
+        if (!open && follow) scrollToLatest(false);
     }
 
     @Override public void onBackPressed() {
@@ -503,7 +635,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         content.setPadding(dp(28), dp(16), dp(28), dp(24));
 
         TextView greeting = new TextView(this);
-        greeting.setText("Ready when you are.");
+        greeting.setText("What’s on your mind?");
         greeting.setTextColor(ui.onSurface);
         greeting.setTextSize(28);
         greeting.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -532,37 +664,35 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         rowParams.bottomMargin = dp(12);
         transcript.addView(row, rowParams);
 
-        TextView speaker = new TextView(this);
-        speaker.setText(fromUser ? "You" : "Arc");
-        speaker.setTextColor(fromUser ? ui.primary : ui.onSurfaceVariant);
-        speaker.setTextSize(12);
-        speaker.setTypeface(null, android.graphics.Typeface.BOLD);
-        speaker.setPadding(dp(4), 0, dp(4), dp(4));
-        row.addView(speaker);
-
         TextView bubble = new TextView(this);
         bubble.setText(content);
-        bubble.setTextColor(fromUser ? ui.onPrimaryContainer : ui.onSecondaryContainer);
+        bubble.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View view,
+                    android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(view, info);
+                info.setText(new android.text.SpannableStringBuilder(fromUser ? "You: " : "Arc: ")
+                        .append(info.getText()));
+            }
+        });
+        bubble.setTextColor(fromUser ? Color.WHITE : ui.onSecondaryContainer);
+        bubble.setLinkTextColor(fromUser ? Color.WHITE : ui.primary);
         bubble.setTextSize(16);
-        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
-        bubble.setBackground(roundedBackground(
-                fromUser ? ui.primaryContainer : ui.secondaryContainer, 20));
+        bubble.setLineSpacing(dp(4), 1f);
+        bubble.setPadding(dp(16), dp(12), dp(16), dp(12));
+        GradientDrawable fill = fromUser
+                ? new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{ui.coralTop, ui.coralBottom})
+                : drawable(ui.secondaryContainer, 24);
+        fill.setCornerRadius(dp(24));
+        bubble.setBackground(fill);
         bubble.setMaxWidth(dp(tabletLayout ? 680 : 360));
         bubble.setTextIsSelectable(true);
         Linkify.addLinks(bubble, Linkify.WEB_URLS | Linkify.EMAIL_ADDRESSES);
         bubble.setMovementMethod(LinkMovementMethod.getInstance());
         LinearLayout.LayoutParams bubbleParams = new LinearLayout.LayoutParams(-2, -2);
-        bubbleParams.leftMargin = fromUser ? dp(40) : 0;
-        bubbleParams.rightMargin = fromUser ? 0 : dp(40);
+        bubbleParams.setMarginStart(fromUser ? dp(40) : 0);
+        bubbleParams.setMarginEnd(fromUser ? 0 : dp(40));
         row.addView(bubble, bubbleParams);
-        if (animate) {
-            row.setAlpha(0f);
-            row.setTranslationY(dp(6));
-            row.animate().alpha(1f).translationY(0f).setDuration(140).start();
-        }
-        if (animate && conversationScroll != null) {
-            conversationScroll.post(() -> conversationScroll.smoothScrollTo(0, transcript.getHeight()));
-        }
+        if (animate) ArcMotion.enter(row, dp(9), 210);
     }
 
     private EditText field(String hint, boolean password) {
@@ -595,35 +725,72 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         button.setMinHeight(dp(48));
         button.setTextColor(ui.onSurface);
         button.setBackground(rippleBackground(ui.surfaceContainer, 20));
+        ArcMotion.press(button);
         return button;
+    }
+
+    private Button iconButton(String label, int icon, int color) {
+        Button button = button("");
+        button.setContentDescription(label);
+        button.setMinWidth(dp(48));
+        button.setPadding(dp(12), dp(12), dp(12), dp(12));
+        setButtonIcon(button, icon, color);
+        button.setBackground(rippleBackground(ui.surfaceContainer, 24));
+        return button;
+    }
+
+    private void setButtonIcon(Button button, int icon, int color) {
+        android.graphics.drawable.Drawable drawable = getDrawable(icon).mutate();
+        drawable.setTint(color);
+        drawable.setBounds(0, 0, dp(24), dp(24));
+        button.setCompoundDrawables(drawable, null, null, null);
     }
 
     private int dp(int value) { return (int) (value * getResources().getDisplayMetrics().density); }
 
     private void saveSettings() {
         try {
-            String base = hermesBaseField.getText().toString().trim();
-            String token = hermesTokenField.getText().toString().trim();
-            String oldBase = prefs.getString("hermes_api_base", "");
-            if (!base.isEmpty() && !HermesTaskClient.validBase(base)) {
-                Toast.makeText(this, "Enter a private HTTPS gateway URL, optionally ending in /p/profile.", Toast.LENGTH_LONG).show();
-                return;
-            }
-            if (!base.isEmpty() && !base.equals(oldBase) && token.isEmpty()) {
-                Toast.makeText(this, "Enter the token for the new Hermes gateway.", Toast.LENGTH_LONG).show();
+            if (!slackTokenField.isEnabled()) return;
+            boolean slackEnabled = slackOptIn.isChecked();
+            String channel = slackChannelField.getText().toString().trim();
+            String hermes = slackHermesField.getText().toString().trim();
+            String boris = slackBorisField.getText().toString().trim();
+            if (slackEnabled && (!SlackTaskClient.validChannel(channel) || !SlackTaskClient.validMember(hermes)
+                    || !SlackTaskClient.validMember(boris) || hermes.equals(boris))) {
+                Toast.makeText(this, "Enter a Slack channel ID and distinct member IDs for Hermes and Boris.", Toast.LENGTH_LONG).show();
                 return;
             }
             String enteredKey = apiKeyField.getText().toString().trim();
             if (!enteredKey.isEmpty()) secrets.put("openrouter_key", enteredKey);
-            // Bind the token to its destination even if a preference write fails.
-            if (base.isEmpty()) secrets.remove("hermes_connection");
-            else if (!token.isEmpty()) secrets.put("hermes_connection", new JSONObject().put("base", base).put("token", token).toString());
             boolean settingsSaved = prefs.edit().putString("model", modelField.getText().toString().trim())
-                    .putString("hermes_api_base", base).commit();
+                    .putString("slack_channel", channel)
+                    .putString("slack_public_channel", slackEnabled && slackPublicOptIn.isChecked() ? channel : "")
+                    .putString("slack_hermes_member", hermes).putString("slack_boris_member", boris)
+                    .putBoolean("slack_delegation_enabled", slackEnabled).commit();
             if (!settingsSaved) throw new IllegalStateException("Settings could not be written to device storage.");
             apiKeyField.setText("");
-            hermesTokenField.setText("");
-            Toast.makeText(this, "Settings saved.", Toast.LENGTH_SHORT).show();
+            String slackToken = slackTokenField.getText().toString().trim();
+            if (slackToken.isEmpty()) {
+                Toast.makeText(this, "Settings saved.", Toast.LENGTH_SHORT).show();
+            } else {
+                slackTokenField.setEnabled(false);
+                worker.execute(() -> {
+                    String message;
+                    try {
+                        new SlackClient(this, secrets).connectWithBotToken(slackToken);
+                        message = "Settings saved. Arc's Slack bot token was verified.";
+                    } catch (Exception failure) {
+                        message = "Settings saved, but Slack could not verify the new Arc bot token.";
+                    }
+                    String notice = message;
+                    runOnUiThread(() -> {
+                        if (isDestroyed()) return;
+                        slackTokenField.setText("");
+                        slackTokenField.setEnabled(true);
+                        Toast.makeText(this, notice, Toast.LENGTH_LONG).show();
+                    });
+                });
+            }
         } catch (Exception error) {
             Toast.makeText(this, "Could not save settings.", Toast.LENGTH_LONG).show();
         }
@@ -772,13 +939,13 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private void updateWakeWordButton() {
         if (wakeWordButton == null || prefs == null) return;
         boolean enabled = prefs.getBoolean("wake_enabled", false);
-        wakeWordButton.setText("Wake");
+        wakeWordButton.setText(enabled ? "Turn off wake word" : "Turn on wake word");
         wakeWordButton.setContentDescription(enabled
                 ? "Stop listening for Arc" : "Start listening for Arc");
         wakeWordButton.setSelected(enabled);
         wakeWordButton.setBackground(rippleBackground(
-                enabled ? ui.primaryContainer : ui.surfaceContainer, 24));
-        wakeWordButton.setTextColor(enabled ? ui.onPrimaryContainer : ui.onSurfaceVariant);
+                enabled ? ui.wakeActive : ui.surfaceContainer, 24));
+        wakeWordButton.setTextColor(enabled ? ui.primary : ui.onSurfaceVariant);
     }
 
 
@@ -800,6 +967,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         }
         if (prefs.getBoolean("wake_enabled", false)) stopService(new Intent(this, WakeWordService.class));
         questionField.setText("");
+        ArcMotion.enter(avatar, dp(3), 200);
+        scrollToLatest(false);
         updateTaskUi();
     }
 
@@ -922,7 +1091,15 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
 
     private void setStatus(String value) {
         if (status == null) return;
-        status.setText(value);
+        boolean show = value != null && !value.isEmpty() && !value.equals("Ready");
+        boolean follow = !conversationScroll.canScrollVertically(1);
+        boolean changed = !android.text.TextUtils.equals(status.getText(), value);
+        if (changed) status.setText(value);
+        ArcMotion.show(status, show, dp(3));
+        if (changed && follow && !settingsOpen) scrollToLatest(false);
+        if (changed && show && settingsOpen && !ArcTaskService.isActive()) {
+            Toast.makeText(this, value, Toast.LENGTH_SHORT).show();
+        }
         String normalized = value == null ? "" : value.toLowerCase(Locale.ROOT);
         status.setTextColor(normalized.contains("failed") || normalized.contains("could not")
                 || normalized.contains("error") ? ui.error
@@ -932,57 +1109,21 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     }
 
     private static final class UiPalette {
-        final boolean dark;
-        final int primary;
-        final int onPrimary;
-        final int primaryContainer;
-        final int onPrimaryContainer;
-        final int secondaryContainer;
-        final int onSecondaryContainer;
-        final int surface;
-        final int surfaceContainer;
-        final int onSurface;
-        final int onSurfaceVariant;
-        final int ripple;
-        final int error;
-
-        UiPalette(Context context) {
-            dark = (context.getResources().getConfiguration().uiMode
-                    & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-            if (dark) {
-                primary = systemColor(context, "system_accent1_200", 0xffb0c8f9);
-                onPrimary = 0xff1f3555;
-                primaryContainer = systemColor(context, "system_accent1_800", 0xff354a6b);
-                onPrimaryContainer = systemColor(context, "system_accent1_100", 0xffd9e2ff);
-                secondaryContainer = systemColor(context, "system_accent2_800", 0xff3d4355);
-                onSecondaryContainer = systemColor(context, "system_accent2_100", 0xffe1e2f2);
-                surface = systemColor(context, "system_neutral1_900", 0xff111318);
-                surfaceContainer = systemColor(context, "system_neutral1_800", 0xff1e222a);
-                onSurface = systemColor(context, "system_neutral1_100", 0xffe2e2e9);
-                onSurfaceVariant = systemColor(context, "system_neutral2_200", 0xffc4c6d0);
-                ripple = 0x33ffffff;
-                error = 0xffffb4ab;
-            } else {
-                primary = systemColor(context, "system_accent1_600", 0xff3f5f90);
-                onPrimary = Color.WHITE;
-                primaryContainer = systemColor(context, "system_accent1_100", 0xffd9e2ff);
-                onPrimaryContainer = systemColor(context, "system_accent1_900", 0xff1b3a66);
-                secondaryContainer = systemColor(context, "system_accent2_100", 0xffdce2f4);
-                onSecondaryContainer = systemColor(context, "system_accent2_900", 0xff252b3a);
-                surface = systemColor(context, "system_neutral1_10", 0xfff9f9ff);
-                surfaceContainer = systemColor(context, "system_neutral1_100", 0xffeff0f7);
-                onSurface = systemColor(context, "system_neutral1_900", 0xff191c22);
-                onSurfaceVariant = systemColor(context, "system_neutral2_700", 0xff44474f);
-                ripple = 0x1f000000;
-                error = 0xffb3261e;
-            }
-        }
-
-        private static int systemColor(Context context, String name, int fallback) {
-            if (Build.VERSION.SDK_INT < 31) return fallback;
-            int id = context.getResources().getIdentifier(name, "color", "android");
-            return id == 0 ? fallback : context.getResources().getColor(id, context.getTheme());
-        }
+        final int primary = 0xffff886f;
+        final int coralTop = 0xffa73d2e;
+        final int coralBottom = 0xffc04f40;
+        final int onPrimary = 0xff21100d;
+        final int wakeActive = 0xff53302a;
+        final int secondaryContainer = 0xff242424;
+        final int onSecondaryContainer = 0xfffaf7f6;
+        final int surface = 0xff000000;
+        final int surfaceContainer = 0xff2b2b2b;
+        final int onSurface = 0xfffaf7f6;
+        final int onSurfaceVariant = 0xffbcb6b4;
+        final int outline = 0xff484442;
+        final int focusOutline = 0xffce7768;
+        final int ripple = 0x38ffffff;
+        final int error = 0xffffb4ab;
     }
 
     @Override public void onInit(int result) {

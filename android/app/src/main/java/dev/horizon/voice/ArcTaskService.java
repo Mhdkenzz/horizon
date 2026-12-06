@@ -147,27 +147,24 @@ public final class ArcTaskService extends Service {
                             lessons.observe(job, update);
                             saveLessons(lessons);
                         }
-                        if (update.state == State.ACCEPTED) {
-                            // Failure to show the acknowledgement must not interrupt tracking the remote job.
-                            try { memory.completeTurn(turn, update.detail, System.currentTimeMillis()); }
-                            catch (RuntimeException ignored) { }
-                        }
+                        saveDelivery(memory, turn, update);
                         publish();
                     }, cancelled::get);
                 } else if (plan.reply != null) {
                     reply = plan.reply;
                 } else if (plan.lookupFallback != null) {
-                    reply = lookup(prompt);
+                    reply = lookup(plan.lookupFallback.request);
                     if (reply == null) {
                         jobs.put(plan.lookupFallback, Update.of(State.QUEUED, ""));
                         publish();
                         Update result = delegate(plan.lookupFallback, update -> {
                             jobs.put(plan.lookupFallback, update);
+                            saveDelivery(memory, turn, update);
                             publish();
                         }, cancelled::get);
                         jobs.put(plan.lookupFallback, result);
                         publish();
-                        reply = "Arc couldn't finish the web lookup. " + result.detail;
+                        reply = ArcOrchestrator.report(plan.lookupFallback, result);
                     }
                 } else {
                     reply = chat(prompt, memory.buildContext(turn, prompt));
@@ -185,9 +182,16 @@ public final class ArcTaskService extends Service {
         boolean finalSaved = saved;
         main.post(() -> {
             answerSaved = finalSaved;
+            notifyResult();
             changed();
             speak(finalReply);
         });
+    }
+
+    private void saveDelivery(ChatMemoryStore memory, ChatMemoryStore.Turn turn, Update update) {
+        if (update.state != State.SENT) return;
+        try { memory.completeTurn(turn, update.detail, System.currentTimeMillis()); }
+        catch (RuntimeException ignored) { /* A storage error must not interrupt reply tracking. */ }
     }
 
     private String chat(String prompt, ChatMemoryStore.ContextSnapshot context) throws Exception {
@@ -234,18 +238,8 @@ public final class ArcTaskService extends Service {
 
     private Update delegate(ArcOrchestrator.Job job, java.util.function.Consumer<Update> progress,
                             java.util.function.BooleanSupplier stop) throws Exception {
-        if (!job.capability.desktop()) return ArcOrchestrator.borisBlocked(job);
-        if (job.capability == ArcOrchestrator.Capability.DESKTOP_OTHER) {
-            return Update.of(State.BLOCKED, "This belongs on the laptop, but Arc can only hand off window placement, opening a named installed app, and checking open apps. Nothing was run.");
-        }
-        String connection = new SecretStore(this).get("hermes_connection");
-        JSONObject config = connection.isEmpty() ? new JSONObject() : new JSONObject(connection);
-        String base = config.optString("base");
-        String token = config.optString("token");
-        if (!HermesTaskClient.validBase(base) || token.isEmpty()) {
-            return Update.of(State.BLOCKED, "No private Hermes Runs connection is configured. Add the private laptop gateway in Settings. No desktop task was sent.");
-        }
-        return new HermesTaskClient(base, token).run(job, progress, stop);
+        SharedPreferences settings = getSharedPreferences("settings", MODE_PRIVATE);
+        return new SlackTaskClient(settings, new SlackClient(this, new SecretStore(this))).delegate(job, progress, stop);
     }
 
     private void publish() {
@@ -334,9 +328,13 @@ public final class ArcTaskService extends Service {
         ending = true;
         active = false;
         stopForeground(STOP_FOREGROUND_REMOVE);
-        notifications.notify(RESULT_ID, notification(answerSaved ? "Result available in Arc" : "Arc couldn't save the result", false, false));
+        if (!answerSaved) notifyResult();
         stopSelf(turnStartId);
         changed();
+    }
+
+    private void notifyResult() {
+        notifications.notify(RESULT_ID, notification(answerSaved ? "Arc has an update" : "Arc couldn't save the result", false, false));
     }
 
     @Override public void onTimeout(int startId, int foregroundServiceType) {

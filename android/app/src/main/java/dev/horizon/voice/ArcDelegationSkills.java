@@ -27,6 +27,9 @@ final class ArcDelegationSkills {
             + "([\\p{L}][\\p{L}\\p{N} -]{0,49}?)(?: app)?(?: on " + DEVICE + ")?[.!]?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern STATUS = Pattern.compile("^" + LEAD + "(?:" + HERMES + ")?(?:what(?:'s| is) (?:open|running)|"
             + "(?:show|list|check)(?: me)? (?:the |my )?(?:open (?:apps|windows)|running apps))(?: on " + DEVICE + ")?[?.!]?$");
+    private static final Pattern NAMED_STATUS = Pattern.compile("^" + LEAD + "(?:" + HERMES + ")?is (?:the )?"
+            + "([\\p{L}][\\p{L}\\p{N} -]{0,49}?)(?: app)? (?:open|running) on " + DEVICE + "[?.!]?$",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern ACTION = Pattern.compile("^" + LEAD + "(?:" + HERMES + ")?"
             + "(?:open|launch|bring up|close|find|search|show|list|check|read|write|copy|move|delete|run|install|restart|switch|turn|"
             + "what(?:'s| is| are)|which)\\b");
@@ -36,12 +39,21 @@ final class ArcDelegationSkills {
 
     static Job computer(String part) {
         String text = normalize(part);
+        if (statusApp(part) != null) return new Job(Capability.DESKTOP_STATUS, part);
         boolean explicit = LOCAL.matcher(text).find() || NAMED.matcher(text).find();
         if (!explicit || !ACTION.matcher(text).find()) return null;
         String app = appName(part);
         if (app != null) return new Job(Capability.DESKTOP_APP, part);
         if (STATUS.matcher(text).matches()) return new Job(Capability.DESKTOP_STATUS, "Report the currently open app windows on the laptop, without reading their contents.");
         return new Job(Capability.DESKTOP_OTHER, part);
+    }
+
+    static String statusApp(String request) {
+        Matcher match = NAMED_STATUS.matcher(request.trim());
+        if (!match.matches()) return null;
+        String app = match.group(1).trim();
+        return normalize(app).matches(".*\\b(?:my|our|and|then|in|on|from|file|folder|window|tab|document)\\b.*")
+                ? null : app;
     }
 
     static String appName(String request) {
