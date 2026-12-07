@@ -305,7 +305,7 @@ public final class ArcTaskService extends Service {
                 @Override public void onDone(String id) { main.post(ArcTaskService.this::finish); }
                 @Override public void onError(String id) { main.post(ArcTaskService.this::finish); }
             });
-            String speech = result.replaceAll("\\[([^]]+)]\\((https?://[^)]+)\\)", "$1").replaceAll("https?://\\S+", "");
+            String speech = ArcReplyFormat.parse(result).text.replaceAll("https?://\\S+", "");
             if (speech.length() > 1200) speech = speech.substring(0, 1200) + ". See Arc for the full result.";
             if (tts.speak(speech, TextToSpeech.QUEUE_FLUSH, null, "arc-final") == TextToSpeech.ERROR) finish();
         }));

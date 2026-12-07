@@ -25,7 +25,7 @@ final class ArcOrchestrator {
     }
 
     enum State {
-        QUEUED, SENT, ACCEPTED, RUNNING, STOPPING, COMPLETED, BLOCKED, FAILED, TIMED_OUT, CANCELLED;
+        QUEUED, SENT, REPLIED, ACCEPTED, RUNNING, STOPPING, COMPLETED, BLOCKED, FAILED, TIMED_OUT, CANCELLED;
         boolean terminal() {
             return this == COMPLETED || this == BLOCKED || this == FAILED || this == TIMED_OUT || this == CANCELLED;
         }
@@ -99,6 +99,9 @@ final class ArcOrchestrator {
     private static final Pattern READ = Pattern.compile("^" + LEAD
             + "(?:check|look (?:at|for|in|up)|search|read|review|triage|summari[sz]e|list|show|find|fetch|what(?:'s| is| are)|when (?:is|are)|do i have)\\b");
     private static final Pattern PUBLIC_LOOKUP = Pattern.compile("^" + LEAD + "(?:look up|search (?:the web|online)(?: for)?|find online)\\b");
+    private static final Pattern USAGE_ALERT = Pattern.compile("^" + LEAD
+            + "(?:tell|notify|alert|remind) me (?:when|if) (?:my )?codex usage "
+            + "(?:hits?|reaches?|passes?|exceeds?|drops? to) \\d{1,3}\\s*(?:%|percent)(?:\\s+(?:used|left|remaining))?[.!?]*$");
     private static final Pattern CLAUSE_BREAK = Pattern.compile(
             "(?i)\\s+and\\s+(?:then\\s+)?(?=(?:please\\s+)?(?:check|read|review|triage|look|ask|tell|move|restore|find|show|search|what|open|launch|list)\\b)"
                     + "|[.!?]\\s+(?:and\\s+)?also(?:,\\s*|\\s+)|[;\\n]+");
@@ -117,6 +120,9 @@ final class ArcOrchestrator {
         String normalized = request.trim().replace('’', '\'').toLowerCase(Locale.ROOT);
         if (normalized.matches("(?:hey|hi|hello)(?:[, ]+arc)?(?:[, ]+(?:what's up|how are you))?[.!? ]*")) {
             return new Plan(Collections.emptyList(), "Hey! I'm here. What can I help with?", false);
+        }
+        if (USAGE_ALERT.matcher(normalized).matches()) {
+            return new Plan(Collections.emptyList(), "I can't monitor Codex usage or send an alert yet.", true);
         }
         boolean mail = MAIL.matcher(normalized).find();
         if (mail && MAIL_MUTATION.matcher(normalized).find()) {

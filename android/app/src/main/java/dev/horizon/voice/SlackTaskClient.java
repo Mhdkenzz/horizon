@@ -96,7 +96,7 @@ final class SlackTaskClient {
                             nextPoll[0] = SystemClock.elapsedRealtime() + limited.delayMs;
                             return Collections.emptyList();
                         } catch (Exception failure) { throw new IllegalStateException("Slack reply lookup failed", failure); }
-                    }, body -> result(job, root, body), progress, stop);
+                    }, body -> result(job, root, body), progress, stop, job);
         } catch (RuntimeException failure) {
             return new Update(State.FAILED, root, "Sent to Slack, but replies could not be read. Check the thread before retrying.");
         }
@@ -152,7 +152,8 @@ final class SlackTaskClient {
                 }
                 break;
             default:
-                rules = "Look up public information only. Do not access personal accounts or modify anything. Return a concise answer with public sources.";
+                query = query.replaceFirst("(?i)^(?:please )?(?:ask|tell) boris to ", "");
+                rules = "Look up public information only. Do not access personal accounts or modify anything. Lead with the answer, use one to three short sentences when enough, and cite public sources using labeled Markdown links. Use bullets instead of tables if needed.";
         }
         return "ARC_TASK " + job.id + " " + job.capability.name() + "\n"
                 + "Reply only in this thread; do not mention any agents. Keep the status line plain, with no code fences. "

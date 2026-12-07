@@ -39,7 +39,16 @@ public final class ArcOrchestratorTest {
         coordinatesBothSpecialistsWithoutNamingThem();
         leavesPrivateLookupOutOfPublicHandoff();
         dependentHandoffRequiresSeparateRequests();
-        System.out.println("Arc: 26 host tests passed");
+        unsupportedUsageAlertIsNotAWebQuestion();
+        System.out.println("Arc: 27 host tests passed");
+    }
+
+    private static void unsupportedUsageAlertIsNotAWebQuestion() {
+        ArcOrchestrator.Plan plan = ArcOrchestrator.plan("Tell me when codex usage hits 30 % used");
+        check(plan.jobs.isEmpty() && plan.lookupFallback == null && plan.reply != null
+                && plan.reply.contains("can't monitor"), "Say no alert was set instead of researching thresholds");
+        check(ArcOrchestrator.plan("When does Codex usage reset?").reply == null,
+                "A question about usage is still a chat request");
     }
 
     private static void coordinatesBothSpecialistsWithoutNamingThem() {

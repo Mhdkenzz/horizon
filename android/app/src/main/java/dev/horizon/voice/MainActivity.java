@@ -14,6 +14,7 @@ import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Typeface;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Bundle;
@@ -28,7 +29,12 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Spannable;
+import android.text.SpannableString;
 import android.text.TextWatcher;
+import android.text.style.StyleSpan;
+import android.text.style.TypefaceSpan;
+import android.text.style.URLSpan;
 import android.text.util.Linkify;
 import android.view.Gravity;
 import android.view.WindowInsets;
@@ -527,6 +533,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                     ArcOrchestrator.State state = ArcOrchestrator.State.valueOf(row.getString("state"));
                     running |= !state.terminal();
                     canCancel |= state == ArcOrchestrator.State.QUEUED || state == ArcOrchestrator.State.SENT
+                            || state == ArcOrchestrator.State.REPLIED
                             || state == ArcOrchestrator.State.ACCEPTED
                             || state == ArcOrchestrator.State.RUNNING;
                     if (summary.length() > 0) summary.append('\n');
@@ -665,7 +672,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         transcript.addView(row, rowParams);
 
         TextView bubble = new TextView(this);
-        bubble.setText(content);
+        bubble.setText(fromUser ? content : formattedReply(content));
         bubble.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View view,
                     android.view.accessibility.AccessibilityNodeInfo info) {
@@ -686,13 +693,30 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         bubble.setBackground(fill);
         bubble.setMaxWidth(dp(tabletLayout ? 680 : 360));
         bubble.setTextIsSelectable(true);
-        Linkify.addLinks(bubble, Linkify.WEB_URLS | Linkify.EMAIL_ADDRESSES);
+        if (fromUser) Linkify.addLinks(bubble, Linkify.WEB_URLS | Linkify.EMAIL_ADDRESSES);
         bubble.setMovementMethod(LinkMovementMethod.getInstance());
         LinearLayout.LayoutParams bubbleParams = new LinearLayout.LayoutParams(-2, -2);
         bubbleParams.setMarginStart(fromUser ? dp(40) : 0);
         bubbleParams.setMarginEnd(fromUser ? 0 : dp(40));
         row.addView(bubble, bubbleParams);
         if (animate) ArcMotion.enter(row, dp(9), 210);
+    }
+
+    private static CharSequence formattedReply(String content) {
+        ArcReplyFormat reply = ArcReplyFormat.parse(content);
+        SpannableString styled = new SpannableString(reply.text);
+        for (ArcReplyFormat.Style style : reply.styles) {
+            Object span;
+            switch (style.kind) {
+                case "bold": span = new StyleSpan(Typeface.BOLD); break;
+                case "italic": span = new StyleSpan(Typeface.ITALIC); break;
+                case "code": span = new TypefaceSpan("monospace"); break;
+                case "link": span = new URLSpan(style.url); break;
+                default: continue;
+            }
+            styled.setSpan(span, style.start, style.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return styled;
     }
 
     private EditText field(String hint, boolean password) {

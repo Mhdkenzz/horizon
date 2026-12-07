@@ -21,17 +21,44 @@ public final class SlackTaskSessionTest {
                         reply("U99999999", ROOT, "ARC_RESULT " + ID + "\nWrong agent"),
                         reply(PEER, "1796475111.000000", "ARC_RESULT " + ID + "\nWrong thread"),
                         reply(PEER, ROOT, "ARC_RESULT unrelated\nWrong job"),
-                        reply(PEER, ROOT, "Done, I think"),
                         reply(PEER, "", ticks.get() == 0 ? "ARC_ACCEPTED " + ID : "ARC_RESULT " + ID + "\nObserved")),
                 body -> new Update(State.COMPLETED, ROOT, body), update -> progress.add(update.state), () -> false);
         check(result.state == State.COMPLETED && "Observed".equals(result.detail), "Only a correlated final reply counts");
         check(progress.equals(Arrays.asList(State.ACCEPTED)), "Only a correlated acknowledgment marks acceptance");
 
         ticks.set(0);
+        progress.clear();
         Update timeout = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 1,
-                () -> Arrays.asList(reply(PEER, ROOT, "I'm on it")), body -> { throw new AssertionError(); },
-                update -> { throw new AssertionError(); }, () -> false);
-        check(timeout.state == State.TIMED_OUT && timeout.detail.contains("not confirmed"), "A Slack post or informal reply is not acceptance");
+                () -> Arrays.asList(reply(PEER, ROOT, "Boris here. I got your message directly from the Arc bot.")),
+                body -> { throw new AssertionError("Receipt is not a result"); }, update -> progress.add(update.state), () -> false);
+        check(timeout.state == State.TIMED_OUT && timeout.detail.contains("replied in Slack"),
+                "Report the real reply even when it doesn't finish the task");
+        check(progress.size() == 1 && !progress.contains(State.ACCEPTED), "Receipt is progress, not acceptance");
+
+        ArcOrchestrator.Job chicago = ArcOrchestrator.plan("Ask Boris to look up the population of Chicago").jobs.get(0);
+        String answer = "Chicago's population is 2,721,308 (2024 estimate).";
+        ticks.set(0);
+        Update lookup = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, chicago.id, 30_000,
+                () -> Arrays.asList(
+                        reply("U99999999", ROOT, answer),
+                        reply(PEER, "1796475111.000000", answer),
+                        reply(PEER, "", answer),
+                        reply(PEER, ROOT, "The population of Boston is 675,647."),
+                        reply(PEER, ROOT, "I'll look up the population of Chicago. Task ID " + chicago.id),
+                        reply(PEER, ROOT, "I couldn't verify Chicago's population. An old source says 2,000,000."),
+                        reply(PEER, ROOT, "```\nARC_RESULT wrong-task\n" + answer + "\n```"),
+                        reply(PEER, ROOT, ticks.get() == 0 ? "Boris here. I got your message." : answer)),
+                body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, chicago);
+        check(lookup.state == State.COMPLETED && answer.equals(lookup.detail) && ticks.get() > 0,
+                "Only a plain population answer for the requested city from the expected agent and thread finishes the lookup");
+
+        ticks.set(0);
+        Update flattened = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, chicago.id, 1,
+                () -> Arrays.asList(reply(PEER, ROOT, "ARC_RESULT " + chicago.id + "0 Wrong task"),
+                        reply(PEER, ROOT, "ARC_RESULT " + chicago.id + " " + answer)),
+                body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, chicago);
+        check(flattened.state == State.COMPLETED && answer.equals(flattened.detail),
+                "Accept Slack's flattened result only with the exact task ID and a nonempty body");
 
         Update stopped = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
                 () -> { throw new AssertionError(); }, body -> { throw new AssertionError(); }, update -> { }, () -> true);

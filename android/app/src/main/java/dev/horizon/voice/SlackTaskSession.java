@@ -9,12 +9,17 @@ import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 
 /** A Slack delivery receipt is not an agent receipt. Only the expected peer can settle its job. */
 final class SlackTaskSession {
+    private static final Pattern POPULATION_REQUEST = Pattern.compile(
+            "(?i)^(?:please )?(?:(?:ask|tell) boris to )?look up (?:the )?population of ([\\p{L}][\\p{L} .'-]{0,39}?)[?.!]?$",
+            Pattern.UNICODE_CASE);
     static final class Reply {
         final String user, thread, timestamp, text;
         Reply(String user, String thread, String timestamp, String text) {
@@ -35,9 +40,18 @@ final class SlackTaskSession {
 
     Update waitForReply(String peer, String root, String id, long timeoutMs, Supplier<List<Reply>> poll,
                         Function<String, Update> result, Consumer<Update> progress, BooleanSupplier stop) {
+        return waitForReply(peer, root, id, timeoutMs, poll, result, progress, stop, null);
+    }
+
+    Update waitForReply(String peer, String root, String id, long timeoutMs, Supplier<List<Reply>> poll,
+                        Function<String, Update> result, Consumer<Update> progress, BooleanSupplier stop,
+                        ArcOrchestrator.Job job) {
+        Pattern plainAnswer = populationAnswer(job);
+        String resultHeader = "ARC_RESULT " + id;
         long deadline = clock.getAsLong() + timeoutMs;
         boolean accepted = false;
         boolean running = false;
+        boolean replied = false;
         while (clock.getAsLong() < deadline) {
             if (stop.getAsBoolean()) return cancelled(root);
             List<Reply> replies = poll.get();
@@ -49,18 +63,32 @@ final class SlackTaskSession {
                 int newline = text.indexOf('\n');
                 String header = (newline < 0 ? text : text.substring(0, newline)).trim();
                 String body = newline < 0 ? "" : text.substring(newline + 1).trim();
+                // Slack's rich-text fallback can flatten the line break after the result header.
+                if (root.equals(reply.thread) && header.startsWith(resultHeader + " ")) {
+                    header = resultHeader;
+                    body = text.substring(resultHeader.length()).trim();
+                }
                 if (("ARC_ACCEPTED " + id).equals(header) && !accepted) {
                     accepted = true;
                     progress.accept(new Update(State.ACCEPTED, root, "The agent acknowledged the Slack task."));
                 } else if (("ARC_RUNNING " + id).equals(header) && !running) {
                     accepted = running = true;
                     progress.accept(new Update(State.RUNNING, root, "The agent is working on the Slack task."));
-                } else if (("ARC_RESULT " + id).equals(header) && !body.isEmpty() && body.length() <= 8192) {
+                } else if (resultHeader.equals(header) && !body.isEmpty() && body.length() <= 8192) {
                     return result.apply(body);
                 } else if (("ARC_BLOCKED " + id).equals(header)) {
                     return new Update(State.BLOCKED, root, "The agent reported that it could not complete the task.");
                 } else if (("ARC_CLARIFY " + id).equals(header)) {
                     return Update.clarification(root, "The agent needs more detail. Restate the exact target and desired result.");
+                } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
+                    if (plainAnswer != null && text.length() <= 8192 && plainAnswer.matcher(text).find()) {
+                        return result.apply(text);
+                    }
+                    if (!replied) {
+                        replied = true;
+                        if (!accepted) progress.accept(new Update(State.REPLIED, root,
+                                "The agent replied in Slack but hasn't returned a result yet."));
+                    }
                 }
             }
             delay.accept(Math.min(3000, Math.max(0, deadline - clock.getAsLong())));
@@ -68,7 +96,22 @@ final class SlackTaskSession {
         if (stop.getAsBoolean()) return cancelled(root);
         return new Update(State.TIMED_OUT, root, accepted
                 ? "The agent acknowledged the Slack task but did not return a final result. It may still be working."
+                : replied ? "The agent replied in Slack but did not return a usable result."
                 : "Sent to Slack, but acceptance was not confirmed. Check the thread before retrying.");
+    }
+
+    private static Pattern populationAnswer(ArcOrchestrator.Job job) {
+        if (job == null || job.capability != ArcOrchestrator.Capability.CLOUD_LOOKUP || !publicTask(job)) return null;
+        Matcher request = POPULATION_REQUEST.matcher(job.request.trim());
+        if (!request.matches()) return null;
+        String city = Pattern.quote(request.group(1).trim());
+        String population = "(?:[1-9][0-9]*(?:\\.[0-9]+)? (?:million|billion)|[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]*)(?![\\p{L}0-9]|,[0-9]|\\.[0-9])";
+        String approximate = "(?:(?:about|around|approximately|roughly|an estimated) )?";
+        return Pattern.compile("^(?:\\*{1,2})?(?:(?:" + city + "['’]s (?:estimated )?population|(?:the )?"
+                + "(?:estimated )?population of " + city + ")(?:\\*{1,2})? (?:is|was) " + approximate
+                + "(?:\\*{1,2})?" + population + "|" + city + "(?:\\*{1,2})? (?:has|had) " + approximate
+                + "(?:\\*{1,2})?" + population + "(?:\\*{1,2})? (?:people|residents)\\b)",
+                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
     private static Update cancelled(String root) {
