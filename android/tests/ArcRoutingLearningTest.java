@@ -16,6 +16,7 @@ public final class ArcRoutingLearningTest {
 
     public static void main(String[] args) {
         scoresAnswersRatherThanDeliveries();
+        keepsCurrentResearchSeparateFromTechnicalTopics();
         persistsAndAdaptsToNewEvidence();
         periodicallyReconsidersTheOtherRoute();
         rejectsBadGradesAndKeepsSensitiveTextOut();
@@ -38,6 +39,15 @@ public final class ArcRoutingLearningTest {
         require(memory.hint(GENERAL, WEB, NOW + 3).isEmpty(), "Do not transfer a preference to unrelated research");
         require(memory.hint(TECH, EnumSet.of(Tool.BORIS_LOOKUP), NOW + 3).isEmpty(), "A disabled route is never preferred");
         require(memory.hint("Ask Boris to look up Python documentation", WEB, NOW + 3).isEmpty(), "Explicit requests override learned preferences");
+    }
+
+    private static void keepsCurrentResearchSeparateFromTechnicalTopics() {
+        ArcRoutingLearning memory = new ArcRoutingLearning();
+        String currentPython = "What is the latest Python release today?";
+        for (int i = 0; i < 3; i++) memory.learn(currentPython, currentPair(), ignored -> "2,0", NOW + i);
+        String summary = memory.summary(NOW + 3);
+        require(summary.contains("- current:") && !summary.contains("- technical:"),
+                "Recency-sensitive Python research must not inherit stable technical-topic scores");
     }
 
     private static void persistsAndAdaptsToNewEvidence() {
@@ -81,6 +91,14 @@ public final class ArcRoutingLearningTest {
 
     private static List<ArcHarness.Result> pair() {
         return List.of(result(Tool.ARC_WEB, State.COMPLETED, "First answer"), result(Tool.BORIS_LOOKUP, State.COMPLETED, "Second answer; private fixture"));
+    }
+
+    private static List<ArcHarness.Result> currentPair() {
+        String query = "latest Python release today";
+        return List.of(new ArcHarness.Result(new ArcHarness.Call("web", Tool.ARC_WEB.id, query), Tool.ARC_WEB,
+                        Update.of(State.COMPLETED, "First current answer")),
+                new ArcHarness.Result(new ArcHarness.Call("boris", Tool.BORIS_LOOKUP.id, query), Tool.BORIS_LOOKUP,
+                        Update.of(State.COMPLETED, "Second current answer")));
     }
 
     private static ArcHarness.Result result(Tool tool, State state, String text) {

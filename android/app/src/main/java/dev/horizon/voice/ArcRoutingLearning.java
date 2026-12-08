@@ -143,8 +143,8 @@ final class ArcRoutingLearning {
     private static boolean sensitive(String text) { return ArcHarness.privateRequest(text) || SENSITIVE.matcher(text).find(); }
 
     private static Topic topic(String text) {
-        if (TECHNICAL.matcher(text).find()) return Topic.TECHNICAL;
         if (CURRENT.matcher(text).find()) return Topic.CURRENT;
+        if (TECHNICAL.matcher(text).find()) return Topic.TECHNICAL;
         return Topic.GENERAL;
     }
 
