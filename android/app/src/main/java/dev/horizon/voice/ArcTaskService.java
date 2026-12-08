@@ -236,6 +236,8 @@ public final class ArcTaskService extends Service {
         String learningTarget = learningBinding(settings);
         ArcRoutingLearning learning = loadRoutingLearning(learningTarget);
         boolean compareResearch = tools.contains(ArcHarness.Tool.BORIS_LOOKUP);
+        boolean currentResearch = ArcRoutingLearning.isCurrentResearch(prompt)
+                && !ArcHarness.privateRequest(prompt) && !ArcHarness.liveLaptopRequest(prompt);
         JSONObject specs = object(SPECS);
         boolean savedSpecs = binding.equals(specs.optString("binding")) && fresh(specs.optLong("time"), SPECS_AGE)
                 && prompt.matches("(?is).*\\b(?:laptop|computer|hardware|cpu|gpu|ram|vram|specs|models?)\\b.*");
@@ -281,7 +283,7 @@ public final class ArcTaskService extends Service {
                 default: throw new IllegalStateException("Unsupported tool");
             }
         }, cancelled::get, result -> {
-            if (compareResearch) outcomes.add(result);
+            if (result.tool == ArcHarness.Tool.ARC_WEB || result.tool == ArcHarness.Tool.BORIS_LOOKUP) outcomes.add(result);
             record(result.tool == null ? "HARNESS" : result.tool.name(), result.update,
                     Math.max(0L, SystemClock.elapsedRealtime() - started[0]));
             started[0] = SystemClock.elapsedRealtime();
@@ -290,12 +292,23 @@ public final class ArcTaskService extends Service {
             }
             if (ArcHarness.repairable(result.tool, result.update)) repair[0] = result;
         });
-        if (compareResearch && finishedAnswer[0] && !cancelled.get() && learningTarget.equals(learningBinding(settings))) {
+        String[] grades = {null};
+        if ((compareResearch || currentResearch) && finishedAnswer[0] && !cancelled.get()
+                && learningTarget.equals(learningBinding(settings))) {
             String before = learning.snapshot();
-            learning.learn(prompt, outcomes, answers -> OpenRouterClient.gradeResearch(key, model, answers), System.currentTimeMillis());
+            grades[0] = learning.learn(prompt, outcomes,
+                    answers -> OpenRouterClient.gradeResearch(key, model, answers), System.currentTimeMillis());
             String after = learning.snapshot();
             if (!cancelled.get() && learningTarget.equals(learningBinding(settings)) && !before.equals(after)) {
                 saveObject(LEARNING, learningTarget, after);
+            }
+        }
+        if (currentResearch && finishedAnswer[0] && !cancelled.get()) {
+            boolean sourceVerified = ArcRoutingLearning.mayPublishCurrentAnswer(prompt, outcomes, grades[0]);
+            record("CURRENT_VERIFY", sourceVerified ? Update.of(State.COMPLETED, "")
+                    : Update.problem(State.BLOCKED, "", "", Cause.INVALID_RESULT));
+            if (!sourceVerified) {
+                reply = "I couldn't verify this current claim against fetched first-party sources, so I won't present it as fact.";
             }
         }
         return repair[0] == null ? reply : offerRepair(reply, repair[0].tool, repair[0].update, binding, settings);

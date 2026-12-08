@@ -20,6 +20,8 @@ public final class ArcPlannerTest extends AndroidTestCase {
         AtomicInteger requests = new AtomicInteger();
         ArcHarness.Planner planner = OpenRouterClient.planner(body -> {
             JSONArray messages = body.getJSONArray("messages");
+            String policy = messages.getJSONObject(0).getString("content");
+            assertTrue(policy.contains("Never claim sources agree without source-backed evidence"));
             if (requests.getAndIncrement() == 0) {
                 assertEquals(2, body.getJSONArray("tools").length());
                 return new JSONObject().put("role", "assistant").put("tool_calls", new JSONArray()
@@ -84,6 +86,24 @@ public final class ArcPlannerTest extends AndroidTestCase {
             return new JSONObject().put("content", "Use a source.");
         }, "test-model", prompt, null, tools, restored.hint(prompt, tools, now + 3));
         assertEquals("Use a source.", planner.decide(Collections.emptyList()).answer);
+    }
+
+    public void testCurrentResearchGradeUsesIndependentSourceVerification() throws Exception {
+        ArcHarness.Result answer = new ArcHarness.Result(
+                new ArcHarness.Call("current", ArcHarness.Tool.ARC_WEB.id, "latest Python release today"),
+                ArcHarness.Tool.ARC_WEB, Update.of(State.COMPLETED,
+                "Python 3.15.3 is the latest release. [Release page](https://www.python.org/downloads/release/python-3153/)"));
+        String grade = OpenRouterClient.gradeResearch(body -> {
+            JSONArray tools = body.getJSONArray("tools");
+            assertEquals(2, tools.length());
+            assertEquals("openrouter:web_search", tools.getJSONObject(0).getString("type"));
+            assertEquals("openrouter:web_fetch", tools.getJSONObject(1).getString("type"));
+            String policy = body.getJSONArray("messages").getJSONObject(0).getString("content");
+            assertTrue(policy.contains("first-party source"));
+            assertTrue(policy.contains("0 if contradicted"));
+            return new JSONObject().put("content", "0");
+        }, "test-model", Collections.singletonList(answer));
+        assertEquals("0", grade);
     }
 
     private static JSONObject call(String id, String name, String args) throws Exception {

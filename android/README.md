@@ -34,7 +34,7 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 ## Automatic routing learning
 
 - Arc estimates relevance, completeness, and evidence in completed public research from Arc web and Boris. It uses recent scores by topic to break ties when both routes fit, and occasionally considers the less-tested route on a normal request. These are model estimates, not fact checks. Explicit agent choices and permission checks still take priority. Hermes remains the laptop specialist.
-- An eligible turn can make one short OpenRouter grading call with only the public query and an excerpt of each answer, without chat history or agent labels. No extra agent requests are made just to learn. Local learning storage holds bounded scores, topic labels, route names, and timestamps. Say **“Show Arc learning”** to inspect it or **“Reset Arc learning”** to clear these scores without touching shortcuts or chat history.
+- An eligible turn can make one short OpenRouter grading call with only the public query and an excerpt of each answer, without chat history or agent labels. For current/latest claims, that call also uses web search/fetch to check first-party evidence; grades are still model estimates, not exhaustive fact-checks. No extra agent requests are made just to learn. Local learning storage holds bounded scores, topic labels, route names, and timestamps. Say **“Show Arc learning”** to inspect it or **“Reset Arc learning”** to clear these scores without touching shortcuts or chat history.
 
 ## Background work and privacy
 

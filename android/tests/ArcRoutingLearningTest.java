@@ -17,6 +17,7 @@ public final class ArcRoutingLearningTest {
     public static void main(String[] args) {
         scoresAnswersRatherThanDeliveries();
         keepsCurrentResearchSeparateFromTechnicalTopics();
+        currentResearchRequiresIndependentVerification();
         persistsAndAdaptsToNewEvidence();
         periodicallyReconsidersTheOtherRoute();
         rejectsBadGradesAndKeepsSensitiveTextOut();
@@ -48,6 +49,26 @@ public final class ArcRoutingLearningTest {
         String summary = memory.summary(NOW + 3);
         require(summary.contains("- current:") && !summary.contains("- technical:"),
                 "Recency-sensitive Python research must not inherit stable technical-topic scores");
+    }
+
+    private static void currentResearchRequiresIndependentVerification() {
+        String prompt = "What is the latest Python release today?";
+        require(ArcRoutingLearning.isCurrentResearch(prompt),
+                "Latest-version questions need a fresh-source check");
+        require(ArcRoutingLearning.allCurrentClaimsVerified("2,2", 2),
+                "Every current research result must pass the source verifier");
+        require(!ArcRoutingLearning.allCurrentClaimsVerified("2,1", 2)
+                        && !ArcRoutingLearning.allCurrentClaimsVerified("NA", 2)
+                        && !ArcRoutingLearning.allCurrentClaimsVerified(null, 2),
+                "Partial or unavailable verification must not authorize a current factual answer");
+        require(ArcRoutingLearning.mayPublishCurrentAnswer(prompt, currentPair(), "2,2"),
+                "A fully source-verified current answer may be published");
+        require(!ArcRoutingLearning.mayPublishCurrentAnswer(prompt, currentPair(), "2,0")
+                        && !ArcRoutingLearning.mayPublishCurrentAnswer(prompt, currentPair(), "NA"),
+                "A contradicted or unverified current answer must be withheld");
+        ArcRoutingLearning memory = new ArcRoutingLearning();
+        String grade = memory.learn(prompt, currentPair(), ignored -> "2,0", NOW);
+        require("2,0".equals(grade), "The app must retain the verifier's grade for the final-answer gate");
     }
 
     private static void persistsAndAdaptsToNewEvidence() {

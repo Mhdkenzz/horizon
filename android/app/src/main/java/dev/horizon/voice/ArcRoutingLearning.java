@@ -26,8 +26,24 @@ final class ArcRoutingLearning {
 
     private final List<Sample> history = new ArrayList<>();
 
-    void learn(String prompt, List<ArcHarness.Result> results, Judge judge, long now) {
-        if (sensitive(prompt) || ArcHarness.liveLaptopRequest(prompt)) return;
+    String learn(String prompt, List<ArcHarness.Result> results, Judge judge, long now) {
+        if (sensitive(prompt) || ArcHarness.liveLaptopRequest(prompt)) return null;
+        List<ArcHarness.Result> answers = eligibleResearchAnswers(results);
+        if (answers.isEmpty()) return null;
+        String raw;
+        try { raw = judge.grade(Collections.unmodifiableList(answers)).trim(); }
+        catch (Exception unavailable) { return null; }
+        if (!raw.matches("[0-2](?:[ \\t]*,[ \\t]*[0-2])?")) return raw;
+        String[] grades = raw.split(",");
+        if (grades.length != answers.size()) return raw;
+        for (int i = 0; i < grades.length; i++) {
+            ArcHarness.Result answer = answers.get(i);
+            add(new Sample(topic(answer.call.input), answer.tool, Integer.parseInt(grades[i].trim()), now));
+        }
+        return raw;
+    }
+
+    static List<ArcHarness.Result> eligibleResearchAnswers(List<ArcHarness.Result> results) {
         List<ArcHarness.Result> answers = new ArrayList<>();
         Set<Tool> seen = EnumSet.noneOf(Tool.class);
         for (ArcHarness.Result result : results) {
@@ -35,17 +51,22 @@ final class ArcRoutingLearning {
                     || sensitive(result.call.input) || sensitive(result.update.detail) || result.update.detail.trim().isEmpty()) continue;
             if (seen.add(result.tool)) answers.add(result);
         }
-        if (answers.isEmpty()) return;
-        String raw;
-        try { raw = judge.grade(Collections.unmodifiableList(answers)).trim(); }
-        catch (Exception unavailable) { return; }
-        if (!raw.matches("[0-2](?:[ \\t]*,[ \\t]*[0-2])?")) return;
-        String[] grades = raw.split(",");
-        if (grades.length != answers.size()) return;
-        for (int i = 0; i < grades.length; i++) {
-            ArcHarness.Result answer = answers.get(i);
-            add(new Sample(topic(answer.call.input), answer.tool, Integer.parseInt(grades[i].trim()), now));
-        }
+        return answers;
+    }
+
+    static boolean isCurrentResearch(String text) { return CURRENT.matcher(text).find(); }
+
+    static boolean allCurrentClaimsVerified(String grades, int expected) {
+        if (grades == null || expected <= 0 || !grades.matches("[0-2](?:[ \\t]*,[ \\t]*[0-2]){0,3}")) return false;
+        String[] values = grades.split(",");
+        if (values.length != expected) return false;
+        for (String value : values) if (!"2".equals(value.trim())) return false;
+        return true;
+    }
+
+    static boolean mayPublishCurrentAnswer(String prompt, List<ArcHarness.Result> results, String grades) {
+        if (!isCurrentResearch(prompt) || sensitive(prompt) || ArcHarness.liveLaptopRequest(prompt)) return true;
+        return allCurrentClaimsVerified(grades, eligibleResearchAnswers(results).size());
     }
 
     String hint(String prompt, Set<Tool> tools, long now) {
@@ -143,7 +164,7 @@ final class ArcRoutingLearning {
     private static boolean sensitive(String text) { return ArcHarness.privateRequest(text) || SENSITIVE.matcher(text).find(); }
 
     private static Topic topic(String text) {
-        if (CURRENT.matcher(text).find()) return Topic.CURRENT;
+        if (isCurrentResearch(text)) return Topic.CURRENT;
         if (TECHNICAL.matcher(text).find()) return Topic.TECHNICAL;
         return Topic.GENERAL;
     }
