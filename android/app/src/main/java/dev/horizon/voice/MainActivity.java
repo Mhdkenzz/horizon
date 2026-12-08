@@ -256,9 +256,20 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         slackPublicOptIn.setButtonTintList(slackOptIn.getButtonTintList());
         ArcMotion.press(slackPublicOptIn);
         setupContent.addView(slackPublicOptIn);
+        android.widget.CheckBox slackExpandedOptIn = new android.widget.CheckBox(this);
+        slackExpandedOptIn.setText("Allow all supported agent tasks here. Channel members can see requests and replies.");
+        slackExpandedOptIn.setId(R.id.slack_expanded_handoffs);
+        slackExpandedOptIn.setMinHeight(dp(48));
+        slackExpandedOptIn.setButtonTintList(slackOptIn.getButtonTintList());
+        slackExpandedOptIn.setChecked(!slackChannelField.getText().toString().isEmpty()
+                && slackChannelField.getText().toString().equals(prefs.getString("slack_expanded_channel", "")));
+        setupContent.addView(slackExpandedOptIn);
         slackChannelField.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { slackPublicOptIn.setChecked(false); }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                slackPublicOptIn.setChecked(false);
+                slackExpandedOptIn.setChecked(false);
+            }
             @Override public void afterTextChanged(Editable s) { }
         });
         slackHermesField = field("Hermes Slack member ID", false);
@@ -272,8 +283,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         setupContent.addView(slackTokenField);
 
         Button save = button("Save settings");
+        save.setId(R.id.save_arc_settings);
         stylePrimaryButton(save);
-        save.setOnClickListener(v -> saveSettings());
+        save.setOnClickListener(v -> saveSettings(slackExpandedOptIn.isChecked()));
         setupContent.addView(save);
 
         setupContent.addView(section("Voice"));
@@ -772,7 +784,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
 
     private int dp(int value) { return (int) (value * getResources().getDisplayMetrics().density); }
 
-    private void saveSettings() {
+    private void saveSettings(boolean expandedHandoffs) {
         try {
             if (!slackTokenField.isEnabled()) return;
             boolean slackEnabled = slackOptIn.isChecked();
@@ -789,6 +801,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             boolean settingsSaved = prefs.edit().putString("model", modelField.getText().toString().trim())
                     .putString("slack_channel", channel)
                     .putString("slack_public_channel", slackEnabled && slackPublicOptIn.isChecked() ? channel : "")
+                    .putString("slack_expanded_channel", slackEnabled && expandedHandoffs ? channel : "")
                     .putString("slack_hermes_member", hermes).putString("slack_boris_member", boris)
                     .putBoolean("slack_delegation_enabled", slackEnabled).commit();
             if (!settingsSaved) throw new IllegalStateException("Settings could not be written to device storage.");

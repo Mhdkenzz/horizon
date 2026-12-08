@@ -17,11 +17,15 @@ import java.util.regex.Pattern;
 final class ArcOrchestrator {
     enum Capability {
         WINDOWS("Hermes"), DESKTOP_APP("Hermes · App"), DESKTOP_STATUS("Hermes · Computer"),
-        DESKTOP_OTHER("Hermes · Computer"), GMAIL("Boris · Gmail"), OUTLOOK("Boris · Outlook"),
+        DESKTOP_OTHER("Hermes · Computer"), LAPTOP_SPECS("Hermes · Specs"), LAPTOP_HEALTH("Hermes · Health"),
+        HERMES_REPAIR("Hermes · Repair"), GMAIL("Boris · Gmail"), OUTLOOK("Boris · Outlook"),
         CALENDAR("Boris · Calendar"), CLOUD_LOOKUP("Boris · Lookup");
         final String agent;
         Capability(String agent) { this.agent = agent; }
-        boolean desktop() { return this == WINDOWS || this == DESKTOP_APP || this == DESKTOP_STATUS || this == DESKTOP_OTHER; }
+        boolean desktop() {
+            return this == WINDOWS || this == DESKTOP_APP || this == DESKTOP_STATUS || this == DESKTOP_OTHER
+                    || this == LAPTOP_SPECS || this == LAPTOP_HEALTH || this == HERMES_REPAIR;
+        }
     }
 
     enum State {
@@ -29,6 +33,27 @@ final class ArcOrchestrator {
         boolean terminal() {
             return this == COMPLETED || this == BLOCKED || this == FAILED || this == TIMED_OUT || this == CANCELLED;
         }
+    }
+
+    enum Cause {
+        UNKNOWN("Check the last confirmed step. Don't assume why it failed."),
+        SETTINGS("Check Arc's enabled connections and approved Slack channel."),
+        ACCESS("Check the channel, bot membership and Slack app scopes."),
+        AUTH("Reconnect Arc's Slack bot in Settings."),
+        CONNECTION("Check the connection before trying again."),
+        UNCONFIRMED_DELIVERY("Check Slack for the original task before retrying."),
+        UNREADABLE_THREAD("Check the original Slack thread and Arc's read permissions."),
+        NO_ACK("Check whether the expected agent received the original Slack task before retrying."),
+        NO_RESULT("Check the original thread; the agent may still be working."),
+        AGENT_BLOCKED("The agent reported a blocker; the specific cause is not confirmed."),
+        CLARIFICATION("Ask for the exact target and desired result."),
+        INVALID_RESULT("The agent replied; inspect its format or missing verification before retrying."),
+        TOOL_POLICY("Choose a supported tool and only authorized input from this turn."),
+        MODEL_UNAVAILABLE("Check the OpenRouter connection and selected tool-capable model."),
+        INTERRUPTED("Check any outstanding task before repeating it.");
+
+        final String next;
+        Cause(String next) { this.next = next; }
     }
 
     static final class Job {
@@ -52,19 +77,24 @@ final class ArcOrchestrator {
         final String remoteId;
         final String detail;
         final boolean needsClarification;
+        final Cause cause;
         Update(State state, String remoteId, String detail) {
-            this(state, remoteId, detail, false);
+            this(state, remoteId, detail, Cause.UNKNOWN);
         }
-        private Update(State state, String remoteId, String detail, boolean needsClarification) {
+        private Update(State state, String remoteId, String detail, Cause cause) {
             this.state = state;
             this.remoteId = remoteId;
             this.detail = detail;
-            this.needsClarification = needsClarification;
+            this.cause = cause;
+            this.needsClarification = cause == Cause.CLARIFICATION;
         }
         boolean terminal() { return state.terminal(); }
         static Update of(State state, String detail) { return new Update(state, "", detail); }
+        static Update problem(State state, String remoteId, String detail, Cause cause) {
+            return new Update(state, remoteId, detail, cause);
+        }
         static Update clarification(String remoteId, String detail) {
-            return new Update(State.BLOCKED, remoteId, detail, true);
+            return problem(State.BLOCKED, remoteId, detail, Cause.CLARIFICATION);
         }
     }
 

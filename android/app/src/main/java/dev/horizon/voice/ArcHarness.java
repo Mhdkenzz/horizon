@@ -1,0 +1,201 @@
+package dev.horizon.voice;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
+
+import static dev.horizon.voice.ArcOrchestrator.Cause;
+import static dev.horizon.voice.ArcOrchestrator.State;
+import static dev.horizon.voice.ArcOrchestrator.Update;
+
+/** The model chooses each next step; only the app can authorize and execute it. */
+final class ArcHarness {
+    enum Tool {
+        ARC_WEB("arc_web", "Research current public facts and return sources; request a short query using the user's words."),
+        BORIS_LOOKUP("boris_lookup", "Ask Boris for independent public research; request a short query using the user's words."),
+        HERMES_SPECS("hermes_specs", "Read laptop CPU, RAM and GPU for compatibility; no request argument. Prefer recent saved specs."),
+        HERMES_HEALTH("hermes_health", "Check whether Hermes can reach the laptop and read current temperature; no request argument. Never use cached health."),
+        HERMES_REQUEST("hermes_request", "Check/open a named laptop app or move explicitly specified windows. Use the exact relevant clause from the user.");
+
+        final String id, description;
+        Tool(String id, String description) { this.id = id; this.description = description; }
+        static Tool named(String id) {
+            for (Tool tool : values()) if (tool.id.equals(id)) return tool;
+            return null;
+        }
+    }
+
+    static final class Call {
+        final String id, tool, input;
+        Call(String id, String tool, String input) { this.id = id; this.tool = tool; this.input = input.trim(); }
+    }
+
+    static final class Step {
+        final String answer;
+        final List<Call> calls;
+        private Step(String answer, List<Call> calls) { this.answer = answer; this.calls = calls; }
+        static Step answer(String text) { return new Step(text, Collections.emptyList()); }
+        static Step call(Call... calls) { return new Step(null, Arrays.asList(calls)); }
+    }
+
+    static final class Result {
+        final Call call;
+        final Tool tool;
+        final Update update;
+        Result(Call call, Tool tool, Update update) { this.call = call; this.tool = tool; this.update = update; }
+    }
+
+    interface Planner { Step decide(List<Result> results) throws Exception; }
+    interface Executor { Update execute(Tool tool, String input) throws Exception; }
+    interface Observer { void result(Result result); }
+
+    static final int MAX_CALLS = 4;
+    private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:e-?mails?|mails|mailbox(?:es)?|gmail|outlook|inbox(?:es)?|calendar|google (?:drive|docs|sheets)|onedrive|sharepoint|dropbox|notion|dms?|credentials?|passwords?|passcodes?|access tokens?|api keys?|ssh keys?|social security)\\b|\\bmy (?:mail|schedule|meetings|appointments|messages|account|files|documents)\\b");
+    private static final Pattern QUERY = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{N} .,+()'’?!-]{0,239}");
+    private static final Pattern LAPTOP = Pattern.compile("(?i)\\b(?:laptop|desktop|computer)\\b");
+    private static final Pattern LIVE_STATUS = Pattern.compile("(?i)\\b(?:running|online|awake|powered on|temperature|overheat\\w*|hot|thermal|health)\\b");
+    private static final Pattern REPAIR_YES = Pattern.compile("(?i)^(?:yes(?:[,.]? (?:please|(?:please )?(?:ask|tell) hermes(?: to fix it)?|go ahead))?|(?:please )?(?:ask|tell) hermes to fix it)[.!]?$");
+
+    static boolean privateRequest(String prompt) { return PRIVATE.matcher(prompt).find(); }
+    static boolean liveLaptopRequest(String prompt) { return LAPTOP.matcher(prompt).find() && LIVE_STATUS.matcher(prompt).find(); }
+    static boolean approvesRepair(String prompt) { return REPAIR_YES.matcher(prompt.trim()).matches(); }
+
+    static boolean repairApproved(String prompt, String thread, String originalBinding, String currentBinding,
+                                  long offeredAt, long now) {
+        return approvesRepair(prompt) && threadId(thread) && !originalBinding.isEmpty() && originalBinding.equals(currentBinding)
+                && offeredAt > 0 && now >= offeredAt && now - offeredAt < 10 * 60_000L;
+    }
+
+    static String run(String prompt, Set<Tool> available, Planner planner, Executor executor, BooleanSupplier stop) {
+        return run(prompt, available, planner, executor, stop, result -> { });
+    }
+
+    static String run(String prompt, Set<Tool> available, Planner planner, Executor executor,
+                      BooleanSupplier stop, Observer observer) {
+        List<Result> results = new ArrayList<>();
+        Set<String> attempted = new HashSet<>();
+        Set<Tool> uncertain = new HashSet<>();
+        for (int round = 0; round <= MAX_CALLS; round++) {
+            if (stop.getAsBoolean()) return cancelled(results);
+            Step step;
+            try { step = planner.decide(Collections.unmodifiableList(new ArrayList<>(results))); }
+            catch (Exception failure) {
+                observer.result(new Result(null, null, Update.problem(State.FAILED, "", "Arc couldn't reach its planner.", Cause.MODEL_UNAVAILABLE)));
+                return withResults(results, "Arc couldn't finish planning. " + Cause.MODEL_UNAVAILABLE.next);
+            }
+            if (stop.getAsBoolean()) return cancelled(results);
+            if (step.answer != null && !step.answer.trim().isEmpty()) return step.answer.trim();
+            if (step.calls.isEmpty() || results.size() + step.calls.size() > MAX_CALLS) break;
+            for (Call call : step.calls) {
+                if (stop.getAsBoolean()) return cancelled(results);
+                Tool tool = Tool.named(call.tool);
+                Update update;
+                String input = approvedInput(tool, call.input, prompt);
+                if (tool == null || !available.contains(tool) || input == null) {
+                    update = Update.problem(State.BLOCKED, "", "This tool or its input was not authorized. Nothing was sent.", Cause.TOOL_POLICY);
+                } else if (uncertain.contains(tool) || !attempted.add(tool.id + '\n' + normalize(input))) {
+                    update = Update.problem(State.BLOCKED, "", "This call was already attempted or its delivery is uncertain. Don't retry it automatically.", Cause.TOOL_POLICY);
+                } else {
+                    try {
+                        update = executor.execute(tool, input);
+                        if (update == null || !update.terminal()) throw new IOException("Missing final tool status");
+                    } catch (Exception failure) {
+                        update = Update.problem(State.FAILED, "", "Tool completion could not be confirmed.", Cause.UNKNOWN);
+                    }
+                }
+                if (tool != null && tool != Tool.ARC_WEB && (update.state == State.TIMED_OUT || update.cause == Cause.UNCONFIRMED_DELIVERY
+                        || update.cause == Cause.UNREADABLE_THREAD || update.state == State.FAILED && update.cause == Cause.UNKNOWN)) {
+                    uncertain.add(tool);
+                }
+                Result result = new Result(call, tool, update);
+                results.add(result);
+                observer.result(result);
+            }
+        }
+        observer.result(new Result(null, null, Update.problem(State.FAILED, "", "Arc reached its tool limit.", Cause.TOOL_POLICY)));
+        return withResults(results, "Arc reached its limit without a final answer.");
+    }
+
+    private static String approvedInput(Tool tool, String input, String prompt) {
+        if (tool == null || privateRequest(prompt) || privateRequest(input)) return null;
+        String original = normalize(prompt);
+        String requested = normalize(input);
+        switch (tool) {
+            case HERMES_SPECS:
+                return input.isEmpty() && original.matches("(?s).*\\b(?:laptop|desktop|computer|hardware|cpu|gpu|ram|vram|specs)\\b.*") ? "" : null;
+            case HERMES_HEALTH:
+                return input.isEmpty() && liveLaptopRequest(prompt) ? "" : null;
+            case HERMES_REQUEST:
+                if (input.length() > 500 || requested.isEmpty() || !containsPhrase(original, requested)) return null;
+                ArcOrchestrator.Job proposed = supportedDesktop(ArcOrchestrator.plan(input));
+                if (proposed == null) return null;
+                if (proposed.capability == ArcOrchestrator.Capability.DESKTOP_STATUS) return input;
+                // For mutations the original request, not a substring or the model, must authorize the action.
+                for (ArcOrchestrator.Job authorized : ArcOrchestrator.plan(prompt).jobs) {
+                    if (authorized.capability == proposed.capability && authorized.request.equals(proposed.request)) return input;
+                }
+                return null;
+            case ARC_WEB:
+            case BORIS_LOOKUP:
+                // Strip planner-added wording rather than rejecting a user-authorized lookup. Never
+                // forward arbitrary model/agent text: every term sent must still come from this turn.
+                if (!QUERY.matcher(input).matches()) return null;
+                Set<String> words = new HashSet<>(Arrays.asList(original.split("[^\\p{L}\\p{N}]+")));
+                StringBuilder query = new StringBuilder();
+                for (String word : requested.split("[^\\p{L}\\p{N}]+")) {
+                    if (!words.contains(word)) continue;
+                    if (query.length() > 0) query.append(' ');
+                    query.append(word);
+                }
+                return query.length() == 0 ? null : query.toString();
+            default: return null;
+        }
+    }
+
+    private static boolean containsPhrase(String original, String phrase) {
+        return Pattern.compile("(?<![\\p{L}\\p{N}])" + Pattern.quote(phrase) + "(?![\\p{L}\\p{N}])").matcher(original).find();
+    }
+
+    static ArcOrchestrator.Job supportedDesktop(ArcOrchestrator.Plan plan) {
+        if (plan.jobs.size() != 1) return null;
+        ArcOrchestrator.Job job = plan.jobs.get(0);
+        switch (job.capability) {
+            case DESKTOP_APP: case DESKTOP_STATUS: case WINDOWS: return job;
+            default: return null;
+        }
+    }
+
+    static boolean repairable(Tool tool, Update update) {
+        return (tool == Tool.HERMES_REQUEST || tool == Tool.HERMES_SPECS || tool == Tool.HERMES_HEALTH)
+                && update.state == State.FAILED && update.cause == Cause.INVALID_RESULT && threadId(update.remoteId);
+    }
+
+    static boolean threadId(String id) { return id.matches("[0-9]{1,16}\\.[0-9]{1,9}"); }
+
+    static String logEntry(String tool, Update update, long time, long elapsedMs) {
+        return time + "|" + tool + "|" + update.state.name() + "|" + update.cause.name() + "|" + elapsedMs;
+    }
+
+    private static String cancelled(List<Result> results) {
+        return withResults(results, "Arc stopped. Work already sent to an agent may still be running.");
+    }
+
+    private static String withResults(List<Result> results, String message) {
+        StringBuilder answer = new StringBuilder(message);
+        for (Result result : results) if (result.tool != null && result.update.cause != Cause.TOOL_POLICY) {
+            answer.append("\n\n").append(result.tool.id).append(": ").append(result.update.detail);
+        }
+        return answer.toString();
+    }
+
+    private static String normalize(String value) {
+        return value.toLowerCase(Locale.ROOT).replace('’', '\'').trim().replaceAll("\\s+", " ").replaceFirst("[.!?]+$", "");
+    }
+}

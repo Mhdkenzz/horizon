@@ -73,7 +73,20 @@ public final class SlackTaskSessionTest {
         check("Calculator".equals(ArcDelegationSkills.statusApp(status.request)), "Only the named app is checked");
         check(SlackTaskSession.publicTask(status), "A bounded app check is safe for an approved public channel");
         check(!SlackTaskSession.publicTask(ArcOrchestrator.plan("What's open on my laptop?").jobs.get(0)),
-                "Never send desktop inventories to a workspace-wide channel");
+                "The previous limited opt-in does not allow desktop inventories");
+        ArcOrchestrator.Job health = new ArcOrchestrator.Job(ArcOrchestrator.Capability.LAPTOP_HEALTH, "");
+        ArcOrchestrator.Job repair = new ArcOrchestrator.Job(ArcOrchestrator.Capability.HERMES_REPAIR, ROOT);
+        ArcOrchestrator.Job privateMail = new ArcOrchestrator.Job(ArcOrchestrator.Capability.GMAIL, "Check inbox");
+        ArcOrchestrator.Job research = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, "Look up 1B models", true);
+        check(!SlackTaskSession.publicChannelAllows("current", "current", "", health), "Old limited consent cannot authorize laptop health");
+        check(!SlackTaskSession.publicChannelAllows("current", "current", "other", health), "Expanded consent is tied to this channel");
+        check(SlackTaskSession.publicChannelAllows("current", "", "current", health)
+                && SlackTaskSession.publicChannelAllows("current", "", "current", repair)
+                && SlackTaskSession.publicChannelAllows("current", "", "current", research), "Explicit opt-in allows all supported tools in this channel");
+        check(!SlackTaskSession.publicChannelAllows("current", "", "current", privateMail)
+                && !SlackTaskSession.publicChannelAllows("current", "", "current",
+                        new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, "Look up my password", true)),
+                "Expanded handoffs do not send private account data or credentials");
         check(SlackTaskSession.sent(status, ROOT).detail.equals(
                 "I messaged Hermes in Slack to check whether Calculator is open. I’m waiting for a reply."),
                 "Say what was sent without claiming the agent accepted");

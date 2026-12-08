@@ -13,6 +13,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static dev.horizon.voice.ArcOrchestrator.State;
+import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 
 /** A Slack delivery receipt is not an agent receipt. Only the expected peer can settle its job. */
@@ -77,7 +78,7 @@ final class SlackTaskSession {
                 } else if (resultHeader.equals(header) && !body.isEmpty() && body.length() <= 8192) {
                     return result.apply(body);
                 } else if (("ARC_BLOCKED " + id).equals(header)) {
-                    return new Update(State.BLOCKED, root, "The agent reported that it could not complete the task.");
+                    return Update.problem(State.BLOCKED, root, "The agent reported that it could not complete the task.", Cause.AGENT_BLOCKED);
                 } else if (("ARC_CLARIFY " + id).equals(header)) {
                     return Update.clarification(root, "The agent needs more detail. Restate the exact target and desired result.");
                 } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
@@ -94,10 +95,11 @@ final class SlackTaskSession {
             delay.accept(Math.min(3000, Math.max(0, deadline - clock.getAsLong())));
         }
         if (stop.getAsBoolean()) return cancelled(root);
-        return new Update(State.TIMED_OUT, root, accepted
+        return Update.problem(State.TIMED_OUT, root, accepted
                 ? "The agent acknowledged the Slack task but did not return a final result. It may still be working."
                 : replied ? "The agent replied in Slack but did not return a usable result."
-                : "Sent to Slack, but acceptance was not confirmed. Check the thread before retrying.");
+                : "Sent to Slack, but acceptance was not confirmed. Check the thread before retrying.",
+                accepted || replied ? Cause.NO_RESULT : Cause.NO_ACK);
     }
 
     private static Pattern populationAnswer(ArcOrchestrator.Job job) {
@@ -139,11 +141,29 @@ final class SlackTaskSession {
                 && !job.request.matches("(?i).*\\b(?:secret|credentials?|passwords?|tokens?|address|private)\\b.*");
     }
 
+    static boolean publicChannelAllows(String channel, String limitedChannel, String expandedChannel, ArcOrchestrator.Job job) {
+        if (channel.isEmpty()) return false;
+        if (channel.equals(expandedChannel)) {
+            switch (job.capability) {
+                case DESKTOP_APP: case DESKTOP_STATUS: case WINDOWS:
+                case LAPTOP_SPECS: case LAPTOP_HEALTH: case HERMES_REPAIR:
+                    return !ArcHarness.privateRequest(job.request);
+                case CLOUD_LOOKUP:
+                    return job.publicLookup && !ArcHarness.privateRequest(job.request);
+                default: return false;
+            }
+        }
+        return channel.equals(limitedChannel) && publicTask(job);
+    }
+
     static Update sent(ArcOrchestrator.Job job, String root) {
         String agent = job.capability.desktop() ? "Hermes" : "Boris";
         String task;
         switch (job.capability) {
             case WINDOWS: task = " to handle your window layout"; break;
+            case LAPTOP_SPECS: task = " to read your laptop specs"; break;
+            case LAPTOP_HEALTH: task = " to check your laptop now"; break;
+            case HERMES_REPAIR: task = " to diagnose and correct the previous reply"; break;
             case DESKTOP_APP: task = " to open " + ArcDelegationSkills.appName(job.request); break;
             case DESKTOP_STATUS:
                 String app = ArcDelegationSkills.statusApp(job.request);

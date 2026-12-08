@@ -13,6 +13,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static dev.horizon.voice.ArcOrchestrator.State;
+import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 import static dev.horizon.voice.SlackClient.enc;
 import static dev.horizon.voice.SlackClient.requireOk;
@@ -31,6 +32,12 @@ final class SlackTaskClient {
     static boolean validMember(String id) { return id.matches("[UW][A-Z0-9]{8,31}"); }
     static boolean validChannel(String id) { return id.matches("[CG][A-Z0-9]{8,31}"); }
 
+    static boolean configured(SharedPreferences prefs, boolean desktop) {
+        return prefs.getBoolean("slack_delegation_enabled", false)
+                && validChannel(prefs.getString("slack_channel", ""))
+                && validMember(prefs.getString(desktop ? "slack_hermes_member" : "slack_boris_member", ""));
+    }
+
     Update delegate(ArcOrchestrator.Job job, Consumer<Update> progress, BooleanSupplier stop) throws Exception {
         boolean desktop = job.capability.desktop();
         if (!desktop && (job.capability != ArcOrchestrator.Capability.CLOUD_LOOKUP || !job.publicLookup)) {
@@ -47,14 +54,16 @@ final class SlackTaskClient {
         String channel = prefs.getString("slack_channel", "");
         String peer = prefs.getString(desktop ? "slack_hermes_member" : "slack_boris_member", "");
         String agent = desktop ? "Hermes" : "Boris";
-        if (!prefs.getBoolean("slack_delegation_enabled", false) || !validChannel(channel)
-                || !validMember(peer) || !slack.isConnectedAsArc()) {
-            return Update.of(State.BLOCKED, "Configure " + agent + " and approve the Slack channel in Arc Settings. Nothing was sent.");
+        if (!configured(prefs, desktop) || !slack.isConnectedAsArc()) {
+            return Update.problem(State.BLOCKED, "", "Configure " + agent + " and approve the Slack channel in Arc Settings. Nothing was sent.", Cause.SETTINGS);
+        }
+        if (job.capability == ArcOrchestrator.Capability.HERMES_REPAIR && !ArcHarness.threadId(job.request)) {
+            return Update.problem(State.BLOCKED, "", "The original task could not be identified. Nothing was sent.", Cause.TOOL_POLICY);
         }
         String own = prefs.getString("slack_bot_user_id", "");
         try {
             String blocker = destinationBlocker(channel, own, peer, job);
-            if (blocker != null) return Update.of(State.BLOCKED, blocker);
+            if (blocker != null) return Update.problem(State.BLOCKED, "", blocker, Cause.ACCESS);
         } catch (SlackClient.ApiRejected rejected) {
             String detail;
             switch (rejected.code) {
@@ -66,9 +75,10 @@ final class SlackTaskClient {
                 case "account_inactive": detail = "Slack rejected Arc’s saved bot token. Reconnect Arc’s Slack bot in Settings."; break;
                 default: detail = "Slack denied Arc’s channel verification.";
             }
-            return Update.of(State.BLOCKED, detail + " Nothing was sent.");
+            Cause cause = rejected.code.matches("invalid_auth|token_revoked|account_inactive") ? Cause.AUTH : Cause.ACCESS;
+            return Update.problem(State.BLOCKED, "", detail + " Nothing was sent.", cause);
         } catch (Exception failure) {
-            return Update.of(State.BLOCKED, "Arc couldn’t reach Slack to verify the channel. Nothing was sent.");
+            return Update.problem(State.BLOCKED, "", "Arc couldn’t reach Slack to verify the channel. Nothing was sent.", Cause.CONNECTION);
         }
         if (stop.getAsBoolean()) return Update.of(State.CANCELLED, "Cancelled before sending to Slack.");
 
@@ -83,7 +93,7 @@ final class SlackTaskClient {
                 throw new IllegalStateException("Unconfirmed Slack receipt");
             }
         } catch (Exception failure) {
-            return Update.of(State.FAILED, "Slack did not confirm delivery. Check the channel before retrying.");
+            return Update.problem(State.FAILED, "", "Slack did not confirm delivery. Check the channel before retrying.", Cause.UNCONFIRMED_DELIVERY);
         }
         progress.accept(SlackTaskSession.sent(job, root));
         long[] nextPoll = {0};
@@ -98,7 +108,7 @@ final class SlackTaskClient {
                         } catch (Exception failure) { throw new IllegalStateException("Slack reply lookup failed", failure); }
                     }, body -> result(job, root, body), progress, stop, job);
         } catch (RuntimeException failure) {
-            return new Update(State.FAILED, root, "Sent to Slack, but replies could not be read. Check the thread before retrying.");
+            return Update.problem(State.FAILED, root, "Sent to Slack, but replies could not be read. Check the thread before retrying.", Cause.UNREADABLE_THREAD);
         }
     }
 
@@ -114,8 +124,10 @@ final class SlackTaskClient {
                 c.optBoolean("is_archived") || c.optBoolean("is_frozen") || c.optBoolean("is_read_only"), true,
                 c.optBoolean("is_im") || c.optBoolean("is_mpim") || c.optBoolean("is_thread_only"))) return unavailable;
         if (!c.optBoolean("is_private")) {
-            if (!channel.equals(prefs.getString("slack_public_channel", ""))) return "Approve public-channel handoffs in Arc Settings or choose a private Slack channel. Nothing was sent.";
-            if (!SlackTaskSession.publicTask(job)) return "This task requires a private Slack channel. In a public channel, Arc only sends simple city lookups and read-only Calculator or Clock checks. Nothing was sent.";
+            if (!SlackTaskSession.publicChannelAllows(channel, prefs.getString("slack_public_channel", ""),
+                    prefs.getString("slack_expanded_channel", ""), job)) {
+                return "This channel doesn't allow that task. Enable expanded handoffs for it in Arc Settings, or use an approved private channel. Nothing was sent.";
+            }
         }
         JSONObject members = slack.slackGet(API + "conversations.members?channel=" + enc(channel) + "&limit=200");
         requireOk(members);
@@ -151,6 +163,19 @@ final class SlackTaskClient {
                     rules = "Check only whether the named app is open, read-only. Do not open it or list any other apps, titles, files or screenshots. Return JSON: {\"status\":\"app_checked\",\"app\":\"name\",\"open\":true} (use false if closed). If you cannot verify, use ARC_BLOCKED.";
                 }
                 break;
+            case LAPTOP_SPECS:
+                query = "Read the laptop's CPU, installed RAM, and GPU only. No hostname, serial, file contents, or account data.";
+                rules = "Read-only. Return JSON {\"status\":\"laptop_specs\",\"cpu\":\"model\",\"ram_gib\":16,\"gpu\":\"model or unknown\"}. If CPU or RAM cannot be verified, use ARC_BLOCKED.";
+                break;
+            case LAPTOP_HEALTH:
+                query = "Check that you can reach the laptop now, and read current CPU temperature if a sensor is available.";
+                rules = "Read-only. Never guess. Return JSON {\"status\":\"laptop_health\",\"reachable\":true,\"cpu_c\":55}. Omit cpu_c if there is no reliable reading. If you cannot verify reachability, use ARC_BLOCKED.";
+                break;
+            case HERMES_REPAIR:
+                rules = "The user approved diagnosing and correcting an unverified result, not rerunning the original action. "
+                        + "Inspect only your original reply in this channel at the supplied thread timestamp; explain why it could not verify completion and give corrected evidence or say it is unavailable. "
+                        + "Do not rerun the original action or change files, settings, permissions, or the gateway. Return ARC_RESULT with a short explanation or ARC_BLOCKED.";
+                break;
             default:
                 query = query.replaceFirst("(?i)^(?:please )?(?:ask|tell) boris to ", "");
                 rules = "Look up public information only. Do not access personal accounts or modify anything. Lead with the answer, use one to three short sentences when enough, and cite public sources using labeled Markdown links. Use bullets instead of tables if needed.";
@@ -168,6 +193,9 @@ final class SlackTaskClient {
             case WINDOWS: return DesktopResult.observed(root, body, job.request);
             case DESKTOP_APP:
             case DESKTOP_STATUS: return DesktopResult.observedDesktop(root, body, job);
+            case LAPTOP_SPECS:
+            case LAPTOP_HEALTH: return DesktopResult.laptop(root, body, job.capability);
+            case HERMES_REPAIR: return new Update(State.COMPLETED, root, "Hermes reported: " + body);
             default: return new Update(State.COMPLETED, root, body);
         }
     }

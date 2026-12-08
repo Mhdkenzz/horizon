@@ -15,6 +15,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
@@ -23,8 +24,11 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -33,6 +37,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.horizon.voice.ArcOrchestrator.State;
+import static dev.horizon.voice.ArcOrchestrator.Cause;
+import static dev.horizon.voice.ArcOrchestrator.Capability;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 
 /** Owns the turn, progress and local voice independently of the Activity. */
@@ -42,6 +48,13 @@ public final class ArcTaskService extends Service {
     private static final String CHANNEL = "arc_activity";
     private static final int PROGRESS_ID = 420;
     private static final int RESULT_ID = 421;
+    private static final String DIAGNOSTICS = "harness_diagnostics_v1";
+    private static final String LEARNING = "harness_routing_learning_v1";
+    private static final String APPROVAL = "harness_approval_v1";
+    private static final String SPECS = "harness_specs_v1";
+    private static final String DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free";
+    private static final long SPECS_AGE = 7 * 24 * 60 * 60_000L;
+    private static final long LESSON_AGE = 24 * 60 * 60_000L;
     private static volatile boolean active;
     private static String activeTurn = "";
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -122,8 +135,12 @@ public final class ArcTaskService extends Service {
             finish();
             return START_NOT_STICKY;
         }
+        boolean interrupted = journal.getBoolean("in_flight", false);
         journal.edit().putBoolean("in_flight", true).putBoolean("service_failed", false).putString("rows", "[]").apply();
-        worker.execute(() -> execute(prompt));
+        worker.execute(() -> {
+            if (interrupted) record("HARNESS", Update.problem(State.FAILED, "", "", Cause.INTERRUPTED));
+            execute(prompt);
+        });
         return START_NOT_STICKY;
     }
 
@@ -133,48 +150,54 @@ public final class ArcTaskService extends Service {
         jobs.clear();
         try (ChatMemoryStore memory = new ChatMemoryStore(this)) {
             ArcDelegationSkills.Lessons lessons = loadLessons();
-            ArcOrchestrator.Plan plan = ArcDelegationSkills.plan(prompt, lessons);
+            SharedPreferences settings = getSharedPreferences("settings", MODE_PRIVATE);
+            String repairThread = consumeApproval(prompt, settings);
+            boolean diagnostics = prompt.trim().matches("(?i)(?:show|list)(?: me)? (?:arc |recent )?(?:failures|diagnostics)[.!?]?");
+            boolean showLearning = prompt.trim().matches("(?i)show(?: me)? arc learning[.!?]?");
+            boolean resetLearning = prompt.trim().matches("(?i)(?:reset|forget) arc learning[.!?]?");
+            ArcOrchestrator.Plan local = ArcDelegationSkills.localOverride(prompt, lessons);
             saveLessons(lessons);
-            ChatMemoryStore.Turn turn = memory.beginTurn(prompt, plan.privateTurn ? "arc-private" : "openrouter",
+            boolean approval = !repairThread.isEmpty() || (ArcHarness.approvesRepair(prompt) && prompt.toLowerCase(Locale.ROOT).contains("hermes"));
+            boolean privateTurn = local != null || diagnostics || approval || showLearning || resetLearning || ArcHarness.privateRequest(prompt);
+            boolean liveLaptop = ArcHarness.liveLaptopRequest(prompt);
+            ChatMemoryStore.Turn turn = memory.beginTurn(prompt, privateTurn || liveLaptop ? "arc-private" : "openrouter",
                     System.currentTimeMillis());
-            for (ArcOrchestrator.Job job : plan.jobs) jobs.put(job, Update.of(State.QUEUED, ""));
-            publish();
             try {
-                if (!plan.jobs.isEmpty()) {
-                    reply = ArcOrchestrator.execute(plan, this::delegate, (job, update) -> {
-                        jobs.put(job, update);
-                        if (update.needsClarification) {
-                            lessons.observe(job, update);
-                            saveLessons(lessons);
-                        }
-                        saveDelivery(memory, turn, update);
-                        publish();
-                    }, cancelled::get);
-                } else if (plan.reply != null) {
-                    reply = plan.reply;
-                } else if (plan.lookupFallback != null) {
-                    reply = lookup(plan.lookupFallback.request);
-                    if (reply == null) {
-                        jobs.put(plan.lookupFallback, Update.of(State.QUEUED, ""));
-                        publish();
-                        Update result = delegate(plan.lookupFallback, update -> {
-                            jobs.put(plan.lookupFallback, update);
-                            saveDelivery(memory, turn, update);
-                            publish();
-                        }, cancelled::get);
-                        jobs.put(plan.lookupFallback, result);
-                        publish();
-                        reply = ArcOrchestrator.report(plan.lookupFallback, result);
+                if (approval) {
+                    reply = repairThread.isEmpty() ? "There's no current Hermes follow-up to approve."
+                            : runRepair(repairThread, memory, turn, lessons);
+                } else if (diagnostics) {
+                    reply = diagnosticSummary(false);
+                } else if (showLearning) {
+                    reply = loadRoutingLearning(learningBinding(settings)).summary(System.currentTimeMillis());
+                } else if (resetLearning) {
+                    reply = journal.edit().remove(LEARNING).commit() ? "I cleared learned research preferences."
+                            : "Arc couldn't clear learned research preferences.";
+                } else if (local != null) {
+                    reply = local.reply;
+                    if (!local.jobs.isEmpty()) {
+                        ArcOrchestrator.Job job = local.jobs.get(0);
+                        String target = binding(settings);
+                        Update result = runJob(job, memory, turn, lessons);
+                        record(job.capability.name(), result);
+                        reply = ArcOrchestrator.report(job, result);
+                        reply = offerRepair(reply, ArcHarness.Tool.HERMES_REQUEST, result, target, settings);
                     }
+                } else if (privateTurn) {
+                    reply = "Arc doesn't have private account tools for this request. Nothing was sent.";
+                } else if (prompt.trim().matches("(?i)(?:hey|hi|hello)(?:[, ]+arc)?[.!? ]*")) {
+                    reply = "Hey! What can I help with?";
                 } else {
-                    reply = chat(prompt, memory.buildContext(turn, prompt));
+                    reply = runHarness(prompt, settings, memory, turn, lessons);
                 }
             } catch (Exception failure) {
+                record("HARNESS", Update.problem(State.FAILED, "", "", Cause.UNKNOWN));
                 reply = "Arc couldn't complete the request. Check your connection and settings, then try again.";
             }
             memory.completeTurn(turn, reply, System.currentTimeMillis());
             saved = true;
         } catch (Exception storageFailure) {
+            journal.edit().remove(APPROVAL).apply();
             reply = "Arc couldn't save this exchange. Check the laptop before retrying any desktop request.";
         }
         journal.edit().putBoolean("in_flight", false).apply();
@@ -194,24 +217,202 @@ public final class ArcTaskService extends Service {
         catch (RuntimeException ignored) { /* A storage error must not interrupt reply tracking. */ }
     }
 
-    private String chat(String prompt, ChatMemoryStore.ContextSnapshot context) throws Exception {
-        SharedPreferences settings = getSharedPreferences("settings", MODE_PRIVATE);
+    private String runHarness(String prompt, SharedPreferences settings, ChatMemoryStore memory,
+                              ChatMemoryStore.Turn turn, ArcDelegationSkills.Lessons lessons) throws Exception {
         String key = new SecretStore(this).get("openrouter_key");
-        String model = settings.getString("model", "nvidia/nemotron-3-ultra-550b-a55b:free");
-        if (key.isEmpty() || model.trim().isEmpty()) return "Set an OpenRouter API key and model in Settings to chat with Arc.";
-        return OpenRouterClient.ask(key, model, prompt, context);
+        String model = settings.getString("model", DEFAULT_MODEL).trim();
+        if (key.isEmpty() || model.isEmpty()) {
+            record("HARNESS", Update.problem(State.BLOCKED, "", "", Cause.MODEL_UNAVAILABLE));
+            return "Set an OpenRouter API key and tool-capable model in Settings to use Arc.";
+        }
+        EnumSet<ArcHarness.Tool> tools = EnumSet.of(ArcHarness.Tool.ARC_WEB);
+        SlackClient slack = new SlackClient(this, new SecretStore(this));
+        if (slack.isConnectedAsArc()) {
+            if (SlackTaskClient.configured(settings, false)) tools.add(ArcHarness.Tool.BORIS_LOOKUP);
+            if (SlackTaskClient.configured(settings, true)) tools.addAll(EnumSet.of(ArcHarness.Tool.HERMES_REQUEST,
+                    ArcHarness.Tool.HERMES_SPECS, ArcHarness.Tool.HERMES_HEALTH));
+        }
+        String binding = binding(settings);
+        String learningTarget = learningBinding(settings);
+        ArcRoutingLearning learning = loadRoutingLearning(learningTarget);
+        boolean compareResearch = tools.contains(ArcHarness.Tool.BORIS_LOOKUP);
+        JSONObject specs = object(SPECS);
+        boolean savedSpecs = binding.equals(specs.optString("binding")) && fresh(specs.optLong("time"), SPECS_AGE)
+                && prompt.matches("(?is).*\\b(?:laptop|computer|hardware|cpu|gpu|ram|vram|specs|models?)\\b.*");
+        String hints = (savedSpecs ? "Recent Hermes laptop specs: " + specs.optString("detail") + "\n" : "")
+                + (tools.contains(ArcHarness.Tool.HERMES_REQUEST) ? "" : "Hermes handoffs are not configured.\n")
+                + (tools.contains(ArcHarness.Tool.BORIS_LOOKUP) ? "" : "Boris handoffs are not configured.\n")
+                + learning.hint(prompt, tools, System.currentTimeMillis())
+                + "Recent delivery and completion outcomes:\n" + diagnosticSummary(true);
+        // Keep live laptop observations in the local transcript, not recallable model history.
+        ChatMemoryStore.ContextSnapshot context = ArcHarness.liveLaptopRequest(prompt) ? null : memory.buildContext(turn, prompt);
+        ArcHarness.Planner planner = OpenRouterClient.planner(key, model, prompt, context, tools, hints);
+        boolean[] finishedAnswer = {false};
+        List<ArcHarness.Result> outcomes = new ArrayList<>();
+        ArcHarness.Result[] repair = {null};
+        long[] started = {SystemClock.elapsedRealtime()};
+        String reply = ArcHarness.run(prompt, tools, results -> {
+            ArcHarness.Step next = planner.decide(results);
+            finishedAnswer[0] = next.answer != null && !next.answer.trim().isEmpty();
+            return next;
+        }, (tool, input) -> {
+            started[0] = SystemClock.elapsedRealtime();
+            switch (tool) {
+                case ARC_WEB:
+                    try {
+                        String lookup = OpenRouterClient.lookup(key, model, input);
+                        return lookup != null ? Update.of(State.COMPLETED, lookup)
+                                : Update.problem(State.BLOCKED, "", "Arc web research returned no sources.", Cause.INVALID_RESULT);
+                    } catch (Exception failure) {
+                        return Update.problem(State.FAILED, "", "Arc couldn't complete the web lookup.", Cause.MODEL_UNAVAILABLE);
+                    }
+                case BORIS_LOOKUP:
+                    String publicQuery = input.replaceFirst("(?i)^(?:please )?(?:look up|search (?:the web|online)(?: for)?) +", "");
+                    return runJob(new ArcOrchestrator.Job(Capability.CLOUD_LOOKUP, "Look up " + publicQuery, true), memory, turn, lessons);
+                case HERMES_SPECS:
+                    return runJob(new ArcOrchestrator.Job(Capability.LAPTOP_SPECS, ""), memory, turn, lessons);
+                case HERMES_HEALTH:
+                    return runJob(new ArcOrchestrator.Job(Capability.LAPTOP_HEALTH, ""), memory, turn, lessons);
+                case HERMES_REQUEST:
+                    ArcOrchestrator.Plan plan = ArcDelegationSkills.plan(input, lessons);
+                    ArcOrchestrator.Job job = ArcHarness.supportedDesktop(plan);
+                    return job == null ? Update.clarification("", plan.reply == null ? "Use an explicit laptop target." : plan.reply)
+                            : runJob(job, memory, turn, lessons);
+                default: throw new IllegalStateException("Unsupported tool");
+            }
+        }, cancelled::get, result -> {
+            if (compareResearch) outcomes.add(result);
+            record(result.tool == null ? "HARNESS" : result.tool.name(), result.update,
+                    Math.max(0L, SystemClock.elapsedRealtime() - started[0]));
+            started[0] = SystemClock.elapsedRealtime();
+            if (result.tool == ArcHarness.Tool.HERMES_SPECS && result.update.state == State.COMPLETED) {
+                saveObject(SPECS, binding, result.update.detail);
+            }
+            if (ArcHarness.repairable(result.tool, result.update)) repair[0] = result;
+        });
+        if (compareResearch && finishedAnswer[0] && !cancelled.get() && learningTarget.equals(learningBinding(settings))) {
+            String before = learning.snapshot();
+            learning.learn(prompt, outcomes, answers -> OpenRouterClient.gradeResearch(key, model, answers), System.currentTimeMillis());
+            String after = learning.snapshot();
+            if (!cancelled.get() && learningTarget.equals(learningBinding(settings)) && !before.equals(after)) {
+                saveObject(LEARNING, learningTarget, after);
+            }
+        }
+        return repair[0] == null ? reply : offerRepair(reply, repair[0].tool, repair[0].update, binding, settings);
     }
 
-    private String lookup(String prompt) {
+    private String offerRepair(String reply, ArcHarness.Tool tool, Update update, String binding, SharedPreferences settings) {
+        if (!ArcHarness.repairable(tool, update) || cancelled.get() || !binding.equals(binding(settings))) return reply;
+        saveObject(APPROVAL, binding, update.remoteId);
+        return reply + "\n\nHermes replied, but Arc couldn't verify the result. Can I ask Hermes to diagnose it and send corrected evidence?";
+    }
+
+    private Update runJob(ArcOrchestrator.Job job, ChatMemoryStore memory, ChatMemoryStore.Turn turn,
+                          ArcDelegationSkills.Lessons lessons) {
+        jobs.put(job, Update.of(State.QUEUED, ""));
+        publish();
+        Update result;
         try {
-            String key = new SecretStore(this).get("openrouter_key");
-            String model = getSharedPreferences("settings", MODE_PRIVATE)
-                    .getString("model", "nvidia/nemotron-3-ultra-550b-a55b:free");
-            if (!key.isEmpty() && !model.trim().isEmpty()) return OpenRouterClient.lookup(key, model, prompt);
-        } catch (Exception unavailable) {
-            // Only explicit web lookups use the cloud fallback, without recalled conversation.
+            result = delegate(job, update -> {
+                jobs.put(job, update);
+                saveDelivery(memory, turn, update);
+                publish();
+            }, cancelled::get);
+        } catch (Exception failed) {
+            result = Update.problem(State.FAILED, "", "The handoff could not be confirmed.", Cause.UNKNOWN);
         }
-        return null;
+        jobs.put(job, result);
+        if (result.needsClarification) {
+            lessons.observe(job, result);
+            saveLessons(lessons);
+        }
+        publish();
+        return result;
+    }
+
+    private String runRepair(String thread, ChatMemoryStore memory, ChatMemoryStore.Turn turn, ArcDelegationSkills.Lessons lessons) {
+        Update result = runJob(new ArcOrchestrator.Job(Capability.HERMES_REPAIR, thread), memory, turn, lessons);
+        record("HERMES_REPAIR", result);
+        return result.detail;
+    }
+
+    private String consumeApproval(String prompt, SharedPreferences settings) {
+        JSONObject pending = object(APPROVAL);
+        if (pending.length() == 0) return "";
+        String thread = pending.optString("detail");
+        boolean approved = ArcHarness.repairApproved(prompt, thread, pending.optString("binding"), binding(settings),
+                pending.optLong("time"), System.currentTimeMillis());
+        // Persist consumption before sending the follow-up so process death can't replay an approval.
+        return journal.edit().remove(APPROVAL).commit() && approved ? thread : "";
+    }
+
+    private static String binding(SharedPreferences settings) {
+        return settings.getString("slack_channel", "") + ":" + settings.getString("slack_hermes_member", "")
+                + ":" + settings.getString("slack_bot_user_id", "");
+    }
+
+    private static String learningBinding(SharedPreferences settings) {
+        return settings.getString("slack_channel", "") + ":" + settings.getString("slack_bot_user_id", "")
+                + ":" + settings.getString("slack_boris_member", "") + ":" + settings.getString("model", DEFAULT_MODEL).trim();
+    }
+
+    private ArcRoutingLearning loadRoutingLearning(String binding) {
+        JSONObject saved = object(LEARNING);
+        return ArcRoutingLearning.restore(binding.equals(saved.optString("binding")) ? saved.optString("detail") : "");
+    }
+
+    private static boolean fresh(long time, long age) {
+        long elapsed = System.currentTimeMillis() - time;
+        return time > 0 && elapsed >= 0 && elapsed < age;
+    }
+
+    private JSONObject object(String key) {
+        try { return new JSONObject(journal.getString(key, "{}")); }
+        catch (JSONException invalid) { return new JSONObject(); }
+    }
+
+    private void saveObject(String key, String binding, String detail) {
+        try {
+            String value = new JSONObject().put("time", System.currentTimeMillis()).put("binding", binding)
+                    .put("detail", detail).toString();
+            journal.edit().putString(key, value).apply();
+        } catch (JSONException invalid) { /* No unverified memory or approval is saved. */ }
+    }
+
+    private void record(String tool, Update update) { record(tool, update, 0); }
+
+    private void record(String tool, Update update, long elapsedMs) {
+        String old = journal.getString(DIAGNOSTICS, "");
+        String[] lines = old.split("\n");
+        StringBuilder value = new StringBuilder();
+        for (int i = Math.max(0, lines.length - 39); i < lines.length; i++) {
+            if (!lines[i].isEmpty()) value.append(lines[i]).append('\n');
+        }
+        value.append(ArcHarness.logEntry(tool, update, System.currentTimeMillis(), elapsedMs));
+        journal.edit().putString(DIAGNOSTICS, value.toString()).apply();
+    }
+
+    private String diagnosticSummary(boolean hints) {
+        String[] lines = journal.getString(DIAGNOSTICS, "").split("\n");
+        StringBuilder text = new StringBuilder();
+        Map<String, Integer> perTool = new LinkedHashMap<>();
+        int limit = hints ? 10 : 6;
+        for (int i = lines.length - 1; i >= 0 && limit > 0; i--) {
+            String[] fields = lines[i].split("\\|", -1);
+            if (fields.length != 5) continue;
+            try {
+                State state = State.valueOf(fields[2]);
+                if (state == State.CANCELLED || (!hints && state == State.COMPLETED)) continue;
+                if (hints && (!fresh(Long.parseLong(fields[0]), LESSON_AGE) || perTool.getOrDefault(fields[1], 0) >= 3)) continue;
+                perTool.merge(fields[1], 1, Integer::sum);
+                Cause cause = Cause.valueOf(fields[3]);
+                text.append("- ").append(fields[1]).append(": ").append(state.name().toLowerCase(Locale.ROOT));
+                if (state != State.COMPLETED) text.append(" (").append(cause.name()).append("). ").append(cause.next);
+                text.append('\n');
+                limit--;
+            } catch (IllegalArgumentException ignored) { /* Ignore malformed local rows. */ }
+        }
+        return text.length() == 0 ? (hints ? "None." : "No recent failures recorded.") : text.toString().trim();
     }
 
     private ArcDelegationSkills.Lessons loadLessons() {

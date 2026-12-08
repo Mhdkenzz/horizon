@@ -64,7 +64,7 @@ final class ArcDelegationSkills {
         return app;
     }
 
-    static Plan plan(String request, Lessons lessons) {
+    static Plan localOverride(String request, Lessons lessons) {
         String normalized = normalize(request);
         if (normalized.equals("forget delegation shortcuts") || normalized.equals("forget delegation lessons")) {
             lessons.entries.clear();
@@ -85,14 +85,18 @@ final class ArcDelegationSkills {
             lessons.put("alias:" + phrase, example);
             return local("I'll remember that shortcut on this phone. Nothing was run.");
         }
-        Plan plan = ArcOrchestrator.plan(request);
-        if (plan.jobs.isEmpty() && plan.reply == null && plan.lookupFallback == null) {
-            String example = lessons.entries.get("alias:" + normalized);
-            if (example != null) {
-                Plan candidate = ArcOrchestrator.plan(example);
-                if (learnable(candidate)) plan = candidate;
-            }
-        }
+        String example = lessons.entries.get("alias:" + normalized);
+        if (example == null) return null;
+        Plan candidate = ArcOrchestrator.plan(example);
+        return learnable(candidate) ? withLessons(candidate, lessons) : null;
+    }
+
+    static Plan plan(String request, Lessons lessons) {
+        Plan local = localOverride(request, lessons);
+        return local != null ? local : withLessons(ArcOrchestrator.plan(request), lessons);
+    }
+
+    static Plan withLessons(Plan plan, Lessons lessons) {
         for (Job job : plan.jobs) {
             if (lessons.needsDetails(job)) {
                 return local(job.capability.agent + " needed more detail last time. Please restate the task with the exact target and result you want. Nothing was rerun.");

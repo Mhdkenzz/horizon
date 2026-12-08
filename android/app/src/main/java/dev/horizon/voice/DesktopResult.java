@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.regex.Matcher;
 
 import static dev.horizon.voice.ArcOrchestrator.DISPLAY_ID;
+import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.NAMED_WINDOW;
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
@@ -78,7 +79,7 @@ final class DesktopResult {
         } catch (Exception unverified) {
             // Unstructured text or a bare success claim is not placement evidence.
         }
-        return new Update(State.FAILED, remoteId, "Hermes didn't return a verifiable final window layout. Check the laptop before retrying.");
+        return Update.problem(State.FAILED, remoteId, "Hermes didn't return a verifiable final window layout. Check the laptop before retrying.", Cause.INVALID_RESULT);
     }
 
     static Update observedDesktop(String remoteId, String output, ArcOrchestrator.Job job) {
@@ -116,7 +117,33 @@ final class DesktopResult {
         } catch (Exception unverified) {
             // A bare claim is not verification.
         }
-        return new Update(State.FAILED, remoteId, "Hermes didn't verify the requested desktop result. Check the laptop before retrying.");
+        return Update.problem(State.FAILED, remoteId, "Hermes didn't verify the requested desktop result. Check the laptop before retrying.", Cause.INVALID_RESULT);
+    }
+
+    static Update laptop(String remoteId, String output, ArcOrchestrator.Capability capability) {
+        try {
+            JSONObject result = new JSONObject(output);
+            if (capability == ArcOrchestrator.Capability.LAPTOP_SPECS && "laptop_specs".equals(result.optString("status"))) {
+                double ram = number(result, "ram_gib", 0.25, 4096);
+                return new Update(State.COMPLETED, remoteId, "CPU: " + label(result, "cpu") + "; RAM: " + ram
+                        + " GiB; GPU: " + label(result, "gpu") + ".");
+            }
+            if (capability == ArcOrchestrator.Capability.LAPTOP_HEALTH && "laptop_health".equals(result.optString("status"))
+                    && Boolean.TRUE.equals(result.opt("reachable"))) {
+                return new Update(State.COMPLETED, remoteId, "Hermes reached the laptop now. " + (result.has("cpu_c")
+                        ? "Reported CPU temperature: " + number(result, "cpu_c", -20, 150) + " °C."
+                        : "No reliable CPU temperature reading was available."));
+            }
+        } catch (Exception invalid) { /* Don't guess from a malformed observation. */ }
+        return Update.problem(State.FAILED, remoteId, "Hermes did not return a verified laptop observation.", Cause.INVALID_RESULT);
+    }
+
+    private static double number(JSONObject obj, String key, double min, double max) throws IOException {
+        Object value = obj.opt(key);
+        if (!(value instanceof Number)) throw new IOException();
+        double result = ((Number) value).doubleValue();
+        if (!Double.isFinite(result) || result < min || result > max) throw new IOException();
+        return result;
     }
 
     private static String label(JSONObject obj, String key) throws Exception {
