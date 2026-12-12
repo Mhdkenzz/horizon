@@ -15,7 +15,20 @@ final class ArcRoutingLearning {
     private static final int PER_TOPIC = 12;
     private static final long AGE = 30L * 86_400_000L;
     private static final Pattern TECHNICAL = Pattern.compile("(?i)\\b(?:docs|documentation|programming|software|api|python|java|linux|open source|llm|models?)\\b");
+    // Gates whether an answer needs source evidence, so it must not fire on incidental wording.
+    // Gates whether a whole answer needs source evidence; unchanged from before immediate delivery, so ordinary chat
+    // and advice are never newly gated. Wider wording only labels Boris lookups, which then get their own evidence
+    // result through the unchecked-label path.
     private static final Pattern CURRENT = Pattern.compile("(?i)\\b(?:today|latest|current|weather|forecast|news|recent)\\b");
+    // A Boris lookup is always a fact request, so wider time-sensitive wording, including any explicit as-of date,
+    // is safe for labelling it and asking Boris for dated sources.
+    // A clock query in the forms Slack's public lookup accepts ("look up time in Paris", "the time in Paris") or asks
+    // ("what time is it in Tokyo"), but not a technical phrase such as "elapsed time in Python".
+    private static final String CLOCK = "(?:^\\s*|\\blook up |\\bthe |\\bwhat(?:'s| is)? (?:the )?)time (?:is it )?in\\b"
+            // "what time is sunset", "what time does it open", but not "what time complexity".
+            + "|\\bwhat time (?:is|it is|does|do|did|will|are)\\b";
+    private static final Pattern LIVE_LOOKUP = Pattern.compile(
+            "(?i)\\b(?:now|right now|currently|at the moment|as of|tonight|tomorrow|yesterday|this (?:morning|afternoon|evening|week|weekend)|next (?:week|weekend))\\b|" + CLOCK);
     private static final Pattern SENSITIVE = Pattern.compile("(?i)\\b(?:sk-(?:or-v1-)?[a-z0-9_-]{12,}|xox[a-z]-[a-z0-9-]{10,}|[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,})\\b");
     private enum Topic { TECHNICAL, CURRENT, GENERAL }
 
@@ -51,6 +64,30 @@ final class ArcRoutingLearning {
     }
 
     static boolean isCurrentResearch(String text) { return CURRENT.matcher(text).find(); }
+
+    // Wording that, anywhere in a prompt, asks for present facts; unlike "yesterday" or "as of", it is rarely incidental.
+    private static final Pattern PRESENT_FACTS = Pattern.compile("(?i)\\b(?:right now|currently|at the moment)\\b"
+            // "now" after another word ("the gold price now"); a leading "Now look up …" only says when to act.
+            // and "as of" partway through a question ("gold price as of December 1"); an opening "As of Monday I
+            // have …" only sets the scene.
+            + "|(?<=\\S\\s)(?:now|as of)\\b|" + CLOCK);
+
+    /** Whether a prompt asks for present facts, so a failed check withholds the synthesis built on them. */
+    static boolean asksForPresentFacts(String prompt) {
+        String facts = withoutLeadingTiming(prompt);
+        return isCurrentResearch(facts) || PRESENT_FACTS.matcher(facts).find();
+    }
+
+    // A leading "Right now," or "Now" says when to act, not how recent the facts must be.
+    private static String withoutLeadingTiming(String text) {
+        return text.replaceFirst("(?i)^\\s*(?:right now|now)\\b[,:]?\\s*", "");
+    }
+
+    /** Whether a public lookup asks for time-sensitive facts, for labelling its answer and instructing Boris. */
+    static boolean isTimeSensitiveLookup(String request) {
+        String facts = withoutLeadingTiming(request);
+        return isCurrentResearch(facts) || LIVE_LOOKUP.matcher(facts).find();
+    }
 
     static boolean allCurrentClaimsSupported(String grades, int expected) {
         if (grades == null || expected <= 0 || !grades.matches("[0-2](?:[ \\t]*,[ \\t]*[0-2]){0,3}")) return false;
@@ -120,6 +157,9 @@ final class ArcRoutingLearning {
         }
         history.add(sample);
     }
+
+    /** Whether text holds an actual credential, token or email address; topic words such as "email" don't count. */
+    static boolean sensitiveText(String text) { return SENSITIVE.matcher(text).find(); }
 
     private static boolean sensitive(String text) { return ArcHarness.privateRequest(text) || SENSITIVE.matcher(text).find(); }
 

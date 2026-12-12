@@ -33,11 +33,11 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 
 ## Research quality estimates
 
-- Arc may make one short OpenRouter grading call with only the public query and an excerpt of Boris's answer, without chat history or agent labels. The grader cannot browse; these are model estimates based only on supplied evidence, not independent fact checks. Current claims are withheld when Boris's reply does not score as sufficiently supported. No extra agent requests are made just to learn. The app stores bounded scores, topic labels, route names, and timestamps locally. Say **“Show Arc learning”** to inspect scores or **“Reset Arc learning”** to clear them without touching chat history. With Boris as the only research route, these scores do not select between routes.
+- Arc may make one short OpenRouter grading call with only the public query and an excerpt of Boris's answer, without chat history or agent labels. The grader cannot browse; these are model estimates based only on supplied evidence, not independent fact checks. Boris's answer to a time-sensitive question (latest, current, today, right now, as of, the time in a city …) appears as soon as Arc reads it, labelled *not yet source-checked*. Arc never calls such an answer verified: since the grader can't open sources, the reply notes that Arc can't independently confirm it, or, if grading found it unsupported, that the claim is unverified. Notes come before Arc's reply. When a check fails, Arc withholds its own summary, as the gate did before, and keeps only the results already shown and the note. As before, the current turn's planner and grader receive an excerpt of Boris's results. Later turns don't recall Boris's raw results, only Arc's final reply, and not even that if it repeats a Boris result alongside sensitive text. If no Boris answer was shown, an unsupported current claim is withheld. No extra agent requests are made just to learn. The app stores bounded scores, topic labels, route names, and timestamps locally. Say **“Show Arc learning”** to inspect scores or **“Reset Arc learning”** to clear them without touching chat history. With Boris as the only research route, these scores do not select between routes.
 
 ## Background work and privacy
 
-- An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. The result is saved in the conversation and read by Android TTS when an offline voice is installed. Lock-screen notifications contain no request or result text.
+- An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. Each agent result is saved to the conversation as soon as Arc reads it, so a slow or failed planner or grading call can't hide it; the final reply adds only new text. The full reply is read by Android TTS when an offline voice is installed, with any verification warning first. Lock-screen notifications contain no request or result text.
 - Slack handoffs wait up to two minutes for replies, without claiming remote cancellation. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
 - Credentials remain Keystore-backed. Conversation history stays in the existing app-private SQLite database; it is not separately encrypted. The unified transcript includes old route history, but only `openrouter` history can be recalled into OpenRouter. Arc sends only the relevant task to the approved Slack channel, not prior chat or mailbox clauses.
 
@@ -48,13 +48,14 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning}.java \
-  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest}.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
 java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 java -cp "$out" dev.horizon.voice.ArcReplyFormatTest
 java -cp "$out" dev.horizon.voice.ArcHarnessTest
 java -cp "$out" dev.horizon.voice.ArcRoutingLearningTest
+java -cp "$out" dev.horizon.voice.ArcDeliveryTest
 ```
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.

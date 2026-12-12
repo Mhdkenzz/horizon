@@ -27,7 +27,7 @@ final class OpenRouterClient {
         for (ArcHarness.Result answer : answers) {
             String detail = answer.update.detail;
             candidates.put(new JSONObject().put("question", answer.call.input)
-                    .put("answer", detail.substring(0, Math.min(detail.length(), 2400))));
+                    .put("answer", detail.substring(0, Math.min(detail.length(), ArcDelivery.GRADED_EXCERPT))));
         }
         JSONArray messages = new JSONArray()
                 .put(new JSONObject().put("role", "system").put("content",
@@ -128,7 +128,8 @@ final class OpenRouterClient {
     private static void appendContext(JSONArray messages, ChatMemoryStore.ContextSnapshot context) throws Exception {
         if (context == null) return;
         for (ChatMemoryStore.Message message : context.getRecentMessages()) {
-            messages.put(new JSONObject().put("role", message.getRole()).put("content", message.getContent()));
+            String role = "user".equals(message.getRole()) ? "user" : "assistant";
+            messages.put(new JSONObject().put("role", role).put("content", message.getContent()));
         }
         if (!context.getRecalledText().isEmpty()) {
             messages.put(new JSONObject().put("role", "user").put("content",
