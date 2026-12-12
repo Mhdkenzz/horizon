@@ -30,6 +30,8 @@ def message_options(parser, *, new=True):
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--criteria", action="append", help="One explicit acceptance criterion. Repeat as needed.")
+    parser.add_argument("--plan", type=json.loads, dest="plan",
+                        help='Edited checklist as JSON, e.g. \'[{"description":"Adds two numbers","check":["python3","-m","unittest","tests.test_add"]}]\'')
     parser.add_argument("--ignore-memory", dest="memory_overrides", action="append", metavar="KEY",
                         help="Ignore a saved memory topic for this run. Repeat as needed.")
     parser.add_argument("--budgets", type=json.loads, help="JSON object overriding execution budgets")
@@ -65,6 +67,10 @@ def parser():
     options(actions["artifact"], "step")
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
     message_options(actions["start"])
+    actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
+    actions["draft"].add_argument("message", help="Task text, or - to read stdin")
+    actions["draft"].add_argument("--provider")
+    actions["draft"].add_argument("--model")
     actions = subcommands(groups.add_parser("model"), "list select")
     options(actions["select"], "provider model")
     actions["select"].add_argument("--thread", help="Save the model to a specific thread")
@@ -189,7 +195,11 @@ def send(client, args, mode=None):
         conversation = client.call("GET", f"conversations/{quote(thread, safe='')}")["conversation"]
         if conversation.get("agents"):
             raise ValueError("Saved agent conversations cannot use coding tasks; select or create an unbound coding conversation")
+    if getattr(args, "plan", None) is not None and args.criteria:
+        raise ValueError("Choose either --criteria or --plan")
     payload = {"content": goal, **fields(args, "agent provider model criteria budgets")}
+    if getattr(args, "plan", None) is not None:
+        payload["criteria"] = args.plan
     if getattr(args, "memory_overrides", None):
         payload["memory_overrides"] = args.memory_overrides
     if mode:
@@ -256,6 +266,9 @@ def dispatch(client, args):
                                {"outcome": args.outcome, "note": args.note})
         result = client.call("POST", f"runs/{ident}/{action}")
         return follow(client, result, args.wait) if action == "resume" else result
+    if group == "plan":
+        goal = sys.stdin.read() if args.message == "-" else args.message
+        return client.call("POST", "plan/draft", {"content": goal, **fields(args, "provider model")})
     if group == "model":
         if action == "select":
             path = f"conversations/{quote(args.thread, safe='')}/model" if args.thread else "models/default"

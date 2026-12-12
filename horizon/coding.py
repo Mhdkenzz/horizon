@@ -231,9 +231,10 @@ def schema(name, description, properties, required):
 
 
 class CodingTools(Toolbox):
-    def __init__(self, path, verification, verification_seconds=60):
+    def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False):
         super().__init__(path)
         self.verification = verification
+        self.bound_checks = bound_checks
         self.verification_seconds = verification_seconds
 
     def schemas(self):
@@ -242,8 +243,9 @@ class CodingTools(Toolbox):
                             {key: {"type": "string"} for key in ("path", "before", "after")}, ["path", "before", "after"]))
         tools.append(schema("apply_patch", "Apply a unified git diff to this task workspace",
                             {"patch": {"type": "string"}}, ["patch"]))
-        if self.verification:
-            tools.append(schema("run_verification", "Run the user-configured check against named acceptance criteria",
+        if self.verification or self.bound_checks:
+            tools.append(schema("run_verification", "Run the user-approved check bound to the named acceptance criteria. "
+                                "Criteria with different checks must be verified in separate calls.",
                                 {"criteria": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
                                 ["criteria"]))
         return tools
@@ -259,7 +261,8 @@ class CodingTools(Toolbox):
                 except asyncio.CancelledError:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
-            if name == "run_verification" and self.verification:
+            command = arguments.get("_argv") or self.verification if name == "run_verification" else None
+            if name == "run_verification" and command:
                 bubblewrap = shutil.which("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
@@ -272,7 +275,7 @@ class CodingTools(Toolbox):
                 # Bubblewrap reports a command's exit separately from setup and exec failures.
                 with tempfile.TemporaryFile() as status_file:
                     fd = status_file.fileno()
-                    argv.extend(["--json-status-fd", str(fd), "--", *self.verification])
+                    argv.extend(["--json-status-fd", str(fd), "--", *command])
                     result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                                 "PYTHONDONTWRITEBYTECODE": "1"},
                                                      timeout=self.verification_seconds, pass_fds=(fd,))
@@ -284,7 +287,7 @@ class CodingTools(Toolbox):
                 result["command_completed"] = any(
                     isinstance(report, dict) and type(report.get("exit-code")) is int
                     and report["exit-code"] == result["returncode"] for report in reports)
-                result["argv"] = self.verification
+                result["argv"] = command
                 return result
             return await super().execute(name, arguments) if name in {
                 "list_files", "read_file", "search_code", "browser_search", "browser_open"} else {

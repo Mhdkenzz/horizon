@@ -176,7 +176,8 @@ class Runtime:
                     result = await self._run_room(run_id, conversation_id, content, provider, skills, config)
                 else:
                     toolbox = self.toolbox if not task else CodingTools(
-                        task["path"], config.get("verification"), config["budgets"]["verification_seconds"])
+                        task["path"], config.get("verification"), config["budgets"]["verification_seconds"],
+                        bound_checks=any(item.get("check") for item in self.ledger.criteria(run_id)))
                     result = await self._run_chat(run_id, conversation_id, content, provider, skills, config, toolbox,
                                                  agent=config.get("bound_agent"))
                 if task_id and any(item["status"] != "verified" for item in self.ledger.criteria(run_id)):
@@ -206,33 +207,36 @@ class Runtime:
             self._event(run_id, f"run_{status}", {"status": status, **({"error": error} if error else {})})
         self._terminal_runs.add(run_id)
 
+    async def draft_criteria(self, goal, provider_id=None, model=None):
+        """Draft a checklist for a person to edit before any run starts. Nothing is saved."""
+        provider = self._resolve_provider(provider_id, model)
+        try:
+            reply = await asyncio.wait_for(provider.complete(_criteria_prompt(goal), tools=None), 120)
+            drafted = _extract_criteria(goal, reply.get("content") if isinstance(reply, dict) else None)
+        except (RuntimeError, ValueError, AttributeError, TimeoutError):
+            drafted = []
+        return {"criteria": drafted or _fallback_criteria(goal), "source": "model" if drafted else "prompt"}
+
     async def _plan(self, run_id, provider, goal, config):
         if not self.ledger.criteria(run_id):
-            descriptions = config.get("criteria") or []
-            if not descriptions:
+            items = config.get("criteria") or []
+            if not items:
                 try:
-                    reply = await self._complete(run_id, provider, [
-                        {"role": "system", "content": "Extract 1 to 6 observable acceptance criteria from the task. "
-                         "Copy each requirement or constraint verbatim as a contiguous excerpt from the user message. "
-                         "Do not add requirements or paraphrase. Return only a JSON array of strings."},
-                        {"role": "user", "content": goal[:8000]},
-                    ], None, config, "plan")
-                    raw = reply.get("content") or ""
-                    raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw)
-                    values = json.loads(raw)
-                    if isinstance(values, list):
-                        descriptions = [item.strip() for item in values[:6] if isinstance(item, str)
-                                        and 6 <= len(item.strip()) <= 350 and item.strip() in goal]
+                    reply = await self._complete(run_id, provider, _criteria_prompt(goal), None, config, "plan")
+                    items = _extract_criteria(goal, reply.get("content"))
                 except (RuntimeError, ValueError, AttributeError):
                     pass
-            if not descriptions:
-                descriptions = [part.strip()[:350] for part in re.split(r"(?<=[.!?])\s+|\n+", goal)
-                                if part.strip()][:6]
-            self.ledger.set_plan(run_id, list(dict.fromkeys(descriptions)))
+            if not items:
+                items = _fallback_criteria(goal)
+            unique = {}
+            for item in items:
+                unique.setdefault(item["description"] if isinstance(item, dict) else item, item)
+            self.ledger.set_plan(run_id, list(unique.values()))
         self._plan_event(run_id)
 
     def _plan_event(self, run_id):
-        self._event(run_id, "checklist", {"criteria": self.ledger.criteria(run_id)})
+        self._event(run_id, "checklist", {"criteria": self.ledger.criteria(run_id),
+                                          "coverage_warnings": self.ledger.coverage(run_id)["warnings"]})
 
     @staticmethod
     def _verification_identity(repository_id, argv):
@@ -726,7 +730,8 @@ class Runtime:
         if not self.ledger:
             return _bound_protocol_messages(messages)
         facts = self._receipts(run_id)
-        criteria = [{key: item[key] for key in ("id", "description", "status", "evidence")}
+        criteria = [{**{key: item[key] for key in ("id", "description", "status", "evidence")},
+                     **({"own_check": True} if item.get("check") else {})}
                     for item in self.ledger.criteria(run_id)]
         inputs = self.ledger.inputs(run_id) or {}
         task = self.workspaces.task(inputs.get("task_id")) if self.workspaces and inputs.get("task_id") else None
@@ -892,15 +897,28 @@ class Runtime:
                     if (old["name"] == name and old["status"] == "succeeded"
                             and old["input"].get("fingerprint") == inputs["fingerprint"]):
                         return {**old["result"], "step_id": old["id"], "recovered": True}
+        verification_command, verification_error = None, None
+        if name == "run_verification" and isinstance(toolbox, CodingTools):
+            saved = {item["id"]: item for item in self.ledger.criteria(run_id)}
+            named = [saved[item] for item in args.get("criteria", []) if item in saved]
+            commands = {encode(self.ledger.criterion_command(run_id, item)) for item in named}
+            if len(commands) > 1:
+                verification_error = ("These criteria are bound to different checks; "
+                                      "verify each group of criteria that shares a check in its own call")
+            elif named and commands == {encode(None)}:
+                verification_error = "No approved command can verify these criteria"
+            elif named:
+                verification_command = self.ledger.criterion_command(run_id, named[0])
+                inputs["command"] = verification_command
         step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
         verification_context = None
         verification_attempted = False
-        if name == "run_verification" and isinstance(toolbox, CodingTools):
+        if verification_command:
             run_inputs = self.ledger.inputs(run_id) or {}
             task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
             if task:
                 before_revision, before_clean = await self._verification_snapshot(task)
-                command_id, key = self._verification_identity(task["repository_id"], run_inputs["config"]["verification"])
+                command_id, key = self._verification_identity(task["repository_id"], verification_command)
                 verification_context = (task, command_id, key, before_revision, before_clean)
         if name == "check_criterion":
             result = self.ledger.check(run_id, args["criterion_id"], args["step_id"], args["note"][:400])
@@ -925,10 +943,13 @@ class Runtime:
             item["id"] for item in self.ledger.criteria(run_id)
         }:
             result = {"error": "Use criterion ids from the saved checklist"}
+        elif name == "run_verification" and verification_error:
+            result = {"error": verification_error}
         else:
             try:
                 verification_attempted = name == "run_verification"
-                result = await self._execute_tool(name, args, conversation_id, toolbox, run_id=run_id,
+                call = {**args, "_argv": verification_command} if verification_command else args
+                result = await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
                                                   available_schemas=available_schemas)
             except Exception as exc:
                 if mutates:
@@ -1098,6 +1119,29 @@ class Runtime:
         self._tool_uses.pop(run_id, None)
         if self._active_conversations.get(conversation_id) == run_id:
             self._active_conversations.pop(conversation_id, None)
+
+
+def _criteria_prompt(goal):
+    return [
+        {"role": "system", "content": "Extract 1 to 6 observable acceptance criteria from the task. "
+         "Copy each requirement or constraint verbatim as a contiguous excerpt from the user message. "
+         "Do not add requirements or paraphrase. Return only a JSON array of strings."},
+        {"role": "user", "content": goal[:8000]},
+    ]
+
+
+def _extract_criteria(goal, raw):
+    raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw or "")
+    values = json.loads(raw)
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(item.strip() for item in values[:6] if isinstance(item, str)
+                              and 6 <= len(item.strip()) <= 350 and item.strip() in goal))
+
+
+def _fallback_criteria(goal):
+    return list(dict.fromkeys(part.strip()[:350] for part in re.split(r"(?<=[.!?])\s+|\n+", goal)
+                              if part.strip()))[:6]
 
 
 def _safe_error(exc: Exception) -> str:

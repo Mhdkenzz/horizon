@@ -112,6 +112,8 @@ class Ledger:
         self.store = store
         with store._connection() as conn:
             conn.executescript(SCHEMA)
+            if "check_command" not in {row["name"] for row in conn.execute("PRAGMA table_info(criteria)")}:
+                conn.execute("ALTER TABLE criteria ADD COLUMN check_command TEXT")
 
     def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None,
               request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False):
@@ -332,7 +334,11 @@ class Ledger:
 
     def criteria(self, run_id):
         with self.store._connection() as conn:
-            return [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
+            rows = [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
+        for row in rows:
+            command = row.pop("check_command", None)
+            row["check"] = json.loads(command) if command else None
+        return rows
 
     def commitments(self, conversation_id, *, task_id=None, run_id=None, open_only=False, applicable=False):
         with self.store._connection() as conn:
@@ -372,13 +378,55 @@ class Ledger:
             return True
         return self.store._transaction(update)
 
-    def set_plan(self, run_id, descriptions):
+    def set_plan(self, run_id, items):
+        """Save the checklist once. Items are descriptions or {"description", "check"} objects."""
+        rows = []
+        for item in items:
+            if isinstance(item, dict):
+                check = item.get("check")
+                rows.append((uuid.uuid4().hex, run_id, item["description"], encode(check) if check else None))
+            else:
+                rows.append((uuid.uuid4().hex, run_id, item, None))
         def write(conn):
             if conn.execute("SELECT 1 FROM criteria WHERE run_id=?", (run_id,)).fetchone():
                 return
-            conn.executemany("INSERT INTO criteria(id,run_id,description) VALUES (?,?,?)",
-                             [(uuid.uuid4().hex, run_id, text) for text in descriptions])
+            conn.executemany("INSERT INTO criteria(id,run_id,description,check_command) VALUES (?,?,?,?)", rows)
         self.store._transaction(write)
+
+    def criterion_command(self, run_id, criterion):
+        """The approved command that can prove a criterion: its own check, else the run's shared one."""
+        if criterion.get("check"):
+            return criterion["check"]
+        return ((self.inputs(run_id) or {}).get("config") or {}).get("verification")
+
+    def coverage(self, run_id):
+        """Report which command can prove each criterion and what the latest evidence shows."""
+        criteria = self.criteria(run_id)
+        steps = {step["id"]: step for step in self.steps(run_id)}
+        commands = [self.criterion_command(run_id, item) for item in criteria]
+        sharing = {}
+        for command in commands:
+            if command:
+                sharing[encode(command)] = sharing.get(encode(command), 0) + 1
+        report, warnings = [], []
+        for item, command in zip(criteria, commands):
+            evidence = steps.get(item["evidence"]) if item.get("evidence") else None
+            entry = {"criterion_id": item["id"], "description": item["description"], "status": item["status"],
+                     "command": command, "own_check": bool(item.get("check")),
+                     "shared_with": sharing.get(encode(command), 0) - 1 if command else 0,
+                     "evidence": item.get("evidence"),
+                     "evidence_command": evidence["input"].get("command") if evidence else None,
+                     "evidence_outcome": (evidence.get("result") or {}).get("outcome") if evidence else None}
+            report.append(entry)
+            if not command:
+                warnings.append({"criterion_id": item["id"], "warning": "no_check",
+                                 "message": "No approved command can verify this criterion"})
+            elif entry["shared_with"]:
+                warnings.append({"criterion_id": item["id"], "warning": "shared_check",
+                                 "message": "One command's exit status is the only evidence for this and "
+                                            f"{entry['shared_with']} other criteria; give it its own check to "
+                                            "prove it separately"})
+        return {"criteria": report, "warnings": warnings}
 
     def check(self, run_id, criterion_id, step_id, note):
         def update(conn):
@@ -397,6 +445,11 @@ class Ledger:
                         else "Provide a successful tool step from this run"}
             if coding and criterion_id not in json.loads(step["input"]).get("criteria", []):
                 return {"error": "The verification step did not name this criterion"}
+            if coding:
+                saved = dict(criterion)
+                saved["check"] = json.loads(saved["check_command"]) if saved.get("check_command") else None
+                if json.loads(step["input"]).get("command") != self.criterion_command(run_id, saved):
+                    return {"error": "This step ran a different command from the check bound to this criterion"}
             if coding and any(criterion_id in json.loads(row["input"]).get("criteria", []) for row in conn.execute(
                     "SELECT input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification'",
                     (run_id, step["seq"]))):
@@ -414,4 +467,4 @@ class Ledger:
         if not run:
             return None
         return {"run": run, "inputs": self.inputs(run_id), "criteria": self.criteria(run_id),
-                "steps": self.steps(run_id)}
+                "coverage": self.coverage(run_id), "steps": self.steps(run_id)}
