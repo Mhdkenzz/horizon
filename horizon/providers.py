@@ -102,8 +102,14 @@ class Provider:
                 window = int(self._env.get("OPENAI_CONTEXT_TOKENS", "0"))
             except ValueError:
                 window = 0
+            try:
+                output = int(self._env.get("OPENAI_MAX_TOKENS", "1024"))
+            except ValueError:
+                output = 1024
             if window > 0:
-                self.prompt_tokens = max(1000, window - int(self._env.get("OPENAI_MAX_TOKENS", "1024") or 1024))
+                if window - output < 256:
+                    raise ValueError("OPENAI_CONTEXT_TOKENS must leave room for the prompt after OPENAI_MAX_TOKENS")
+                self.prompt_tokens = window - output
             if not self.api_key and _is_openai_cloud(self.endpoint):
                 raise ValueError("OPENAI_API_KEY is required for the OpenAI cloud endpoint")
 

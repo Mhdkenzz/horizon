@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS run_leases (
     run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
     owner TEXT NOT NULL, expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_cancellations (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, requested_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
@@ -113,6 +116,10 @@ def encode(value):
 def event(conn, run_id, kind, data, now):
     conn.execute("INSERT INTO events(run_id, kind, data, created_at) VALUES (?, ?, ?, ?)",
                  (run_id, kind, encode(data), now))
+
+
+class RunInactive(RuntimeError):
+    """The run was finished, recovered or cancelled, so its worker must stop."""
 
 
 class Ledger:
@@ -157,6 +164,10 @@ class Ledger:
                 parent = conn.execute("SELECT conversation_id FROM runs WHERE id=?", (parent_id,)).fetchone()
                 if not parent or parent["conversation_id"] != conversation_id:
                     raise ValueError("Parent run must belong to the same conversation")
+                newest = conn.execute("SELECT id FROM runs WHERE conversation_id=? ORDER BY created_at DESC,rowid DESC "
+                                      "LIMIT 1", (conversation_id,)).fetchone()
+                if newest and newest["id"] != parent_id:
+                    raise ValueError("Resume from the thread's latest run")
             if conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
                             (conversation_id,)).fetchone():
                 raise ValueError("Restore the archived thread before starting a run")
@@ -224,12 +235,18 @@ class Ledger:
             raise ValueError("Run request ID was already used for a different request")
         return self.store.get_run(existing["run_id"])
 
-    def finish(self, run_id, status, *, error=None, episode=None):
+    def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None):
         now = _now()
+        finished = []
         def finish(conn):
             run = conn.execute("SELECT * FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone()
             if not run:
                 return
+            if only_if_lease_expired_at is not None and conn.execute(
+                    "SELECT 1 FROM run_leases WHERE run_id=? AND expires_at > ?",
+                    (run_id, only_if_lease_expired_at)).fetchone():
+                return  # Renewed since recovery looked; its worker is alive.
+            finished.append(run_id)
             conn.execute("UPDATE runs SET status=?,error=?,updated_at=? WHERE id=?", (status, error, now, run_id))
             conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
             conn.execute("UPDATE run_steps SET status='unknown',finished_at=? WHERE run_id=? AND status='running'",
@@ -239,28 +256,43 @@ class Ledger:
                     "INSERT INTO episodes VALUES (?, ?, ?, ?, ?, 'unrated', ?, ?)",
                     (str(uuid.uuid4()), run_id, run["conversation_id"], *episode, now, now)
                 )
+            conn.execute("DELETE FROM run_cancellations WHERE run_id=?", (run_id,))
             event(conn, run_id, TERMINAL[status], {"status": status, **({"error": error} if error else {})}, now)
         self.store._transaction(finish)
         self.store._notify_run(run_id)
+        return bool(finished)
 
-    def recover(self, now=None):
+    def recover(self, now=None, *, exclude_owner=None):
         """Interrupt running runs whose worker is gone: no lease, or a lease that was not renewed.
 
         A run whose lease is still current belongs to a live worker sharing this database and is left alone.
+        Each interruption re-checks the lease in its own transaction, so a renewal that lands after this
+        scan wins. ``exclude_owner`` skips the calling worker's own runs, which it knows are alive.
         """
         now = time.time() if now is None else now
         with self.store._connection() as conn:
             ids = [row["id"] for row in conn.execute(
                 "SELECT r.id FROM runs r LEFT JOIN run_leases l ON l.run_id=r.id "
-                "WHERE r.status='running' AND (l.run_id IS NULL OR l.expires_at <= ?)", (now,))]
-        for run_id in ids:
-            self.finish(run_id, "interrupted", error="Process restarted")
-        return len(ids)
+                "WHERE r.status='running' AND (l.run_id IS NULL OR l.expires_at <= ?) "
+                "AND (l.owner IS NULL OR l.owner IS NOT ?)", (now, exclude_owner))]
+        return sum(bool(self.finish(run_id, "interrupted", error="Process restarted",
+                                    only_if_lease_expired_at=now)) for run_id in ids)
+
+    def request_cancel(self, run_id):
+        """Ask whichever worker owns a running run to cancel it."""
+        def request(conn):
+            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
+                return False
+            conn.execute("INSERT OR IGNORE INTO run_cancellations VALUES (?,?)", (run_id, _now()))
+            return True
+        return self.store._transaction(request)
 
     def lease(self, run_id, owner, seconds=LEASE_SECONDS):
-        """Claim a run for one worker. Fails if another worker holds a current lease."""
+        """Claim a running run for one worker. Fails if another worker holds a current lease."""
         now = time.time()
         def claim(conn):
+            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
+                raise RunInactive("Only a running run can be leased")
             held = conn.execute("SELECT owner, expires_at FROM run_leases WHERE run_id=?", (run_id,)).fetchone()
             if held and held["owner"] != owner and held["expires_at"] > now:
                 raise RuntimeError("Another worker owns this run")
@@ -269,11 +301,18 @@ class Ledger:
         self.store._transaction(claim)
 
     def renew(self, owner, seconds=LEASE_SECONDS):
-        """Extend every lease this worker holds on a running run. Returns how many were renewed."""
+        """Extend this worker's leases on running runs. Returns the run ids still held and those whose
+        cancellation was requested from another worker."""
         def renew(conn):
-            return conn.execute("UPDATE run_leases SET expires_at=? WHERE owner=? AND run_id IN "
-                                "(SELECT id FROM runs WHERE status='running')",
-                                (time.time() + seconds, owner)).rowcount
+            conn.execute("UPDATE run_leases SET expires_at=? WHERE owner=? AND run_id IN "
+                         "(SELECT id FROM runs WHERE status='running')", (time.time() + seconds, owner))
+            held = {row["run_id"] for row in conn.execute(
+                "SELECT l.run_id FROM run_leases l JOIN runs r ON r.id=l.run_id "
+                "WHERE l.owner=? AND r.status='running'", (owner,))}
+            cancel = {row["run_id"] for row in conn.execute(
+                "SELECT c.run_id FROM run_cancellations c JOIN run_leases l ON l.run_id=c.run_id WHERE l.owner=?",
+                (owner,))}
+            return held, cancel
         return self.store._transaction(renew)
 
     def uncertain_steps(self, run_id):
@@ -347,9 +386,13 @@ class Ledger:
 
     def begin_step(self, run_id, kind, name, agent, data, *, mutates=False):
         step_id, now = str(uuid.uuid4()), _now()
-        self.store._transaction(lambda c: c.execute(
-            "INSERT INTO run_steps VALUES (?, ?, ?, ?, ?, 'running', ?, ?, NULL, ?, NULL)",
-            (step_id, run_id, kind, name, agent, int(mutates), encode(data), now)))
+        def insert(conn):
+            # A worker that lost its run (recovered or cancelled elsewhere) must not record new actions.
+            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
+                raise RunInactive("This run is no longer active")
+            conn.execute("INSERT INTO run_steps VALUES (?, ?, ?, ?, ?, 'running', ?, ?, NULL, ?, NULL)",
+                         (step_id, run_id, kind, name, agent, int(mutates), encode(data), now))
+        self.store._transaction(insert)
         return step_id
 
     def finish_step(self, step_id, status, result, *, artifact=None):
