@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import sys
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -67,6 +68,12 @@ def parser():
     options(actions["artifact"], "step")
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
     message_options(actions["start"])
+    actions = subcommands(groups.add_parser("eval", help="Compare models on repository tasks, headless"), "run")
+    actions["run"].add_argument("--target", action="append", required=True, metavar="PROVIDER:MODEL",
+                                help="Model to evaluate, e.g. ollama:qwen3:4b-instruct. Repeat to compare.")
+    actions["run"].add_argument("--suite", help="Suite JSON file. Defaults to the built-in repair suite.")
+    actions["run"].add_argument("--repeat", type=int, default=1, help="Attempts per task and model")
+    actions["run"].add_argument("--output", help="Write the full JSON report here")
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
     actions["draft"].add_argument("message", help="Task text, or - to read stdin")
     actions["draft"].add_argument("--provider")
@@ -323,12 +330,32 @@ def dispatch(client, args):
     return client.call("POST", f"coding/tasks/{ident}/decision", payload)
 
 
+def run_eval(args):
+    """Run an evaluation in this process; it needs no server and touches no Horizon data."""
+    import asyncio
+
+    from .evaluation import evaluate, load_suite, markdown
+    try:
+        report = asyncio.run(evaluate(load_suite(args.suite), args.target, repeat=args.repeat))
+    except (ValueError, OSError) as exc:
+        print(f"horizon: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    if args.output:
+        Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(markdown(report))
+    return 0
+
+
 def main(argv=None):
     args = parser().parse_args(sys.argv[1:] if argv is None else argv)
     if args.group == "serve":
         from .__main__ import serve
         serve(args.port)
         return 0
+    if args.group == "eval":
+        return run_eval(args)
     try:
         client = Client(args.url)
         with client.http:

@@ -1,0 +1,74 @@
+{
+  "name": "repair",
+  "description": "Small repository repairs: a failing test to fix, an off-by-one, and a stub to implement.",
+  "tasks": [
+    {
+      "name": "fix-operator",
+      "files": {
+        "calc.py": "def add(a, b):\n    return a - b\n",
+        "test_calc.py": "import unittest\nfrom calc import add\n\n\nclass AddTest(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "prompt": "The add function in calc.py returns the wrong result. Fix it so the existing tests pass. Keep the function signature.",
+      "criteria": [
+        "Fix it so the existing tests pass.",
+        "Keep the function signature."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import inspect, calc; assert calc.add(2, 3) == 5 and calc.add(-4, 1) == -3; assert list(inspect.signature(calc.add).parameters) == ['a', 'b']"
+      ]
+    },
+    {
+      "name": "off-by-one",
+      "files": {
+        "window.py": "def last_n(items, n):\n    \"\"\"Return the last n items of a list, or all of them if there are fewer.\"\"\"\n    return items[-n - 1:]\n",
+        "test_window.py": "import unittest\nfrom window import last_n\n\n\nclass LastTest(unittest.TestCase):\n    def test_last_two(self):\n        self.assertEqual(last_n([1, 2, 3, 4], 2), [3, 4])\n\n    def test_short_list(self):\n        self.assertEqual(last_n([1], 3), [1])\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "prompt": "last_n in window.py returns one item too many. Fix the bug; the existing tests must pass.",
+      "criteria": [
+        "the existing tests must pass."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "from window import last_n; assert last_n([1,2,3,4], 2) == [3,4]; assert last_n([1,2,3], 1) == [3]; assert last_n([1], 3) == [1]; assert last_n([5,6], 2) == [5,6]"
+      ]
+    },
+    {
+      "name": "implement-slugify",
+      "files": {
+        "text.py": "def slugify(title):\n    \"\"\"Lowercase the title, replace each run of non-alphanumeric characters with one hyphen,\n    and strip leading and trailing hyphens.\"\"\"\n    raise NotImplementedError\n",
+        "test_text.py": "import unittest\nfrom text import slugify\n\n\nclass SlugTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(slugify('Hello, World!'), 'hello-world')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "prompt": "Implement slugify in text.py as its docstring describes. The existing test must pass.",
+      "criteria": [
+        "Implement slugify in text.py as its docstring describes.",
+        "The existing test must pass."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "from text import slugify as s; assert s('Hello, World!') == 'hello-world'; assert s('  A--B  c ') == 'a-b-c'; assert s('***') == ''; assert s('Already-ok-1') == 'already-ok-1'"
+      ]
+    }
+  ]
+}
