@@ -71,7 +71,11 @@ export const api = {
     const runs = listFrom(body, "runs");
     return { runs, total: Number(body?.total ?? runs.length) };
   },
-  async uncertainSteps(id) { return listFrom(await request(`/runs/${encodeURIComponent(id)}/uncertain`), "steps"); },
+  async uncertainSteps(id) {
+    const body = await request(`/runs/${encodeURIComponent(id)}/uncertain`);
+    if (!Array.isArray(body?.steps)) throw new Error("Unknown actions could not be read");
+    return body.steps;
+  },
   resolveStep(runId, stepId, outcome, note = "") {
     return request(`/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/resolution`, {
       method: "POST", body: JSON.stringify({ outcome, note }),

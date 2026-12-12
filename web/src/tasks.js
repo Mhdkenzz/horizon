@@ -332,9 +332,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       if (["incomplete", "failed", "interrupted", "cancelled"].includes(detail?.run.status)
           && detail.inputs && (!task || task.status === "open")) {
         // Only the thread's latest run can resume; an older one would fork the history.
-        const latest = historyConversationId !== getConversationId() || !history.length || history[0].id === id;
-        if (latest) container.append(button("Resume run", () => call(() => resume(id)),
-          busy || pending || uncertainRun !== id || !uncertainKnown || uncertain.length > 0));
+        const known = historyConversationId === getConversationId() && history.length > 0;
+        if (!known || history[0].id === id) container.append(button("Resume run", () => call(() => resume(id)),
+          busy || pending || !known || uncertainRun !== id || !uncertainKnown || uncertain.length > 0));
       }
     }
 

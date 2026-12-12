@@ -164,7 +164,7 @@ class Client:
                 self.check(response)
             for line in response.iter_lines():
                 if line.startswith("data: "):
-                    print(json.dumps(json.loads(line[6:]), ensure_ascii=False), flush=True)
+                    print(json.dumps(json.loads(line[6:]), ensure_ascii=_ascii_only()), flush=True)
         return self.call("GET", f"runs/{quote(run_id, safe='')}")["run"]
 
     def selected(self, requested=None):
@@ -180,7 +180,7 @@ class Client:
 
 
 def output(value):
-    print(json.dumps(value, ensure_ascii=False, indent=2), flush=True)
+    print(json.dumps(value, ensure_ascii=_ascii_only(), indent=2), flush=True)
 
 
 def fields(args, names):
@@ -339,6 +339,11 @@ def dispatch(client, args):
     return client.call("POST", f"coding/tasks/{ident}/decision", payload)
 
 
+def _ascii_only():
+    """JSON escapes keep output valid JSON on a console that cannot encode every character."""
+    return (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "") not in ("utf8", "utf16", "utf32")
+
+
 def run_eval(args):
     """Run an evaluation in this process; it needs no server and touches no Horizon data."""
     import asyncio
@@ -365,7 +370,7 @@ def run_eval(args):
 
 
 def main(argv=None):
-    for stream in (sys.stdout, sys.stderr):  # Names and output may not fit a narrow console encoding.
+    for stream in (sys.stdout, sys.stderr):  # Plain messages may not fit a narrow console encoding.
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     args = parser().parse_args(sys.argv[1:] if argv is None else argv)

@@ -150,3 +150,12 @@ def test_grade_comparison_is_strict_json():
     from horizon.evaluation import _same_json
     assert _same_json([5, -3, ["a", "b"]], [5, -3, ["a", "b"]])
     assert not _same_json([True], [1]) and not _same_json(1.0, 1) and not _same_json({"a": 1}, {"a": True})
+
+
+def test_non_json_numbers_never_match_and_suites_reject_them(tmp_path):
+    from horizon.evaluation import _same_json, validate_suite
+    assert not _same_json(float("nan"), float("nan")) and not _same_json([float("inf")], [float("inf")])
+    task = {"name": "x", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"], "grade": ["true"],
+            "expect": float("nan")}
+    with pytest.raises(ValueError, match="plain JSON"):
+        validate_suite({"tasks": [task]})

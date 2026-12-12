@@ -215,3 +215,19 @@ def test_newest_exchange_survives_a_large_system_message():
     bounded = _bound_protocol_messages(messages, 8000)
     assert [item["role"] for item in bounded][-5:] == ["assistant", "tool", "tool", "tool", "tool"]
     assert len(json.dumps(bounded)) <= 8000
+
+
+def test_exchange_and_user_turn_share_the_budget():
+    from horizon.runtime import _bound_protocol_messages
+    def exchange(count, size):
+        calls = [{"id": f"c{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for i in range(count)]
+        return [{"role": "assistant", "content": "", "tool_calls": calls},
+                *[{"role": "tool", "tool_call_id": f"c{i}", "content": "r" * size} for i in range(count)]]
+    request = "x" * 3000 + " Keep the public API unchanged."
+    bounded = _bound_protocol_messages([{"role": "system", "content": "s"}, {"role": "user", "content": request},
+                                        *exchange(4, 1500)], 8000)
+    assert bounded[1]["content"].endswith("Keep the public API unchanged.") and bounded[-1]["role"] == "tool"
+    many = _bound_protocol_messages([{"role": "system", "content": "s" * 6000}, {"role": "user", "content": "u"},
+                                     *exchange(13, 2000)], 8000)
+    assert sum(item["role"] == "tool" for item in many) == 13

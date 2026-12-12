@@ -390,3 +390,20 @@ def test_export_redacts_credentials_and_resume_follows_the_profile(tmp_path):
         client.delete("/api/agents/reviewer")
         assert client.post(f"/api/runs/{resumed}/resume").status_code == 409
         assert client.get(f"/api/conversations/{thread}/runs").json()["total"] == 2
+
+
+def test_export_tolerates_huge_numbers_and_cli_json_stays_valid_on_ascii_consoles(tmp_path, capsys, monkeypatch):
+    import io, sys
+    from horizon import cli
+    provider = ScriptedProvider(lambda *_: text("finished"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = app.state.ledger.start(thread, "ollama", "test-model", "chat", "[" + "9" * 5000 + "]", {})["id"]
+        app.state.ledger.finish(run, "incomplete")
+        assert client.get(f"/api/runs/{run}/export").status_code == 200
+    ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", ascii_out)
+    cli.output({"title": "release 😀"})
+    ascii_out.seek(0)
+    assert json.loads(ascii_out.buffer.getvalue().decode("ascii")) == {"title": "release 😀"}

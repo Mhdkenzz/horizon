@@ -1492,7 +1492,7 @@ def _sanitize_text(value: str, depth: int = 0) -> str:
     if stripped.startswith(("{", "[")):
         try:
             parsed = json.loads(value)
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):  # Includes integers past Python's digit limit.
             pass
         else:
             return json.dumps(_sanitize_json_value(parsed, depth + 1), ensure_ascii=False)
@@ -1647,13 +1647,15 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
-        # Leave the user turn some room, but let the exchange take more than half when the system is large.
-        allowance = (budget - _serialized_size(system) - _serialized_size(exchange[:1])
-                     - min(2000, budget // 4))
-        share = allowance // max(1, len(results)) - 50
-        if results and _serialized_size(system + exchange) > budget - min(2000, budget // 4) and share > 0:
+        # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
+        # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
+        room = budget - _serialized_size(system) - _serialized_size(exchange[:1])
+        user = groups[latest_user_index] if latest_user_index is not None else []
+        allowance = room - min(_serialized_size(user), room // 2)
+        if results and _serialized_size(exchange[1:]) > allowance:
+            share = max(allowance // len(results), 90)
             for message in results:
-                message["content"] = _clip_message_content(message, share)
+                message["content"] = _clip_message_content(message, share - 10)
         if _serialized_size(system + exchange) <= budget:
             groups[newest] = exchange
             selected_indexes.add(newest)

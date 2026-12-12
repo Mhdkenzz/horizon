@@ -277,7 +277,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         guard(request)
         try:
             run_id = valid_id(run_id)
-            name = ((ledger.inputs(run_id) or {}).get("config") or {}).get("agent_profile")
+            saved = (ledger.inputs(run_id) or {}).get("config") or {}
+            name = saved.get("agent_profile") or saved.get("bound_agent")
             profile = load_agent(store, name) if name else None
             if name and profile is None:
                 raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
@@ -309,8 +310,10 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         if store.get_run(run_id) is None:
             raise HTTPException(404, "Run not found")
         # Goals and command arguments are stored verbatim; anything shaped like a credential is redacted.
-        return _sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
-            {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]}, 0)
+        def build():
+            return _sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
+                {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]}, 0)
+        return await asyncio.to_thread(build)  # Redacting a long history must not hold up other requests.
 
     @app.post("/api/plan/draft")
     async def draft_plan(request: Request):

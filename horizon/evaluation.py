@@ -47,6 +47,10 @@ def validate_suite(suite) -> dict[str, Any]:
         for key in ("verification", "grade", "expect"):
             if key not in task:
                 raise ValueError(f"{task['name']}: {key} is required")
+        try:
+            json.dumps(task["expect"], allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError(f"{task['name']}: expect must be plain JSON, without NaN or infinity") from None
         command_args(task["verification"])
         command_args(task["grade"])
         sandbox_profile(task.get("sandbox"))
@@ -56,7 +60,10 @@ def validate_suite(suite) -> dict[str, Any]:
 
 def _same_json(left, right) -> bool:
     """Equal as JSON documents: true is not 1 and 1 is not 1.0, unlike Python's ==."""
-    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+    try:  # NaN and infinities are not JSON, so a result containing them never matches.
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+    except ValueError:
+        return False
 
 
 def parse_target(value: str) -> tuple[str, str]:
