@@ -266,7 +266,11 @@ class Runtime:
 
     async def _saved_check_facts(self, run_id, task, config):
         """Reuse fresh saved results for criteria's own checks. These are looked up, never run here."""
-        commands = {encode(item["check"]): item["check"] for item in self.ledger.criteria(run_id) if item.get("check")}
+        planned = self.ledger.criteria(run_id) or [item for item in config.get("criteria") or []
+                                                    if isinstance(item, dict)]
+        commands = {encode(item["check"]): item["check"] for item in planned if item.get("check")}
+        if (config.get("sandbox") or {}).get("mounts"):
+            return []  # Mounted dependencies can change in place, so their past results are not reused.
         commands.pop(encode(config.get("verification")), None)
         if not commands:
             return []
@@ -289,7 +293,7 @@ class Runtime:
         argv = config["verification"]
         command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
         revision, clean = await self._verification_snapshot(task)
-        if clean:
+        if clean and not (config.get("sandbox") or {}).get("mounts"):
             saved = self.store.verification_fact(task["repository_id"], command_id, revision)
             if saved:
                 try:
@@ -902,8 +906,8 @@ class Runtime:
     @staticmethod
     def _logged_arguments(name, args):
         if name == "apply_patch":
-            paths = sorted({line[6:].strip() for line in args["patch"].splitlines()
-                            if line.startswith("+++ b/") or line.startswith("--- a/")})
+            paths = sorted({path for line in args["patch"].splitlines()
+                            if line.startswith(("+++ ", "--- ")) and (path := _patch_path(line[4:]))})
             return {"patch_chars": len(args["patch"]), "paths": paths[:40]}
         if name == "write_file":
             return {"path": args["path"], "content_chars": len(args["content"])}
@@ -930,12 +934,14 @@ class Runtime:
         mutates = name in MUTATING_TOOLS
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
-            # Only the latest identical attempt decides: a later failure (including one a person resolved
-            # as not applied) means the effect is not in place, so the call runs again.
             latest = None
             for origin in self.ledger.lineage(run_id)[:-1]:
                 for old in self.ledger.steps(origin):
-                    if old["name"] == name and old["input"].get("fingerprint") == inputs["fingerprint"]:
+                    if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
+                        continue
+                    # An ordinary failure after a success (the edit was already in place) does not undo it;
+                    # only a person's not_applied resolution says the effect is missing.
+                    if old["status"] == "succeeded" or (old.get("result") or {}).get("resolution") == "not_applied":
                         latest = old
             if latest is not None and latest["status"] == "succeeded":
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
@@ -1163,6 +1169,19 @@ class Runtime:
         self._tool_uses.pop(run_id, None)
         if self._active_conversations.get(conversation_id) == run_id:
             self._active_conversations.pop(conversation_id, None)
+
+
+def _patch_path(header):
+    """Decode a unified-diff file header path, including Git's C-style quoting, without the a/ b/ prefix."""
+    header = header.split("\t", 1)[0].strip()
+    if header.startswith('"') and header.endswith('"') and len(header) > 1:
+        try:
+            header = header[1:-1].encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8")
+        except (UnicodeError, ValueError):
+            return None
+    if header == "/dev/null":
+        return None
+    return header[2:] if header[:2] in ("a/", "b/") else header
 
 
 def _criteria_prompt(goal):

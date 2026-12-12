@@ -473,11 +473,12 @@ class Toolbox:
             raise ValueError("argv must be a non-empty list of strings")
         if any("\x00" in arg for arg in argv):
             raise ValueError("argv contains a null byte")
+        if limits:
+            argv = _limited(argv, limits)
         try:
             proc = await asyncio.create_subprocess_exec(*argv, cwd=cwd or self.workspace, start_new_session=True,
                 env=env if env is not None else {"PATH": os.defpath, "LANG": "C.UTF-8"},
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds,
-                preexec_fn=_limiter(limits) if limits else None)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not start command: {exc}") from exc
         async def drain(stream):
@@ -521,14 +522,24 @@ class Toolbox:
             pass
 
 
-def _limiter(limits):
-    """Build a pre-exec hook that applies resource limits to the child and everything it starts."""
+def _limited(argv, limits):
+    """Prefix argv with prlimit. Each limit is clamped to this process's hard limit, so a request above
+    what the service may grant lowers to that ceiling instead of failing before the check starts."""
     import resource
-    table = {"memory_mb": (resource.RLIMIT_AS, 1024 * 1024), "cpu_seconds": (resource.RLIMIT_CPU, 1),
-             "file_mb": (resource.RLIMIT_FSIZE, 1024 * 1024), "open_files": (resource.RLIMIT_NOFILE, 1)}
-    pairs = [(table[name][0], value * table[name][1]) for name, value in limits.items() if name in table]
-
-    def apply():
-        for kind, value in pairs:
-            resource.setrlimit(kind, (value, value))
-    return apply
+    import shutil as _shutil
+    prlimit = _shutil.which("prlimit")
+    if not prlimit:
+        raise ValueError("prlimit (util-linux) is required for sandbox resource limits")
+    table = {"memory_mb": ("--as", resource.RLIMIT_AS, 1024 * 1024),
+             "cpu_seconds": ("--cpu", resource.RLIMIT_CPU, 1),
+             "file_mb": ("--fsize", resource.RLIMIT_FSIZE, 1024 * 1024),
+             "open_files": ("--nofile", resource.RLIMIT_NOFILE, 1)}
+    flags = []
+    for name, value in limits.items():
+        if name not in table:
+            continue
+        flag, kind, scale = table[name]
+        hard = resource.getrlimit(kind)[1]
+        amount = value * scale if hard == resource.RLIM_INFINITY else min(value * scale, hard)
+        flags.append(f"{flag}={amount}")
+    return [prlimit, *flags, "--", *argv]

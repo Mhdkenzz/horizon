@@ -179,11 +179,16 @@ class Ledger:
                 conn.execute("INSERT INTO messages VALUES (?, ?, 'user', ?, NULL, ?)",
                              (str(uuid.uuid4()), conversation_id, goal, now))
             else:
-                conn.execute(
-                    "INSERT INTO criteria(id,run_id,description,status,evidence,note,check_command) "
-                    "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL, check_command "
-                    "FROM criteria WHERE run_id=? ORDER BY rowid", (run_id, parent_id)
-                )
+                origin = conn.execute("SELECT r.mode, i.task_id FROM runs r LEFT JOIN run_inputs i ON i.run_id=r.id "
+                                      "WHERE r.id=?", (parent_id,)).fetchone()
+                # A continuation keeps its parent's checklist (and each criterion's own check) only when it
+                # works on the same task in the same mode and brings no checklist of its own.
+                if origin and origin["mode"] == mode and origin["task_id"] == task_id and not config.get("criteria"):
+                    conn.execute(
+                        "INSERT INTO criteria(id,run_id,description,status,evidence,note,check_command) "
+                        "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL, check_command "
+                        "FROM criteria WHERE run_id=? ORDER BY rowid", (run_id, parent_id)
+                    )
             conn.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
             run_data = {"conversation_id": conversation_id, "mode": mode, "provider": provider,
                         "model": model, "parent_id": parent_id}

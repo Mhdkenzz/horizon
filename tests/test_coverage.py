@@ -186,3 +186,35 @@ def test_refused_mixed_verification_does_not_clear_existing_evidence(tmp_path, r
     assert "different checks" in seen["mixed"]["error"]
     assert seen["link"].get("verified"), seen["link"]
     assert detail["run"]["status"] == "completed", detail["run"]
+
+
+def test_continuation_inherits_checks_only_for_the_same_task_and_mode(tmp_path, repo):  # noqa: F811
+    from horizon.coding import Workspaces
+    store = Store(tmp_path / "c.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    t1, t2 = workspaces.create(repository)["id"], workspaces.create(repository)["id"]
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "coding", "goal", {"verification": ADD}, task_id=t1)["id"]
+    ledger.set_plan(run, [{"description": "Subtracts", "check": SUB}])
+    ledger.finish(run, "incomplete")
+    chat = ledger.start(conversation, "ollama", "m", "chat", "goal", {}, parent_id=run)["id"]
+    assert ledger.criteria(chat) == []
+    ledger.finish(chat, "incomplete")
+    other = ledger.start(conversation, "ollama", "m", "coding", "goal", {}, parent_id=chat, task_id=t2)["id"]
+    assert ledger.criteria(other) == []
+    ledger.finish(other, "incomplete")
+    fresh = ledger.start(conversation, "ollama", "m", "coding", "goal", {"criteria": ["New"]},
+                         parent_id=other, task_id=t2)["id"]
+    assert ledger.criteria(fresh) == []
+
+
+def test_coding_conversation_accepts_checks_without_repeating_mode(tmp_path, repo):  # noqa: F811
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        thread = client.post("/api/conversations", json={"mode": "coding"}).json()["conversation"]["id"]
+        response = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Fix it.", "task_id": task["id"], "criteria": [{"description": "Works", "check": ADD}]})
+        assert response.status_code == 200, response.text

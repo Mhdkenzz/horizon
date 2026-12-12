@@ -461,17 +461,17 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     if len(members) == 1:
                         if body.get("agent", members[0]) != members[0]:
                             raise ValueError("This conversation is bound to its saved agent profile")
-                        config = ade_api.run_config({**body, "agent": members[0]}, store)
+                        config = ade_api.run_config({**body, "agent": members[0], "mode": mode}, store)
                         config["bound_agent"] = members[0]
                     else:
                         if "agent" in body:
                             raise ValueError("This conversation is bound to its saved agent profiles")
-                        config = ade_api.run_config({key: value for key, value in body.items() if key != "agent"}, store)
+                        config = ade_api.run_config({**{key: value for key, value in body.items() if key != "agent"}, "mode": mode}, store)
                         config["agent_profiles"] = [
                             {"name": name, "config": profile} for name, profile in zip(members, profiles)]
                         config["allow_writes"] = False
                 else:
-                    config = ade_api.run_config(body, store)
+                    config = ade_api.run_config({**body, "mode": mode}, store)
                 task_id = _valid_id(body.get("task_id")) if mode == "coding" else None
                 coding_task = workspaces.task(task_id) if mode == "coding" else None
                 if mode == "coding" and coding_task is None:

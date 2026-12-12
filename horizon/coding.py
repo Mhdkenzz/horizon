@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -37,13 +38,39 @@ _PRIVATE_HOME = (".ssh", ".gnupg", ".aws", ".azure", ".config", ".codex", ".clau
                  ".netrc", ".password-store", ".pki", ".local/share/keyrings", ".mozilla", ".git-credentials")
 
 
+MOUNT_SCAN_LIMIT = 100_000
+_SECRET_NAMES = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc", ".aws")
+
+
+def _mount_problem(path):
+    """Scan an approved mount for things that must never enter the sandbox. Returns a reason or None."""
+    count = 0
+    for directory, subdirectories, files in os.walk(path, followlinks=False):
+        for name in subdirectories + files:
+            count += 1
+            if count > MOUNT_SCAN_LIMIT:
+                return "is too large to check; mount a narrower directory"
+            if name.startswith(".env") or name in _SECRET_NAMES or name.startswith("id_rsa") \
+                    or name.startswith("id_ed25519") or name == ".horizon":
+                return f"contains private data ({name})"
+            entry = Path(directory) / name
+            try:
+                if stat.S_ISSOCK(entry.lstat().st_mode):
+                    return f"contains a socket ({name}), which could reach a host service"
+            except OSError:
+                continue
+    return None
+
+
 def sandbox_profile(value, *, private_roots=()):
     """Validate a declarative verification sandbox profile.
 
     workspace: "read_only" (default) mounts the task worktree read-only. "scratch" runs against a
     disposable writable copy, so builds can write output without touching the worktree.
     mounts: absolute host paths (dependency caches, toolchains) bound read-only at the same path.
-    Limits cap memory, CPU time, file size and open files for the check and its children.
+    They may not contain or lie inside private data, sockets, temporary or runtime directories.
+    Limits cap memory, CPU time, file size and open files for each process of the check. They are
+    per process, not a total for the whole check.
     """
     if value is None:
         return {}
@@ -59,22 +86,27 @@ def sandbox_profile(value, *, private_roots=()):
     if not isinstance(mounts, list) or len(mounts) > MAX_MOUNTS:
         raise ValueError(f"Sandbox mounts must be a list of at most {MAX_MOUNTS} paths")
     home = Path.home().resolve()
-    denied = [home / name for name in _PRIVATE_HOME] + [Path(root).resolve() for root in private_roots] + [
-        Path("/etc/ssh"), Path("/root"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/run")]
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    denied = {(home / name).resolve() for name in _PRIVATE_HOME} | {Path(root).resolve() for root in private_roots} | {
+        Path(item).resolve() for item in ("/etc/ssh", "/root", "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp",
+                                          "/var/run", tempfile.gettempdir(), *([runtime_dir] if runtime_dir else []))}
     resolved = []
     for mount in mounts:
         if not isinstance(mount, str) or not mount.startswith("/") or "\0" in mount or len(mount) > 1024:
             raise ValueError("Each sandbox mount must be an absolute path")
         path = Path(mount).resolve(strict=False)
-        if not path.exists():
-            raise ValueError(f"Sandbox mount does not exist: {mount}")
+        if not path.is_dir():
+            raise ValueError(f"Sandbox mount must be an existing directory: {mount}")
         if path == Path("/") or home.is_relative_to(path):
             raise ValueError(f"Mount a specific directory, not {mount}")
         if path.is_relative_to(Path("/usr")):
             raise ValueError(f"{mount} is already available read-only inside the sandbox")
-        if any(path.is_relative_to(item) for item in denied) or any(
+        if any(path.is_relative_to(item) or item.is_relative_to(path) for item in denied) or any(
                 part.startswith(".env") or part in (".git", ".horizon") for part in path.parts):
-            raise ValueError(f"Sandbox mount points at private data: {mount}")
+            raise ValueError(f"Sandbox mount points at or contains private data: {mount}")
+        problem = _mount_problem(path)
+        if problem:
+            raise ValueError(f"Sandbox mount {mount} {problem}")
         resolved.append(str(path))
     if resolved:
         profile["mounts"] = list(dict.fromkeys(resolved))
@@ -87,23 +119,45 @@ def sandbox_profile(value, *, private_roots=()):
 
 
 def _scratch_copy(source, target):
-    """Copy a worktree's files, without Git metadata, into a disposable directory."""
+    """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
+    disposable directory. Files are opened without following links and copied with a running byte
+    count, so a file swapped or grown during the copy cannot escape the size cap or the worktree."""
     total = 0
     source = Path(source)
-    for path in sorted(source.rglob("*")):
-        relative = path.relative_to(source)
-        if relative.parts[0] == ".git":
-            continue
-        destination = Path(target) / relative
-        if path.is_symlink():
-            destination.symlink_to(os.readlink(path))
-        elif path.is_dir():
-            destination.mkdir(exist_ok=True)
-        elif path.is_file():
-            total += path.stat().st_size
-            if total > SCRATCH_MAX_BYTES:
-                raise ValueError("Worktree is too large for a scratch verification copy")
-            shutil.copy2(path, destination)
+    for directory, subdirectories, files in os.walk(source, followlinks=False):
+        relative_dir = Path(directory).relative_to(source)
+        if relative_dir == Path("."):
+            subdirectories[:] = [name for name in subdirectories if name != ".git"]
+            files = [name for name in files if name != ".git"]
+        for name in subdirectories:
+            entry = Path(directory) / name
+            if entry.is_symlink():
+                (Path(target) / relative_dir / name).symlink_to(os.readlink(entry))
+            else:
+                (Path(target) / relative_dir / name).mkdir()
+        subdirectories[:] = [name for name in subdirectories if not (Path(directory) / name).is_symlink()]
+        for name in files:
+            entry, destination = Path(directory) / name, Path(target) / relative_dir / name
+            mode = entry.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                destination.symlink_to(os.readlink(entry))
+                continue
+            if not stat.S_ISREG(mode):
+                continue  # FIFOs, sockets and devices are not copied.
+            try:
+                handle = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            with os.fdopen(handle, "rb") as reader:
+                if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                    continue
+                with open(destination, "wb") as writer:
+                    while chunk := reader.read(1 << 20):
+                        total += len(chunk)
+                        if total > SCRATCH_MAX_BYTES:
+                            raise ValueError("Worktree is too large for a scratch verification copy")
+                        writer.write(chunk)
+            os.chmod(destination, stat.S_IMODE(mode))
 
 
 def command_args(value):
@@ -165,6 +219,10 @@ class Workspaces:
             self.store._transaction(lambda c: c.execute(
                 "UPDATE coding_tasks SET status='failed' WHERE id=? AND status='creating'", (task_id,)))
             raise
+        # Mark the worktree's own Git admin directory. A later checkout at the same path gets a fresh admin
+        # directory without this marker, so reconciliation can tell Horizon's checkout from a person's.
+        admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+        (admin / "horizon-task").write_text(task_id, encoding="utf-8")
         self.store._transaction(lambda c: c.execute(
             "UPDATE coding_tasks SET status='open' WHERE id=? AND status='creating'", (task_id,)))
         return self.task(task_id)
@@ -179,9 +237,11 @@ class Workspaces:
             common = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve()
             source = Path(git(task["repository"], "rev-parse", "--path-format=absolute",
                               "--git-common-dir").strip()).resolve()
+            admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+            marker = (admin / "horizon-task").read_text(encoding="utf-8").strip()
         except (ValueError, OSError, subprocess.TimeoutExpired):
             return None
-        return path if top == path.resolve() and common == source else None
+        return path if top == path.resolve() and common == source and marker == task["id"] else None
 
     def reconcile(self):
         """Bring task records and their worktrees back in line after a crash.
@@ -342,6 +402,12 @@ class CodingTools(Toolbox):
                 bubblewrap = shutil.which("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
+                # Validate the mounts again just before launch, so a path changed since the run was
+                # requested (or resumed) is refused rather than mounted.
+                if self.sandbox.get("mounts"):
+                    current = sandbox_profile({"mounts": self.sandbox["mounts"]}).get("mounts", [])
+                    if current != self.sandbox["mounts"]:
+                        return {"error": "A sandbox mount changed since it was approved; nothing was run"}
                 with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
                         tempfile.TemporaryFile() as status_file:
                     if self.sandbox.get("workspace") == "scratch":

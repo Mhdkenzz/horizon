@@ -136,16 +136,25 @@ def test_reconcile_never_follows_a_symlink_from_a_closed_task(tmp_path, repo):
     assert (precious / "calc.py").read_text() == "# keep me\n"
 
 
-def test_not_applied_resolution_lets_an_identical_call_run_again(tmp_path):
-    store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
-    # An earlier identical call in the same run succeeded before the interrupted one.
-    with store._connection() as conn:
-        conn.execute("UPDATE run_steps SET rowid=rowid+100 WHERE id=?", (step,))
-    earlier = ledger.begin_step(run, "tool", "write_file", None, {"path": "a", "fingerprint": "f"}, mutates=True)
-    ledger.finish_step(earlier, "succeeded", {"path": "a"})
-    with store._connection() as conn:
-        conn.execute("UPDATE run_steps SET rowid=1 WHERE id=?", (earlier,))
-    ledger.resolve_step(run, step, "not_applied")
+def _replay(tmp_path, statuses):
+    """Record identical write_file attempts with the given outcomes, then replay the call on resume."""
+    import asyncio
+    import hashlib
+    from horizon.ledger import encode
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "chat", "do task", {})["id"]
+    args = {"path": "a", "content": "x"}
+    fingerprint = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
+    for status in statuses:
+        step = ledger.begin_step(run, "tool", "write_file", None, {"path": "a", "fingerprint": fingerprint},
+                                 mutates=True)
+        if status in ("succeeded", "failed"):
+            ledger.finish_step(step, status, {"path": "a"} if status == "succeeded" else {"error": "no"})
+    ledger.recover()
+    for step in ledger.uncertain_steps(run):
+        ledger.resolve_step(run, step["step_id"], statuses[-1])
     calls = []
 
     class Tools(Toolbox):
@@ -154,12 +163,44 @@ def test_not_applied_resolution_lets_an_identical_call_run_again(tmp_path):
             return {"path": "a", "bytes_written": 1}
 
     runtime = Runtime(store, Tools(tmp_path), ScriptedProvider(lambda *_: text()))
-    child = ledger.start(store.get_run(run)["conversation_id"], "ollama", "m", "chat", "do task", {},
-                         parent_id=run)["id"]
-    import asyncio
-    from horizon.runtime import _sanitize_json_value  # noqa: F401
-    result = asyncio.run(runtime._tool(child, "write_file", {"path": "a", "content": "x"}, None, None, Tools(tmp_path)))
+    child = ledger.start(conversation, "ollama", "m", "chat", "do task", {}, parent_id=run)["id"]
+    result = asyncio.run(runtime._tool(child, "write_file", args, None, None, Tools(tmp_path)))
+    return calls, result
+
+
+def test_not_applied_resolution_lets_an_identical_call_run_again(tmp_path):
+    calls, result = _replay(tmp_path, ["succeeded", "not_applied"])
     assert calls == ["write_file"] and not result.get("recovered")
+
+
+def test_ordinary_failure_after_success_keeps_the_success_receipt(tmp_path):
+    calls, result = _replay(tmp_path, ["succeeded", "failed"])
+    assert calls == [] and result["recovered"]
+
+
+def test_applied_resolution_reuses_the_receipt(tmp_path):
+    calls, result = _replay(tmp_path, ["applied"])
+    assert calls == [] and result["recovered"]
+
+
+def test_reconcile_spares_a_persons_checkout_at_a_reused_task_path(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    horizon_git(repo, "worktree", "add", "--detach", task["path"], "HEAD")
+    (Path(task["path"]) / "calc.py").write_text("# my edits\n")
+    report = workspaces.reconcile()
+    assert report["cleaned"] == [] and report["errors"][0]["task_id"] == task["id"]
+    assert (Path(task["path"]) / "calc.py").read_text() == "# my edits\n"
+
+
+def test_patch_receipt_records_quoted_and_plain_paths():
+    from horizon.runtime import Runtime as R
+    patch = ('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n'
+             '+++ "b/caf\\303\\251.txt"\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/new.txt\n')
+    assert R._logged_arguments("apply_patch", {"patch": patch})["paths"] == ["café.txt", "new.txt"]
 
 
 def test_applied_resolution_of_an_edit_invalidates_earlier_verification(tmp_path):
