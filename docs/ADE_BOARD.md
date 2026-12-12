@@ -18,7 +18,7 @@
 
 ## Test results
 
-- Harness work in December 2026: the suite grew from **92 to 163 passed** (one existing Starlette deprecation warning). The new browser flow was checked in headless Chromium: an interrupted edit appeared under unknown outcomes, resolving it enabled Resume, and the resumed run joined the run history with no console errors.
+- Harness work in December 2026: the suite grew from **92 to 171 passed** (one existing Starlette deprecation warning). The new browser flow was checked in headless Chromium: an interrupted edit appeared under unknown outcomes, resolving it enabled Resume, and the resumed run joined the run history with no console errors.
 - Final suite **50 passed** with one existing Starlette test-client deprecation warning. JavaScript syntax and Git whitespace checks passed. The offline wheel build verified that the built-in skill and frontend assets ship together.
 - Baseline before changes had **35 passed, 2 failed**. The two preexisting runtime failures were resolved.
 - A CLI-created thread appeared and became selected in the already open browser without a refresh. A second local server was prevented from taking over the active SQLite database.
@@ -28,7 +28,7 @@
 
 ## Remaining issues and architectural weaknesses
 
-The P0 to P2 items from the previous board are implemented above. Each change was independently reviewed five times by a separate model through the Codex CLI, and every finding was fixed or is listed here.
+The P0 to P2 items from the previous board are implemented above. Each change was independently reviewed by a separate model through the Codex CLI, over six rounds, and every finding was fixed or is listed here.
 
 | Priority | Issue | Next step |
 |---|---|---|
