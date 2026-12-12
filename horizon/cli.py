@@ -52,11 +52,15 @@ def parser():
             options(actions[action], "id")
         options(actions["rename"], "id title")
         message_options(actions["send"])
-    actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start")
+    actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start uncertain resolve")
     actions["list"].add_argument("--thread")
     actions["watch"].add_argument("--after", type=int, default=0, help="Only stream events after this cursor")
-    for action in ("show", "watch", "cancel", "resume", "artifact", "outcome"):
+    for action in ("show", "watch", "cancel", "resume", "artifact", "outcome", "uncertain", "resolve"):
         options(actions[action], "id")
+    options(actions["resolve"], "step")
+    actions["resolve"].add_argument("outcome", choices=("applied", "not_applied"),
+                                    help="What you found when you inspected the workspace")
+    actions["resolve"].add_argument("--note", default="")
     actions["resume"].add_argument("--wait", action="store_true")
     options(actions["artifact"], "step")
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
@@ -92,7 +96,7 @@ def parser():
         actions["create"].add_argument(f"--{flag}", required=True)
     actions = subcommands(groups.add_parser("repo"), "list add")
     options(actions["add"], "path")
-    actions = subcommands(groups.add_parser("code"), "list start review accept discard")
+    actions = subcommands(groups.add_parser("code"), "list start review accept discard reconcile")
     options(actions["start"], "repository")
     message_options(actions["start"], new=False)
     actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\'')
@@ -245,6 +249,11 @@ def dispatch(client, args):
             return client.call("GET", f"runs/{ident}/artifacts/{quote(args.step, safe='')}")
         if action == "outcome":
             return client.call("POST", f"runs/{ident}/outcome", {"outcome": args.outcome})
+        if action == "uncertain":
+            return client.call("GET", f"runs/{ident}/uncertain")
+        if action == "resolve":
+            return client.call("POST", f"runs/{ident}/steps/{quote(args.step, safe='')}/resolution",
+                               {"outcome": args.outcome, "note": args.note})
         result = client.call("POST", f"runs/{ident}/{action}")
         return follow(client, result, args.wait) if action == "resume" else result
     if group == "model":
@@ -291,6 +300,8 @@ def dispatch(client, args):
         return client.call("GET", "coding/tasks")
     if action == "review":
         return client.call("GET", f"coding/tasks/{ident}/review")
+    if action == "reconcile":
+        return client.call("POST", "coding/reconcile")
     payload = {"decision": "accepted", "digest": args.digest} if action == "accept" else {"decision": "discarded"}
     return client.call("POST", f"coding/tasks/{ident}/decision", payload)
 

@@ -109,9 +109,11 @@ class Runtime:
         latest = self.store.latest_run(run["conversation_id"])
         if latest is None or latest["id"] != run_id:
             raise ValueError("Resume from the thread's latest run")
-        if any(step["mutates"] and step["status"] != "succeeded" and step["status"] != "failed"
-               for ancestor in self.ledger.lineage(run_id) for step in self.ledger.steps(ancestor)):
-            raise ValueError("A previous action has an unknown outcome; inspect the workspace before starting fresh")
+        uncertain = self.ledger.uncertain_steps(run_id)
+        if uncertain:
+            names = ", ".join(f"{item['name']} ({item['step_id']})" for item in uncertain[:5])
+            raise ValueError("A previous action has an unknown outcome; inspect the workspace and resolve "
+                             f"each step as applied or not applied before resuming: {names}")
         return self.start(run["conversation_id"], inputs["goal"], model=run["model"], mode=run["mode"],
                           provider_id=inputs["provider"], config=inputs["config"], task_id=inputs["task_id"],
                           parent_id=run_id)

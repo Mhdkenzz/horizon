@@ -227,6 +227,42 @@ class Ledger:
             self.finish(run_id, "interrupted", error="Process restarted")
         return len(ids)
 
+    def uncertain_steps(self, run_id):
+        """Mutating steps in this run's lineage whose outcome was never confirmed."""
+        return [{"run_id": origin, "step_id": step["id"], "name": step["name"], "input": step["input"],
+                 "started_at": step["started_at"]}
+                for origin in self.lineage(run_id) for step in self.steps(origin)
+                if step["mutates"] and step["status"] not in ("succeeded", "failed")]
+
+    def resolve_step(self, run_id, step_id, outcome, note=""):
+        """Record a person's inspection of a mutation whose outcome is unknown.
+
+        ``applied`` marks it succeeded, so an identical call on resume reuses this receipt instead of
+        repeating it. ``not_applied`` marks it failed, so resume may try it again.
+        """
+        if outcome not in ("applied", "not_applied"):
+            raise ValueError("Outcome must be applied or not_applied")
+        note = (note or "").strip()[:400]
+        now = _now()
+        def resolve(conn):
+            step = conn.execute("SELECT s.*, r.status AS run_status FROM run_steps s JOIN runs r ON r.id=s.run_id "
+                                "WHERE s.id=? AND s.run_id=?", (step_id, run_id)).fetchone()
+            if not step:
+                return None
+            if step["run_status"] == "running":
+                raise ValueError("Wait for the run to stop before resolving its steps")
+            if not step["mutates"] or step["status"] in ("succeeded", "failed"):
+                raise ValueError("Only an action with an unknown outcome can be resolved")
+            result = {"resolution": outcome, "resolved_by": "user", **({"note": note} if note else {})}
+            conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=?",
+                         ("succeeded" if outcome == "applied" else "failed", encode(result), now, step_id))
+            event(conn, run_id, "step_resolved", {"step_id": step_id, "name": step["name"], **result}, now)
+            return {"step_id": step_id, "name": step["name"], **result}
+        resolved = self.store._transaction(resolve)
+        if resolved:
+            self.store._notify_run(run_id)
+        return resolved
+
     def inputs(self, run_id):
         with self.store._connection() as conn:
             row = conn.execute("SELECT * FROM run_inputs WHERE run_id=?", (run_id,)).fetchone()

@@ -250,6 +250,36 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
 
+    @app.get("/api/runs/{run_id}/uncertain")
+    async def uncertain(run_id: str):
+        if store.get_run(valid_id(run_id)) is None:
+            raise HTTPException(404, "Run not found")
+        return {"steps": ledger.uncertain_steps(run_id)}
+
+    @app.post("/api/runs/{run_id}/steps/{step_id}/resolution")
+    async def resolve_step(run_id: str, step_id: str, request: Request):
+        guard(request)
+        data = await body(request)
+        note = data.get("note", "")
+        if not isinstance(note, str):
+            raise HTTPException(422, "Note must be text")
+        try:
+            result = ledger.resolve_step(valid_id(run_id), valid_id(step_id), data.get("outcome"), note)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if result is None:
+            raise HTTPException(404, "Step not found")
+        return {"step": result}
+
+    @app.get("/api/coding/reconcile")
+    async def reconcile_report():
+        return {"report": getattr(app.state, "reconcile_report", None)}
+
+    @app.post("/api/coding/reconcile")
+    async def reconcile(request: Request):
+        guard(request)
+        return {"report": await git_action(workspaces.reconcile)}
+
     @app.get("/api/repositories")
     async def repositories():
         return {"repositories": workspaces.repositories()}
