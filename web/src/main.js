@@ -2,6 +2,9 @@ import { api } from "./api.js";
 import { el, icon, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
 import { createTaskPanel } from "./tasks.js";
 import { createModelPicker, createProviderSettings } from "./models.js";
+import * as motion from "./motion.js";
+
+motion.installSprings();
 
 const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
@@ -9,6 +12,10 @@ const GOAL_SESSION_KEY = "horizon:goal-workflow";
 const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyPaged: false, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, runRefreshPending: new Set(), feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], memoriesLoaded: false, skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, lastTerminalRun: null, sharedSync: false, goalWorkflow: null, goalPostPending: false, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
+// Motion bookkeeping: which messages, run steps and tabs were already on screen.
+const messageMotion = { thread: "", seen: new Set(), ready: false, direction: 0 };
+const activityMotion = { status: new Map() };
+const contextMotion = { tab: "" };
 const memoryDraft = { content: "", kind: "note", scope: "project", repositoryId: "", key: "", expires: "" };
 let selectionWrites = Promise.resolve();
 function writeSelection(id, navigationToken) {
@@ -68,7 +75,11 @@ function buildShell() {
   const scroll = el("div", { class: "chat-scroll", id: "chat-scroll", "aria-live": "polite", "aria-relevant": "additions text" });
   const activity = el("div", { class: "activity-area", id: "activity-area", "aria-live": "polite" });
   const thread = el("div", { class: "message-thread", id: "message-thread" });
-  scroll.append(thread, activity);
+  const thinking = el("div", { class: "thinking-row", id: "thinking-row", role: "status", hidden: true },
+    el("div", { class: "message-avatar" }, motion.orb(el)),
+    el("div", { class: "thinking-bubble" }, el("span", { class: "thinking-dots", "aria-hidden": "true" }, el("i", {}), el("i", {}), el("i", {})), el("span", { class: "thinking-label" }, "Thinking")));
+  scroll.append(thread, activity, thinking);
+  const jumpButton = el("button", { class: "jump-latest", type: "button", hidden: true, "aria-label": "Jump to latest message" }, icon("arrowDown", 15), el("span", {}, "Latest"));
   const composer = el("div", { class: "composer-wrap" });
   const slashMenu = el("div", { class: "slash-menu", id: "slash-menu", role: "listbox", "aria-label": "Commands", hidden: true });
   const composerCard = el("form", { class: "composer-card", id: "composer-form" });
@@ -80,7 +91,7 @@ function buildShell() {
   composerCard.append(textarea, composerFoot);
   const stopButton = el("button", { class: "stop-button", id: "stop-button", type: "button", hidden: true }, icon("stop", 15), el("span", {}, "Stop"));
   composer.append(stopButton, slashMenu, composerCard, el("p", { class: "composer-disclaimer" }, "Horizon can make mistakes. Review important details before acting."));
-  chat.append(scroll, composer);
+  chat.append(scroll, jumpButton, composer);
 
   const context = el("aside", { class: "context-panel", id: "context-panel", "aria-label": "Workspace context" });
   const contextHead = el("div", { class: "context-header" }, el("div", {}, el("p", { class: "eyebrow" }, "YOUR CONTEXT"), el("h2", {}, "Workspace")), el("button", { class: "icon-button context-close", id: "context-close", type: "button", "aria-label": "Hide context panel" }, icon("close", 16)));
@@ -89,7 +100,8 @@ function buildShell() {
   const filesTab = el("button", { class: "context-tab", id: "tab-files", role: "tab", "aria-selected": "false", "aria-controls": "context-body", type: "button" }, icon("folder", 15), "Files");
   const memoriesTab = el("button", { class: "context-tab", id: "tab-memory", role: "tab", "aria-selected": "false", "aria-controls": "context-body", type: "button" }, icon("brain", 15), "Memory");
   const skillsTab = el("button", { class: "context-tab", id: "tab-skills", role: "tab", "aria-selected": "false", "aria-controls": "context-body", type: "button" }, icon("check", 15), "Skills");
-  tabs.append(tasksTab, filesTab, memoriesTab, skillsTab);
+  const tabInk = el("span", { class: "tab-ink", "aria-hidden": "true" });
+  tabs.append(tabInk, tasksTab, filesTab, memoriesTab, skillsTab);
   const contextBody = el("div", { class: "context-body", id: "context-body", role: "tabpanel", tabindex: "0" });
   context.append(contextHead, tabs, contextBody);
 
@@ -97,7 +109,7 @@ function buildShell() {
   main.append(topbar, notice, content);
   shell.append(sidebar, main);
   root.replaceChildren(shell, settings.node);
-  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild };
+  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
 }
 
 const ui = buildShell();
@@ -180,11 +192,19 @@ function renderConversations() {
   const key = `${state.view}|${state.currentId ?? ""}|${[...state.selectedAgents].sort().join(",")}|${state.expandedAgent}|${state.agentsLoading}|${state.agentsError}|${JSON.stringify([state.agents, state.agentSources])}|${state.conversations.map(c => `${c.id}:${c.title ?? c.name ?? ""}:${c.updated_at ?? ""}`).join("|")}`;
   if (key === state.conversationRenderKey) return;
   state.conversationRenderKey = key;
+  const listKey = node => node.dataset?.key;
+  const before = motion.measure(ui.convList.querySelectorAll("[data-key]"), listKey);
+  const sameList = ui.convList.dataset.view === state.view;
+  ui.convList.dataset.view = state.view;
+  queueMicrotask(() => { if (sameList) motion.playMoves(before, ui.convList.querySelectorAll("[data-key]"), listKey); });
   ui.convList.replaceChildren();
   if (state.view === "agents") { renderAgentSidebar(); return; }
   const homeConversations = state.conversations.filter(conversation => !conversationAgents(conversation).length && !["room", "agent_room"].includes(conversation.mode));
   if (!homeConversations.length) ui.convList.append(el("p", { class: "sidebar-empty" }, "Your conversations will appear here."));
-  for (const conversation of homeConversations) ui.convList.append(conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true)));
+  for (const conversation of homeConversations) {
+    const item = conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true));
+    item.dataset.key = String(conversation.id); ui.convList.append(item);
+  }
 }
 function conversationAgents(conversation) { return Array.isArray(conversation?.agents) ? conversation.agents : []; }
 function isAgentConversation(conversation) { return conversationAgents(conversation).length > 0 || ["room", "agent_room"].includes(conversation?.mode); }
@@ -337,6 +357,7 @@ function setView(view, userInitiated = false) {
   if (nextView !== state.view) state.navigationToken += 1;
   if (state.currentId) state.currentByView[state.view] = state.currentId;
   state.view = nextView;
+  messageMotion.direction = nextView === "agents" ? 1 : -1;
   try { localStorage.setItem("horizon:view", state.view); } catch { /* Local view preference is optional. */ }
   root.dataset.view = state.view;
   for (const [button, key] of [[ui.homeMode, "home"], [ui.agentsMode, "agents"]]) {
@@ -374,6 +395,9 @@ function renderMessages({ scrollToBottom = false } = {}) {
   state.historyButton.disabled = state.historyLoading;
   state.historyButton.textContent = state.historyLoading ? "Loading earlier messages…" : "Load earlier messages";
   const desired = [];
+  const entering = [];
+  const sameThread = messageMotion.thread === `${state.view}:${state.currentId ?? ""}`;
+  if (!sameThread) { messageMotion.thread = `${state.view}:${state.currentId ?? ""}`; messageMotion.seen = new Set(); }
   if (!state.messages.length) {
     state.messageWindowStart = 0;
     if (!state.messageNodeCache.has("__empty__")) {
@@ -398,10 +422,16 @@ function renderMessages({ scrollToBottom = false } = {}) {
       const key = String(message.id ?? `${message.role}:${start + index}`);
       const signature = JSON.stringify(message);
       let cached = state.messageNodeCache.get(key);
+      const fresh = !cached;
       if (!cached || cached.signature !== signature) {
         cached = { signature, node: messageNode(message) };
         state.messageNodeCache.set(key, cached);
       }
+      // Animate only messages that arrive while this thread is open, once each: the optimistic
+      // copy of your message and its saved copy count as one.
+      const identity = `${message.role}:${message.role === "tool_activity" ? key : message.content}`;
+      if (fresh && sameThread && messageMotion.ready && !messageMotion.seen.has(identity)) entering.push(cached.node);
+      messageMotion.seen.add(identity);
       desired.push(cached.node);
     });
   }
@@ -411,6 +441,17 @@ function renderMessages({ scrollToBottom = false } = {}) {
   }
   while (state.messageListNode.children.length > desired.length) state.messageListNode.lastElementChild.remove();
   if (scrollToBottom) ui.scroll.scrollTop = ui.scroll.scrollHeight;
+  const listTail = [...state.messageListNode.children].slice(-entering.length);
+  const atTail = entering.every(node => listTail.includes(node));
+  if (entering.length && atTail && entering.length <= 4) entering.forEach(motion.enterMessage);
+  else if (state.messages.length && (!sameThread || (entering.length > 4 && atTail))) motion.swapIn(state.messageListNode, messageMotion.direction);
+  messageMotion.direction = 0;
+  messageMotion.ready = true;
+  syncJumpButton();
+}
+function syncJumpButton() {
+  const far = state.messages.length > 0 && ui.scroll.scrollHeight - ui.scroll.scrollTop - ui.scroll.clientHeight > 240;
+  motion.presence(ui.jumpButton, far, { from: "translateY(12px) scale(.85)" });
 }
 function nearMessageBottom() { return ui.scroll.scrollHeight - ui.scroll.scrollTop - ui.scroll.clientHeight < 100; }
 function mergePersistedMessages(incoming) {
@@ -540,6 +581,14 @@ function renderActivity() {
   const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun]);
   if (activityKey !== state.activityRenderKey) {
     state.activityRenderKey = activityKey;
+    const previousStatus = activityMotion.status;
+    activityMotion.status = new Map();
+    const track = (node, key, status) => {
+      node.dataset.key = key; activityMotion.status.set(key, status);
+      if (!previousStatus.has(key)) node.classList.add("is-entering");
+      else if (previousStatus.get(key) !== status) queueMicrotask(() => motion.pop(node.firstElementChild));
+      return node;
+    };
     ui.activity.replaceChildren();
     if (state.roomAgents.length) {
       const room = el("section", { class: "room-discussion", "aria-label": "Agent Room discussion" });
@@ -547,7 +596,7 @@ function renderActivity() {
       state.roomAgents.forEach(agent => {
         const row = el("div", { class: "room-agent" });
         row.append(el("span", { class: `agent-orb orb-${state.roomAgents.indexOf(agent) % 3}`, "aria-hidden": "true" }, agent.name.slice(0, 1)), el("div", {}, el("div", { class: "room-agent-name" }, agent.name), el("div", { class: "room-agent-state" }, agent.state || "Thinking through the request…")));
-        room.append(row);
+        room.append(track(row, `room:${agent.name}`, agent.state));
       });
       ui.activity.append(room);
     }
@@ -556,14 +605,14 @@ function renderActivity() {
       state.activityHistory.forEach(item => {
         const card = activityCard(item.title, item.detail, item.status);
         if (item.output) card.append(el("pre", { class: "tool-output" }, item.output));
-        history.append(card);
+        history.append(track(card, `step:${item.id}`, item.status));
       });
       ui.activity.append(history);
     }
     if (state.activity) {
       const card = activityCard(state.activity.title, state.activity.detail, state.activity.status);
       if (state.activity.output) card.append(el("pre", { class: "tool-output" }, state.activity.output));
-      ui.activity.append(card);
+      ui.activity.append(track(card, "current", `${state.activity.title}:${state.activity.status}`));
     }
     if (state.completedRun) {
       const feedback = el("section", { class: "run-feedback" });
@@ -575,10 +624,15 @@ function renderActivity() {
         success.addEventListener("click", () => submitOutcome("succeeded")); failure.addEventListener("click", () => submitOutcome("failed"));
         feedback.append(success, failure);
       }
-      ui.activity.append(feedback);
+      ui.activity.append(track(feedback, "feedback", state.completedRun.outcome ?? ""));
     }
   }
-  ui.stopButton.hidden = !state.running;
+  const thinking = state.running || state.sending;
+  const working = state.activityHistory.findLast?.(item => item.status === "working") ?? state.activity;
+  ui.thinkingLabel.textContent = thinking ? String(working?.title || "Thinking").replace(/ · in progress$/, "").replace(/…$/, "") : "Thinking";
+  motion.presence(ui.thinking, thinking, { from: "translateY(12px) scale(.9)" });
+  document.body.classList.toggle("is-thinking", thinking);
+  motion.presence(ui.stopButton, state.running, { from: "translateY(8px) scale(.8)" });
   ui.sendButton.disabled = state.running || state.busy;
   // Keep the composer available during a run so users can draft their next message.
   // Sending remains disabled until the active run finishes.
@@ -607,6 +661,11 @@ function renderContext() {
     tab.tabIndex = name === state.contextTab ? 0 : -1;
   }
   ui.contextBody.setAttribute("aria-labelledby", tabs[state.contextTab].id);
+  const order = Object.keys(tabs);
+  const direction = contextMotion.tab && contextMotion.tab !== state.contextTab ? Math.sign(order.indexOf(state.contextTab) - order.indexOf(contextMotion.tab)) : null;
+  contextMotion.tab = state.contextTab;
+  requestAnimationFrame(() => motion.moveInk(ui.tabInk, tabs[state.contextTab]));
+  if (direction !== null) queueMicrotask(() => motion.swapIn(ui.contextBody, direction));
   ui.contextBody.replaceChildren();
   if (state.contextTab === "tasks") tasks.render(ui.contextBody, state.running || state.busy);
   else if (state.contextTab === "skills") renderSkills();
@@ -1441,6 +1500,7 @@ async function submitMessage(event) {
       saveGoalWorkflow();
     }
     ui.textarea.value = ""; autoSize();
+    motion.kick(ui.sendButton.querySelector("svg"), 9, -9);
     state.drafts.delete(draftKey());
     const stickToBottom = nearMessageBottom();
     state.messages.push({ id: optimisticId, role: "user", content: text });
@@ -1528,6 +1588,9 @@ ui.textarea.addEventListener("keydown", event => {
   }
 });
 ui.stopButton.addEventListener("click", stopRun);
+ui.scroll.addEventListener("scroll", syncJumpButton, { passive: true });
+ui.jumpButton.addEventListener("click", () => ui.scroll.scrollTo({ top: ui.scroll.scrollHeight, behavior: motion.reducedMotion() ? "auto" : "smooth" }));
+window.addEventListener("resize", () => motion.moveInk(ui.tabInk, ui.context.querySelector(".context-tab.is-selected"), { instant: true }));
 document.querySelector("#context-toggle").addEventListener("click", () => setContextOpen(ui.context.classList.contains("is-hidden")));
 document.querySelector("#context-close").addEventListener("click", () => setContextOpen(false));
 ui.workspace.addEventListener("click", () => { setContextOpen(ui.context.classList.contains("is-hidden")); if (window.innerWidth <= 760) setSidebarOpen(false); });
