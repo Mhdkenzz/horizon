@@ -78,71 +78,69 @@ class Workspaces:
         path = self.root / task_id
         branch = f"horizon/task-{task_id}"
         self.root.mkdir(parents=True, exist_ok=True)
-        git(source, "worktree", "add", "--detach", str(path), base)
+        # Record ownership before the worktree exists, so startup reconciliation can finish or undo a
+        # creation interrupted by a crash without guessing which directories belong to Horizon.
+        self.store._transaction(lambda c: c.execute("INSERT INTO coding_tasks VALUES (?,?,?,?,?,'creating',NULL)",
+                                                  (task_id, repository_id, str(path), base, branch)))
         try:
-            self.store._transaction(lambda c: c.execute("INSERT INTO coding_tasks VALUES (?,?,?,?,?,'open',NULL)",
-                                                      (task_id, repository_id, str(path), base, branch)))
+            git(source, "worktree", "add", "--detach", str(path), base)
         except BaseException:
-            git(source, "worktree", "remove", str(path))
+            self.store._transaction(lambda c: c.execute(
+                "UPDATE coding_tasks SET status='failed' WHERE id=? AND status='creating'", (task_id,)))
             raise
+        self.store._transaction(lambda c: c.execute(
+            "UPDATE coding_tasks SET status='open' WHERE id=? AND status='creating'", (task_id,)))
         return self.task(task_id)
 
-    def reconcile(self):
-        """Bring task records and Horizon-owned worktrees back in line after a crash.
+    def _owned_worktree(self, task):
+        """Return the task's worktree path only if it is a real Horizon checkout of the task's repository."""
+        path = Path(task["path"])
+        if path.is_symlink() or not path.is_dir() or path.parent.resolve() != self.root or path.name != task["id"]:
+            return None
+        try:
+            top = Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve()
+            common = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve()
+            source = Path(git(task["repository"], "rev-parse", "--path-format=absolute",
+                              "--git-common-dir").strip()).resolve()
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+        return path if top == path.resolve() and common == source else None
 
-        Runs at startup before any run can start. Only directories that are Git worktrees of a
-        registered repository are removed; anything else under the root is reported and left alone.
+    def reconcile(self):
+        """Bring task records and their worktrees back in line after a crash.
+
+        Call this at startup, before any run or task creation. It only touches worktrees recorded in
+        this database's coding_tasks, and only after checking each one is a real checkout of its task's
+        repository under Horizon's root. Unrecorded directories under the root are reported, never removed.
         """
-        report = {"cleaned": [], "missing": [], "orphans_removed": [], "left_alone": [], "errors": []}
-        repositories = {row["id"]: row["path"] for row in self.repositories()}
+        report = {"cleaned": [], "missing": [], "abandoned": [], "unrecorded": [], "errors": []}
         tasks = self.tasks()
-        known = set()
         for task in tasks:
             path = Path(task["path"])
-            known.add(str(path.resolve()) if path.exists() else str(path))
-            if task["status"] in ("accepted", "discarded") and path.exists():
+            present = path.exists() or path.is_symlink()
+            if task["status"] in ("accepted", "discarded", "creating", "failed") and present:
+                owned = self._owned_worktree(task)
+                if owned is None:
+                    report["errors"].append({"task_id": task["id"],
+                                             "error": "Path is not this task's Horizon worktree; left in place"})
+                    continue
                 try:
-                    git(task["repository"], "worktree", "remove", "--force", str(path))
+                    git(task["repository"], "worktree", "remove", "--force", str(owned))
                     report["cleaned"].append(task["id"])
                 except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                     report["errors"].append({"task_id": task["id"], "error": str(exc)[:300]})
-            elif task["status"] == "open" and not path.exists():
+                    continue
+            if task["status"] == "creating":
+                self.store._transaction(lambda c, tid=task["id"]: c.execute(
+                    "UPDATE coding_tasks SET status='failed' WHERE id=? AND status='creating'", (tid,)))
+                report["abandoned"].append(task["id"])
+            elif task["status"] == "open" and not present:
                 self.store._transaction(lambda c, tid=task["id"]: c.execute(
                     "UPDATE coding_tasks SET status='missing' WHERE id=? AND status='open'", (tid,)))
                 report["missing"].append(task["id"])
-        common_dirs = {}
-        for repository_id, source in repositories.items():
-            try:
-                common_dirs[str(Path(git(source, "rev-parse", "--path-format=absolute",
-                                         "--git-common-dir").strip()).resolve())] = source
-            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-                report["errors"].append({"repository_id": repository_id, "error": str(exc)[:300]})
+        recorded = {Path(task["path"]).name for task in tasks}
         if self.root.is_dir():
-            for child in sorted(self.root.iterdir()):
-                if child.is_symlink() or str(child.resolve()) in known:
-                    continue
-                source = None
-                if child.is_dir() and (child / ".git").is_file():
-                    try:
-                        top = Path(git(child, "rev-parse", "--show-toplevel").strip()).resolve()
-                        common = str(Path(git(child, "rev-parse", "--path-format=absolute",
-                                              "--git-common-dir").strip()).resolve())
-                        source = common_dirs.get(common) if top == child.resolve() else None
-                    except (ValueError, OSError, subprocess.TimeoutExpired):
-                        source = None
-                if source is None:
-                    report["left_alone"].append(child.name)
-                    continue
-                try:
-                    git(source, "worktree", "remove", "--force", str(child))
-                    report["orphans_removed"].append(child.name)
-                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-                    report["errors"].append({"path": child.name, "error": str(exc)[:300]})
-        for source in repositories.values():
-            try:
-                git(source, "worktree", "prune")
-            except (ValueError, OSError, subprocess.TimeoutExpired):
-                pass
+            report["unrecorded"] = sorted(child.name for child in self.root.iterdir() if child.name not in recorded)
         return report
 
     def _diff(self, task):

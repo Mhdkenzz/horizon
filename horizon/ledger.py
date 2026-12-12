@@ -258,6 +258,9 @@ class Ledger:
             result = {"resolution": outcome, "resolved_by": "user", **({"note": note} if note else {})}
             conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=?",
                          ("succeeded" if outcome == "applied" else "failed", encode(result), now, step_id))
+            if outcome == "applied" and step["name"] in ("apply_patch", "replace_text", "write_file", "run_command"):
+                conn.execute("UPDATE criteria SET status='pending',evidence=NULL,"
+                             "note='Workspace changed; verify again' WHERE run_id=? AND status='verified'", (run_id,))
             event(conn, run_id, "step_resolved", {"step_id": step_id, "name": step["name"], **result}, now)
             return {"step_id": step_id, "name": step["name"], **result}
         resolved = self.store._transaction(resolve)

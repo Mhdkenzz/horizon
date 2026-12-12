@@ -866,7 +866,9 @@ class Runtime:
     @staticmethod
     def _logged_arguments(name, args):
         if name == "apply_patch":
-            return {"patch_chars": len(args["patch"])}
+            paths = sorted({line[6:].strip() for line in args["patch"].splitlines()
+                            if line.startswith("+++ b/") or line.startswith("--- a/")})
+            return {"patch_chars": len(args["patch"]), "paths": paths[:40]}
         if name == "write_file":
             return {"path": args["path"], "content_chars": len(args["content"])}
         if name == "replace_text":
@@ -892,11 +894,15 @@ class Runtime:
         mutates = name in MUTATING_TOOLS
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
+            # Only the latest identical attempt decides: a later failure (including one a person resolved
+            # as not applied) means the effect is not in place, so the call runs again.
+            latest = None
             for origin in self.ledger.lineage(run_id)[:-1]:
                 for old in self.ledger.steps(origin):
-                    if (old["name"] == name and old["status"] == "succeeded"
-                            and old["input"].get("fingerprint") == inputs["fingerprint"]):
-                        return {**old["result"], "step_id": old["id"], "recovered": True}
+                    if old["name"] == name and old["input"].get("fingerprint") == inputs["fingerprint"]:
+                        latest = old
+            if latest is not None and latest["status"] == "succeeded":
+                return {**latest["result"], "step_id": latest["id"], "recovered": True}
         verification_command, verification_error = None, None
         if name == "run_verification" and isinstance(toolbox, CodingTools):
             saved = {item["id"]: item for item in self.ledger.criteria(run_id)}

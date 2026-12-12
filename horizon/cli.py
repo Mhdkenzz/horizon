@@ -314,7 +314,7 @@ def dispatch(client, args):
     if action == "review":
         return client.call("GET", f"coding/tasks/{ident}/review")
     if action == "reconcile":
-        return client.call("POST", "coding/reconcile")
+        return client.call("GET", "coding/reconcile")
     payload = {"decision": "accepted", "digest": args.digest} if action == "accept" else {"decision": "discarded"}
     return client.call("POST", f"coding/tasks/{ident}/decision", payload)
 

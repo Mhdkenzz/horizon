@@ -278,13 +278,15 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
 
     @app.get("/api/runs/{run_id}/coverage")
     async def coverage(run_id: str):
-        if store.get_run(valid_id(run_id)) is None:
+        run_id = valid_id(run_id)
+        if store.get_run(run_id) is None:
             raise HTTPException(404, "Run not found")
         return ledger.coverage(run_id)
 
     @app.get("/api/runs/{run_id}/uncertain")
     async def uncertain(run_id: str):
-        if store.get_run(valid_id(run_id)) is None:
+        run_id = valid_id(run_id)
+        if store.get_run(run_id) is None:
             raise HTTPException(404, "Run not found")
         return {"steps": ledger.uncertain_steps(run_id)}
 
@@ -306,11 +308,6 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
     @app.get("/api/coding/reconcile")
     async def reconcile_report():
         return {"report": getattr(app.state, "reconcile_report", None)}
-
-    @app.post("/api/coding/reconcile")
-    async def reconcile(request: Request):
-        guard(request)
-        return {"report": await git_action(workspaces.reconcile)}
 
     @app.get("/api/repositories")
     async def repositories():

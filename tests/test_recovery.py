@@ -86,55 +86,102 @@ def test_resolution_api_and_cli_unblock_resume(tmp_path):
         assert client.post(f"/api/runs/{run}/resume").status_code == 200
 
 
-def test_reconcile_removes_orphans_cleans_closed_tasks_and_flags_missing(tmp_path, repo):
+def test_reconcile_cleans_only_recorded_horizon_worktrees(tmp_path, repo):
     store = Store(tmp_path / "tasks.sqlite")
     Ledger(store)
     root = tmp_path / "isolated"
     workspaces = Workspaces(store, root)
     repository = workspaces.register(repo)
     vanished = workspaces.create(repository["id"])
-    accepted = workspaces.create(repository["id"])
+    closed = workspaces.create(repository["id"])
+    interrupted = workspaces.create(repository["id"])
     horizon_git(repo, "worktree", "remove", "--force", vanished["path"])
-    # Simulate a crash after the task was closed but before its worktree was removed.
-    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='discarded' WHERE id=?",
-                                           (accepted["id"],)))
-    # Simulate a crash between `git worktree add` and the task insert.
-    orphan = root / "orphan-task"
-    horizon_git(repo, "worktree", "add", "--detach", str(orphan), "HEAD")
-    stranger = root / "not-a-worktree"
-    stranger.mkdir()
-    (stranger / "keep.txt").write_text("mine")
+    # A crash after the task was closed but before its worktree was removed.
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='discarded' WHERE id=?", (closed["id"],)))
+    # A crash after `git worktree add` but before the task was marked open.
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='creating' WHERE id=?",
+                                           (interrupted["id"],)))
+    # A person's own worktree of the same repository under the root is not Horizon's to delete.
+    manual = root / "my-own-checkout"
+    horizon_git(repo, "worktree", "add", "--detach", str(manual), "HEAD")
+    (manual / "calc.py").write_text("# uncommitted work\n")
 
     report = workspaces.reconcile()
 
     assert report["missing"] == [vanished["id"]]
     assert workspaces.task(vanished["id"])["status"] == "missing"
-    assert report["cleaned"] == [accepted["id"]] and not Path(accepted["path"]).exists()
-    assert report["orphans_removed"] == ["orphan-task"] and not orphan.exists()
-    assert report["left_alone"] == ["not-a-worktree"] and (stranger / "keep.txt").read_text() == "mine"
-    assert str(orphan) not in git(repo, "worktree", "list")
+    assert sorted(report["cleaned"]) == sorted([closed["id"], interrupted["id"]])
+    assert not Path(closed["path"]).exists() and not Path(interrupted["path"]).exists()
+    assert report["abandoned"] == [interrupted["id"]]
+    assert workspaces.task(interrupted["id"])["status"] == "failed"
+    assert report["unrecorded"] == ["my-own-checkout"]
+    assert (manual / "calc.py").read_text() == "# uncommitted work\n"
     assert "a - b" in (repo / "calc.py").read_text()
-    assert workspaces.reconcile() == {"cleaned": [], "missing": [], "orphans_removed": [],
-                                      "left_alone": ["not-a-worktree"], "errors": []}
+    again = workspaces.reconcile()
+    assert again["cleaned"] == again["missing"] == again["abandoned"] == again["errors"] == []
 
 
-def test_reconcile_leaves_worktrees_of_unregistered_repositories(tmp_path, repo):
-    other = tmp_path / "other"
-    other.mkdir()
-    git(other, "init", "-q")
-    (other / "x").write_text("x")
-    git(other, "add", "x")
-    git(other, "-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-qm", "x")
+def test_reconcile_never_follows_a_symlink_from_a_closed_task(tmp_path, repo):
     store = Store(tmp_path / "tasks.sqlite")
     Ledger(store)
-    root = tmp_path / "isolated"
-    workspaces = Workspaces(store, root)
-    workspaces.register(repo)
-    root.mkdir()
-    foreign = root / "foreign"
-    horizon_git(other, "worktree", "add", "--detach", str(foreign), "HEAD")
-    assert workspaces.reconcile()["left_alone"] == ["foreign"]
-    assert foreign.exists()
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    precious = tmp_path / "precious"
+    horizon_git(repo, "worktree", "add", "--detach", str(precious), "HEAD")
+    (precious / "calc.py").write_text("# keep me\n")
+    Path(task["path"]).symlink_to(precious)
+    report = workspaces.reconcile()
+    assert report["cleaned"] == [] and report["errors"][0]["task_id"] == task["id"]
+    assert (precious / "calc.py").read_text() == "# keep me\n"
+
+
+def test_not_applied_resolution_lets_an_identical_call_run_again(tmp_path):
+    store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
+    # An earlier identical call in the same run succeeded before the interrupted one.
+    with store._connection() as conn:
+        conn.execute("UPDATE run_steps SET rowid=rowid+100 WHERE id=?", (step,))
+    earlier = ledger.begin_step(run, "tool", "write_file", None, {"path": "a", "fingerprint": "f"}, mutates=True)
+    ledger.finish_step(earlier, "succeeded", {"path": "a"})
+    with store._connection() as conn:
+        conn.execute("UPDATE run_steps SET rowid=1 WHERE id=?", (earlier,))
+    ledger.resolve_step(run, step, "not_applied")
+    calls = []
+
+    class Tools(Toolbox):
+        async def execute(self, name, arguments):
+            calls.append(name)
+            return {"path": "a", "bytes_written": 1}
+
+    runtime = Runtime(store, Tools(tmp_path), ScriptedProvider(lambda *_: text()))
+    child = ledger.start(store.get_run(run)["conversation_id"], "ollama", "m", "chat", "do task", {},
+                         parent_id=run)["id"]
+    import asyncio
+    from horizon.runtime import _sanitize_json_value  # noqa: F401
+    result = asyncio.run(runtime._tool(child, "write_file", {"path": "a", "content": "x"}, None, None, Tools(tmp_path)))
+    assert calls == ["write_file"] and not result.get("recovered")
+
+
+def test_applied_resolution_of_an_edit_invalidates_earlier_verification(tmp_path):
+    store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
+    ledger.set_plan(run, ["Works"])
+    with store._connection() as conn:
+        conn.execute("UPDATE criteria SET status='verified', evidence='x' WHERE run_id=?", (run,))
+    ledger.resolve_step(run, step, "applied")
+    assert ledger.criteria(run)[0]["status"] == "pending"
+
+
+def test_uncertain_endpoint_accepts_any_uuid_spelling(tmp_path):
+    provider = ScriptedProvider(lambda *_: text())
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        ledger = app.state.ledger
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = ledger.start(thread, "ollama", "m", "chat", "do task", {})["id"]
+        ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+        ledger.recover()
+        assert len(client.get(f"/api/runs/{run.replace('-', '')}/uncertain").json()["steps"]) == 1
+        assert client.get("/api/coding/reconcile").json()["report"]["errors"] == []
 
 
 def test_closed_or_missing_workspace_cannot_start_a_coding_run(tmp_path, repo):
