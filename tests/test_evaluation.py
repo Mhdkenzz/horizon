@@ -144,3 +144,9 @@ def test_evaluation_grades_each_model_independently(tmp_path, bubblewrap):  # no
     assert "| ollama:fixer | 1/1 | 1/1 | 0 | 0 |" in markdown(report)
     # Every attempt starts from a fresh fixture repository.
     assert "a - b" in (tmp_path / "attempt-2" / "repo" / "calc.py").read_text()
+
+
+def test_grade_comparison_is_strict_json():
+    from horizon.evaluation import _same_json
+    assert _same_json([5, -3, ["a", "b"]], [5, -3, ["a", "b"]])
+    assert not _same_json([True], [1]) and not _same_json(1.0, 1) and not _same_json({"a": 1}, {"a": True})

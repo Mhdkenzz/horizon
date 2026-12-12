@@ -54,6 +54,11 @@ def validate_suite(suite) -> dict[str, Any]:
     return suite
 
 
+def _same_json(left, right) -> bool:
+    """Equal as JSON documents: true is not 1 and 1 is not 1.0, unlike Python's ==."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
 def parse_target(value: str) -> tuple[str, str]:
     """Split "provider:model". Model names may contain colons, as Ollama's do."""
     provider, _, model = value.partition(":")
@@ -100,7 +105,8 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
     grading = await CodingTools(workspace["path"], task["grade"], 120,
                                 sandbox=sandbox_profile(task.get("sandbox"))).execute(
         "run_verification", {"criteria": []})
-    grade_ran = grading.get("command_completed") is True and not grading.get("timed_out")
+    # A grade that ran out of time ran: the patch under test hung it, which is a failure, not a harness error.
+    grade_ran = grading.get("command_completed") is True or bool(grading.get("timed_out"))
     output = grading.get("stdout_tail") if grading.get("truncated") and "stdout_tail" in grading else grading.get("stdout")
     lines = (output or "").strip().splitlines()
     try:
@@ -123,7 +129,7 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
         "error": detail["run"].get("error"),
         "criteria": len(detail["criteria"]),
         "criteria_verified": sum(item["status"] == "verified" for item in detail["criteria"]),
-        "graded": grade_ran and grading.get("returncode") == 0 and parsed and reported == task["expect"],
+        "graded": grade_ran and grading.get("returncode") == 0 and parsed and _same_json(reported, task["expect"]),
         "grade_error": None if grade_ran else (grading.get("error") or "Grading did not run"),
         "grade_returncode": grading.get("returncode"),
         "model_turns": sum(step["kind"] == "model" for step in steps),

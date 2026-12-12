@@ -11,6 +11,7 @@ from fastapi import HTTPException, Request
 
 from .coding import command_args, sandbox_profile
 from .ledger import budgets_for, encode
+from .runtime import _sanitize_json_value
 from .monitoring import validate_monitor_config
 
 
@@ -43,7 +44,7 @@ def run_config(body, store):
         if profile is None:
             raise ValueError("Agent profile not found")
     config = {
-        **profile, "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
+        **profile, **({"agent_profile": profile_name} if profile_name is not None else {}), "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
         "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
     }
     if "memory_overrides" in body:
@@ -275,7 +276,13 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
     async def resume(run_id: str, request: Request):
         guard(request)
         try:
-            return {"run": runtime.resume(valid_id(run_id))}
+            run_id = valid_id(run_id)
+            name = ((ledger.inputs(run_id) or {}).get("config") or {}).get("agent_profile")
+            profile = load_agent(store, name) if name else None
+            if name and profile is None:
+                raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
+            # A profile made read-only since the run started keeps its resumed runs read-only too.
+            return {"run": runtime.resume(run_id, read_only=bool(profile) and profile.get("allow_writes") is False)}
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
 
@@ -284,7 +291,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         conversation_id = valid_id(conversation_id)
         if store.get_conversation(conversation_id) is None:
             raise HTTPException(404, "Conversation not found")
-        runs = list(reversed(store.runs(conversation_id)))[:max(1, min(limit, 200))]
+        everything = list(reversed(store.runs(conversation_id)))
+        runs = everything[:max(1, min(limit, 500))]
         history = []
         for run in runs:
             inputs = ledger.inputs(run["id"]) or {}
@@ -292,7 +300,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             history.append({**run, "provider": inputs.get("provider"), "parent_id": inputs.get("parent_id"),
                             "task_id": inputs.get("task_id"), "criteria": len(criteria),
                             "criteria_verified": sum(item["status"] == "verified" for item in criteria)})
-        return {"runs": history}
+        return {"runs": history, "total": len(everything)}
 
     @app.get("/api/runs/{run_id}/export")
     async def export_run(run_id: str):
@@ -300,8 +308,9 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         run_id = valid_id(run_id)
         if store.get_run(run_id) is None:
             raise HTTPException(404, "Run not found")
-        return {"format": "horizon-run-export/1", "lineage": [
-            {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]}
+        # Goals and command arguments are stored verbatim; anything shaped like a credential is redacted.
+        return _sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
+            {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]}, 0)
 
     @app.post("/api/plan/draft")
     async def draft_plan(request: Request):

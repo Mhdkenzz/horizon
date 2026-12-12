@@ -1,3 +1,4 @@
+import json
 import time
 
 import pytest
@@ -191,3 +192,26 @@ def test_newest_tool_result_survives_a_long_user_turn():
     long_history = [{"role": "system", "content": "s"}] + [
         {"role": "user" if index % 2 == 0 else "assistant", "content": f"m{index}"} for index in range(60)]
     assert len(_bound_protocol_messages(long_history, 200_000)) == 61
+
+
+def test_renewal_leaves_runs_that_are_not_executing_to_expire(tmp_path):
+    store, ledger, conversation = make(tmp_path)
+    alive = ledger.start(conversation, "ollama", "m", "chat", "goal", {}, owner="me")["id"]
+    other = store.create_conversation()["id"]
+    orphan = ledger.start(other, "ollama", "m", "chat", "goal", {}, owner="me")["id"]
+    with store._connection() as conn:
+        conn.execute("UPDATE run_leases SET expires_at=0")
+    held, _ = ledger.renew("me", run_ids=[alive])
+    assert alive in held
+    assert ledger.recover(exclude_runs={alive}) == 1 and store.get_run(orphan)["status"] == "interrupted"
+
+
+def test_newest_exchange_survives_a_large_system_message():
+    from horizon.runtime import _bound_protocol_messages
+    calls = [{"id": f"c{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}} for i in range(4)]
+    messages = [{"role": "system", "content": "s" * 6000}, {"role": "user", "content": "u" * 3000},
+                {"role": "assistant", "content": "", "tool_calls": calls},
+                *[{"role": "tool", "tool_call_id": f"c{i}", "content": f"R{i} " + "r" * 3000} for i in range(4)]]
+    bounded = _bound_protocol_messages(messages, 8000)
+    assert [item["role"] for item in bounded][-5:] == ["assistant", "tool", "tool", "tool", "tool"]
+    assert len(json.dumps(bounded)) <= 8000

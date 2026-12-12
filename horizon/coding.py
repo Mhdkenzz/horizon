@@ -263,18 +263,18 @@ class Workspaces:
                               "--git-common-dir").strip()).resolve()
             admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
             marker_file = admin / "horizon-task"
-            if marker_file.exists():
-                marker = marker_file.read_text(encoding="utf-8").strip()
-            elif task["status"] == "creating":
-                # A crash between `worktree add` and writing the marker. Under the root lock only Horizon
-                # creates checkouts at this fresh task path; require it to be untouched at the base commit.
+            marker = marker_file.read_text(encoding="utf-8").strip() if marker_file.exists() else None
+            if task["status"] == "creating":
+                # A crash before the task was marked open. With or without the marker, only a checkout still
+                # untouched at the base commit is Horizon's to remove. --ignored too: a file such as .env added
+                # since is ignored by Git but is still someone's data.
                 head = git(path, "rev-parse", "HEAD").strip()
-                # --ignored too: a file such as .env added after the crash is ignored by Git but is still the
-                # person's data, and a checkout holding one is not Horizon's to delete.
                 dirty = git(path, "status", "--porcelain", "--untracked-files=all", "--ignored").strip()
-                marker = task["id"] if head == task["base"] and not dirty else None
-            else:
-                marker = None
+                untouched = head == task["base"] and not dirty
+                if marker is None and untouched:
+                    marker = task["id"]  # Under the root lock only Horizon creates checkouts at this fresh path.
+                elif not untouched:
+                    marker = None
         except (ValueError, OSError, subprocess.TimeoutExpired):
             return None
         return path if top == path.resolve() and common == source and marker == task["id"] else None

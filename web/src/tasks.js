@@ -17,7 +17,8 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
   let sequence = 0, repositories = [], agents = [], configurationPromise = null, configurationLoadedAt = 0, lastRunLoadAt = 0;
   let commitmentConversationId = null, commitments = [], commitmentsLoaded = false, commitmentLoading = false;
   let commitmentRequest = 0, commitmentError = "";
-  let history = [], historyConversationId = null, historyRequest = 0, uncertain = [];
+  let history = [], historyTotal = 0, historyConversationId = null, historyRequest = 0;
+  let uncertain = [], uncertainRun = null, uncertainKnown = false;
   const draft = { repository: "", directory: "", verification: "", agent: "" };
   const commitmentDrafts = new Map();
   const overrideDrafts = new Map();
@@ -40,6 +41,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     if (!force && !reset && runId === id && runId && now - lastRunLoadAt < 750) return;
     if (runId !== id || reset) {
       id = runId; detail = null; review = null; task = null; checklist = null;
+      uncertain = []; uncertainRun = null; uncertainKnown = false;
       changed();
     }
     lastRunLoadAt = now;
@@ -48,10 +50,16 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     try {
       const result = await api.run(id);
       if (version !== sequence) return;
+      let steps = [], known = true;
+      if (result.run.status !== "running") {
+        try { steps = await api.uncertainSteps(id); } catch { known = false; }
+      }
+      if (version !== sequence) return;
       detail = result;
       checklist = detail.criteria;
-      uncertain = detail.run.status === "running" ? [] : await api.uncertainSteps(id).catch(() => []);
-      if (version !== sequence) return;
+      // Unknown actions belong to the run they were loaded for; if they could not be loaded, Resume
+      // stays disabled rather than assuming there are none.
+      uncertain = steps; uncertainRun = id; uncertainKnown = known;
       loadHistory(getConversationId());
       if (detail.run.status !== "running" && detail.inputs?.task_id) {
         try {
@@ -75,9 +83,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     const request = ++historyRequest;
     if (!conversationId) { history = []; historyConversationId = null; return; }
     try {
-      const runs = await api.conversationRuns(conversationId);
+      const body = await api.conversationRuns(conversationId);
       if (request !== historyRequest) return;
-      history = runs; historyConversationId = conversationId; changed();
+      history = body.runs; historyTotal = body.total; historyConversationId = conversationId; changed();
     } catch { if (request === historyRequest) { history = []; historyConversationId = conversationId; } }
   }
 
@@ -93,12 +101,18 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
   }
 
   function renderUncertain(container, busy) {
+    if (uncertainRun !== id) return;
+    if (!uncertainKnown) {
+      container.append(el("p", { class: "coverage-warning" }, "Could not check for actions with an unknown outcome. Reopen the run to try again."));
+      return;
+    }
     if (!uncertain.length) return;
     container.append(el("h3", { class: "task-subheading" }, "Actions with an unknown outcome"),
       el("p", { class: "context-intro" }, "Horizon stopped while these were running. Inspect the workspace, then say whether each took effect. Resume is blocked until every one is resolved."));
     for (const item of uncertain) {
       const paths = item.input?.paths ?? (item.input?.path ? [item.input.path] : []);
       const resolveAs = outcome => call(async () => {
+        if (uncertainRun !== id) return;  // The panel moved to another run since this card was drawn.
         await api.resolveStep(item.run_id, item.step_id, outcome);
         uncertain = uncertain.filter(entry => entry.step_id !== item.step_id);
         await load(id, { force: true });
@@ -131,7 +145,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       list.append(el("li", {}, open, exportButton));
     }
     container.append(el("details", { class: "run-history-panel", open: history.length > 1 },
-      el("summary", {}, `Run history (${history.length})`), list));
+      el("summary", {}, `Run history (${historyTotal || history.length})`), list,
+      historyTotal > history.length ? el("p", { class: "context-intro" },
+        `Showing the newest ${history.length}. Use horizon run export or the CLI for older runs.`) : null));
   }
 
   async function configuration(force = false) {
@@ -315,7 +331,10 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       }
       if (["incomplete", "failed", "interrupted", "cancelled"].includes(detail?.run.status)
           && detail.inputs && (!task || task.status === "open")) {
-        container.append(button("Resume run", () => call(() => resume(id)), busy || pending || uncertain.length > 0));
+        // Only the thread's latest run can resume; an older one would fork the history.
+        const latest = historyConversationId !== getConversationId() || !history.length || history[0].id === id;
+        if (latest) container.append(button("Resume run", () => call(() => resume(id)),
+          busy || pending || uncertainRun !== id || !uncertainKnown || uncertain.length > 0));
       }
     }
 

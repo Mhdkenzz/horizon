@@ -66,7 +66,11 @@ export const api = {
   run(id) { return request(`/runs/${encodeURIComponent(id)}`); },
   async runSteps(id) { return listFrom(await request(`/runs/${encodeURIComponent(id)}/steps`), "steps"); },
   artifact(id, step) { return request(`/runs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(step)}`); },
-  async conversationRuns(id) { return listFrom(await request(`/conversations/${encodeURIComponent(id)}/runs`), "runs"); },
+  async conversationRuns(id) {
+    const body = await request(`/conversations/${encodeURIComponent(id)}/runs`);
+    const runs = listFrom(body, "runs");
+    return { runs, total: Number(body?.total ?? runs.length) };
+  },
   async uncertainSteps(id) { return listFrom(await request(`/runs/${encodeURIComponent(id)}/uncertain`), "steps"); },
   resolveStep(runId, stepId, outcome, note = "") {
     return request(`/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/resolution`, {

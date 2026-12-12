@@ -302,12 +302,15 @@ class Ledger:
                          "owner=excluded.owner, expires_at=excluded.expires_at", (run_id, owner, now + seconds))
         self.store._transaction(claim)
 
-    def renew(self, owner, seconds=LEASE_SECONDS):
-        """Extend this worker's leases on running runs. Returns the run ids still held and those whose
-        cancellation was requested from another worker."""
+    def renew(self, owner, seconds=LEASE_SECONDS, run_ids=None):
+        """Extend this worker's leases on running runs (only ``run_ids`` when given, so a run whose task
+        ended without recording a result is left to expire and be recovered). Returns the run ids still held
+        and those whose cancellation was requested from another worker."""
         def renew(conn):
+            only = "" if run_ids is None else f" AND run_id IN ({','.join('?' * len(run_ids))})"
             conn.execute("UPDATE run_leases SET expires_at=? WHERE owner=? AND run_id IN "
-                         "(SELECT id FROM runs WHERE status='running')", (time.time() + seconds, owner))
+                         "(SELECT id FROM runs WHERE status='running')" + only,
+                         (time.time() + seconds, owner, *(run_ids or ())))
             held = {row["run_id"] for row in conn.execute(
                 "SELECT l.run_id FROM run_leases l JOIN runs r ON r.id=l.run_id "
                 "WHERE l.owner=? AND r.status='running'", (owner,))}

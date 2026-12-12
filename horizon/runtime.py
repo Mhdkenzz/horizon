@@ -121,7 +121,7 @@ class Runtime:
                 # Only runs that existed before renewal looked can be judged by it; one started meanwhile
                 # holds a fresh lease that the snapshot simply did not see.
                 active = {run_id for run_id, task in self.tasks.items() if not task.done()}
-                held, cancel = await asyncio.to_thread(self.ledger.renew, self.owner)
+                held, cancel = await asyncio.to_thread(self.ledger.renew, self.owner, run_ids=sorted(active))
                 for run_id in active:
                     task = self.tasks.get(run_id)
                     if task is not None and not task.done() and (run_id not in held or run_id in cancel):
@@ -176,7 +176,7 @@ class Runtime:
             previous = self._chars_per_token.get(run_id, 3.0)
             self._chars_per_token[run_id] = previous + (measured - previous) / 2
 
-    def resume(self, run_id):
+    def resume(self, run_id, *, read_only=False):
         run, inputs = self.store.get_run(run_id), self.ledger.inputs(run_id)
         if not run or not inputs or run["status"] not in {"interrupted", "incomplete", "failed", "cancelled"}:
             raise ValueError("Only a stopped run with saved inputs can resume")
@@ -188,8 +188,9 @@ class Runtime:
             names = ", ".join(f"{item['name']} ({item['step_id']})" for item in uncertain[:5])
             raise ValueError("A previous action has an unknown outcome; inspect the workspace and resolve "
                              f"each step as applied or not applied before resuming: {names}")
+        config = {**inputs["config"], "allow_writes": False} if read_only else inputs["config"]
         return self.start(run["conversation_id"], inputs["goal"], model=run["model"], mode=run["mode"],
-                          provider_id=inputs["provider"], config=inputs["config"], task_id=inputs["task_id"],
+                          provider_id=inputs["provider"], config=config, task_id=inputs["task_id"],
                           parent_id=run_id)
 
     def cancel(self, run_id: str) -> bool:
@@ -293,7 +294,9 @@ class Runtime:
         """Draft a checklist for a person to edit before any run starts. Nothing is saved."""
         provider = self._resolve_provider(provider_id, model)
         try:
-            reply = await asyncio.wait_for(provider.complete(_criteria_prompt(goal), tools=None), 120)
+            window = getattr(provider, "prompt_tokens", None)
+            prompt = _fit_criteria_prompt(goal, int(window * 3) if window else MAX_CONTEXT_CHARS)
+            reply = await asyncio.wait_for(provider.complete(prompt, tools=None), 120)
             drafted = _extract_criteria(goal, reply.get("content") if isinstance(reply, dict) else None)
         except (RuntimeError, ValueError, AttributeError, TimeoutError):
             drafted = []
@@ -304,9 +307,8 @@ class Runtime:
             items = config.get("criteria") or []
             if not items:
                 try:
-                    room = self._context_budget(run_id, config, provider) - 600  # The instruction itself.
-                    reply = await self._complete(run_id, provider, _criteria_prompt(goal[:max(1000, room)]),
-                                                 None, config, "plan")
+                    prompt = _fit_criteria_prompt(goal, self._context_budget(run_id, config, provider))
+                    reply = await self._complete(run_id, provider, prompt, None, config, "plan")
                     items = _extract_criteria(goal, reply.get("content"))
                 except (RuntimeError, ValueError, AttributeError):
                     pass
@@ -1078,7 +1080,7 @@ class Runtime:
             else:
                 result = {"error": "Unknown or unavailable skill"}
         elif name == "read_artifact":
-            artifact = next((value for origin in self.ledger.lineage(run_id)
+            artifact = next((value for origin in self.ledger.task_lineage(run_id)
                              if (value := self.ledger.artifact(origin, args["step_id"])) is not None), None)
             result = self._page(encode(artifact), args.get("offset", 0)) if artifact is not None else {
                 "error": "No artifact exists in this run or its predecessors"}
@@ -1288,6 +1290,14 @@ def _patch_path(header):
     if header == "/dev/null" or not header:
         return None
     return header[2:] if header[:2] in ("a/", "b/") else header
+
+
+def _fit_criteria_prompt(goal, budget):
+    """The criteria request clipped so its serialized size, escaping included, fits ``budget``."""
+    prompt = _criteria_prompt(goal)
+    if _serialized_size(prompt) > budget:
+        prompt[1]["content"] = _clip_message_content(prompt[1], max(200, budget - _serialized_size(prompt[:1]) - 10))
+    return prompt
 
 
 def _criteria_prompt(goal):
@@ -1637,10 +1647,13 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
-        allowance = budget // 2 - _serialized_size(system) - _serialized_size(exchange[:1])
-        if results and _serialized_size(exchange) > budget // 2 and allowance > 200 * len(results):
+        # Leave the user turn some room, but let the exchange take more than half when the system is large.
+        allowance = (budget - _serialized_size(system) - _serialized_size(exchange[:1])
+                     - min(2000, budget // 4))
+        share = allowance // max(1, len(results)) - 50
+        if results and _serialized_size(system + exchange) > budget - min(2000, budget // 4) and share > 0:
             for message in results:
-                message["content"] = _clip_message_content(message, allowance // len(results) - 50)
+                message["content"] = _clip_message_content(message, share)
         if _serialized_size(system + exchange) <= budget:
             groups[newest] = exchange
             selected_indexes.add(newest)

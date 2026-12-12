@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import Path
 
@@ -351,3 +352,41 @@ def test_unknown_actions_from_another_workspace_do_not_block_resume(tmp_path, re
     ledger.finish(child, "incomplete")
     assert ledger.uncertain_steps(child) == []
     assert len(ledger.uncertain_steps(run)) == 1
+
+
+def test_reconcile_keeps_a_marked_creating_checkout_holding_ignored_files(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    (repo / ".gitignore").write_text(".env\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "ignore")
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    (Path(task["path"]) / ".env").write_text("TOKEN=keep-me\n")  # Marker present, task never marked open.
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='creating' WHERE id=?", (task["id"],)))
+    assert workspaces.reconcile()["cleaned"] == []
+    assert (Path(task["path"]) / ".env").exists()
+
+
+def test_export_redacts_credentials_and_resume_follows_the_profile(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("finished"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        ledger = app.state.ledger
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        assert client.put("/api/agents/reviewer", json={"instructions": "Review"}).status_code == 200
+        from horizon.ade_api import run_config
+        config = run_config({"agent": "reviewer"}, app.state.store)
+        run = ledger.start(thread, "ollama", "test-model", "chat", "use OPENAI_API_KEY=sk-live-abcdefghijklmnop1234",
+                           config)["id"]
+        ledger.finish(run, "incomplete")
+        exported = json.dumps(client.get(f"/api/runs/{run}/export").json())
+        assert "abcdefghijklmnop1234" not in exported and "[redacted]" in exported
+        client.put("/api/agents/reviewer", json={"instructions": "Review", "allow_writes": False})
+        resumed = client.post(f"/api/runs/{run}/resume").json()["run"]["id"]
+        assert ledger.inputs(resumed)["config"]["allow_writes"] is False
+        from test_ade import finish
+        finish(client, resumed)
+        client.delete("/api/agents/reviewer")
+        assert client.post(f"/api/runs/{resumed}/resume").status_code == 409
+        assert client.get(f"/api/conversations/{thread}/runs").json()["total"] == 2

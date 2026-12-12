@@ -57,6 +57,7 @@ def parser():
         message_options(actions["send"])
     actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start uncertain resolve export")
     actions["list"].add_argument("--thread")
+    actions["list"].add_argument("--limit", type=int, default=50, help="Newest runs to list, at most 500")
     actions["watch"].add_argument("--after", type=int, default=0, help="Only stream events after this cursor")
     for action in ("show", "watch", "cancel", "resume", "artifact", "outcome", "uncertain", "resolve", "export"):
         options(actions[action], "id")
@@ -263,7 +264,7 @@ def dispatch(client, args):
             thread = client.selected(args.thread)
             if not thread:
                 raise ValueError("Select a thread or pass --thread")
-            return client.call("GET", f"conversations/{quote(thread, safe='')}/runs")
+            return client.call("GET", f"conversations/{quote(thread, safe='')}/runs", limit=args.limit)
         if action == "show":
             return client.call("GET", f"runs/{ident}")
         if action == "watch":
@@ -364,6 +365,9 @@ def run_eval(args):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):  # Names and output may not fit a narrow console encoding.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     args = parser().parse_args(sys.argv[1:] if argv is None else argv)
     if args.group == "serve":
         from .__main__ import serve
