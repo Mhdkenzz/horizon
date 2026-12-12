@@ -14,6 +14,8 @@ DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 DEFAULT_TIMEOUT = 90
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_CONTENT_CHARS = 100_000
+OLLAMA_CONTEXT = 8192
+OLLAMA_OUTPUT = 1024
 PROVIDER_LABELS = {"ollama": "Ollama", "openai": "OpenAI compatible", "codex": "Codex"}
 
 
@@ -72,7 +74,10 @@ class Provider:
         if self.provider_id not in PROVIDER_LABELS:
             raise ValueError(f"Unknown provider: {self.provider_id}")
         self._codex = None
+        # Tokens available for the prompt, where Horizon knows them; None means not known.
+        self.prompt_tokens = None
         if self.provider_id == "ollama":
+            self.prompt_tokens = OLLAMA_CONTEXT - OLLAMA_OUTPUT
             self.endpoint = _clean_base_url(self._env.get("OLLAMA_ENDPOINT", DEFAULT_OLLAMA_ENDPOINT))
             self.model = model or self._env.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
             self.api_key = ""
@@ -93,6 +98,12 @@ class Provider:
             self.api_key = self._env.get("OPENAI_API_KEY", "")
             if not self.model:
                 raise ValueError("OPENAI_COMPATIBLE_MODEL or OPENAI_MODEL must be set")
+            try:
+                window = int(self._env.get("OPENAI_CONTEXT_TOKENS", "0"))
+            except ValueError:
+                window = 0
+            if window > 0:
+                self.prompt_tokens = max(1000, window - int(self._env.get("OPENAI_MAX_TOKENS", "1024") or 1024))
             if not self.api_key and _is_openai_cloud(self.endpoint):
                 raise ValueError("OPENAI_API_KEY is required for the OpenAI cloud endpoint")
 
@@ -135,7 +146,7 @@ class Provider:
         if self.provider_id == "ollama":
             # The native route avoids an incorrect missing /v1 prefix and supports bounded context.
             request["think"] = False
-            request["options"] = {"num_ctx": 8192, "num_predict": 1024}
+            request["options"] = {"num_ctx": OLLAMA_CONTEXT, "num_predict": OLLAMA_OUTPUT}
             request["messages"] = _ollama_messages(messages)
             url = f"{self.endpoint}/api/chat"
             native = await _json_request(url, method="POST", body=request,

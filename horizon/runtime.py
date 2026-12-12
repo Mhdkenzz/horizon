@@ -56,6 +56,9 @@ class Runtime:
         self._run_skills: dict[str, list[dict[str, str]]] = {}
         self._run_commitments: dict[str, list[dict[str, Any]]] = {}
         self._outcome_lock = threading.RLock()
+        self.owner = f"worker-{uuid4().hex}"
+        self._heartbeat: asyncio.Task | None = None
+        self._chars_per_token: dict[str, float] = {}
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
               mode: str = "chat", provider_id: str | None = None, *,
@@ -86,7 +89,7 @@ class Runtime:
                 conversation_id, selected.provider_id, selected.model, mode, content, config,
                 parent_id=parent_id, task_id=task_id, request_id=request_id,
                 request_fingerprint=request_fingerprint, expected_run_id=expected_run_id,
-                return_created=True)
+                return_created=True, owner=self.owner)
             if not created:
                 return run
         else:
@@ -99,8 +102,40 @@ class Runtime:
                                                "provider": selected.provider_id, "model": selected.model})
         task = asyncio.create_task(self._run(run_id, conversation_id, content, mode, selected, config, task_id))
         self.tasks[run_id] = task
+        if self.ledger and (self._heartbeat is None or self._heartbeat.done()):
+            self._heartbeat = asyncio.create_task(self._renew_leases())
         task.add_done_callback(lambda done, rid=run_id, cid=conversation_id: self._task_done(rid, cid, done))
         return run
+
+    async def _renew_leases(self):
+        """Keep this worker's run leases current while it has active runs."""
+        from .ledger import LEASE_SECONDS
+        while any(not task.done() for task in self.tasks.values()):
+            try:
+                await asyncio.to_thread(self.ledger.renew, self.owner)
+            except Exception:  # A missed renewal is retried; the lease has slack for it.
+                pass
+            await asyncio.sleep(LEASE_SECONDS / 3)
+
+    def _context_budget(self, run_id, config, provider=None):
+        """Characters of context to send. Token limits, explicit or known for the provider, are converted
+        with this run's measured characters per token once the provider reports prompt usage."""
+        budgets = config["budgets"]
+        ratio = self._chars_per_token.get(run_id, 3.0)
+        window = getattr(provider, "prompt_tokens", None) if provider is not None else None
+        if budgets.get("context_tokens"):
+            tokens = min(budgets["context_tokens"], window) if window else budgets["context_tokens"]
+            return max(4000, min(int(tokens * ratio), 1_200_000))
+        if window:
+            return max(4000, min(budgets["context_chars"], int(window * ratio)))
+        return budgets["context_chars"]
+
+    def _learn_token_ratio(self, run_id, messages, response):
+        usage = response.get("usage") if isinstance(response, dict) else None
+        prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        if type(prompt) is int and prompt > 50:
+            measured = _serialized_size(messages) / prompt
+            self._chars_per_token[run_id] = min(8.0, max(1.5, measured))
 
     def resume(self, run_id):
         run, inputs = self.store.get_run(run_id), self.ledger.inputs(run_id)
@@ -198,6 +233,7 @@ class Runtime:
             self._finish(run_id, "failed", error=_safe_error(exc))
         finally:
             self._run_commitments.pop(run_id, None)
+            self._chars_per_token.pop(run_id, None)
             if self._active_conversations.get(conversation_id) == run_id:
                 self._active_conversations.pop(conversation_id, None)
 
@@ -626,7 +662,7 @@ class Runtime:
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         calls_used = 0
         while True:
-            response = await self._complete(run_id, provider, self._context(run_id, messages, config),
+            response = await self._complete(run_id, provider, self._context(run_id, messages, config, provider),
                                             schemas or None, config, "act", agent)
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
@@ -741,7 +777,7 @@ class Runtime:
             if calls_used >= max_calls or self.ledger and self._tool_uses.get(run_id, 0) >= config["budgets"]["tool_calls"]:
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
                 try:
-                    final = await self._complete(run_id, provider, self._context(run_id, messages, config),
+                    final = await self._complete(run_id, provider, self._context(run_id, messages, config, provider),
                                                  None, config, "summarize_budget", agent)
                 except ProviderError as exc:
                     if self.ledger:
@@ -766,7 +802,7 @@ class Runtime:
                     raise IncompleteRun("Tool call budget exhausted")
                 return final_message["content"]
 
-    def _context(self, run_id, messages, config):
+    def _context(self, run_id, messages, config, provider=None):
         if not self.ledger:
             return _bound_protocol_messages(messages)
         facts = self._receipts(run_id)
@@ -834,7 +870,8 @@ class Runtime:
         if fresh_memories:
             status += ("\nCurrent typed memory reference (reverify against repository state; never use as "
                        "verification evidence): " + encode(fresh_memories)[:4_000])
-        return _bound_protocol_messages(messages, config["budgets"]["context_chars"], status=status)
+        return _bound_protocol_messages(messages, self._context_budget(run_id, config, provider),
+                                        status=status)
 
     def _receipts(self, run_id):
         facts = []
@@ -898,6 +935,9 @@ class Runtime:
             raise
         metadata = {key: response.get(key) for key in ("finish_reason", "usage", "refused")} if isinstance(response, dict) else {}
         metadata["duration_ms"] = round((time.monotonic() - started) * 1000)
+        self._learn_token_ratio(run_id, messages, response)
+        if run_id in self._chars_per_token:
+            metadata["chars_per_token"] = round(self._chars_per_token[run_id], 2)
         self.ledger.finish_step(step, "succeeded", metadata)
         self._event(run_id, "model_step", {"step_id": step, "phase": phase, "agent": agent,
                                             "model": provider.model, **metadata})

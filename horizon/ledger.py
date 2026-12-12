@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
@@ -71,6 +72,10 @@ CREATE TABLE IF NOT EXISTS conversation_commitments (
     text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', task_id TEXT, run_id TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_leases (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL, expires_at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
@@ -84,7 +89,9 @@ DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_
                    "verification_seconds": 60}
 CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
-                 "context_chars": (8000, 24000), "verification_seconds": (1, 600)}
+                 "context_chars": (8000, 24000), "verification_seconds": (1, 600),
+                 "context_tokens": (2000, 400_000)}
+LEASE_SECONDS = 30
 
 
 def budgets_for(mode, overrides):
@@ -121,7 +128,7 @@ class Ledger:
                         raise
 
     def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None,
-              request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False):
+              request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False, owner=None):
         run_id, now = str(uuid.uuid4()), _now()
         fingerprint = request_fingerprint or hashlib.sha256(encode({
             "conversation_id": conversation_id, "provider": provider, "model": model, "mode": mode,
@@ -196,6 +203,10 @@ class Ledger:
                 run_data["agent"] = config["bound_agent"]
             if config.get("agent_profiles"):
                 run_data["agents"] = [member["name"] for member in config["agent_profiles"]]
+            if owner:
+                # Claimed in the same transaction that creates the run, so no other worker's recovery
+                # can see it running without an owner.
+                conn.execute("INSERT INTO run_leases VALUES (?,?,?)", (run_id, owner, time.time() + LEASE_SECONDS))
             event(conn, run_id, "run_started", run_data, now)
         self.store._transaction(insert)
         run = self.store.get_run(result["run_id"])
@@ -220,6 +231,7 @@ class Ledger:
             if not run:
                 return
             conn.execute("UPDATE runs SET status=?,error=?,updated_at=? WHERE id=?", (status, error, now, run_id))
+            conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
             conn.execute("UPDATE run_steps SET status='unknown',finished_at=? WHERE run_id=? AND status='running'",
                          (now, run_id))
             if episode is not None and status == "completed":
@@ -231,13 +243,38 @@ class Ledger:
         self.store._transaction(finish)
         self.store._notify_run(run_id)
 
-    def recover(self):
-        ids = []
+    def recover(self, now=None):
+        """Interrupt running runs whose worker is gone: no lease, or a lease that was not renewed.
+
+        A run whose lease is still current belongs to a live worker sharing this database and is left alone.
+        """
+        now = time.time() if now is None else now
         with self.store._connection() as conn:
-            ids = [row["id"] for row in conn.execute("SELECT id FROM runs WHERE status='running'")]
+            ids = [row["id"] for row in conn.execute(
+                "SELECT r.id FROM runs r LEFT JOIN run_leases l ON l.run_id=r.id "
+                "WHERE r.status='running' AND (l.run_id IS NULL OR l.expires_at <= ?)", (now,))]
         for run_id in ids:
             self.finish(run_id, "interrupted", error="Process restarted")
         return len(ids)
+
+    def lease(self, run_id, owner, seconds=LEASE_SECONDS):
+        """Claim a run for one worker. Fails if another worker holds a current lease."""
+        now = time.time()
+        def claim(conn):
+            held = conn.execute("SELECT owner, expires_at FROM run_leases WHERE run_id=?", (run_id,)).fetchone()
+            if held and held["owner"] != owner and held["expires_at"] > now:
+                raise RuntimeError("Another worker owns this run")
+            conn.execute("INSERT INTO run_leases VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
+                         "owner=excluded.owner, expires_at=excluded.expires_at", (run_id, owner, now + seconds))
+        self.store._transaction(claim)
+
+    def renew(self, owner, seconds=LEASE_SECONDS):
+        """Extend every lease this worker holds on a running run. Returns how many were renewed."""
+        def renew(conn):
+            return conn.execute("UPDATE run_leases SET expires_at=? WHERE owner=? AND run_id IN "
+                                "(SELECT id FROM runs WHERE status='running')",
+                                (time.time() + seconds, owner)).rowcount
+        return self.store._transaction(renew)
 
     def uncertain_steps(self, run_id):
         """Mutating steps in this run's lineage whose outcome was never confirmed."""
