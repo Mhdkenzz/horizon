@@ -147,8 +147,12 @@ class Runtime:
                 task = self.workspaces.task(task_id) if task_id else None
                 self._run_commitments[run_id] = (self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True) if self.ledger else [])
-                if task and config.get("verification"):
-                    config["_verification_memory"] = await self._auto_repository_check(run_id, task, config)
+                if task:
+                    facts = []
+                    if config.get("verification"):
+                        facts.append(await self._auto_repository_check(run_id, task, config))
+                    facts.extend(await self._saved_check_facts(run_id, task, config))
+                    config["_verification_memory"] = [fact for fact in facts if fact]
                 _, conflicts = await self._retrieve_memories(
                     run_id, content, task["repository_id"] if task else None,
                     task.get("repository") if task else None, config.get("memory_overrides", []),
@@ -256,6 +260,27 @@ class Runtime:
         except (OSError, ValueError, subprocess.SubprocessError):
             return None, False
 
+    async def _saved_check_facts(self, run_id, task, config):
+        """Reuse fresh saved results for criteria's own checks. These are looked up, never run here."""
+        commands = {encode(item["check"]): item["check"] for item in self.ledger.criteria(run_id) if item.get("check")}
+        commands.pop(encode(config.get("verification")), None)
+        if not commands:
+            return []
+        revision, clean = await self._verification_snapshot(task)
+        if not clean:
+            return []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        facts = []
+        for argv in commands.values():
+            command_id, _ = self._verification_identity(task["repository_id"], argv)
+            saved = self.store.verification_fact(task["repository_id"], command_id, revision)
+            try:
+                if saved and datetime.datetime.fromisoformat(saved["expires_at"].replace("Z", "+00:00")) > now:
+                    facts.append(saved)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return facts
+
     async def _auto_repository_check(self, run_id, task, config):
         argv = config["verification"]
         command_id, key = self._verification_identity(task["repository_id"], argv)
@@ -354,23 +379,29 @@ class Runtime:
             safe_memories.append(item)
             if len(safe_memories) == 4:
                 break
-        if verification_memory and verification_memory.get("repository_id") == repository_id:
+        if isinstance(verification_memory, dict):
+            verification_memory = [verification_memory]
+        current = []
+        if verification_memory:
             active_task = self.workspaces.task((self.ledger.inputs(run_id) or {}).get("task_id")) if self.workspaces else None
             current_revision, current_clean = await self._verification_snapshot(active_task) if active_task else (None, False)
-            key = verification_memory.get("key")
-            try:
-                expiry = datetime.datetime.fromisoformat(verification_memory["expires_at"].replace("Z", "+00:00"))
-            except (KeyError, TypeError, ValueError):
-                expiry = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
-            if (not current_clean or current_revision != verification_memory.get("repo_revision")
-                    or expiry <= datetime.datetime.now(datetime.timezone.utc)
-                    or key and key.strip().casefold() in override_keys):
-                verification_memory = None
-        if verification_memory and verification_memory.get("repository_id") == repository_id:
-            safe_memories.insert(0, {name: verification_memory.get(name) for name in (
-                "id", "key", "kind", "content", "source", "scope", "repository_id", "checked_at",
-                "expires_at", "repo_revision", "provenance")})
-            safe_memories = safe_memories[:4]
+            for fact in verification_memory:
+                if not fact or fact.get("repository_id") != repository_id:
+                    continue
+                key = fact.get("key")
+                try:
+                    expiry = datetime.datetime.fromisoformat(fact["expires_at"].replace("Z", "+00:00"))
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    expiry = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+                if (not current_clean or current_revision != fact.get("repo_revision")
+                        or expiry <= datetime.datetime.now(datetime.timezone.utc)
+                        or key and key.strip().casefold() in override_keys):
+                    continue
+                current.append({name: fact.get(name) for name in (
+                    "id", "key", "kind", "content", "source", "scope", "repository_id", "checked_at",
+                    "expires_at", "repo_revision", "provenance")})
+        if current:
+            safe_memories = (current + safe_memories)[:max(4, len(current))]
         conflicts = [item.get("key") if isinstance(item, dict) else item
                      for item in result.get("conflicts", [])]
         conflicts = [key for key in conflicts if isinstance(key, str)
@@ -907,6 +938,8 @@ class Runtime:
         if name == "run_verification" and isinstance(toolbox, CodingTools):
             saved = {item["id"]: item for item in self.ledger.criteria(run_id)}
             named = [saved[item] for item in args.get("criteria", []) if item in saved]
+            if len(named) != len(args.get("criteria", [])):
+                named, verification_error = [], "Use criterion ids from the saved checklist"
             commands = {encode(self.ledger.criterion_command(run_id, item)) for item in named}
             if len(commands) > 1:
                 verification_error = ("These criteria are bound to different checks; "
@@ -916,6 +949,9 @@ class Runtime:
             elif named:
                 verification_command = self.ledger.criterion_command(run_id, named[0])
                 inputs["command"] = verification_command
+            if verification_error:
+                # A call refused before running proves nothing, so it must not clear or supersede evidence.
+                inputs["rejected_criteria"], inputs["criteria"] = inputs.get("criteria", []), []
         step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
         verification_context = None
         verification_attempted = False
@@ -945,10 +981,6 @@ class Runtime:
                              if (value := self.ledger.artifact(origin, args["step_id"])) is not None), None)
             result = self._page(encode(artifact), args.get("offset", 0)) if artifact is not None else {
                 "error": "No artifact exists in this run or its predecessors"}
-        elif name == "run_verification" and not set(args["criteria"]) <= {
-            item["id"] for item in self.ledger.criteria(run_id)
-        }:
-            result = {"error": "Use criterion ids from the saved checklist"}
         elif name == "run_verification" and verification_error:
             result = {"error": verification_error}
         else:

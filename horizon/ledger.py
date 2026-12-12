@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
@@ -113,7 +114,11 @@ class Ledger:
         with store._connection() as conn:
             conn.executescript(SCHEMA)
             if "check_command" not in {row["name"] for row in conn.execute("PRAGMA table_info(criteria)")}:
-                conn.execute("ALTER TABLE criteria ADD COLUMN check_command TEXT")
+                try:
+                    conn.execute("ALTER TABLE criteria ADD COLUMN check_command TEXT")
+                except sqlite3.OperationalError as exc:  # Another process added it first.
+                    if "duplicate column" not in str(exc):
+                        raise
 
     def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None,
               request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False):
@@ -175,8 +180,8 @@ class Ledger:
                              (str(uuid.uuid4()), conversation_id, goal, now))
             else:
                 conn.execute(
-                    "INSERT INTO criteria(id,run_id,description,status,evidence,note) "
-                    "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL "
+                    "INSERT INTO criteria(id,run_id,description,status,evidence,note,check_command) "
+                    "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL, check_command "
                     "FROM criteria WHERE run_id=? ORDER BY rowid", (run_id, parent_id)
                 )
             conn.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
@@ -418,7 +423,8 @@ class Ledger:
                      "command": command, "own_check": bool(item.get("check")),
                      "shared_with": sharing.get(encode(command), 0) - 1 if command else 0,
                      "evidence": item.get("evidence"),
-                     "evidence_command": evidence["input"].get("command") if evidence else None,
+                     "evidence_command": (evidence["input"].get("command")
+                                          or (self.artifact(run_id, evidence["id"]) or {}).get("argv")) if evidence else None,
                      "evidence_outcome": (evidence.get("result") or {}).get("outcome") if evidence else None}
             report.append(entry)
             if not command:
@@ -443,12 +449,13 @@ class Ledger:
             ).fetchone()
             inputs = conn.execute("SELECT r.mode FROM runs r WHERE r.id=?", (run_id,)).fetchone()
             coding = inputs["mode"] == "coding"
-            if not step or step["kind"] != "tool" or (coding and step["name"] != "run_verification"):
+            bound = bool(criterion["check_command"])
+            if not step or step["kind"] != "tool" or ((coding or bound) and step["name"] != "run_verification"):
                 return {"error": "Provide a successful verification step from this run" if coding
                         else "Provide a successful tool step from this run"}
             if coding and criterion_id not in json.loads(step["input"]).get("criteria", []):
                 return {"error": "The verification step did not name this criterion"}
-            if coding:
+            if coding or bound:
                 saved = dict(criterion)
                 saved["check"] = json.loads(saved["check_command"]) if saved.get("check_command") else None
                 if json.loads(step["input"]).get("command") != self.criterion_command(run_id, saved):

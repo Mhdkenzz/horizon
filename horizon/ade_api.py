@@ -55,6 +55,8 @@ def run_config(body, store):
         raise ValueError("allow_writes must be a boolean")
     if "criteria" in body:
         config["criteria"] = plan_items(body["criteria"])
+        if body.get("mode") != "coding" and any(isinstance(item, dict) for item in config["criteria"]):
+            raise ValueError("Per-criterion checks need a coding task, where they can run")
     if "verification" in body:
         config["verification"] = command_args(body["verification"])
     return config
@@ -74,7 +76,13 @@ def plan_items(criteria):
             item = item.get("description")
         if not isinstance(item, str) or not item.strip() or len(item) > 350:
             raise ValueError("Provide one to six acceptance criteria, up to 350 characters each")
-        items.setdefault(item.strip(), {"description": item.strip(), "check": check} if check else item.strip())
+        key = item.strip()
+        entry = {"description": key, "check": check} if check else key
+        previous = items.get(key)
+        if isinstance(previous, dict) and check and previous["check"] != check:
+            raise ValueError(f"Criterion '{key[:80]}' is listed with two different checks")
+        if previous is None or isinstance(entry, dict):
+            items[key] = entry if not isinstance(previous, dict) else previous
     return list(items.values())
 
 

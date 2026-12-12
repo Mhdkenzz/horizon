@@ -105,3 +105,84 @@ def test_criterion_bound_to_its_own_check_needs_that_check(tmp_path, repo, bubbl
     assert coverage["Adds numbers"]["status"] == "verified"
     assert coverage["Adds numbers"]["evidence_command"] == ADD
     assert coverage["Subtracts numbers"]["status"] == "pending" and coverage["Subtracts numbers"]["own_check"]
+
+
+def test_duplicate_description_keeps_its_explicit_check():
+    assert plan_items(["Subtracts", {"description": "Subtracts", "check": SUB}]) == [
+        {"description": "Subtracts", "check": SUB}]
+    with pytest.raises(ValueError, match="two different checks"):
+        plan_items([{"description": "Subtracts", "check": SUB}, {"description": "Subtracts", "check": ADD}])
+
+
+def test_chat_runs_refuse_per_criterion_checks(tmp_path):
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1") as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        response = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Do it.", "criteria": [{"description": "Works", "check": ADD}]})
+        assert response.status_code in (409, 422) and "coding task" in response.text
+
+
+def test_bound_check_without_matching_receipt_cannot_verify_even_outside_coding(tmp_path):
+    store = Store(tmp_path / "c.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "chat", "goal", {})["id"]
+    ledger.set_plan(run, [{"description": "Subtracts", "check": SUB}])
+    step = ledger.begin_step(run, "tool", "list_files", None, {})
+    ledger.finish_step(step, "succeeded", {"entries": []})
+    criterion = ledger.criteria(run)[0]["id"]
+    assert "error" in ledger.check(run, criterion, step, "listed files")
+
+
+def test_resume_keeps_each_criterions_own_check(tmp_path):
+    store = Store(tmp_path / "c.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "coding", "goal", {"verification": ADD})["id"]
+    ledger.set_plan(run, ["Adds", {"description": "Subtracts", "check": SUB}])
+    ledger.finish(run, "incomplete")
+    child = ledger.start(conversation, "ollama", "m", "coding", "goal", {"verification": ADD}, parent_id=run)["id"]
+    assert [item["check"] for item in ledger.criteria(child)] == [None, SUB]
+
+
+def test_refused_mixed_verification_does_not_clear_existing_evidence(tmp_path, repo, bubblewrap):  # noqa: F811
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n")
+    import subprocess
+    from horizon.coding import ENV
+    subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
+                           "commit", "-qam", "sub"], env=ENV)
+    seen = {}
+
+    def respond(turn, messages, _):
+        system = messages[0]["content"]
+        criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
+        adds = next(item["id"] for item in criteria if item["description"] == "Adds numbers")
+        subs = next(item["id"] for item in criteria if item["description"] == "Subtracts numbers")
+        last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
+        if turn == 1:
+            return use("run_verification", criteria=[adds])
+        if turn == 2:
+            seen["adds_step"] = last["step_id"]
+            return use("run_verification", criteria=[adds, subs])
+        if turn == 3:
+            seen["mixed"] = last
+            return use("check_criterion", criterion_id=adds, step_id=seen["adds_step"], note="exit 0")
+        if turn == 4:
+            seen["link"] = last
+            return use("run_verification", criteria=[subs])
+        if turn == 5:
+            return use("check_criterion", criterion_id=subs, step_id=last["step_id"], note="exit 0")
+        return text("done")
+
+    app = application(tmp_path, ScriptedProvider(respond))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Make add and sub work.", "mode": "coding", "task_id": task["id"], "verification": ADD,
+            "criteria": ["Adds numbers", {"description": "Subtracts numbers", "check": SUB}]}).json()["run"]["id"]
+        detail = finish(client, run)
+    assert "different checks" in seen["mixed"]["error"]
+    assert seen["link"].get("verified"), seen["link"]
+    assert detail["run"]["status"] == "completed", detail["run"]
