@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 
 from .coding import command_args, sandbox_profile
 from .ledger import budgets_for, encode
@@ -311,9 +311,11 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(404, "Run not found")
         # Goals and command arguments are stored verbatim; anything shaped like a credential is redacted.
         def build():
-            return _sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
-                {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]}, 0)
-        return await asyncio.to_thread(build)  # Redacting a long history must not hold up other requests.
+            return json.dumps(_sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
+                {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]},
+                0), ensure_ascii=False, default=str)
+        # Reading, redacting and encoding a long history happen off the event loop.
+        return Response(await asyncio.to_thread(build), media_type="application/json")
 
     @app.post("/api/plan/draft")
     async def draft_plan(request: Request):

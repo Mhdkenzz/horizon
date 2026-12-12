@@ -230,4 +230,15 @@ def test_exchange_and_user_turn_share_the_budget():
     assert bounded[1]["content"].endswith("Keep the public API unchanged.") and bounded[-1]["role"] == "tool"
     many = _bound_protocol_messages([{"role": "system", "content": "s" * 6000}, {"role": "user", "content": "u"},
                                      *exchange(13, 2000)], 8000)
-    assert sum(item["role"] == "tool" for item in many) == 13
+    tools = [item for item in many if item["role"] == "tool"]
+    assert len(tools) == 13 and all(item["content"] for item in tools)
+    # Too many results for the room left: the user's short request is kept whole rather than squeezed.
+    short = "y" * 1000 + " Keep the public API unchanged."
+    crowded = _bound_protocol_messages([{"role": "system", "content": "s" * 9000}, {"role": "user", "content": short},
+                                        *exchange(13, 2000)], 8000)
+    assert any(item["role"] == "user" and item["content"] == short for item in crowded)
+    assert len(json.dumps(crowded)) <= 8000
+    # A long request that must be clipped keeps its ending.
+    long = _bound_protocol_messages([{"role": "system", "content": "s"},
+                                     {"role": "user", "content": "z" * 20000 + " Keep the public API unchanged."}], 8000)
+    assert long[1]["content"].endswith("Keep the public API unchanged.") and "[...]" in long[1]["content"]

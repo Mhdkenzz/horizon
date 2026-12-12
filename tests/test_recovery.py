@@ -399,9 +399,12 @@ def test_export_tolerates_huge_numbers_and_cli_json_stays_valid_on_ascii_console
     app = application(tmp_path, provider)
     with TestClient(app, base_url="http://127.0.0.1") as client:
         thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
-        run = app.state.ledger.start(thread, "ollama", "test-model", "chat", "[" + "9" * 5000 + "]", {})["id"]
+        goal = json.dumps({"login": {"password": "hunter2-very-secret"}, "n": 0}).replace("0}", "9" * 5000 + "}")
+        run = app.state.ledger.start(thread, "ollama", "test-model", "chat", goal, {})["id"]
         app.state.ledger.finish(run, "incomplete")
-        assert client.get(f"/api/runs/{run}/export").status_code == 200
+        response = client.get(f"/api/runs/{run}/export")
+        assert response.status_code == 200 and "hunter2-very-secret" not in response.text
+        assert response.json()["format"] == "horizon-run-export/1"
     ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
     monkeypatch.setattr(sys, "stdout", ascii_out)
     cli.output({"title": "release 😀"})

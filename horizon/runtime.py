@@ -1485,14 +1485,19 @@ def _is_secret_key(value: str) -> bool:
     return False
 
 
+def _bounded_int(text):
+    return int(text) if len(text) <= 4000 else text
+
+
 def _sanitize_text(value: str, depth: int = 0) -> str:
     if depth > 20:
         return "[redacted nested content]"
     stripped = value.lstrip()
     if stripped.startswith(("{", "[")):
         try:
-            parsed = json.loads(value)
-        except (ValueError, TypeError):  # Includes integers past Python's digit limit.
+            # Huge integers stay text, so a document holding one is still redacted field by field.
+            parsed = json.loads(value, parse_int=_bounded_int)
+        except (ValueError, TypeError):
             pass
         else:
             return json.dumps(_sanitize_json_value(parsed, depth + 1), ensure_ascii=False)
@@ -1653,10 +1658,17 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         user = groups[latest_user_index] if latest_user_index is not None else []
         allowance = room - min(_serialized_size(user), room // 2)
         if results and _serialized_size(exchange[1:]) > allowance:
-            share = max(allowance // len(results), 90)
-            for message in results:
-                message["content"] = _clip_message_content(message, share - 10)
-        if _serialized_size(system + exchange) <= budget:
+            share = allowance // len(results)
+            # Each result needs room for its envelope and some content; below that the exchange is left
+            # to ordinary selection rather than squeezing the user's request.
+            if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results) + 40:
+                for message in results:
+                    message["content"] = _clip_message_content(message, share - 10)
+            else:
+                exchange = None
+        if exchange is not None and _serialized_size(system + exchange) > budget:
+            exchange = None
+        if exchange is not None:
             groups[newest] = exchange
             selected_indexes.add(newest)
             reserved = exchange
@@ -1669,17 +1681,26 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
                     original_content = message.get("content", "")
                     if not isinstance(original_content, str):
                         original_content = json.dumps(original_content, ensure_ascii=False, default=str)
-                    low, high = 0, len(original_content)
-                    best = ""
-                    while low <= high:
-                        middle = (low + high) // 2
-                        message["content"] = original_content[:middle]
-                        if _serialized_size(system + reserved + latest) <= budget:
-                            best = message["content"]
-                            low = middle + 1
-                        else:
-                            high = middle - 1
-                    message["content"] = best
+                    # Keep the end of the request as well as the start: final instructions often sit there.
+                    tail = original_content[-min(1000, len(original_content) // 4):] if len(original_content) > 8 else ""
+                    head_text = original_content[:len(original_content) - len(tail)]
+                    def fitted(head):
+                        return (head + "\n[...]\n" + tail) if tail else head
+                    best = None
+                    for shape in (fitted, lambda head: head):
+                        low, high = 0, len(head_text) if shape is fitted else len(original_content)
+                        source = head_text if shape is fitted else original_content
+                        while low <= high:
+                            middle = (low + high) // 2
+                            message["content"] = shape(source[:middle])
+                            if _serialized_size(system + reserved + latest) <= budget:
+                                best = message["content"]
+                                low = middle + 1
+                            else:
+                                high = middle - 1
+                        if best is not None:
+                            break
+                    message["content"] = best or ""
                     break
         if _serialized_size(system + reserved + latest) <= budget:
             groups[latest_user_index] = latest

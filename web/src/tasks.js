@@ -86,7 +86,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       const body = await api.conversationRuns(conversationId);
       if (request !== historyRequest) return;
       history = body.runs; historyTotal = body.total; historyConversationId = conversationId; changed();
-    } catch { if (request === historyRequest) { history = []; historyConversationId = conversationId; } }
+    } catch { if (request === historyRequest) { history = []; historyConversationId = conversationId; changed(); } }
   }
 
   function downloadExport(runId) {

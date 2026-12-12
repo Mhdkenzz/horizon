@@ -233,7 +233,10 @@ function renderAgentSidebar() {
       state.agentForm = { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", readOnly: false, config: null, feedback: "" };
       state.agentsLoaded = false; await loadAgents(); showNotice("Agent profile deleted.", "info");
     } catch (error) { feedback.textContent = `Could not delete agent: ${error.message}`; remove.disabled = save.disabled = cancel.disabled = false; }
-    finally { state.agentFormBusy = false; }
+    finally {
+      state.agentFormBusy = false;
+      if (!form.isConnected) { state.conversationRenderKey = ""; renderConversations(); }
+    }
   });
   form.append(name, instructions, provider, model, el("label", { class: "agent-readonly" }, readOnly, "Read-only: never edit files"), el("fieldset", { class: "agent-source-fieldset" }, el("legend", {}, "Read-only sources"), sourceRow), el("label", { class: "agent-interval" }, el("span", {}, "Scan interval · 0 pauses"), interval), feedback, el("div", { class: "agent-form-actions" }, remove, cancel, save));
   const rememberProfileFields = () => {
@@ -264,7 +267,10 @@ function renderAgentSidebar() {
       state.agentsLoaded = false; state.agentsError = ""; await loadAgents();
       showNotice(`Agent ${saveName} saved.`, "info");
     } catch (error) { feedback.textContent = `Could not save agent: ${error.message}`; formState.feedback = feedback.textContent; }
-    finally { state.agentFormBusy = false; save.disabled = false; cancel.disabled = false; if (remove) remove.disabled = false; }
+    finally {
+      state.agentFormBusy = false; save.disabled = false; cancel.disabled = false; if (remove) remove.disabled = false;
+      if (!form.isConnected) { state.conversationRenderKey = ""; renderConversations(); }  // Redrawn meanwhile.
+    }
   });
   create.append(form); ui.convList.append(create);
   const names = historicalAgentNames();
