@@ -57,53 +57,52 @@ public final class ArcPlannerTest extends AndroidTestCase {
         assertTrue(ArcHarness.repairable(ArcHarness.Tool.HERMES_HEALTH, invalid));
     }
 
-    public void testResearchGradeFeedsFuturePlannerWithoutAgentLabels() throws Exception {
+    public void testResearchGradeUsesBorisAnswerWithoutWebTools() throws Exception {
         String query = "Python documentation";
         String prompt = "Where is the Python documentation?";
         long now = 1_800_000_000_000L;
         ArcRoutingLearning learning = new ArcRoutingLearning();
-        EnumSet<ArcHarness.Tool> tools = EnumSet.of(ArcHarness.Tool.ARC_WEB, ArcHarness.Tool.BORIS_LOOKUP);
-        for (ArcHarness.Tool tool : tools) {
-            ArcHarness.Result result = new ArcHarness.Result(new ArcHarness.Call("test-call", tool.id, query), tool,
-                    Update.of(State.COMPLETED, "Test public answer"));
-            for (int i = 0; i < 3; i++) {
-                learning.learn(prompt, Collections.singletonList(result), answers -> OpenRouterClient.gradeResearch(body -> {
-                    assertFalse(body.has("tools"));
-                    JSONArray messages = body.getJSONArray("messages");
-                    JSONArray candidates = new JSONArray(messages.getJSONObject(1).getString("content"));
-                    JSONObject answer = candidates.getJSONObject(0);
-                    assertEquals(2, answer.length());
-                    assertEquals(query, answer.getString("question"));
-                    assertEquals("Test public answer", answer.getString("answer"));
-                    return new JSONObject().put("content", tool == ArcHarness.Tool.BORIS_LOOKUP ? "2" : "0");
-                }, "test-model", answers), now + i);
-            }
+        EnumSet<ArcHarness.Tool> tools = EnumSet.of(ArcHarness.Tool.BORIS_LOOKUP);
+        ArcHarness.Result result = new ArcHarness.Result(new ArcHarness.Call("test-call", "boris_lookup", query),
+                ArcHarness.Tool.BORIS_LOOKUP, Update.of(State.COMPLETED, "Test public answer with cited evidence"));
+        for (int i = 0; i < 3; i++) {
+            learning.learn(prompt, Collections.singletonList(result), answers -> OpenRouterClient.gradeResearch(body -> {
+                assertFalse(body.has("tools"));
+                JSONArray messages = body.getJSONArray("messages");
+                String policy = messages.getJSONObject(0).getString("content");
+                assertTrue(policy.contains("You cannot browse or fetch sources"));
+                JSONArray candidates = new JSONArray(messages.getJSONObject(1).getString("content"));
+                JSONObject answer = candidates.getJSONObject(0);
+                assertEquals(query, answer.getString("question"));
+                assertEquals("Test public answer with cited evidence", answer.getString("answer"));
+                return new JSONObject().put("content", "2");
+            }, "test-model", answers), now + i);
         }
-        ArcRoutingLearning restored = ArcRoutingLearning.restore(learning.snapshot());
         ArcHarness.Planner planner = OpenRouterClient.planner(body -> {
             JSONArray messages = body.getJSONArray("messages");
-            assertTrue(messages.getJSONObject(1).getString("content").contains("prefer boris_lookup"));
-            return new JSONObject().put("content", "Use a source.");
-        }, "test-model", prompt, null, tools, restored.hint(prompt, tools, now + 3));
-        assertEquals("Use a source.", planner.decide(Collections.emptyList()).answer);
+            assertFalse(messages.getJSONObject(0).getString("content").contains("prefer arc_web"));
+            assertEquals(1, body.getJSONArray("tools").length());
+            assertEquals("boris_lookup", body.getJSONArray("tools").getJSONObject(0)
+                    .getJSONObject("function").getString("name"));
+            return new JSONObject().put("content", "Use Boris.");
+        }, "test-model", prompt, null, tools, "");
+        assertEquals("Use Boris.", planner.decide(Collections.emptyList()).answer);
     }
 
-    public void testCurrentResearchGradeUsesIndependentSourceVerification() throws Exception {
+    public void testCurrentResearchGradeNeverSearchesOpenRouter() throws Exception {
         ArcHarness.Result answer = new ArcHarness.Result(
-                new ArcHarness.Call("current", ArcHarness.Tool.ARC_WEB.id, "latest Python release today"),
-                ArcHarness.Tool.ARC_WEB, Update.of(State.COMPLETED,
+                new ArcHarness.Call("current", ArcHarness.Tool.BORIS_LOOKUP.id, "latest Python release today"),
+                ArcHarness.Tool.BORIS_LOOKUP, Update.of(State.COMPLETED,
                 "Python 3.15.3 is the latest release. [Release page](https://www.python.org/downloads/release/python-3153/)"));
         String grade = OpenRouterClient.gradeResearch(body -> {
-            JSONArray tools = body.getJSONArray("tools");
-            assertEquals(2, tools.length());
-            assertEquals("openrouter:web_search", tools.getJSONObject(0).getString("type"));
-            assertEquals("openrouter:web_fetch", tools.getJSONObject(1).getString("type"));
+            assertFalse(body.has("tools"));
             String policy = body.getJSONArray("messages").getJSONObject(0).getString("content");
-            assertTrue(policy.contains("first-party source"));
-            assertTrue(policy.contains("0 if contradicted"));
-            return new JSONObject().put("content", "0");
+            assertTrue(policy.contains("You cannot browse or fetch sources"));
+            assertFalse(policy.contains("web_search"));
+            assertFalse(policy.contains("web_fetch"));
+            return new JSONObject().put("content", "NA");
         }, "test-model", Collections.singletonList(answer));
-        assertEquals("0", grade);
+        assertEquals("NA", grade);
     }
 
     private static JSONObject call(String id, String name, String args) throws Exception {

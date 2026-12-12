@@ -6,9 +6,9 @@ Arc defaults to short, direct replies. Chat renders headings, emphasis, lists, c
 
 ## Connections
 
-- **OpenRouter:** Set an API key and a tool-calling model in **Settings**. Arc's public web research uses OpenRouter's search tools.
+- **OpenRouter:** Set an API key and a tool-calling model in **Settings**. OpenRouter plans Arc's steps and can assess Boris's returned research, but Arc does not send web searches or fetch requests through OpenRouter.
 - **Hermes:** Handles supported tasks on the laptop. Configure its Slack member ID below. Arc 0.6.1 removes the direct gateway connection; old gateway settings and credentials are not used.
-- **Boris:** An independent public research option. Arc can use its own web tool, Boris, or both. Recognized private-account requests stay local; mailbox, calendar, and cloud account connectors are not part of this harness.
+- **Boris:** Arc's only public-research route. Configure Boris's Slack member ID and approve the selected channel. Mailbox, calendar, and cloud account connectors are not part of this harness.
 
 ### Slack handoffs
 
@@ -31,10 +31,9 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 - Say **“Show Arc failures.”** The on-device journal keeps recent tool, outcome, reason code, time and elapsed duration, not raw prompts, replies, or credentials. Recent outcome summaries help the planner avoid repeating a failed route; they measure completion and connectivity, not answer quality.
 - If Hermes returns an unverifiable result, Arc can ask for permission to have Hermes diagnose it and send corrected evidence. **“Yes, ask Hermes”** grants one follow-up for that failure. The offer expires after ten minutes or on another turn. A timeout alone is not a diagnosis or authorization to retry. The follow-up does not rerun the original task or request changes to files, settings, or permissions.
 
-## Automatic routing learning
+## Research quality estimates
 
-- Arc estimates relevance, completeness, and evidence in completed public research from Arc web and Boris. It uses recent scores by topic to break ties when both routes fit, and occasionally considers the less-tested route on a normal request. These are model estimates, not fact checks. Explicit agent choices and permission checks still take priority. Hermes remains the laptop specialist.
-- An eligible turn can make one short OpenRouter grading call with only the public query and an excerpt of each answer, without chat history or agent labels. For current/latest claims, that call also uses web search/fetch to check first-party evidence; grades are still model estimates, not exhaustive fact-checks. No extra agent requests are made just to learn. Local learning storage holds bounded scores, topic labels, route names, and timestamps. Say **“Show Arc learning”** to inspect it or **“Reset Arc learning”** to clear these scores without touching shortcuts or chat history.
+- Arc may make one short OpenRouter grading call with only the public query and an excerpt of Boris's answer, without chat history or agent labels. The grader cannot browse; these are model estimates based only on supplied evidence, not independent fact checks. Current claims are withheld when Boris's reply does not score as sufficiently supported. No extra agent requests are made just to learn. The app stores bounded scores, topic labels, route names, and timestamps locally. Say **“Show Arc learning”** to inspect scores or **“Reset Arc learning”** to clear them without touching chat history. With Boris as the only research route, these scores do not select between routes.
 
 ## Background work and privacy
 

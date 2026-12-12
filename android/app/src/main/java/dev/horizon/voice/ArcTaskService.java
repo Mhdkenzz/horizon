@@ -49,7 +49,7 @@ public final class ArcTaskService extends Service {
     private static final int PROGRESS_ID = 420;
     private static final int RESULT_ID = 421;
     private static final String DIAGNOSTICS = "harness_diagnostics_v1";
-    private static final String LEARNING = "harness_routing_learning_v1";
+    private static final String LEARNING = "harness_routing_learning_v2";
     private static final String APPROVAL = "harness_approval_v1";
     private static final String SPECS = "harness_specs_v1";
     private static final String DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free";
@@ -225,7 +225,7 @@ public final class ArcTaskService extends Service {
             record("HARNESS", Update.problem(State.BLOCKED, "", "", Cause.MODEL_UNAVAILABLE));
             return "Set an OpenRouter API key and tool-capable model in Settings to use Arc.";
         }
-        EnumSet<ArcHarness.Tool> tools = EnumSet.of(ArcHarness.Tool.ARC_WEB);
+        EnumSet<ArcHarness.Tool> tools = EnumSet.noneOf(ArcHarness.Tool.class);
         SlackClient slack = new SlackClient(this, new SecretStore(this));
         if (slack.isConnectedAsArc()) {
             if (SlackTaskClient.configured(settings, false)) tools.add(ArcHarness.Tool.BORIS_LOOKUP);
@@ -235,7 +235,7 @@ public final class ArcTaskService extends Service {
         String binding = binding(settings);
         String learningTarget = learningBinding(settings);
         ArcRoutingLearning learning = loadRoutingLearning(learningTarget);
-        boolean compareResearch = tools.contains(ArcHarness.Tool.BORIS_LOOKUP);
+        boolean gradeResearch = tools.contains(ArcHarness.Tool.BORIS_LOOKUP);
         boolean currentResearch = ArcRoutingLearning.isCurrentResearch(prompt)
                 && !ArcHarness.privateRequest(prompt) && !ArcHarness.liveLaptopRequest(prompt);
         JSONObject specs = object(SPECS);
@@ -244,7 +244,6 @@ public final class ArcTaskService extends Service {
         String hints = (savedSpecs ? "Recent Hermes laptop specs: " + specs.optString("detail") + "\n" : "")
                 + (tools.contains(ArcHarness.Tool.HERMES_REQUEST) ? "" : "Hermes handoffs are not configured.\n")
                 + (tools.contains(ArcHarness.Tool.BORIS_LOOKUP) ? "" : "Boris handoffs are not configured.\n")
-                + learning.hint(prompt, tools, System.currentTimeMillis())
                 + "Recent delivery and completion outcomes:\n" + diagnosticSummary(true);
         // Keep live laptop observations in the local transcript, not recallable model history.
         ChatMemoryStore.ContextSnapshot context = ArcHarness.liveLaptopRequest(prompt) ? null : memory.buildContext(turn, prompt);
@@ -260,14 +259,6 @@ public final class ArcTaskService extends Service {
         }, (tool, input) -> {
             started[0] = SystemClock.elapsedRealtime();
             switch (tool) {
-                case ARC_WEB:
-                    try {
-                        String lookup = OpenRouterClient.lookup(key, model, input);
-                        return lookup != null ? Update.of(State.COMPLETED, lookup)
-                                : Update.problem(State.BLOCKED, "", "Arc web research returned no sources.", Cause.INVALID_RESULT);
-                    } catch (Exception failure) {
-                        return Update.problem(State.FAILED, "", "Arc couldn't complete the web lookup.", Cause.MODEL_UNAVAILABLE);
-                    }
                 case BORIS_LOOKUP:
                     String publicQuery = input.replaceFirst("(?i)^(?:please )?(?:look up|search (?:the web|online)(?: for)?) +", "");
                     return runJob(new ArcOrchestrator.Job(Capability.CLOUD_LOOKUP, "Look up " + publicQuery, true), memory, turn, lessons);
@@ -283,7 +274,7 @@ public final class ArcTaskService extends Service {
                 default: throw new IllegalStateException("Unsupported tool");
             }
         }, cancelled::get, result -> {
-            if (result.tool == ArcHarness.Tool.ARC_WEB || result.tool == ArcHarness.Tool.BORIS_LOOKUP) outcomes.add(result);
+            if (result.tool == ArcHarness.Tool.BORIS_LOOKUP) outcomes.add(result);
             record(result.tool == null ? "HARNESS" : result.tool.name(), result.update,
                     Math.max(0L, SystemClock.elapsedRealtime() - started[0]));
             started[0] = SystemClock.elapsedRealtime();
@@ -293,7 +284,7 @@ public final class ArcTaskService extends Service {
             if (ArcHarness.repairable(result.tool, result.update)) repair[0] = result;
         });
         String[] grades = {null};
-        if ((compareResearch || currentResearch) && finishedAnswer[0] && !cancelled.get()
+        if (gradeResearch && finishedAnswer[0] && !cancelled.get()
                 && learningTarget.equals(learningBinding(settings))) {
             String before = learning.snapshot();
             grades[0] = learning.learn(prompt, outcomes,
@@ -304,11 +295,11 @@ public final class ArcTaskService extends Service {
             }
         }
         if (currentResearch && finishedAnswer[0] && !cancelled.get()) {
-            boolean sourceVerified = ArcRoutingLearning.mayPublishCurrentAnswer(prompt, outcomes, grades[0]);
-            record("CURRENT_VERIFY", sourceVerified ? Update.of(State.COMPLETED, "")
+            boolean sourceSupported = ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, outcomes, grades[0]);
+            record("CURRENT_EVIDENCE", sourceSupported ? Update.of(State.COMPLETED, "")
                     : Update.problem(State.BLOCKED, "", "", Cause.INVALID_RESULT));
-            if (!sourceVerified) {
-                reply = "I couldn't verify this current claim against fetched first-party sources, so I won't present it as fact.";
+            if (!sourceSupported) {
+                reply = "Boris's reply didn't include enough source evidence for me to present this current claim as fact.";
             }
         }
         return repair[0] == null ? reply : offerRepair(reply, repair[0].tool, repair[0].update, binding, settings);

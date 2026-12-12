@@ -12,6 +12,7 @@ public final class ArcHarnessTest {
     public static void main(String[] args) {
         modelCanCombineResearchAndSpecs();
         researchQueriesDiscardPlannerAddedWords();
+        removedArcWebRouteIsRejected();
         answersWithoutToolsAndReusesSpecs();
         rejectsInventedToolsAndUnsafeForwarding();
         doesNotActOnQuotedOrNegatedRequests();
@@ -39,26 +40,39 @@ public final class ArcHarnessTest {
     }
 
     private static void researchQueriesDiscardPlannerAddedWords() {
-        String prompt = "Use Arc web to find the official Python documentation and ask Boris to independently verify the same link.";
+        String prompt = "Ask Boris to find the official Python documentation.";
         List<String> queries = new ArrayList<>();
-        ArcHarness.run(prompt, EnumSet.of(ArcHarness.Tool.ARC_WEB, ArcHarness.Tool.BORIS_LOOKUP), results -> {
+        ArcHarness.run(prompt, EnumSet.of(ArcHarness.Tool.BORIS_LOOKUP), results -> {
             if (results.isEmpty()) return ArcHarness.Step.call(
-                    new ArcHarness.Call("1", "arc_web", "Search for the official Python documentation homepage"),
-                    new ArcHarness.Call("2", "boris_lookup", "Search for the official Python documentation homepage"));
-            check(results.size() == 2 && results.stream().allMatch(r -> r.update.state == State.COMPLETED),
-                    "Both explicit research routes should run after planner-only wording is removed");
-            return ArcHarness.Step.answer("Both searches found the same documentation link.");
+                    new ArcHarness.Call("1", "boris_lookup", "Search for the official Python documentation homepage"));
+            check(results.size() == 1 && results.get(0).update.state == State.COMPLETED,
+                    "Only Boris should handle public research");
+            return ArcHarness.Step.answer("Boris found the documentation link.");
         }, (tool, input) -> {
             queries.add(input);
             return Update.of(State.COMPLETED, "Python documentation result");
         }, () -> false);
-        check(queries.size() == 2 && queries.stream().allMatch(q -> q.contains("python")
-                        && q.contains("documentation") && !q.contains("search") && !q.contains("homepage")),
-                "Only query words authorized by the current user turn may reach research tools");
+        check(queries.size() == 1 && queries.get(0).contains("python")
+                        && queries.get(0).contains("documentation") && !queries.get(0).contains("search")
+                        && !queries.get(0).contains("homepage"),
+                "Only query words authorized by the current user turn may reach Boris");
+    }
+
+    private static void removedArcWebRouteIsRejected() {
+        check(ArcHarness.Tool.named("arc_web") == null, "Arc Web must not be exposed as a planner tool");
+        List<ArcHarness.Result> results = new ArrayList<>();
+        ArcHarness.run("Look up Python documentation", Set.of(ArcHarness.Tool.BORIS_LOOKUP), history ->
+                        history.isEmpty()
+                                ? ArcHarness.Step.call(new ArcHarness.Call("1", "arc_web", "Python documentation"))
+                                : ArcHarness.Step.answer("Arc Web is unavailable."),
+                (tool, input) -> { throw new AssertionError("Removed Arc Web route must not execute"); },
+                () -> false, results::add);
+        check(results.size() == 1 && results.get(0).update.state == State.BLOCKED,
+                "Arc Web must no longer be an available research route");
     }
 
     private static void answersWithoutToolsAndReusesSpecs() {
-        String answer = ArcHarness.run("Can my laptop run a model?", Set.of(ArcHarness.Tool.ARC_WEB),
+        String answer = ArcHarness.run("Can my laptop run a model?", Set.of(ArcHarness.Tool.BORIS_LOOKUP),
                 history -> ArcHarness.Step.answer("Based on the saved specs, yes."),
                 (tool, input) -> { throw new AssertionError("No delegation needed"); }, () -> false);
         check(answer.contains("saved specs"), "Arc can answer without delegation");
@@ -108,23 +122,23 @@ public final class ArcHarnessTest {
     private static void replansAfterFailureWithoutRepeating() {
         List<ArcHarness.Tool> attempts = new ArrayList<>();
         List<ArcHarness.Result> observed = new ArrayList<>();
-        String reply = ArcHarness.run("Look up current weather in Chicago", Set.of(ArcHarness.Tool.ARC_WEB, ArcHarness.Tool.BORIS_LOOKUP),
+        String reply = ArcHarness.run("Look up current weather in Chicago", Set.of(ArcHarness.Tool.BORIS_LOOKUP),
                 results -> {
                     if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", "weather in Chicago"));
+                    check(results.get(0).update.cause == ArcOrchestrator.Cause.NO_ACK, "Supply verified failure state to the planner");
                     if (results.size() == 1) {
-                        check(results.get(0).update.cause == ArcOrchestrator.Cause.NO_ACK, "Supply verified failure state to the planner");
-                        return ArcHarness.Step.call(new ArcHarness.Call("2", "boris_lookup", "current weather in Chicago"),
-                                new ArcHarness.Call("3", "arc_web", "weather in Chicago"));
+                        return ArcHarness.Step.call(new ArcHarness.Call("2", "boris_lookup", "current weather in Chicago"));
                     }
-                    check(results.get(1).update.cause == ArcOrchestrator.Cause.TOOL_POLICY, "An uncertain send must not be retried by rephrasing");
-                    return ArcHarness.Step.answer("Arc web found a forecast.");
+                    check(results.get(1).update.cause == ArcOrchestrator.Cause.TOOL_POLICY,
+                            "An uncertain send must block a retry instead of trying another search provider");
+                    return ArcHarness.Step.answer("Boris delivery is uncertain; check the original thread.");
                 }, (tool, input) -> {
                     attempts.add(tool);
-                    return tool == ArcHarness.Tool.ARC_WEB ? Update.of(State.COMPLETED, "forecast")
-                            : Update.problem(State.TIMED_OUT, "100.01", "No acknowledgment", ArcOrchestrator.Cause.NO_ACK);
+                    return Update.problem(State.TIMED_OUT, "100.01", "No acknowledgment", ArcOrchestrator.Cause.NO_ACK);
                 }, () -> false, observed::add);
-        check(reply.contains("forecast") && attempts.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP, ArcHarness.Tool.ARC_WEB))
-                && observed.size() == 3, "Try the alternative, not the original send again; observe all outcomes");
+        check(reply.contains("uncertain") && attempts.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP))
+                        && observed.size() == 2 && observed.get(1).update.cause == ArcOrchestrator.Cause.TOOL_POLICY,
+                "An uncertain Boris lookup must not be retried by rephrasing");
     }
 
     private static void check(boolean ok, String message) {
