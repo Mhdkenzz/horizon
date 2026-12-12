@@ -181,7 +181,8 @@ class Runtime:
                 else:
                     toolbox = self.toolbox if not task else CodingTools(
                         task["path"], config.get("verification"), config["budgets"]["verification_seconds"],
-                        bound_checks=any(item.get("check") for item in self.ledger.criteria(run_id)))
+                        bound_checks=any(item.get("check") for item in self.ledger.criteria(run_id)),
+                        sandbox=config.get("sandbox"))
                     result = await self._run_chat(run_id, conversation_id, content, provider, skills, config, toolbox,
                                                  agent=config.get("bound_agent"))
                 if task_id and any(item["status"] != "verified" for item in self.ledger.criteria(run_id)):
@@ -243,8 +244,11 @@ class Runtime:
                                           "coverage_warnings": self.ledger.coverage(run_id)["warnings"]})
 
     @staticmethod
-    def _verification_identity(repository_id, argv):
-        command_id = hashlib.sha256(encode({"repository_id": repository_id, "argv": argv}).encode()).hexdigest()
+    def _verification_identity(repository_id, argv, sandbox=None):
+        # A different sandbox can change a check's outcome, so it is part of the identity. Runs without
+        # one keep the original identity, so facts saved before sandbox profiles stay valid.
+        identity = {"repository_id": repository_id, "argv": argv, **({"sandbox": sandbox} if sandbox else {})}
+        command_id = hashlib.sha256(encode(identity).encode()).hexdigest()
         key = "repository-verification:" + command_id
         return command_id, key
 
@@ -272,7 +276,7 @@ class Runtime:
         now = datetime.datetime.now(datetime.timezone.utc)
         facts = []
         for argv in commands.values():
-            command_id, _ = self._verification_identity(task["repository_id"], argv)
+            command_id, _ = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
             saved = self.store.verification_fact(task["repository_id"], command_id, revision)
             try:
                 if saved and datetime.datetime.fromisoformat(saved["expires_at"].replace("Z", "+00:00")) > now:
@@ -283,7 +287,7 @@ class Runtime:
 
     async def _auto_repository_check(self, run_id, task, config):
         argv = config["verification"]
-        command_id, key = self._verification_identity(task["repository_id"], argv)
+        command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
         revision, clean = await self._verification_snapshot(task)
         if clean:
             saved = self.store.verification_fact(task["repository_id"], command_id, revision)
@@ -296,7 +300,8 @@ class Runtime:
                     pass
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
                                       {"command_id": command_id, "revision": revision})
-        result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"]).execute(
+        result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
+                                   sandbox=config.get("sandbox")).execute(
             "run_verification", {"criteria": []})
         observed_at = datetime.datetime.now(datetime.timezone.utc)
         completed = (isinstance(result, dict) and result.get("command_completed") is True
@@ -960,7 +965,8 @@ class Runtime:
             task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
             if task:
                 before_revision, before_clean = await self._verification_snapshot(task)
-                command_id, key = self._verification_identity(task["repository_id"], verification_command)
+                command_id, key = self._verification_identity(task["repository_id"], verification_command,
+                                                              run_inputs["config"].get("sandbox"))
                 verification_context = (task, command_id, key, before_revision, before_clean)
         if name == "check_criterion":
             result = self.ledger.check(run_id, args["criterion_id"], args["step_id"], args["note"][:400])

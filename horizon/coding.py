@@ -29,6 +29,83 @@ def git(path, *args, text=None, allowed=(0,), index=None):
     return reply.stdout
 
 
+SANDBOX_LIMITS = {"memory_mb": (64, 65536), "cpu_seconds": (1, 3600), "file_mb": (1, 10240),
+                  "open_files": (16, 65536)}
+MAX_MOUNTS = 8
+SCRATCH_MAX_BYTES = 512 * 1024 * 1024
+_PRIVATE_HOME = (".ssh", ".gnupg", ".aws", ".azure", ".config", ".codex", ".claude", ".docker", ".kube",
+                 ".netrc", ".password-store", ".pki", ".local/share/keyrings", ".mozilla", ".git-credentials")
+
+
+def sandbox_profile(value, *, private_roots=()):
+    """Validate a declarative verification sandbox profile.
+
+    workspace: "read_only" (default) mounts the task worktree read-only. "scratch" runs against a
+    disposable writable copy, so builds can write output without touching the worktree.
+    mounts: absolute host paths (dependency caches, toolchains) bound read-only at the same path.
+    Limits cap memory, CPU time, file size and open files for the check and its children.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or value.keys() - {"workspace", "mounts", *SANDBOX_LIMITS}:
+        raise ValueError("Sandbox profile has workspace, mounts, memory_mb, cpu_seconds, file_mb and open_files")
+    profile = {}
+    workspace = value.get("workspace", "read_only")
+    if workspace not in ("read_only", "scratch"):
+        raise ValueError("Sandbox workspace must be read_only or scratch")
+    if workspace != "read_only":
+        profile["workspace"] = workspace
+    mounts = value.get("mounts", [])
+    if not isinstance(mounts, list) or len(mounts) > MAX_MOUNTS:
+        raise ValueError(f"Sandbox mounts must be a list of at most {MAX_MOUNTS} paths")
+    home = Path.home().resolve()
+    denied = [home / name for name in _PRIVATE_HOME] + [Path(root).resolve() for root in private_roots] + [
+        Path("/etc/ssh"), Path("/root"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/run")]
+    resolved = []
+    for mount in mounts:
+        if not isinstance(mount, str) or not mount.startswith("/") or "\0" in mount or len(mount) > 1024:
+            raise ValueError("Each sandbox mount must be an absolute path")
+        path = Path(mount).resolve(strict=False)
+        if not path.exists():
+            raise ValueError(f"Sandbox mount does not exist: {mount}")
+        if path == Path("/") or home.is_relative_to(path):
+            raise ValueError(f"Mount a specific directory, not {mount}")
+        if path.is_relative_to(Path("/usr")):
+            raise ValueError(f"{mount} is already available read-only inside the sandbox")
+        if any(path.is_relative_to(item) for item in denied) or any(
+                part.startswith(".env") or part in (".git", ".horizon") for part in path.parts):
+            raise ValueError(f"Sandbox mount points at private data: {mount}")
+        resolved.append(str(path))
+    if resolved:
+        profile["mounts"] = list(dict.fromkeys(resolved))
+    for name, (low, high) in SANDBOX_LIMITS.items():
+        if name in value:
+            if type(value[name]) is not int or not low <= value[name] <= high:
+                raise ValueError(f"{name} must be between {low} and {high}")
+            profile[name] = value[name]
+    return profile
+
+
+def _scratch_copy(source, target):
+    """Copy a worktree's files, without Git metadata, into a disposable directory."""
+    total = 0
+    source = Path(source)
+    for path in sorted(source.rglob("*")):
+        relative = path.relative_to(source)
+        if relative.parts[0] == ".git":
+            continue
+        destination = Path(target) / relative
+        if path.is_symlink():
+            destination.symlink_to(os.readlink(path))
+        elif path.is_dir():
+            destination.mkdir(exist_ok=True)
+        elif path.is_file():
+            total += path.stat().st_size
+            if total > SCRATCH_MAX_BYTES:
+                raise ValueError("Worktree is too large for a scratch verification copy")
+            shutil.copy2(path, destination)
+
+
 def command_args(value):
     if (not isinstance(value, list) or not 1 <= len(value) <= 40
             or any(not isinstance(arg, str) or not arg or "\0" in arg or len(arg) > 2000 for arg in value)):
@@ -229,10 +306,11 @@ def schema(name, description, properties, required):
 
 
 class CodingTools(Toolbox):
-    def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False):
+    def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None):
         super().__init__(path)
         self.verification = verification
         self.bound_checks = bound_checks
+        self.sandbox = sandbox or {}
         self.verification_seconds = verification_seconds
 
     def schemas(self):
@@ -264,19 +342,29 @@ class CodingTools(Toolbox):
                 bubblewrap = shutil.which("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
-                argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
-                        "--ro-bind", "/usr", "/usr",
-                        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                        "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
-                        "--tmpfs", "/tmp", "--ro-bind", str(self.workspace), "/workspace", "--chdir", "/workspace",
-                        "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp"]
-                # Bubblewrap reports a command's exit separately from setup and exec failures.
-                with tempfile.TemporaryFile() as status_file:
+                with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
+                        tempfile.TemporaryFile() as status_file:
+                    if self.sandbox.get("workspace") == "scratch":
+                        await asyncio.to_thread(_scratch_copy, self.workspace, scratch)
+                        workspace_mount = ["--bind", scratch, "/workspace"]
+                    else:
+                        workspace_mount = ["--ro-bind", str(self.workspace), "/workspace"]
+                    argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+                            "--ro-bind", "/usr", "/usr",
+                            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                            "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
+                            "--tmpfs", "/tmp", *workspace_mount, "--chdir", "/workspace",
+                            "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+                    for mount in self.sandbox.get("mounts", []):
+                        argv.extend(["--ro-bind", mount, mount])
+                    # Bubblewrap reports a command's exit separately from setup and exec failures.
                     fd = status_file.fileno()
                     argv.extend(["--json-status-fd", str(fd), "--", *command])
+                    limits = {name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}
                     result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                                 "PYTHONDONTWRITEBYTECODE": "1"},
-                                                     timeout=self.verification_seconds, pass_fds=(fd,))
+                                                     timeout=self.verification_seconds, pass_fds=(fd,),
+                                                     limits=limits, cwd=scratch)
                     status_file.seek(0)
                     try:
                         reports = [json.loads(line) for line in status_file.read(8192).splitlines()]
@@ -286,6 +374,8 @@ class CodingTools(Toolbox):
                     isinstance(report, dict) and type(report.get("exit-code")) is int
                     and report["exit-code"] == result["returncode"] for report in reports)
                 result["argv"] = command
+                if self.sandbox:
+                    result["sandbox"] = self.sandbox
                 return result
             return await super().execute(name, arguments) if name in {
                 "list_files", "read_file", "search_code", "browser_search", "browser_open"} else {

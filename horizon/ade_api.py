@@ -5,10 +5,11 @@ import asyncio
 import json
 import re
 import subprocess
+from pathlib import Path
 
 from fastapi import HTTPException, Request
 
-from .coding import command_args
+from .coding import command_args, sandbox_profile
 from .ledger import budgets_for, encode
 from .monitoring import validate_monitor_config
 
@@ -59,6 +60,12 @@ def run_config(body, store):
             raise ValueError("Per-criterion checks need a coding task, where they can run")
     if "verification" in body:
         config["verification"] = command_args(body["verification"])
+    if body.get("sandbox") is not None:
+        if body.get("mode") != "coding":
+            raise ValueError("A sandbox profile applies only to coding verification")
+        profile = sandbox_profile(body["sandbox"], private_roots=(Path(store.path).resolve().parent,))
+        if profile:
+            config["sandbox"] = profile
     return config
 
 

@@ -467,15 +467,17 @@ class Toolbox:
             pending.unlink(missing_ok=True)
         return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8"))}
 
-    async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=()) -> dict[str, Any]:
+    async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=(), limits=None,
+                           cwd=None) -> dict[str, Any]:
         if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) for arg in argv):
             raise ValueError("argv must be a non-empty list of strings")
         if any("\x00" in arg for arg in argv):
             raise ValueError("argv contains a null byte")
         try:
-            proc = await asyncio.create_subprocess_exec(*argv, cwd=self.workspace, start_new_session=True,
+            proc = await asyncio.create_subprocess_exec(*argv, cwd=cwd or self.workspace, start_new_session=True,
                 env=env if env is not None else {"PATH": os.defpath, "LANG": "C.UTF-8"},
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds,
+                preexec_fn=_limiter(limits) if limits else None)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not start command: {exc}") from exc
         async def drain(stream):
@@ -517,3 +519,16 @@ class Toolbox:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def _limiter(limits):
+    """Build a pre-exec hook that applies resource limits to the child and everything it starts."""
+    import resource
+    table = {"memory_mb": (resource.RLIMIT_AS, 1024 * 1024), "cpu_seconds": (resource.RLIMIT_CPU, 1),
+             "file_mb": (resource.RLIMIT_FSIZE, 1024 * 1024), "open_files": (resource.RLIMIT_NOFILE, 1)}
+    pairs = [(table[name][0], value * table[name][1]) for name, value in limits.items() if name in table]
+
+    def apply():
+        for kind, value in pairs:
+            resource.setrlimit(kind, (value, value))
+    return apply

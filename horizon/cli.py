@@ -106,6 +106,8 @@ def parser():
     options(actions["start"], "repository")
     message_options(actions["start"], new=False)
     actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\'')
+    actions["start"].add_argument("--sandbox", type=json.loads,
+                                  help='Verification sandbox, e.g. \'{"workspace":"scratch","mounts":["/opt/venv"],"memory_mb":2048}\'')
     for action in ("review", "accept", "discard"):
         options(actions[action], "id")
     actions["accept"].add_argument("--digest", required=True, help="Digest returned by code review")
@@ -212,6 +214,8 @@ def send(client, args, mode=None):
         payload["task_id"] = task["id"]
         if args.verify is not None:
             payload["verification"] = args.verify
+        if args.sandbox is not None:
+            payload["sandbox"] = args.sandbox
     result = client.call("POST", f"conversations/{quote(thread, safe='')}/runs", payload)
     client.select(thread)
     if task:
