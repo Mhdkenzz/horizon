@@ -10,4 +10,12 @@
     <item name="message_input" type="id" />
     <item name="mic_button" type="id" />
     <item name="send_button" type="id" />
+    <item name="arc_spring_scale" type="id" />
+    <item name="arc_spring_tx" type="id" />
+    <item name="arc_spring_ty" type="id" />
+    <item name="arc_spring_rotation" type="id" />
+    <item name="arc_spring_alpha" type="id" />
+    <item name="jump_to_latest" type="id" />
+    <item name="arc_avatar" type="id" />
+    <item name="thinking_indicator" type="id" />
 </resources>

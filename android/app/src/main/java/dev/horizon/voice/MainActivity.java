@@ -80,7 +80,13 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private SpeechRecognizer speech;
     private TextView status;
     private TextView titleView;
-    private ImageView avatar;
+    private ArcAvatarView avatar;
+    private FrameLayout conversationArea;
+    private Button jumpToLatest;
+    private ArcWidgets.ThinkingDots thinkingDots;
+    private boolean listening;
+    private boolean thinkingWanted;
+    private Object settingsBackCallback;
     private Button settingsButton;
     private LinearLayout transcript;
     private LinearLayout page;
@@ -186,10 +192,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         LinearLayout identity = new LinearLayout(this);
         identity.setOrientation(LinearLayout.VERTICAL);
         identity.setGravity(Gravity.CENTER_HORIZONTAL);
-        avatar = new ImageView(this);
-        avatar.setImageResource(R.drawable.ic_arc_avatar);
-        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        int avatarDp = getResources().getConfiguration().screenHeightDp < 480 ? 38 : 66;
+        avatar = new ArcAvatarView(this);
+        avatar.setId(R.id.arc_avatar);
+        int avatarDp = getResources().getConfiguration().screenHeightDp < 480 ? 42 : 76;
         identity.addView(avatar, new LinearLayout.LayoutParams(dp(avatarDp), dp(avatarDp)));
         titleView = new TextView(this);
         titleView.setText("Arc");
@@ -312,7 +317,23 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         emptyState = createEmptyState();
         transcript.addView(emptyState, new LinearLayout.LayoutParams(-1, -1));
         conversationScroll.addView(transcript);
-        page.addView(conversationScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        conversationArea = new FrameLayout(this);
+        conversationArea.addView(conversationScroll, new FrameLayout.LayoutParams(-1, -1));
+        jumpToLatest = iconButton("Jump to latest message", R.drawable.ic_arrow_down, ui.onSurface);
+        jumpToLatest.setId(R.id.jump_to_latest);
+        jumpToLatest.setBackground(outlined(ui.surfaceContainer, 24, ui.outline));
+        jumpToLatest.setElevation(dp(6));
+        jumpToLatest.setVisibility(View.GONE);
+        jumpToLatest.setOnClickListener(v -> scrollToLatest(true));
+        FrameLayout.LayoutParams jumpSize = new FrameLayout.LayoutParams(dp(48), dp(48),
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        jumpSize.bottomMargin = dp(10);
+        conversationArea.addView(jumpToLatest, jumpSize);
+        conversationScroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> updateJumpToLatest());
+        page.addView(conversationArea, new LinearLayout.LayoutParams(-1, 0, 1));
+        thinkingDots = new ArcWidgets.ThinkingDots(this, ui.onSecondaryContainer);
+        thinkingDots.setId(R.id.thinking_indicator);
+        thinkingDots.setBackground(drawable(ui.secondaryContainer, 22));
 
         chatFooter = new LinearLayout(this);
         chatFooter.setOrientation(LinearLayout.VERTICAL);
@@ -428,10 +449,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         Button show = hasDraft ? sendButton : micButton;
         Button hide = hasDraft ? micButton : sendButton;
         boolean changed = hide.getVisibility() == View.VISIBLE;
-        hide.animate().cancel();
         hide.setVisibility(View.GONE);
         show.setVisibility(View.VISIBLE);
-        if (changed && animate) ArcMotion.enter(show, dp(3), 150);
+        if (changed && animate) ArcMotion.popIn(show, hasDraft);
     }
 
     @TargetApi(30)
@@ -517,6 +537,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                         addMessageBubble(message.getRole(), message.getContent(), !initial && follow && i == saved.size() - 1);
                     }
                     rendered = saved;
+                    if (thinkingWanted) showThinking(true);
                     if (follow && start < saved.size()) scrollToLatest(!initial);
                 });
             } catch (Exception error) {
@@ -554,10 +575,20 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 }
             } catch (Exception ignored) { /* The conversation remains usable if the journal is unreadable. */ }
         }
-        if (!android.text.TextUtils.equals(taskRows.getText(), summary)) taskRows.setText(summary);
-        ArcMotion.show(activityCard, !settingsOpen && running, dp(4));
+        if (!android.text.TextUtils.equals(taskRows.getText(), summary)) {
+            taskRows.setText(summary);
+            if (activityCard.getVisibility() == View.VISIBLE) {
+                taskRows.setAlpha(.25f);
+                ArcMotion.alpha(taskRows).spec(ArcMotion.GENTLE).to(1f);
+            }
+        }
+        activityCard.setPivotY(dp(48));
+        ArcMotion.show(activityCard, !settingsOpen && running, dp(10));
+        showThinking(busy && !running && !listening);
+        avatar.setState(listening ? ArcAvatarView.LISTENING
+                : busy ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
         cancelTask.setEnabled(canCancel);
-        setStatus(busy ? (running ? "" : "Arc is responding…") :
+        setStatus(busy ? "" :
                 journal.getBoolean("in_flight", false) ? "Arc was interrupted. Check the laptop before retrying a desktop request."
                 : journal.getBoolean("service_failed", false) ? "Android couldn't start Arc's task. Please try again." : "Ready");
         if (follow && !settingsOpen) scrollToLatest(false);
@@ -626,15 +657,20 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         if (keyboard != null && focus != null) keyboard.hideSoftInputFromWindow(focus.getWindowToken(), 0);
         page.requestFocus();
         settingsOpen = open;
-        ArcMotion.show(setupPanel, open, dp(8));
-        ArcMotion.show(conversationScroll, !open, dp(5));
+        setupPanel.setVisibility(open ? View.VISIBLE : View.GONE);
+        conversationArea.setVisibility(open ? View.GONE : View.VISIBLE);
         chatFooter.setTranslationY(0);
-        ArcMotion.show(chatFooter, !open, 0);
+        chatFooter.setVisibility(open ? View.GONE : View.VISIBLE);
+        ArcMotion.slideIn(open ? setupPanel : conversationArea, open);
+        if (!open) ArcMotion.enterFrom(chatFooter, 0f, dp(18), 1f, ArcMotion.GENTLE, 40);
         avatar.setVisibility(open ? View.GONE : View.VISIBLE);
-        if (!open) ArcMotion.enter(avatar, dp(4), 180);
+        if (!open) ArcMotion.enterFrom(avatar, 0f, -dp(10), .6f, ArcMotion.BOUNCY, 0);
+        ArcMotion.enterFrom(titleView, 0f, 0f, .9f, ArcMotion.BOUNCY, 0);
         titleView.setText(open ? "Settings" : "Arc");
         settingsButton.setContentDescription(open ? "Back to chat" : "Settings");
-        setButtonIcon(settingsButton, open ? R.drawable.ic_arc_back : R.drawable.ic_arc_menu, ui.onSurface);
+        ArcMotion.spinSwap(settingsButton, open, () -> setButtonIcon(settingsButton,
+                open ? R.drawable.ic_arc_back : R.drawable.ic_arc_menu, ui.onSurface));
+        updateSettingsBack(open);
         updateTaskUi();
         if (!open && follow) scrollToLatest(false);
     }
@@ -645,6 +681,112 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             return;
         }
         super.onBackPressed();
+    }
+
+    private void setListening(boolean value) {
+        listening = value;
+        avatar.setState(value ? ArcAvatarView.LISTENING
+                : ArcTaskService.isActive() ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
+    }
+
+    /** Shows the bouncing-dots bubble at the end of the conversation while Arc composes a reply. */
+    private void showThinking(boolean show) {
+        thinkingWanted = show;
+        boolean attached = thinkingDots.getParent() == transcript;
+        if (show && attached && transcript.indexOfChild(thinkingDots) == transcript.getChildCount() - 1) return;
+        if (!show) {
+            if (attached) transcript.removeView(thinkingDots);
+            return;
+        }
+        if (attached) transcript.removeView(thinkingDots);
+        if (emptyState != null && emptyState.getParent() == transcript) return;
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-2, -2);
+        size.gravity = Gravity.START;
+        size.bottomMargin = dp(12);
+        transcript.addView(thinkingDots, size);
+        thinkingDots.setPivotX(0f);
+        thinkingDots.setPivotY(dp(44));
+        ArcMotion.enterFrom(thinkingDots, 0f, dp(8), .6f, ArcMotion.BOUNCY, 0);
+        if (!conversationScroll.canScrollVertically(1) || ArcTaskService.isActive()) scrollToLatest(true);
+    }
+
+    private void updateJumpToLatest() {
+        int remaining = transcript.getHeight() - conversationScroll.getHeight() - conversationScroll.getScrollY();
+        boolean show = !settingsOpen && remaining > dp(240);
+        if (show == (jumpToLatest.getVisibility() == View.VISIBLE)) return;
+        if (show) {
+            jumpToLatest.setVisibility(View.VISIBLE);
+            ArcMotion.enterFrom(jumpToLatest, 0f, dp(24), .5f, ArcMotion.BOUNCY, 0);
+        } else {
+            ArcMotion.scale(jumpToLatest).spec(ArcMotion.SNAPPY).to(.5f, () -> {
+                if (jumpToLatest.getScaleX() <= .51f) jumpToLatest.setVisibility(View.GONE);
+            });
+            ArcMotion.alpha(jumpToLatest).spec(ArcMotion.SNAPPY).to(0f);
+        }
+    }
+
+    private void copyMessage(String content) {
+        android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+        if (clipboard == null) return;
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Arc message",
+                ArcReplyFormat.parse(content).text));
+        // Android 13+ shows its own clipboard confirmation.
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
+    }
+
+    /** Predictive back on Android 14+: the settings page follows the back gesture before closing. */
+    private void updateSettingsBack(boolean open) {
+        if (Build.VERSION.SDK_INT < 33) return;
+        android.window.OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
+        if (open && settingsBackCallback == null) {
+            android.window.OnBackInvokedCallback callback = Build.VERSION.SDK_INT >= 34
+                    ? settingsBackAnimation() : () -> setSettingsOpen(false);
+            settingsBackCallback = callback;
+            dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+        } else if (!open && settingsBackCallback != null) {
+            dispatcher.unregisterOnBackInvokedCallback(
+                    (android.window.OnBackInvokedCallback) settingsBackCallback);
+            settingsBackCallback = null;
+        }
+    }
+
+    @TargetApi(34)
+    private android.window.OnBackInvokedCallback settingsBackAnimation() {
+        return new android.window.OnBackAnimationCallback() {
+            private float edge = 1f;
+
+            @Override public void onBackStarted(android.window.BackEvent event) {
+                edge = event.getSwipeEdge() == android.window.BackEvent.EDGE_RIGHT ? -1f : 1f;
+                ArcMotion.x(setupPanel).cancel();
+                ArcMotion.scale(setupPanel).cancel();
+                ArcMotion.alpha(setupPanel).cancel();
+                setupPanel.setPivotX(edge > 0 ? setupPanel.getWidth() : 0f);
+                setupPanel.setPivotY(setupPanel.getHeight() / 2f);
+            }
+
+            @Override public void onBackProgressed(android.window.BackEvent event) {
+                float p = event.getProgress();
+                setupPanel.setTranslationX(edge * p * dp(28));
+                setupPanel.setScaleX(1f - .08f * p);
+                setupPanel.setScaleY(1f - .08f * p);
+                setupPanel.setAlpha(1f - .35f * p);
+            }
+
+            @Override public void onBackCancelled() {
+                ArcMotion.x(setupPanel).spec(ArcMotion.BOUNCY).to(0f);
+                ArcMotion.scale(setupPanel).spec(ArcMotion.BOUNCY).to(1f);
+                ArcMotion.alpha(setupPanel).spec(ArcMotion.GENTLE).to(1f);
+            }
+
+            @Override public void onBackInvoked() {
+                setSettingsOpen(false);
+                setupPanel.setTranslationX(0f);
+                setupPanel.setScaleX(1f);
+                setupPanel.setScaleY(1f);
+                setupPanel.setAlpha(1f);
+            }
+        };
     }
 
     private View createEmptyState() {
@@ -670,6 +812,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(-2, -2);
         hintParams.topMargin = dp(10);
         content.addView(hint, hintParams);
+        ArcMotion.enterFrom(greeting, 0f, dp(14), .94f, ArcMotion.GENTLE, 120);
+        ArcMotion.enterFrom(hint, 0f, dp(10), 1f, ArcMotion.GENTLE, 260);
         return content;
     }
 
@@ -679,11 +823,23 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
         row.setGravity(fromUser ? Gravity.END : Gravity.START);
+        ImageView copyIcon = new ImageView(this);
+        copyIcon.setImageResource(R.drawable.ic_copy);
+        copyIcon.setColorFilter(ui.onSurfaceVariant);
+        ArcWidgets.SwipeToCopy swipe = new ArcWidgets.SwipeToCopy(this, row, copyIcon,
+                fromUser ? -1 : 1, () -> copyMessage(content));
+        FrameLayout.LayoutParams iconSize = new FrameLayout.LayoutParams(dp(24), dp(24),
+                Gravity.CENTER_VERTICAL | (fromUser ? Gravity.END : Gravity.START));
+        iconSize.setMarginStart(dp(14));
+        iconSize.setMarginEnd(dp(14));
+        swipe.addView(copyIcon, iconSize);
+        swipe.addView(row, new FrameLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
         rowParams.bottomMargin = dp(12);
-        transcript.addView(row, rowParams);
+        int index = thinkingDots.getParent() == transcript ? transcript.indexOfChild(thinkingDots) : -1;
+        transcript.addView(swipe, index, rowParams);
 
-        TextView bubble = new TextView(this);
+        ArcWidgets.RevealText bubble = new ArcWidgets.RevealText(this);
         bubble.setText(fromUser ? content : formattedReply(content));
         bubble.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View view,
@@ -711,7 +867,22 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         bubbleParams.setMarginStart(fromUser ? dp(40) : 0);
         bubbleParams.setMarginEnd(fromUser ? 0 : dp(40));
         row.addView(bubble, bubbleParams);
-        if (animate) ArcMotion.enter(row, dp(9), 210);
+        if (animate) {
+            bubble.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override public void onLayoutChange(View v, int l, int t, int r, int b,
+                        int ol, int ot, int or, int ob) {
+                    v.removeOnLayoutChangeListener(this);
+                    v.setPivotX(fromUser ? v.getWidth() : 0f);
+                    v.setPivotY(fromUser ? v.getHeight() : 0f);
+                }
+            });
+            if (fromUser) {
+                ArcMotion.enterFrom(bubble, 0f, dp(36), .82f, ArcMotion.BOUNCY, 0);
+            } else {
+                ArcMotion.enterFrom(bubble, -dp(8), dp(6), .88f, ArcMotion.BOUNCY, 0);
+                bubble.reveal();
+            }
+        }
     }
 
     private static CharSequence formattedReply(String content) {
@@ -1003,8 +1174,10 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             return;
         }
         if (prefs.getBoolean("wake_enabled", false)) stopService(new Intent(this, WakeWordService.class));
+        ArcMotion.confirmHaptic(sendButton);
+        ArcMotion.kick(sendButton, dp(260), -dp(320));
         questionField.setText("");
-        ArcMotion.enter(avatar, dp(3), 200);
+        avatar.wake();
         scrollToLatest(false);
         updateTaskUi();
     }
@@ -1031,17 +1204,26 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             if (speech != null) { speech.destroy(); speech = null; }
             speech = SpeechRecognizer.createSpeechRecognizer(this);
             speech.setRecognitionListener(new RecognitionListener() {
-                @Override public void onReadyForSpeech(Bundle params) { setStatus("Listening…"); }
+                @Override public void onReadyForSpeech(Bundle params) {
+                    setListening(true);
+                    setStatus("Listening…");
+                }
                 @Override public void onBeginningOfSpeech() { }
-                @Override public void onRmsChanged(float rmsdB) { }
+                @Override public void onRmsChanged(float rmsdB) { avatar.setRms(rmsdB); }
                 @Override public void onBufferReceived(byte[] buffer) { }
-                @Override public void onEndOfSpeech() { setStatus("Thinking…"); }
+                @Override public void onEndOfSpeech() {
+                    setListening(false);
+                    avatar.setState(ArcAvatarView.THINKING);
+                    setStatus("Thinking…");
+                }
                 @Override public void onError(int error) {
+                    setListening(false);
                     releaseSpeechAudioRoute();
                     setStatus("Speech recognition stopped (" + error + "). Try again.");
                     resumeWakeWordIfEnabled();
                 }
                 @Override public void onResults(Bundle results) {
+                    setListening(false);
                     releaseSpeechAudioRoute();
                     List<String> values = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (values != null && !values.isEmpty()) {
