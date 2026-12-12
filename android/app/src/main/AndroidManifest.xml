@@ -24,6 +24,7 @@
 
     <application
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:label="Arc"
         android:theme="@style/Theme.Arc"
         android:usesCleartextTraffic="false">

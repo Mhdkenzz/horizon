@@ -6,9 +6,9 @@ Arc defaults to short, direct replies. Chat renders headings, emphasis, lists, c
 
 ## Connections
 
-- **OpenRouter:** Set an API key and a tool-calling model in **Settings**. Arc's public web research uses OpenRouter's search tools.
+- **OpenRouter:** Set an API key and a tool-calling model in **Settings**. OpenRouter plans Arc's steps and can assess Boris's returned research, but Arc does not send web searches or fetch requests through OpenRouter.
 - **Hermes:** Handles supported tasks on the laptop. Configure its Slack member ID below. Arc 0.6.1 removes the direct gateway connection; old gateway settings and credentials are not used.
-- **Boris:** An independent public research option. Arc can use its own web tool, Boris, or both. Recognized private-account requests stay local; mailbox, calendar, and cloud account connectors are not part of this harness.
+- **Boris:** Arc's only public-research route. Configure Boris's Slack member ID and approve the selected channel. Mailbox, calendar, and cloud account connectors are not part of this harness.
 
 ### Slack handoffs
 
@@ -31,14 +31,13 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 - Say **“Show Arc failures.”** The on-device journal keeps recent tool, outcome, reason code, time and elapsed duration, not raw prompts, replies, or credentials. Recent outcome summaries help the planner avoid repeating a failed route; they measure completion and connectivity, not answer quality.
 - If Hermes returns an unverifiable result, Arc can ask for permission to have Hermes diagnose it and send corrected evidence. **“Yes, ask Hermes”** grants one follow-up for that failure. The offer expires after ten minutes or on another turn. A timeout alone is not a diagnosis or authorization to retry. The follow-up does not rerun the original task or request changes to files, settings, or permissions.
 
-## Automatic routing learning
+## Research quality estimates
 
-- Arc estimates relevance, completeness, and evidence in completed public research from Arc web and Boris. It uses recent scores by topic to break ties when both routes fit, and occasionally considers the less-tested route on a normal request. These are model estimates, not fact checks. Explicit agent choices and permission checks still take priority. Hermes remains the laptop specialist.
-- An eligible turn can make one short OpenRouter grading call with only the public query and an excerpt of each answer, without chat history or agent labels. For current/latest claims, that call also uses web search/fetch to check first-party evidence; grades are still model estimates, not exhaustive fact-checks. No extra agent requests are made just to learn. Local learning storage holds bounded scores, topic labels, route names, and timestamps. Say **“Show Arc learning”** to inspect it or **“Reset Arc learning”** to clear these scores without touching shortcuts or chat history.
+- Arc may make one short OpenRouter grading call with only the public query and an excerpt of Boris's answer, without chat history or agent labels. The grader cannot browse; these are model estimates based only on supplied evidence, not independent fact checks. Boris's answer to a time-sensitive question (latest, current, today, right now, as of, the time in a city …) appears as soon as Arc reads it, labelled *not yet source-checked*. Arc never calls such an answer verified: since the grader can't open sources, the reply notes that Arc can't independently confirm it, or, if grading found it unsupported, that the claim is unverified. Notes come before Arc's reply. When a check fails, Arc withholds its own summary, as the gate did before, and keeps only the results already shown and the note. As before, the current turn's planner and grader receive an excerpt of Boris's results. Later turns don't recall Boris's raw results, only Arc's final reply, and not even that if it repeats a Boris result alongside sensitive text. If no Boris answer was shown, an unsupported current claim is withheld. No extra agent requests are made just to learn. The app stores bounded scores, topic labels, route names, and timestamps locally. Say **“Show Arc learning”** to inspect scores or **“Reset Arc learning”** to clear them without touching chat history. With Boris as the only research route, these scores do not select between routes.
 
 ## Background work and privacy
 
-- An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. The result is saved in the conversation and read by Android TTS when an offline voice is installed. Lock-screen notifications contain no request or result text.
+- An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. Each agent result is saved to the conversation as soon as Arc reads it, so a slow or failed planner or grading call can't hide it; the final reply adds only new text. The full reply is read by Android TTS when an offline voice is installed, with any verification warning first. Lock-screen notifications contain no request or result text.
 - Slack handoffs wait up to two minutes for replies, without claiming remote cancellation. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
 - Credentials remain Keystore-backed. Conversation history stays in the existing app-private SQLite database; it is not separately encrypted. The unified transcript includes old route history, but only `openrouter` history can be recalled into OpenRouter. Arc sends only the relevant task to the approved Slack channel, not prior chat or mailbox clauses.
 
@@ -49,13 +48,14 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning}.java \
-  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest}.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
 java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 java -cp "$out" dev.horizon.voice.ArcReplyFormatTest
 java -cp "$out" dev.horizon.voice.ArcHarnessTest
 java -cp "$out" dev.horizon.voice.ArcRoutingLearningTest
+java -cp "$out" dev.horizon.voice.ArcDeliveryTest
 ```
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.

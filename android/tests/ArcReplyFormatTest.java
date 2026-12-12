@@ -5,6 +5,7 @@ public final class ArcReplyFormatTest {
         rendersChatMarkup();
         stacksTableRowsForPhoneWidth();
         keepsUnsafeLinksInertAndCodeLiteral();
+        rendersSlackLinks();
         System.out.println("Arc reply formatting tests passed");
     }
 
@@ -28,6 +29,20 @@ public final class ArcReplyFormatTest {
         check(reply.styles.stream().noneMatch(s -> s.url != null), "do not create unsafe links");
         check(reply.styles.stream().anyMatch(s -> "code".equals(s.kind) && "--flag".equals(reply.text.substring(s.start, s.end))), "render inline code");
         check(ArcReplyFormat.parse("2 * 3 = 6\n-3 degrees\n<plain>").text.equals("2 * 3 = 6\n-3 degrees\n<plain>"), "preserve ordinary text");
+    }
+
+    private static void rendersSlackLinks() {
+        var reply = ArcReplyFormat.parse("Released December 8, 2026. <https://www.python.org/downloads/release/python-3153/|Official Python release page>");
+        check("Released December 8, 2026. Official Python release page".equals(reply.text), "render a Slack link as its label");
+        check(reply.styles.stream().anyMatch(s -> "https://www.python.org/downloads/release/python-3153/".equals(s.url)
+                && "Official Python release page".equals(reply.text.substring(s.start, s.end))), "link the Slack label to its target");
+        var bare = ArcReplyFormat.parse("See <https://example.com/a>.");
+        check("See https://example.com/a.".equals(bare.text), "render an unlabelled Slack link as its address");
+        check(bare.styles.stream().anyMatch(s -> "https://example.com/a".equals(s.url)), "link an unlabelled Slack link");
+        check("Docs".equals(ArcDelivery.speakable("<https://example.com/docs|Docs>")), "speech reads the label, not the address");
+        var unsafe = ArcReplyFormat.parse("<https://alice@example.com|Sign in>");
+        check("Sign in".equals(unsafe.text) && unsafe.styles.stream().noneMatch(s -> s.url != null), "keep unsafe Slack links inert");
+        check("<plain> and <b>".equals(ArcReplyFormat.parse("<plain> and <b>").text), "leave other angle brackets alone");
     }
 
     private static void check(boolean condition, String message) {
