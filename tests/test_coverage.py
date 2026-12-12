@@ -40,6 +40,10 @@ def test_coverage_flags_shared_and_missing_checks(tmp_path):
     bare = ledger.start(other, "ollama", "m", "coding", "goal", {})["id"]
     ledger.set_plan(bare, ["Untestable"])
     assert ledger.coverage(bare)["warnings"][0]["warning"] == "no_check"
+    ledger.finish(bare, "incomplete")
+    chat = ledger.start(other, "ollama", "m", "chat", "goal", {})["id"]
+    ledger.set_plan(chat, ["Answered"])
+    assert ledger.coverage(chat)["warnings"] == []
 
 
 def test_draft_plan_returns_editable_criteria_without_starting_a_run(tmp_path):

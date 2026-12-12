@@ -55,11 +55,12 @@ def parser():
             options(actions[action], "id")
         options(actions["rename"], "id title")
         message_options(actions["send"])
-    actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start uncertain resolve")
+    actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start uncertain resolve export")
     actions["list"].add_argument("--thread")
     actions["watch"].add_argument("--after", type=int, default=0, help="Only stream events after this cursor")
-    for action in ("show", "watch", "cancel", "resume", "artifact", "outcome", "uncertain", "resolve"):
+    for action in ("show", "watch", "cancel", "resume", "artifact", "outcome", "uncertain", "resolve", "export"):
         options(actions[action], "id")
+    actions["export"].add_argument("--output", help="Write the export to this file instead of printing it")
     options(actions["resolve"], "step")
     actions["resolve"].add_argument("outcome", choices=("applied", "not_applied"),
                                     help="What you found when you inspected the workspace")
@@ -262,7 +263,7 @@ def dispatch(client, args):
             thread = client.selected(args.thread)
             if not thread:
                 raise ValueError("Select a thread or pass --thread")
-            return {"runs": client.call("GET", f"conversations/{quote(thread, safe='')}")["runs"]}
+            return client.call("GET", f"conversations/{quote(thread, safe='')}/runs")
         if action == "show":
             return client.call("GET", f"runs/{ident}")
         if action == "watch":
@@ -273,6 +274,12 @@ def dispatch(client, args):
             return client.call("POST", f"runs/{ident}/outcome", {"outcome": args.outcome})
         if action == "uncertain":
             return client.call("GET", f"runs/{ident}/uncertain")
+        if action == "export":
+            exported = client.call("GET", f"runs/{ident}/export")
+            if args.output:
+                Path(args.output).write_text(json.dumps(exported, indent=2), encoding="utf-8")
+                return {"exported": args.output, "runs": len(exported["lineage"])}
+            return exported
         if action == "resolve":
             return client.call("POST", f"runs/{ident}/steps/{quote(args.step, safe='')}/resolution",
                                {"outcome": args.outcome, "note": args.note})

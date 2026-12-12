@@ -282,3 +282,27 @@ def test_closed_or_missing_workspace_cannot_start_a_coding_run(tmp_path, repo):
         response = client.post(f"/api/conversations/{thread}/runs", json={
             "content": "Fix it.", "mode": "coding", "task_id": task["id"], "criteria": ["Fixed"]})
         assert response.status_code in (409, 422) and "discarded" in response.text
+
+
+def test_run_history_and_export_cover_the_whole_lineage(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("finished"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        ledger = app.state.ledger
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = ledger.start(thread, "ollama", "test-model", "chat", "do task", {"budgets": {
+            "tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+            "verification_seconds": 60}})["id"]
+        ledger.set_plan(run, ["Task is done"])
+        ledger.finish(run, "incomplete")
+        child = client.post(f"/api/runs/{run}/resume").json()["run"]["id"]
+        from test_ade import finish
+        finish(client, child)
+        history = client.get(f"/api/conversations/{thread}/runs").json()["runs"]
+        assert [item["id"] for item in history] == [child, run]
+        assert history[0]["parent_id"] == run and history[1]["criteria"] == 1
+        exported = client.get(f"/api/runs/{child}/export").json()
+        assert exported["format"] == "horizon-run-export/1"
+        assert [item["run"]["id"] for item in exported["lineage"]] == [run, child]
+        assert all(item["events"] and "coverage" in item for item in exported["lineage"])
+        assert client.get("/api/conversations/not-a-uuid/runs").status_code == 400

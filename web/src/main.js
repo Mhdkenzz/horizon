@@ -208,9 +208,11 @@ function renderAgentSidebar() {
   const gmail = el("input", { type: "checkbox", name: "gmail" }); const github = el("input", { type: "checkbox", name: "github" });
   sourceRow.append(el("label", {}, gmail, " Gmail"), el("label", {}, github, " GitHub"));
   const interval = el("input", { name: "scan_interval_minutes", type: "number", min: "0", max: "1440", step: "1", value: "0", "aria-label": "Scan interval in minutes; zero pauses scanning" });
+  const readOnly = el("input", { type: "checkbox", name: "read_only" });
   name.value = formState.name; name.disabled = Boolean(formState.editingName);
   instructions.value = formState.instructions; provider.value = formState.provider; model.value = formState.model;
   gmail.checked = formState.gmail; github.checked = formState.github; interval.value = formState.interval || "0";
+  readOnly.checked = Boolean(formState.readOnly);
   const feedback = el("p", { class: "agent-form-feedback", role: "status" }, formState.feedback);
   const save = el("button", { class: "small-primary", type: "submit" }, "Save agent");
   const cancel = el("button", { class: "agent-form-cancel", type: "button" }, "Cancel");
@@ -219,9 +221,19 @@ function renderAgentSidebar() {
     state.conversationRenderKey = ""; renderConversations(); ui.convList.querySelector(".agent-create summary")?.focus();
   });
   if (formState.editingName) save.textContent = "Save changes";
-  form.append(name, instructions, provider, model, el("fieldset", { class: "agent-source-fieldset" }, el("legend", {}, "Read-only sources"), sourceRow), el("label", { class: "agent-interval" }, el("span", {}, "Scan interval · 0 pauses"), interval), feedback, el("div", { class: "agent-form-actions" }, cancel, save));
+  const remove = formState.editingName ? el("button", { class: "agent-form-cancel agent-form-delete", type: "button" }, "Delete") : null;
+  remove?.addEventListener("click", async () => {
+    if (!confirm(`Delete the agent profile ${formState.editingName}? Its past chats stay in history.`)) return;
+    remove.disabled = true;
+    try {
+      await api.deleteAgent(formState.editingName);
+      state.agentForm = { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", readOnly: false, config: null, feedback: "" };
+      state.agentsLoaded = false; await loadAgents(); showNotice("Agent profile deleted.", "info");
+    } catch (error) { feedback.textContent = `Could not delete agent: ${error.message}`; remove.disabled = false; }
+  });
+  form.append(name, instructions, provider, model, el("label", { class: "agent-readonly" }, readOnly, "Read-only: never edit files"), el("fieldset", { class: "agent-source-fieldset" }, el("legend", {}, "Read-only sources"), sourceRow), el("label", { class: "agent-interval" }, el("span", {}, "Scan interval · 0 pauses"), interval), feedback, el("div", { class: "agent-form-actions" }, remove, cancel, save));
   const rememberProfileFields = () => {
-    Object.assign(state.agentForm, { name: name.value, instructions: instructions.value, provider: provider.value, model: model.value, gmail: gmail.checked, github: github.checked, interval: interval.value });
+    Object.assign(state.agentForm, { name: name.value, instructions: instructions.value, provider: provider.value, model: model.value, gmail: gmail.checked, github: github.checked, interval: interval.value, readOnly: readOnly.checked });
   };
   form.addEventListener("input", rememberProfileFields); form.addEventListener("change", rememberProfileFields);
   form.addEventListener("submit", async event => {
@@ -237,6 +249,7 @@ function renderAgentSidebar() {
       if (instructions.value.trim()) config.instructions = instructions.value.trim(); else delete config.instructions;
       if (provider.value.trim()) config.provider = provider.value.trim(); else delete config.provider;
       if (model.value.trim()) config.model = model.value.trim(); else delete config.model;
+      config.allow_writes = !readOnly.checked;
       const saveName = formState.editingName || name.value.trim();
       await api.saveAgent(saveName, config);
       state.agentForm = { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" };
@@ -267,7 +280,7 @@ function renderAgentSidebar() {
       section.append(el("p", { class: "agent-connections" }, `Gmail ${typeof sources.gmail === "boolean" ? sources.gmail ? "available" : "unavailable" : "availability unknown"} · GitHub ${typeof sources.github === "boolean" ? sources.github ? "available" : "unavailable" : "availability unknown"}`));
       head.querySelector(".agent-edit").addEventListener("click", () => {
         const configuredSources = Array.isArray(agent.config?.sources) ? agent.config.sources : [];
-        state.agentForm = { open: true, editingName: agentName, name: agentName, instructions: agent.config?.instructions ?? "", provider: agent.config?.provider ?? "", model: agent.config?.model ?? "", gmail: configuredSources.includes("gmail"), github: configuredSources.includes("github"), interval: String(agent.config?.scan_interval_minutes ?? 0), config: { ...agent.config }, feedback: "" };
+        state.agentForm = { open: true, editingName: agentName, name: agentName, instructions: agent.config?.instructions ?? "", provider: agent.config?.provider ?? "", model: agent.config?.model ?? "", gmail: configuredSources.includes("gmail"), github: configuredSources.includes("github"), interval: String(agent.config?.scan_interval_minutes ?? 0), readOnly: agent.config?.allow_writes === false, config: { ...agent.config }, feedback: "" };
         state.conversationRenderKey = ""; renderConversations();
         const editForm = ui.convList.querySelector(".agent-form");
         editForm?.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });

@@ -502,6 +502,8 @@ class Ledger:
             if command:
                 sharing[encode(command)] = sharing.get(encode(command), 0) + 1
         report, warnings = [], []
+        run = self.store.get_run(run_id)
+        coding = bool(run) and run["mode"] == "coding"  # Other runs prove criteria with ordinary tool receipts.
         for item, command in zip(criteria, commands):
             evidence = steps.get(item["evidence"]) if item.get("evidence") else None
             entry = {"criterion_id": item["id"], "description": item["description"], "status": item["status"],
@@ -512,6 +514,8 @@ class Ledger:
                                           or (self.artifact(run_id, evidence["id"]) or {}).get("argv")) if evidence else None,
                      "evidence_outcome": (evidence.get("result") or {}).get("outcome") if evidence else None}
             report.append(entry)
+            if not coding:
+                continue
             if not command:
                 warnings.append({"criterion_id": item["id"], "warning": "no_check",
                                  "message": "No approved command can verify this criterion"})

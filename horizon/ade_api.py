@@ -279,6 +279,30 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
 
+    @app.get("/api/conversations/{conversation_id}/runs")
+    async def conversation_runs(conversation_id: str, limit: int = 50):
+        conversation_id = valid_id(conversation_id)
+        if store.get_conversation(conversation_id) is None:
+            raise HTTPException(404, "Conversation not found")
+        runs = list(reversed(store.runs(conversation_id)))[:max(1, min(limit, 200))]
+        history = []
+        for run in runs:
+            inputs = ledger.inputs(run["id"]) or {}
+            criteria = ledger.criteria(run["id"])
+            history.append({**run, "provider": inputs.get("provider"), "parent_id": inputs.get("parent_id"),
+                            "task_id": inputs.get("task_id"), "criteria": len(criteria),
+                            "criteria_verified": sum(item["status"] == "verified" for item in criteria)})
+        return {"runs": history}
+
+    @app.get("/api/runs/{run_id}/export")
+    async def export_run(run_id: str):
+        """Everything recorded about a run and its predecessors, for comparing attempts offline."""
+        run_id = valid_id(run_id)
+        if store.get_run(run_id) is None:
+            raise HTTPException(404, "Run not found")
+        return {"format": "horizon-run-export/1", "lineage": [
+            {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]}
+
     @app.post("/api/plan/draft")
     async def draft_plan(request: Request):
         guard(request)
