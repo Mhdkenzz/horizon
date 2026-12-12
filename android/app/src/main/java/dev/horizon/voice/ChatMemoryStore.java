@@ -37,6 +37,10 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
     private static final int MAX_RECALLED_CONTEXT_CHARS = 7000;
     private static final int MAX_RECALLED_TURNS = 4;
     private static final int MAX_RECENT_UI_CHARS = 16000;
+    // Route for transcript-only rows; no turn ever uses it, so recall never reads them.
+    static final String LOCAL_ROUTE = "arc-local";
+    // Role for model-history-only rows: recalled as Arc's reply, never shown in the transcript.
+    static final String RECALL_ROLE = "recall";
     private static final int MAX_SEARCH_TERMS = 10;
 
     private static final Pattern WORD_PATTERN = Pattern.compile("[\\p{L}\\p{N}]{2,}");
@@ -136,6 +140,33 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         }
     }
 
+    /**
+     * Saves the turn's final reply. {@code visible} is what the transcript shows, without results already shown;
+     * {@code recall} is the reply as written, which is what model history keeps, exactly as before results were shown
+     * early. When they differ, the visible copy is transcript-only and the recall copy is hidden from the transcript.
+     */
+    public synchronized void completeTurn(Turn turn, String visible, String recall, long nowMillis) {
+        if (turn == null) return;
+        boolean hasRecall = recall != null && !recall.trim().isEmpty();
+        if (!hasRecall || recall.equals(visible)) {
+            completeTurn(turn, hasRecall ? recall : visible, nowMillis);
+            return;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            if (visible != null && !visible.trim().isEmpty()) {
+                insertMessage(db, turn.sessionId, turn.turnId, "assistant", LOCAL_ROUTE, visible, nowMillis);
+            }
+            insertMessage(db, turn.sessionId, turn.turnId, RECALL_ROLE, turn.route, recall, nowMillis);
+            db.execSQL("UPDATE sessions SET last_activity=?, char_count=char_count+? WHERE _id=?",
+                    new Object[]{nowMillis, recall.length(), turn.sessionId});
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     public synchronized void completeTurn(Turn turn, String response, long nowMillis) {
         if (turn == null || response == null || response.trim().isEmpty()) return;
         SQLiteDatabase db = getWritableDatabase();
@@ -223,19 +254,58 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
 
     /** Unified on-device transcript. Model retrieval still uses only its original route. */
     synchronized List<Message> getArcMessages() {
-        return readMessages(getReadableDatabase(), "SELECT turn_id, role, content, route FROM messages "
-                + "ORDER BY _id DESC LIMIT 80", null, MAX_RECENT_UI_CHARS);
+        SQLiteDatabase db = getReadableDatabase();
+        // The latest turn is always shown in full: its final reply leaves out results already shown earlier in the
+        // turn, so none of them may fall outside the transcript window. The budget applies only to older turns.
+        String latestTurn = null;
+        Cursor latest = db.rawQuery("SELECT turn_id FROM messages WHERE role<>'" + RECALL_ROLE + "' ORDER BY _id DESC LIMIT 1", null);
+        try {
+            if (latest.moveToFirst()) latestTurn = latest.getString(0);
+        } finally {
+            latest.close();
+        }
+        return readMessages(db, "SELECT turn_id, role, content, route FROM messages WHERE role<>'" + RECALL_ROLE + "' "
+                + "ORDER BY _id DESC LIMIT 80", null, MAX_RECENT_UI_CHARS, latestTurn);
+    }
+
+    /**
+     * Saves an agent result to the transcript as soon as it arrives. It is shown on this device only: its route is
+     * never a turn's route, so model recall, which always filters by route, never sends raw agent text to a model.
+     * Follow-ups recall the turn's final reply instead, as before.
+     */
+    public synchronized void addLocalResult(Turn turn, String result, long nowMillis) {
+        if (turn == null || result == null || result.trim().isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            insertMessage(db, turn.sessionId, turn.turnId, "assistant", LOCAL_ROUTE, result, nowMillis);
+            db.execSQL("UPDATE sessions SET last_activity=? WHERE _id=?", new Object[]{nowMillis, turn.sessionId});
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     private List<Message> readMessages(SQLiteDatabase db, String sql, String[] args, int maxChars) {
+        return readMessages(db, sql, args, maxChars, null);
+    }
+
+    private List<Message> readMessages(SQLiteDatabase db, String sql, String[] args, int maxChars, String exemptTurn) {
         Cursor cursor = db.rawQuery(sql, args);
         List<Message> descending = new ArrayList<>();
         int remaining = maxChars;
         try {
-            while (cursor.moveToNext() && remaining > 0) {
+            while (cursor.moveToNext()) {
                 String content = cursor.getString(2);
                 if (content == null) content = "";
+                if (exemptTurn != null && exemptTurn.equals(cursor.getString(0))) {
+                    descending.add(new Message(cursor.getString(1), content, cursor.getString(3), cursor.getString(0)));
+                    continue;
+                }
+                if (remaining <= 0) break;
                 String clipped = tail(content, remaining);
+                // A labelled agent result that can't keep its label is omitted, and nothing older fits either.
+                if (clipped.isEmpty() && !content.isEmpty()) break;
                 descending.add(new Message(cursor.getString(1), clipped, cursor.getString(3), cursor.getString(0)));
                 remaining -= clipped.length();
             }
@@ -391,14 +461,11 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
     }
 
     private static String clip(String text, int maxChars) {
-        if (text == null) return "";
-        if (text.length() <= maxChars) return text;
-        return "…" + text.substring(text.length() - maxChars);
+        return ArcDelivery.clipKeepingLabel(text, maxChars, "…");
     }
 
     private static String tail(String text, int maxChars) {
-        if (text.length() <= maxChars) return text;
-        return text.substring(text.length() - maxChars);
+        return ArcDelivery.clipKeepingLabel(text, maxChars, "");
     }
 
     private static int measure(List<Message> messages) {

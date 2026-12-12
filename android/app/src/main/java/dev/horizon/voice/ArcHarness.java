@@ -18,8 +18,7 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 /** The model chooses each next step; only the app can authorize and execute it. */
 final class ArcHarness {
     enum Tool {
-        ARC_WEB("arc_web", "Research current public facts and return sources; request a short query using the user's words."),
-        BORIS_LOOKUP("boris_lookup", "Ask Boris for independent public research; request a short query using the user's words."),
+        BORIS_LOOKUP("boris_lookup", "Ask Boris for public research; request a short query using the user's words."),
         HERMES_SPECS("hermes_specs", "Read laptop CPU, RAM and GPU for compatibility; no request argument. Prefer recent saved specs."),
         HERMES_HEALTH("hermes_health", "Check whether Hermes can reach the laptop and read current temperature; no request argument. Never use cached health."),
         HERMES_REQUEST("hermes_request", "Check/open a named laptop app or move explicitly specified windows. Use the exact relevant clause from the user.");
@@ -110,7 +109,7 @@ final class ArcHarness {
                         update = Update.problem(State.FAILED, "", "Tool completion could not be confirmed.", Cause.UNKNOWN);
                     }
                 }
-                if (tool != null && tool != Tool.ARC_WEB && (update.state == State.TIMED_OUT || update.cause == Cause.UNCONFIRMED_DELIVERY
+                if (tool != null && (update.state == State.TIMED_OUT || update.cause == Cause.UNCONFIRMED_DELIVERY
                         || update.cause == Cause.UNREADABLE_THREAD || update.state == State.FAILED && update.cause == Cause.UNKNOWN)) {
                     uncertain.add(tool);
                 }
@@ -142,7 +141,6 @@ final class ArcHarness {
                     if (authorized.capability == proposed.capability && authorized.request.equals(proposed.request)) return input;
                 }
                 return null;
-            case ARC_WEB:
             case BORIS_LOOKUP:
                 // Strip planner-added wording rather than rejecting a user-authorized lookup. Never
                 // forward arbitrary model/agent text: every term sent must still come from this turn.

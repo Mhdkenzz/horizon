@@ -5,11 +5,13 @@ import asyncio
 import json
 import re
 import subprocess
+from pathlib import Path
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 
-from .coding import command_args
+from .coding import command_args, sandbox_profile
 from .ledger import budgets_for, encode
+from .runtime import _sanitize_json_value
 from .monitoring import validate_monitor_config
 
 
@@ -42,7 +44,7 @@ def run_config(body, store):
         if profile is None:
             raise ValueError("Agent profile not found")
     config = {
-        **profile, "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
+        **profile, **({"agent_profile": profile_name} if profile_name is not None else {}), "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
         "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
     }
     if "memory_overrides" in body:
@@ -54,14 +56,42 @@ def run_config(body, store):
     if type(body.get("allow_writes", True)) is not bool:
         raise ValueError("allow_writes must be a boolean")
     if "criteria" in body:
-        criteria = body["criteria"]
-        if (not isinstance(criteria, list) or not 1 <= len(criteria) <= 6
-                or any(not isinstance(item, str) or not item.strip() or len(item) > 350 for item in criteria)):
-            raise ValueError("Provide one to six acceptance criteria, up to 350 characters each")
-        config["criteria"] = list(dict.fromkeys(item.strip() for item in criteria))
+        config["criteria"] = plan_items(body["criteria"])
+        if body.get("mode") != "coding" and any(isinstance(item, dict) for item in config["criteria"]):
+            raise ValueError("Per-criterion checks need a coding task, where they can run")
     if "verification" in body:
         config["verification"] = command_args(body["verification"])
+    if body.get("sandbox") is not None:
+        if body.get("mode") != "coding":
+            raise ValueError("A sandbox profile applies only to coding verification")
+        profile = sandbox_profile(body["sandbox"], private_roots=(Path(store.path).resolve().parent,))
+        if profile:
+            config["sandbox"] = profile
     return config
+
+
+def plan_items(criteria):
+    """Validate an edited checklist: descriptions, optionally each bound to its own approved check."""
+    if not isinstance(criteria, list) or not 1 <= len(criteria) <= 6:
+        raise ValueError("Provide one to six acceptance criteria, up to 350 characters each")
+    items = {}
+    for item in criteria:
+        check = None
+        if isinstance(item, dict):
+            if item.keys() - {"description", "check"}:
+                raise ValueError("A criterion has only a description and an optional check")
+            check = command_args(item["check"]) if item.get("check") is not None else None
+            item = item.get("description")
+        if not isinstance(item, str) or not item.strip() or len(item) > 350:
+            raise ValueError("Provide one to six acceptance criteria, up to 350 characters each")
+        key = item.strip()
+        entry = {"description": key, "check": check} if check else key
+        previous = items.get(key)
+        if isinstance(previous, dict) and check and previous["check"] != check:
+            raise ValueError(f"Criterion '{key[:80]}' is listed with two different checks")
+        if previous is None or isinstance(entry, dict):
+            items[key] = entry if not isinstance(previous, dict) else previous
+    return list(items.values())
 
 
 def validated_budgets(overrides):
@@ -246,9 +276,91 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
     async def resume(run_id: str, request: Request):
         guard(request)
         try:
-            return {"run": runtime.resume(valid_id(run_id))}
+            run_id = valid_id(run_id)
+            saved = (ledger.inputs(run_id) or {}).get("config") or {}
+            name = saved.get("agent_profile") or saved.get("bound_agent")
+            profile = load_agent(store, name) if name else None
+            if name and profile is None:
+                raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
+            # A profile made read-only since the run started keeps its resumed runs read-only too.
+            return {"run": runtime.resume(run_id, read_only=bool(profile) and profile.get("allow_writes") is False)}
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
+
+    @app.get("/api/conversations/{conversation_id}/runs")
+    async def conversation_runs(conversation_id: str, limit: int = 50):
+        conversation_id = valid_id(conversation_id)
+        if store.get_conversation(conversation_id) is None:
+            raise HTTPException(404, "Conversation not found")
+        everything = list(reversed(store.runs(conversation_id)))
+        runs = everything[:max(1, min(limit, 500))]
+        history = []
+        for run in runs:
+            inputs = ledger.inputs(run["id"]) or {}
+            criteria = ledger.criteria(run["id"])
+            history.append({**run, "provider": inputs.get("provider"), "parent_id": inputs.get("parent_id"),
+                            "task_id": inputs.get("task_id"), "criteria": len(criteria),
+                            "criteria_verified": sum(item["status"] == "verified" for item in criteria)})
+        return {"runs": history, "total": len(everything)}
+
+    @app.get("/api/runs/{run_id}/export")
+    async def export_run(run_id: str):
+        """Everything recorded about a run and its predecessors, for comparing attempts offline."""
+        run_id = valid_id(run_id)
+        if store.get_run(run_id) is None:
+            raise HTTPException(404, "Run not found")
+        # Goals and command arguments are stored verbatim; anything shaped like a credential is redacted.
+        def build():
+            return json.dumps(_sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
+                {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]},
+                0), ensure_ascii=False, default=str)
+        # Reading, redacting and encoding a long history happen off the event loop.
+        return Response(await asyncio.to_thread(build), media_type="application/json")
+
+    @app.post("/api/plan/draft")
+    async def draft_plan(request: Request):
+        guard(request)
+        data = await body(request)
+        goal = data.get("content")
+        if not isinstance(goal, str) or not goal.strip() or len(goal) > 100_000:
+            raise HTTPException(422, "Provide the task text to plan")
+        try:
+            return await runtime.draft_criteria(goal, data.get("provider"), data.get("model"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @app.get("/api/runs/{run_id}/coverage")
+    async def coverage(run_id: str):
+        run_id = valid_id(run_id)
+        if store.get_run(run_id) is None:
+            raise HTTPException(404, "Run not found")
+        return ledger.coverage(run_id)
+
+    @app.get("/api/runs/{run_id}/uncertain")
+    async def uncertain(run_id: str):
+        run_id = valid_id(run_id)
+        if store.get_run(run_id) is None:
+            raise HTTPException(404, "Run not found")
+        return {"steps": ledger.uncertain_steps(run_id)}
+
+    @app.post("/api/runs/{run_id}/steps/{step_id}/resolution")
+    async def resolve_step(run_id: str, step_id: str, request: Request):
+        guard(request)
+        data = await body(request)
+        note = data.get("note", "")
+        if not isinstance(note, str):
+            raise HTTPException(422, "Note must be text")
+        try:
+            result = ledger.resolve_step(valid_id(run_id), valid_id(step_id), data.get("outcome"), note)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if result is None:
+            raise HTTPException(404, "Step not found")
+        return {"step": result}
+
+    @app.get("/api/coding/reconcile")
+    async def reconcile_report():
+        return {"report": getattr(app.state, "reconcile_report", None)}
 
     @app.get("/api/repositories")
     async def repositories():

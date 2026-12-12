@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -29,6 +32,146 @@ def git(path, *args, text=None, allowed=(0,), index=None):
     return reply.stdout
 
 
+SANDBOX_LIMITS = {"memory_mb": (64, 65536), "cpu_seconds": (1, 3600), "file_mb": (1, 10240),
+                  "open_files": (16, 65536)}
+MAX_MOUNTS = 8
+SCRATCH_MAX_BYTES = 512 * 1024 * 1024
+_PRIVATE_HOME = (".ssh", ".gnupg", ".aws", ".azure", ".config", ".codex", ".claude", ".docker", ".kube",
+                 ".netrc", ".password-store", ".pki", ".local/share/keyrings", ".mozilla", ".git-credentials")
+
+
+MOUNT_SCAN_LIMIT = 100_000
+_SECRET_NAMES = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc", ".aws",
+                 ".docker", ".kube", ".azure", ".gcloud", ".config", ".password-store", ".vault-token",
+                 "credentials", "credentials.json", ".htpasswd", ".horizon", ".codex", ".claude")
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".sqlite3")
+
+
+def _secret_name(name):
+    return (name.startswith(".env") or name in _SECRET_NAMES or name in (".git", ".horizon")
+            or name.startswith(("id_rsa", "id_ed25519", "id_ecdsa")) or name.endswith(_SECRET_SUFFIXES))
+
+
+def _mount_problem(path):
+    """Scan an approved mount for things that must never enter the sandbox. Returns a reason or None."""
+    count = 0
+    for directory, subdirectories, files in os.walk(path, followlinks=False):
+        for name in subdirectories + files:
+            count += 1
+            if count > MOUNT_SCAN_LIMIT:
+                return "is too large to check; mount a narrower directory"
+            if _secret_name(name):
+                return f"contains private data ({name})"
+            entry = Path(directory) / name
+            try:
+                if stat.S_ISSOCK(entry.lstat().st_mode):
+                    return f"contains a socket ({name}), which could reach a host service"
+            except OSError:
+                continue
+    return None
+
+
+def sandbox_profile(value, *, private_roots=()):
+    """Validate a declarative verification sandbox profile.
+
+    workspace: "read_only" (default) mounts the task worktree read-only. "scratch" runs against a
+    disposable writable copy, so builds can write output without touching the worktree.
+    mounts: absolute host paths (dependency caches, toolchains) bound read-only at the same path.
+    They may not contain or lie inside private data, sockets, temporary or runtime directories.
+    Limits cap memory, CPU time, file size and open files for each process of the check. They are
+    per process, not a total for the whole check.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or value.keys() - {"workspace", "mounts", *SANDBOX_LIMITS}:
+        raise ValueError("Sandbox profile has workspace, mounts, memory_mb, cpu_seconds, file_mb and open_files")
+    profile = {}
+    workspace = value.get("workspace", "read_only")
+    if workspace not in ("read_only", "scratch"):
+        raise ValueError("Sandbox workspace must be read_only or scratch")
+    if workspace != "read_only":
+        profile["workspace"] = workspace
+    mounts = value.get("mounts", [])
+    if not isinstance(mounts, list) or len(mounts) > MAX_MOUNTS:
+        raise ValueError(f"Sandbox mounts must be a list of at most {MAX_MOUNTS} paths")
+    home = Path.home().resolve()
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    denied = {(home / name).resolve() for name in _PRIVATE_HOME} | {Path(root).resolve() for root in private_roots} | {
+        Path(item).resolve() for item in ("/etc/ssh", "/root", "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp",
+                                          "/var/run", tempfile.gettempdir(), *([runtime_dir] if runtime_dir else []))}
+    resolved = []
+    for mount in mounts:
+        if not isinstance(mount, str) or not mount.startswith("/") or "\0" in mount or len(mount) > 1024:
+            raise ValueError("Each sandbox mount must be an absolute path")
+        path = Path(mount).resolve(strict=False)
+        if not path.is_dir():
+            raise ValueError(f"Sandbox mount must be an existing directory: {mount}")
+        if path == Path("/") or home.is_relative_to(path):
+            raise ValueError(f"Mount a specific directory, not {mount}")
+        if path.is_relative_to(Path("/usr")):
+            raise ValueError(f"{mount} is already available read-only inside the sandbox")
+        # The mount itself and every directory above it get the same name check as its contents, so
+        # /srv/build/.docker is refused as surely as a .docker found inside a mount.
+        if any(path.is_relative_to(item) or item.is_relative_to(path) for item in denied) or any(
+                _secret_name(part) for part in path.parts[1:]):
+            raise ValueError(f"Sandbox mount points at or contains private data: {mount}")
+        problem = _mount_problem(path)
+        if problem:
+            raise ValueError(f"Sandbox mount {mount} {problem}")
+        resolved.append(str(path))
+    if resolved:
+        profile["mounts"] = list(dict.fromkeys(resolved))
+    for name, (low, high) in SANDBOX_LIMITS.items():
+        if name in value:
+            if type(value[name]) is not int or not low <= value[name] <= high:
+                raise ValueError(f"{name} must be between {low} and {high}")
+            profile[name] = value[name]
+    return profile
+
+
+def _scratch_copy(source, target):
+    """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
+    disposable directory. The walk holds a descriptor for each directory and opens entries relative to
+    it without following links, so swapping a file or a parent directory mid-copy cannot pull in host
+    files. Bytes are counted as they are copied, so growing files cannot pass the size cap."""
+    total = 0
+    target = Path(target)
+    for directory, subdirectories, files, dir_fd in os.fwalk(source, follow_symlinks=False):
+        relative = Path(directory).relative_to(source)
+        if relative == Path("."):
+            subdirectories[:] = [name for name in subdirectories if name != ".git"]
+            files = [name for name in files if name != ".git"]
+        for name in list(subdirectories):
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                (target / relative / name).symlink_to(os.readlink(name, dir_fd=dir_fd))
+                subdirectories.remove(name)
+            else:
+                (target / relative / name).mkdir()
+        for name in files:
+            destination = target / relative / name
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                destination.symlink_to(os.readlink(name, dir_fd=dir_fd))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue  # FIFOs, sockets and devices are not copied.
+            try:
+                handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except OSError:
+                continue
+            with os.fdopen(handle, "rb") as reader:
+                if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                    continue
+                with open(destination, "wb") as writer:
+                    while chunk := reader.read(1 << 20):
+                        total += len(chunk)
+                        if total > SCRATCH_MAX_BYTES:
+                            raise ValueError("Worktree is too large for a scratch verification copy")
+                        writer.write(chunk)
+            os.chmod(destination, stat.S_IMODE(info.st_mode))
+
+
 def command_args(value):
     if (not isinstance(value, list) or not 1 <= len(value) <= 40
             or any(not isinstance(arg, str) or not arg or "\0" in arg or len(arg) > 2000 for arg in value)):
@@ -40,6 +183,17 @@ class Workspaces:
     def __init__(self, store, root):
         self.store = store
         self.root = Path(root).resolve()
+
+    @contextlib.contextmanager
+    def _root_lock(self):
+        """Serialize task creation and reconciliation across processes sharing this worktree root."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.root / ".horizon-lock", "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
     def _rows(self, query, args=()):
         with self.store._connection() as conn:
@@ -77,15 +231,95 @@ class Workspaces:
         task_id = str(uuid.uuid4())
         path = self.root / task_id
         branch = f"horizon/task-{task_id}"
-        self.root.mkdir(parents=True, exist_ok=True)
-        git(source, "worktree", "add", "--detach", str(path), base)
-        try:
-            self.store._transaction(lambda c: c.execute("INSERT INTO coding_tasks VALUES (?,?,?,?,?,'open',NULL)",
-                                                      (task_id, repository_id, str(path), base, branch)))
-        except BaseException:
-            git(source, "worktree", "remove", str(path))
-            raise
+        with self._root_lock():
+            # Record ownership before the worktree exists, so startup reconciliation can finish or undo a
+            # creation interrupted by a crash without guessing which directories belong to Horizon.
+            self.store._transaction(lambda c: c.execute(
+                "INSERT INTO coding_tasks VALUES (?,?,?,?,?,'creating',NULL)",
+                (task_id, repository_id, str(path), base, branch)))
+            try:
+                git(source, "worktree", "add", "--detach", str(path), base)
+            except BaseException:
+                self.store._transaction(lambda c: c.execute(
+                    "UPDATE coding_tasks SET status='failed' WHERE id=? AND status='creating'", (task_id,)))
+                raise
+            # Mark the worktree's own Git admin directory. A later checkout at the same path gets a fresh
+            # admin directory without this marker, so cleanup can tell Horizon's checkout from a person's.
+            admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+            (admin / "horizon-task").write_text(task_id, encoding="utf-8")
+            self.store._transaction(lambda c: c.execute(
+                "UPDATE coding_tasks SET status='open' WHERE id=? AND status='creating'", (task_id,)))
         return self.task(task_id)
+
+    def _owned_worktree(self, task):
+        """Return the task's worktree path only if it is a real Horizon checkout of the task's repository."""
+        path = Path(task["path"])
+        if path.is_symlink() or not path.is_dir() or path.parent.resolve() != self.root or path.name != task["id"]:
+            return None
+        try:
+            top = Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve()
+            common = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).resolve()
+            source = Path(git(task["repository"], "rev-parse", "--path-format=absolute",
+                              "--git-common-dir").strip()).resolve()
+            admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+            marker_file = admin / "horizon-task"
+            marker = marker_file.read_text(encoding="utf-8").strip() if marker_file.exists() else None
+            if task["status"] == "creating":
+                # A crash before the task was marked open. With or without the marker, only a checkout still
+                # untouched at the base commit is Horizon's to remove. --ignored too: a file such as .env added
+                # since is ignored by Git but is still someone's data.
+                head = git(path, "rev-parse", "HEAD").strip()
+                dirty = git(path, "status", "--porcelain", "--untracked-files=all", "--ignored").strip()
+                untouched = head == task["base"] and not dirty
+                if marker is None and untouched:
+                    marker = task["id"]  # Under the root lock only Horizon creates checkouts at this fresh path.
+                elif not untouched:
+                    marker = None
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+        return path if top == path.resolve() and common == source and marker == task["id"] else None
+
+    def reconcile(self):
+        """Bring task records and their worktrees back in line after a crash.
+
+        Call this at startup, before any run or task creation. It only touches worktrees recorded in
+        this database's coding_tasks, and only after checking each one is a real checkout of its task's
+        repository under Horizon's root. Unrecorded directories under the root are reported, never removed.
+        """
+        with self._root_lock():
+            return self._reconcile()
+
+    def _reconcile(self):
+        report = {"cleaned": [], "missing": [], "abandoned": [], "unrecorded": [], "errors": []}
+        tasks = self.tasks()
+        for task in tasks:
+            path = Path(task["path"])
+            present = path.exists() or path.is_symlink()
+            if task["status"] in ("accepted", "discarded", "creating", "failed") and present:
+                owned = self._owned_worktree(task)
+                if owned is None:
+                    report["errors"].append({"task_id": task["id"],
+                                             "error": "Path is not this task's Horizon worktree; left in place"})
+                    continue
+                try:
+                    git(task["repository"], "worktree", "remove", "--force", str(owned))
+                    report["cleaned"].append(task["id"])
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    report["errors"].append({"task_id": task["id"], "error": str(exc)[:300]})
+                    continue
+            if task["status"] == "creating":
+                self.store._transaction(lambda c, tid=task["id"]: c.execute(
+                    "UPDATE coding_tasks SET status='failed' WHERE id=? AND status='creating'", (tid,)))
+                report["abandoned"].append(task["id"])
+            elif task["status"] == "open" and not present:
+                self.store._transaction(lambda c, tid=task["id"]: c.execute(
+                    "UPDATE coding_tasks SET status='missing' WHERE id=? AND status='open'", (tid,)))
+                report["missing"].append(task["id"])
+        recorded = {Path(task["path"]).name for task in tasks}
+        if self.root.is_dir():
+            report["unrecorded"] = sorted(child.name for child in self.root.iterdir()
+                                          if child.name not in recorded and child.name != ".horizon-lock")
+        return report
 
     def _diff(self, task):
         if task["status"] == "discarded":
@@ -154,17 +388,21 @@ class Workspaces:
                     commit = existing
                 else:
                     git(task["repository"], "update-ref", f"refs/heads/{task['branch']}", commit, "0" * len(commit))
-            elif Path(task["path"]).exists():
-                git(task["repository"], "worktree", "remove", "--force", task["path"])
+            elif (owned := self._owned_worktree(task)) is not None:
+                git(task["repository"], "worktree", "remove", "--force", str(owned))
             conn.execute("UPDATE coding_tasks SET status=?,commit_id=? WHERE id=?", (decision, commit, task_id))
             return {**task, "status": decision, "commit_id": commit}
-        result = self.store._transaction(decide)
-        if result and decision == "accepted" and Path(result["path"]).exists():
-            try:
-                git(result["repository"], "worktree", "remove", "--force", result["path"])
-            except (ValueError, OSError, subprocess.TimeoutExpired):
-                return {**result, "cleanup_pending": True}
-        return result
+        # Hold the root lock across checking and removing a checkout, so a concurrent retry or startup
+        # cleanup cannot remove what another instance put at the same path in between.
+        with self._root_lock():
+            result = self.store._transaction(decide)
+            owned = self._owned_worktree(result) if result and decision == "accepted" else None
+            if owned is not None:
+                try:
+                    git(result["repository"], "worktree", "remove", "--force", str(owned))
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    return {**result, "cleanup_pending": True}
+            return result
 
 
 def schema(name, description, properties, required):
@@ -173,9 +411,13 @@ def schema(name, description, properties, required):
 
 
 class CodingTools(Toolbox):
-    def __init__(self, path, verification, verification_seconds=60):
+    def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
+                 private_roots=()):
         super().__init__(path)
+        self.private_roots = tuple(private_roots)
         self.verification = verification
+        self.bound_checks = bound_checks
+        self.sandbox = sandbox or {}
         self.verification_seconds = verification_seconds
 
     def schemas(self):
@@ -184,8 +426,9 @@ class CodingTools(Toolbox):
                             {key: {"type": "string"} for key in ("path", "before", "after")}, ["path", "before", "after"]))
         tools.append(schema("apply_patch", "Apply a unified git diff to this task workspace",
                             {"patch": {"type": "string"}}, ["patch"]))
-        if self.verification:
-            tools.append(schema("run_verification", "Run the user-configured check against named acceptance criteria",
+        if self.verification or self.bound_checks:
+            tools.append(schema("run_verification", "Run the user-approved check bound to the named acceptance criteria. "
+                                "Criteria with different checks must be verified in separate calls.",
                                 {"criteria": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
                                 ["criteria"]))
         return tools
@@ -201,23 +444,41 @@ class CodingTools(Toolbox):
                 except asyncio.CancelledError:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
-            if name == "run_verification" and self.verification:
+            command = arguments.get("_argv") or self.verification if name == "run_verification" else None
+            if name == "run_verification" and command:
                 bubblewrap = shutil.which("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
-                argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
-                        "--ro-bind", "/usr", "/usr",
-                        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                        "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
-                        "--tmpfs", "/tmp", "--ro-bind", str(self.workspace), "/workspace", "--chdir", "/workspace",
-                        "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp"]
-                # Bubblewrap reports a command's exit separately from setup and exec failures.
-                with tempfile.TemporaryFile() as status_file:
+                # Validate the mounts again just before launch, so a path changed since the run was
+                # requested (or resumed) is refused rather than mounted.
+                if self.sandbox.get("mounts"):
+                    current = sandbox_profile({"mounts": self.sandbox["mounts"]},
+                                              private_roots=self.private_roots).get("mounts", [])
+                    if current != self.sandbox["mounts"]:
+                        return {"error": "A sandbox mount changed since it was approved; nothing was run"}
+                with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
+                        tempfile.TemporaryFile() as status_file:
+                    if self.sandbox.get("workspace") == "scratch":
+                        await asyncio.to_thread(_scratch_copy, self.workspace, scratch)
+                        workspace_mount = ["--bind", scratch, "/workspace"]
+                    else:
+                        workspace_mount = ["--ro-bind", str(self.workspace), "/workspace"]
+                    argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+                            "--ro-bind", "/usr", "/usr",
+                            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                            "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
+                            "--tmpfs", "/tmp", *workspace_mount, "--chdir", "/workspace",
+                            "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+                    for mount in self.sandbox.get("mounts", []):
+                        argv.extend(["--ro-bind", mount, mount])
+                    # Bubblewrap reports a command's exit separately from setup and exec failures.
                     fd = status_file.fileno()
-                    argv.extend(["--json-status-fd", str(fd), "--", *self.verification])
+                    argv.extend(["--json-status-fd", str(fd), "--", *command])
+                    limits = {name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}
                     result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                                 "PYTHONDONTWRITEBYTECODE": "1"},
-                                                     timeout=self.verification_seconds, pass_fds=(fd,))
+                                                     timeout=self.verification_seconds, pass_fds=(fd,),
+                                                     limits=limits, cwd=scratch)
                     status_file.seek(0)
                     try:
                         reports = [json.loads(line) for line in status_file.read(8192).splitlines()]
@@ -226,7 +487,9 @@ class CodingTools(Toolbox):
                 result["command_completed"] = any(
                     isinstance(report, dict) and type(report.get("exit-code")) is int
                     and report["exit-code"] == result["returncode"] for report in reports)
-                result["argv"] = self.verification
+                result["argv"] = command
+                if self.sandbox:
+                    result["sandbox"] = self.sandbox
                 return result
             return await super().execute(name, arguments) if name in {
                 "list_files", "read_file", "search_code", "browser_search", "browser_open"} else {

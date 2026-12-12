@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import sys
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -30,6 +31,8 @@ def message_options(parser, *, new=True):
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--criteria", action="append", help="One explicit acceptance criterion. Repeat as needed.")
+    parser.add_argument("--plan", type=json.loads, dest="plan",
+                        help='Edited checklist as JSON, e.g. \'[{"description":"Adds two numbers","check":["python3","-m","unittest","tests.test_add"]}]\'')
     parser.add_argument("--ignore-memory", dest="memory_overrides", action="append", metavar="KEY",
                         help="Ignore a saved memory topic for this run. Repeat as needed.")
     parser.add_argument("--budgets", type=json.loads, help="JSON object overriding execution budgets")
@@ -52,15 +55,32 @@ def parser():
             options(actions[action], "id")
         options(actions["rename"], "id title")
         message_options(actions["send"])
-    actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start")
+    actions = subcommands(groups.add_parser("run"), "list show watch cancel resume artifact outcome start uncertain resolve export")
     actions["list"].add_argument("--thread")
+    actions["list"].add_argument("--limit", type=int, default=50, help="Newest runs to list, at most 500")
     actions["watch"].add_argument("--after", type=int, default=0, help="Only stream events after this cursor")
-    for action in ("show", "watch", "cancel", "resume", "artifact", "outcome"):
+    for action in ("show", "watch", "cancel", "resume", "artifact", "outcome", "uncertain", "resolve", "export"):
         options(actions[action], "id")
+    actions["export"].add_argument("--output", help="Write the export to this file instead of printing it")
+    options(actions["resolve"], "step")
+    actions["resolve"].add_argument("outcome", choices=("applied", "not_applied"),
+                                    help="What you found when you inspected the workspace")
+    actions["resolve"].add_argument("--note", default="")
     actions["resume"].add_argument("--wait", action="store_true")
     options(actions["artifact"], "step")
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
     message_options(actions["start"])
+    actions = subcommands(groups.add_parser("eval", help="Compare models on repository tasks, headless"), "run")
+    actions["run"].add_argument("--target", action="append", required=True, metavar="PROVIDER:MODEL",
+                                help="Model to evaluate, e.g. ollama:qwen3:4b-instruct. Repeat to compare.")
+    actions["run"].add_argument("--suite", help="Suite JSON file. Defaults to the built-in repair suite.")
+    actions["run"].add_argument("--repeat", type=int, default=1, help="Attempts per task and model")
+    actions["run"].add_argument("--output", help="Write the full JSON report here")
+    actions["run"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
+    actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
+    actions["draft"].add_argument("message", help="Task text, or - to read stdin")
+    actions["draft"].add_argument("--provider")
+    actions["draft"].add_argument("--model")
     actions = subcommands(groups.add_parser("model"), "list select")
     options(actions["select"], "provider model")
     actions["select"].add_argument("--thread", help="Save the model to a specific thread")
@@ -92,10 +112,12 @@ def parser():
         actions["create"].add_argument(f"--{flag}", required=True)
     actions = subcommands(groups.add_parser("repo"), "list add")
     options(actions["add"], "path")
-    actions = subcommands(groups.add_parser("code"), "list start review accept discard")
+    actions = subcommands(groups.add_parser("code"), "list start review accept discard reconcile")
     options(actions["start"], "repository")
     message_options(actions["start"], new=False)
     actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\'')
+    actions["start"].add_argument("--sandbox", type=json.loads,
+                                  help='Verification sandbox, e.g. \'{"workspace":"scratch","mounts":["/opt/venv"],"memory_mb":2048}\'')
     for action in ("review", "accept", "discard"):
         options(actions[action], "id")
     actions["accept"].add_argument("--digest", required=True, help="Digest returned by code review")
@@ -142,7 +164,7 @@ class Client:
                 self.check(response)
             for line in response.iter_lines():
                 if line.startswith("data: "):
-                    print(json.dumps(json.loads(line[6:]), ensure_ascii=False), flush=True)
+                    print(json.dumps(json.loads(line[6:]), ensure_ascii=_ascii_only()), flush=True)
         return self.call("GET", f"runs/{quote(run_id, safe='')}")["run"]
 
     def selected(self, requested=None):
@@ -158,7 +180,7 @@ class Client:
 
 
 def output(value):
-    print(json.dumps(value, ensure_ascii=False, indent=2), flush=True)
+    print(json.dumps(value, ensure_ascii=_ascii_only(), indent=2), flush=True)
 
 
 def fields(args, names):
@@ -185,7 +207,11 @@ def send(client, args, mode=None):
         conversation = client.call("GET", f"conversations/{quote(thread, safe='')}")["conversation"]
         if conversation.get("agents"):
             raise ValueError("Saved agent conversations cannot use coding tasks; select or create an unbound coding conversation")
+    if getattr(args, "plan", None) is not None and args.criteria:
+        raise ValueError("Choose either --criteria or --plan")
     payload = {"content": goal, **fields(args, "agent provider model criteria budgets")}
+    if getattr(args, "plan", None) is not None:
+        payload["criteria"] = args.plan
     if getattr(args, "memory_overrides", None):
         payload["memory_overrides"] = args.memory_overrides
     if mode:
@@ -198,6 +224,8 @@ def send(client, args, mode=None):
         payload["task_id"] = task["id"]
         if args.verify is not None:
             payload["verification"] = args.verify
+        if args.sandbox is not None:
+            payload["sandbox"] = args.sandbox
     result = client.call("POST", f"conversations/{quote(thread, safe='')}/runs", payload)
     client.select(thread)
     if task:
@@ -236,7 +264,7 @@ def dispatch(client, args):
             thread = client.selected(args.thread)
             if not thread:
                 raise ValueError("Select a thread or pass --thread")
-            return {"runs": client.call("GET", f"conversations/{quote(thread, safe='')}")["runs"]}
+            return client.call("GET", f"conversations/{quote(thread, safe='')}/runs", limit=args.limit)
         if action == "show":
             return client.call("GET", f"runs/{ident}")
         if action == "watch":
@@ -245,8 +273,22 @@ def dispatch(client, args):
             return client.call("GET", f"runs/{ident}/artifacts/{quote(args.step, safe='')}")
         if action == "outcome":
             return client.call("POST", f"runs/{ident}/outcome", {"outcome": args.outcome})
+        if action == "uncertain":
+            return client.call("GET", f"runs/{ident}/uncertain")
+        if action == "export":
+            exported = client.call("GET", f"runs/{ident}/export")
+            if args.output:
+                Path(args.output).write_text(json.dumps(exported, indent=2), encoding="utf-8")
+                return {"exported": args.output, "runs": len(exported["lineage"])}
+            return exported
+        if action == "resolve":
+            return client.call("POST", f"runs/{ident}/steps/{quote(args.step, safe='')}/resolution",
+                               {"outcome": args.outcome, "note": args.note})
         result = client.call("POST", f"runs/{ident}/{action}")
         return follow(client, result, args.wait) if action == "resume" else result
+    if group == "plan":
+        goal = sys.stdin.read() if args.message == "-" else args.message
+        return client.call("POST", "plan/draft", {"content": goal, **fields(args, "provider model")})
     if group == "model":
         if action == "select":
             path = f"conversations/{quote(args.thread, safe='')}/model" if args.thread else "models/default"
@@ -291,16 +333,53 @@ def dispatch(client, args):
         return client.call("GET", "coding/tasks")
     if action == "review":
         return client.call("GET", f"coding/tasks/{ident}/review")
+    if action == "reconcile":
+        return client.call("GET", "coding/reconcile")
     payload = {"decision": "accepted", "digest": args.digest} if action == "accept" else {"decision": "discarded"}
     return client.call("POST", f"coding/tasks/{ident}/decision", payload)
 
 
+def _ascii_only():
+    """JSON escapes keep output valid JSON on a console that cannot encode every character."""
+    return (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "") not in ("utf8", "utf16", "utf32")
+
+
+def run_eval(args):
+    """Run an evaluation in this process; it needs no server and touches no Horizon data."""
+    import asyncio
+
+    from .evaluation import evaluate, load_suite, markdown
+    try:
+        report = asyncio.run(evaluate(load_suite(args.suite), args.target, repeat=args.repeat,
+                                       provider_timeout=args.provider_timeout))
+        if args.output:
+            Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except (ValueError, OSError) as exc:
+        print(f"horizon: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    text = markdown(report)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "replace").decode(encoding))  # Suite and model names may not fit a narrow console.
+    ungraded = sum(row["grading_errors"] for row in report["summary"])
+    if ungraded:
+        print(f"horizon: {ungraded} attempt(s) could not be graded; see grade_error in the report", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):  # Plain messages may not fit a narrow console encoding.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     args = parser().parse_args(sys.argv[1:] if argv is None else argv)
     if args.group == "serve":
         from .__main__ import serve
         serve(args.port)
         return 0
+    if args.group == "eval":
+        return run_eval(args)
     try:
         client = Client(args.url)
         with client.http:

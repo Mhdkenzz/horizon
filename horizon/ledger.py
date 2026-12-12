@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+import time
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
@@ -70,6 +72,13 @@ CREATE TABLE IF NOT EXISTS conversation_commitments (
     text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', task_id TEXT, run_id TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_leases (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    owner TEXT NOT NULL, expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_cancellations (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, requested_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
@@ -83,7 +92,9 @@ DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_
                    "verification_seconds": 60}
 CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
-                 "context_chars": (8000, 24000), "verification_seconds": (1, 600)}
+                 "context_chars": (8000, 24000), "verification_seconds": (1, 600),
+                 "context_tokens": (2000, 400_000)}
+LEASE_SECONDS = 30
 
 
 def budgets_for(mode, overrides):
@@ -107,14 +118,24 @@ def event(conn, run_id, kind, data, now):
                  (run_id, kind, encode(data), now))
 
 
+class RunInactive(RuntimeError):
+    """The run was finished, recovered or cancelled, so its worker must stop."""
+
+
 class Ledger:
     def __init__(self, store: Store):
         self.store = store
         with store._connection() as conn:
             conn.executescript(SCHEMA)
+            if "check_command" not in {row["name"] for row in conn.execute("PRAGMA table_info(criteria)")}:
+                try:
+                    conn.execute("ALTER TABLE criteria ADD COLUMN check_command TEXT")
+                except sqlite3.OperationalError as exc:  # Another process added it first.
+                    if "duplicate column" not in str(exc):
+                        raise
 
     def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None,
-              request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False):
+              request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False, owner=None):
         run_id, now = str(uuid.uuid4()), _now()
         fingerprint = request_fingerprint or hashlib.sha256(encode({
             "conversation_id": conversation_id, "provider": provider, "model": model, "mode": mode,
@@ -143,6 +164,10 @@ class Ledger:
                 parent = conn.execute("SELECT conversation_id FROM runs WHERE id=?", (parent_id,)).fetchone()
                 if not parent or parent["conversation_id"] != conversation_id:
                     raise ValueError("Parent run must belong to the same conversation")
+                newest = conn.execute("SELECT id FROM runs WHERE conversation_id=? ORDER BY created_at DESC,rowid DESC "
+                                      "LIMIT 1", (conversation_id,)).fetchone()
+                if newest and newest["id"] != parent_id:
+                    raise ValueError("Resume from the thread's latest run")
             if conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
                             (conversation_id,)).fetchone():
                 raise ValueError("Restore the archived thread before starting a run")
@@ -172,11 +197,16 @@ class Ledger:
                 conn.execute("INSERT INTO messages VALUES (?, ?, 'user', ?, NULL, ?)",
                              (str(uuid.uuid4()), conversation_id, goal, now))
             else:
-                conn.execute(
-                    "INSERT INTO criteria(id,run_id,description,status,evidence,note) "
-                    "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL "
-                    "FROM criteria WHERE run_id=? ORDER BY rowid", (run_id, parent_id)
-                )
+                origin = conn.execute("SELECT r.mode, i.task_id FROM runs r LEFT JOIN run_inputs i ON i.run_id=r.id "
+                                      "WHERE r.id=?", (parent_id,)).fetchone()
+                # A continuation keeps its parent's checklist (and each criterion's own check) only when it
+                # works on the same task in the same mode and brings no checklist of its own.
+                if origin and origin["mode"] == mode and origin["task_id"] == task_id and not config.get("criteria"):
+                    conn.execute(
+                        "INSERT INTO criteria(id,run_id,description,status,evidence,note,check_command) "
+                        "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL, check_command "
+                        "FROM criteria WHERE run_id=? ORDER BY rowid", (run_id, parent_id)
+                    )
             conn.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, conversation_id))
             run_data = {"conversation_id": conversation_id, "mode": mode, "provider": provider,
                         "model": model, "parent_id": parent_id}
@@ -184,6 +214,10 @@ class Ledger:
                 run_data["agent"] = config["bound_agent"]
             if config.get("agent_profiles"):
                 run_data["agents"] = [member["name"] for member in config["agent_profiles"]]
+            if owner:
+                # Claimed in the same transaction that creates the run, so no other worker's recovery
+                # can see it running without an owner.
+                conn.execute("INSERT INTO run_leases VALUES (?,?,?)", (run_id, owner, time.time() + LEASE_SECONDS))
             event(conn, run_id, "run_started", run_data, now)
         self.store._transaction(insert)
         run = self.store.get_run(result["run_id"])
@@ -201,13 +235,20 @@ class Ledger:
             raise ValueError("Run request ID was already used for a different request")
         return self.store.get_run(existing["run_id"])
 
-    def finish(self, run_id, status, *, error=None, episode=None):
+    def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None):
         now = _now()
+        finished = []
         def finish(conn):
             run = conn.execute("SELECT * FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone()
             if not run:
                 return
+            if only_if_lease_expired_at is not None and conn.execute(
+                    "SELECT 1 FROM run_leases WHERE run_id=? AND expires_at > ?",
+                    (run_id, only_if_lease_expired_at)).fetchone():
+                return  # Renewed since recovery looked; its worker is alive.
+            finished.append(run_id)
             conn.execute("UPDATE runs SET status=?,error=?,updated_at=? WHERE id=?", (status, error, now, run_id))
+            conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
             conn.execute("UPDATE run_steps SET status='unknown',finished_at=? WHERE run_id=? AND status='running'",
                          (now, run_id))
             if episode is not None and status == "completed":
@@ -215,17 +256,108 @@ class Ledger:
                     "INSERT INTO episodes VALUES (?, ?, ?, ?, ?, 'unrated', ?, ?)",
                     (str(uuid.uuid4()), run_id, run["conversation_id"], *episode, now, now)
                 )
+            conn.execute("DELETE FROM run_cancellations WHERE run_id=?", (run_id,))
             event(conn, run_id, TERMINAL[status], {"status": status, **({"error": error} if error else {})}, now)
         self.store._transaction(finish)
         self.store._notify_run(run_id)
+        return bool(finished)
 
-    def recover(self):
-        ids = []
+    def recover(self, now=None, *, exclude_owner=None, exclude_runs=()):
+        """Interrupt running runs whose worker is gone: no lease, or a lease that was not renewed.
+
+        A run whose lease is still current belongs to a live worker sharing this database and is left alone.
+        Each interruption re-checks the lease in its own transaction, so a renewal that lands after this
+        scan wins. ``exclude_owner`` skips every run of that worker; ``exclude_runs`` skips the runs the caller
+        is still executing, so its own runs whose task ended without recording a result are recovered too.
+        """
+        now = time.time() if now is None else now
         with self.store._connection() as conn:
-            ids = [row["id"] for row in conn.execute("SELECT id FROM runs WHERE status='running'")]
-        for run_id in ids:
-            self.finish(run_id, "interrupted", error="Process restarted")
-        return len(ids)
+            ids = [row["id"] for row in conn.execute(
+                "SELECT r.id FROM runs r LEFT JOIN run_leases l ON l.run_id=r.id "
+                "WHERE r.status='running' AND (l.run_id IS NULL OR l.expires_at <= ?) "
+                "AND (l.owner IS NULL OR l.owner IS NOT ?)", (now, exclude_owner))]
+        ids = [run_id for run_id in ids if run_id not in set(exclude_runs)]
+        return sum(bool(self.finish(run_id, "interrupted", error="Process restarted",
+                                    only_if_lease_expired_at=now)) for run_id in ids)
+
+    def request_cancel(self, run_id):
+        """Ask whichever worker owns a running run to cancel it."""
+        def request(conn):
+            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
+                return False
+            conn.execute("INSERT OR IGNORE INTO run_cancellations VALUES (?,?)", (run_id, _now()))
+            return True
+        return self.store._transaction(request)
+
+    def lease(self, run_id, owner, seconds=LEASE_SECONDS):
+        """Claim a running run for one worker. Fails if another worker holds a current lease."""
+        now = time.time()
+        def claim(conn):
+            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
+                raise RunInactive("Only a running run can be leased")
+            held = conn.execute("SELECT owner, expires_at FROM run_leases WHERE run_id=?", (run_id,)).fetchone()
+            if held and held["owner"] != owner and held["expires_at"] > now:
+                raise RuntimeError("Another worker owns this run")
+            conn.execute("INSERT INTO run_leases VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
+                         "owner=excluded.owner, expires_at=excluded.expires_at", (run_id, owner, now + seconds))
+        self.store._transaction(claim)
+
+    def renew(self, owner, seconds=LEASE_SECONDS, run_ids=None):
+        """Extend this worker's leases on running runs (only ``run_ids`` when given, so a run whose task
+        ended without recording a result is left to expire and be recovered). Returns the run ids still held
+        and those whose cancellation was requested from another worker."""
+        def renew(conn):
+            only = "" if run_ids is None else f" AND run_id IN ({','.join('?' * len(run_ids))})"
+            conn.execute("UPDATE run_leases SET expires_at=? WHERE owner=? AND run_id IN "
+                         "(SELECT id FROM runs WHERE status='running')" + only,
+                         (time.time() + seconds, owner, *(run_ids or ())))
+            held = {row["run_id"] for row in conn.execute(
+                "SELECT l.run_id FROM run_leases l JOIN runs r ON r.id=l.run_id "
+                "WHERE l.owner=? AND r.status='running'", (owner,))}
+            cancel = {row["run_id"] for row in conn.execute(
+                "SELECT c.run_id FROM run_cancellations c JOIN run_leases l ON l.run_id=c.run_id WHERE l.owner=?",
+                (owner,))}
+            return held, cancel
+        return self.store._transaction(renew)
+
+    def uncertain_steps(self, run_id):
+        """Mutating steps in this run's lineage whose outcome was never confirmed."""
+        return [{"run_id": origin, "step_id": step["id"], "name": step["name"], "input": step["input"],
+                 "started_at": step["started_at"]}
+                for origin in self.task_lineage(run_id) for step in self.steps(origin)
+                if step["mutates"] and step["status"] not in ("succeeded", "failed")]
+
+    def resolve_step(self, run_id, step_id, outcome, note=""):
+        """Record a person's inspection of a mutation whose outcome is unknown.
+
+        ``applied`` marks it succeeded, so an identical call on resume reuses this receipt instead of
+        repeating it. ``not_applied`` marks it failed, so resume may try it again.
+        """
+        if outcome not in ("applied", "not_applied"):
+            raise ValueError("Outcome must be applied or not_applied")
+        note = (note or "").strip()[:400]
+        now = _now()
+        def resolve(conn):
+            step = conn.execute("SELECT s.*, r.status AS run_status FROM run_steps s JOIN runs r ON r.id=s.run_id "
+                                "WHERE s.id=? AND s.run_id=?", (step_id, run_id)).fetchone()
+            if not step:
+                return None
+            if step["run_status"] == "running":
+                raise ValueError("Wait for the run to stop before resolving its steps")
+            if not step["mutates"] or step["status"] in ("succeeded", "failed"):
+                raise ValueError("Only an action with an unknown outcome can be resolved")
+            result = {"resolution": outcome, "resolved_by": "user", **({"note": note} if note else {})}
+            conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=?",
+                         ("succeeded" if outcome == "applied" else "failed", encode(result), now, step_id))
+            if outcome == "applied" and step["name"] in ("apply_patch", "replace_text", "write_file", "run_command"):
+                conn.execute("UPDATE criteria SET status='pending',evidence=NULL,"
+                             "note='Workspace changed; verify again' WHERE run_id=? AND status='verified'", (run_id,))
+            event(conn, run_id, "step_resolved", {"step_id": step_id, "name": step["name"], **result}, now)
+            return {"step_id": step_id, "name": step["name"], **result}
+        resolved = self.store._transaction(resolve)
+        if resolved:
+            self.store._notify_run(run_id)
+        return resolved
 
     def inputs(self, run_id):
         with self.store._connection() as conn:
@@ -257,19 +389,31 @@ class Ledger:
             run_id = inputs["parent_id"] if inputs else None
         return list(reversed(lineage))
 
+    def task_lineage(self, run_id):
+        """The run's lineage restricted to runs in the same workspace: other tasks' actions say nothing here."""
+        task = (self.inputs(run_id) or {}).get("task_id")
+        return [origin for origin in self.lineage(run_id) if (self.inputs(origin) or {}).get("task_id") == task]
+
     def begin_step(self, run_id, kind, name, agent, data, *, mutates=False):
         step_id, now = str(uuid.uuid4()), _now()
-        self.store._transaction(lambda c: c.execute(
-            "INSERT INTO run_steps VALUES (?, ?, ?, ?, ?, 'running', ?, ?, NULL, ?, NULL)",
-            (step_id, run_id, kind, name, agent, int(mutates), encode(data), now)))
+        def insert(conn):
+            # A worker that lost its run (recovered or cancelled elsewhere) must not record new actions.
+            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
+                raise RunInactive("This run is no longer active")
+            conn.execute("INSERT INTO run_steps VALUES (?, ?, ?, ?, ?, 'running', ?, ?, NULL, ?, NULL)",
+                         (step_id, run_id, kind, name, agent, int(mutates), encode(data), now))
+        self.store._transaction(insert)
         return step_id
 
     def finish_step(self, step_id, status, result, *, artifact=None):
         def finish(conn):
+            # Once a step's outcome was settled elsewhere (recovery marked it unknown, then a person may have
+            # resolved it), a late write from the worker that lost the run must not overwrite it.
+            if not conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=? AND status='running'",
+                                (status, encode(result), _now(), step_id)).rowcount:
+                raise RunInactive("This step's run stopped before the step finished")
             if artifact is not None:
                 conn.execute("INSERT INTO run_artifacts VALUES (?, ?)", (step_id, encode(artifact)))
-            conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=?",
-                         (status, encode(result), _now(), step_id))
             if status == "succeeded":
                 conn.execute("UPDATE criteria SET status='pending', evidence=NULL,note='Workspace changed; verify again' "
                              "WHERE status='verified' AND run_id=(SELECT run_id FROM run_steps WHERE id=? "
@@ -296,7 +440,11 @@ class Ledger:
 
     def criteria(self, run_id):
         with self.store._connection() as conn:
-            return [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
+            rows = [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
+        for row in rows:
+            command = row.pop("check_command", None)
+            row["check"] = json.loads(command) if command else None
+        return rows
 
     def commitments(self, conversation_id, *, task_id=None, run_id=None, open_only=False, applicable=False):
         with self.store._connection() as conn:
@@ -336,13 +484,60 @@ class Ledger:
             return True
         return self.store._transaction(update)
 
-    def set_plan(self, run_id, descriptions):
+    def set_plan(self, run_id, items):
+        """Save the checklist once. Items are descriptions or {"description", "check"} objects."""
+        rows = []
+        for item in items:
+            if isinstance(item, dict):
+                check = item.get("check")
+                rows.append((uuid.uuid4().hex, run_id, item["description"], encode(check) if check else None))
+            else:
+                rows.append((uuid.uuid4().hex, run_id, item, None))
         def write(conn):
             if conn.execute("SELECT 1 FROM criteria WHERE run_id=?", (run_id,)).fetchone():
                 return
-            conn.executemany("INSERT INTO criteria(id,run_id,description) VALUES (?,?,?)",
-                             [(uuid.uuid4().hex, run_id, text) for text in descriptions])
+            conn.executemany("INSERT INTO criteria(id,run_id,description,check_command) VALUES (?,?,?,?)", rows)
         self.store._transaction(write)
+
+    def criterion_command(self, run_id, criterion):
+        """The approved command that can prove a criterion: its own check, else the run's shared one."""
+        if criterion.get("check"):
+            return criterion["check"]
+        return ((self.inputs(run_id) or {}).get("config") or {}).get("verification")
+
+    def coverage(self, run_id):
+        """Report which command can prove each criterion and what the latest evidence shows."""
+        criteria = self.criteria(run_id)
+        steps = {step["id"]: step for step in self.steps(run_id)}
+        commands = [self.criterion_command(run_id, item) for item in criteria]
+        sharing = {}
+        for command in commands:
+            if command:
+                sharing[encode(command)] = sharing.get(encode(command), 0) + 1
+        report, warnings = [], []
+        run = self.store.get_run(run_id)
+        coding = bool(run) and run["mode"] == "coding"  # Other runs prove criteria with ordinary tool receipts.
+        for item, command in zip(criteria, commands):
+            evidence = steps.get(item["evidence"]) if item.get("evidence") else None
+            entry = {"criterion_id": item["id"], "description": item["description"], "status": item["status"],
+                     "command": command, "own_check": bool(item.get("check")),
+                     "shared_with": sharing.get(encode(command), 0) - 1 if command else 0,
+                     "evidence": item.get("evidence"),
+                     "evidence_command": (evidence["input"].get("command")
+                                          or (self.artifact(run_id, evidence["id"]) or {}).get("argv")) if evidence else None,
+                     "evidence_outcome": (evidence.get("result") or {}).get("outcome") if evidence else None}
+            report.append(entry)
+            if not coding:
+                continue
+            if not command:
+                warnings.append({"criterion_id": item["id"], "warning": "no_check",
+                                 "message": "No approved command can verify this criterion"})
+            elif entry["shared_with"]:
+                warnings.append({"criterion_id": item["id"], "warning": "shared_check",
+                                 "message": "One command's exit status is the only evidence for this and "
+                                            f"{entry['shared_with']} other criteria; give it its own check to "
+                                            "prove it separately"})
+        return {"criteria": report, "warnings": warnings}
 
     def check(self, run_id, criterion_id, step_id, note):
         def update(conn):
@@ -356,11 +551,17 @@ class Ledger:
             ).fetchone()
             inputs = conn.execute("SELECT r.mode FROM runs r WHERE r.id=?", (run_id,)).fetchone()
             coding = inputs["mode"] == "coding"
-            if not step or step["kind"] != "tool" or (coding and step["name"] != "run_verification"):
+            bound = bool(criterion["check_command"])
+            if not step or step["kind"] != "tool" or ((coding or bound) and step["name"] != "run_verification"):
                 return {"error": "Provide a successful verification step from this run" if coding
                         else "Provide a successful tool step from this run"}
             if coding and criterion_id not in json.loads(step["input"]).get("criteria", []):
                 return {"error": "The verification step did not name this criterion"}
+            if coding or bound:
+                saved = dict(criterion)
+                saved["check"] = json.loads(saved["check_command"]) if saved.get("check_command") else None
+                if json.loads(step["input"]).get("command") != self.criterion_command(run_id, saved):
+                    return {"error": "This step ran a different command from the check bound to this criterion"}
             if coding and any(criterion_id in json.loads(row["input"]).get("criteria", []) for row in conn.execute(
                     "SELECT input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification'",
                     (run_id, step["seq"]))):
@@ -378,4 +579,4 @@ class Ledger:
         if not run:
             return None
         return {"run": run, "inputs": self.inputs(run_id), "criteria": self.criteria(run_id),
-                "steps": self.steps(run_id)}
+                "coverage": self.coverage(run_id), "steps": self.steps(run_id)}

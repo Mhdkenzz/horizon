@@ -25,6 +25,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -49,7 +50,7 @@ public final class ArcTaskService extends Service {
     private static final int PROGRESS_ID = 420;
     private static final int RESULT_ID = 421;
     private static final String DIAGNOSTICS = "harness_diagnostics_v1";
-    private static final String LEARNING = "harness_routing_learning_v1";
+    private static final String LEARNING = "harness_routing_learning_v2";
     private static final String APPROVAL = "harness_approval_v1";
     private static final String SPECS = "harness_specs_v1";
     private static final String DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free";
@@ -61,6 +62,15 @@ public final class ArcTaskService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final Map<ArcOrchestrator.Job, Update> jobs = new LinkedHashMap<>();
+    // Agent results already saved to this turn. Only the worker thread touches it.
+    private final List<ArcDelivery.Shown> delivered = new ArrayList<>();
+    // True while the turn asks for latest, current or today's information, whether or not it is graded, so a Boris
+    // answer is labelled unchecked even when grading is skipped. Only the worker thread uses it.
+    private boolean currentTurn;
+    // The turn's evidence check found a shown Boris answer unsupported.
+    private boolean evidenceFailed;
+    // The reply is the harness fallback, which appends raw agent output.
+    private boolean rawFallback;
     private SharedPreferences journal;
     private NotificationManager notifications;
     private TextToSpeech tts;
@@ -148,6 +158,13 @@ public final class ArcTaskService extends Service {
         String reply = "Arc couldn't complete the request.";
         boolean saved = false;
         jobs.clear();
+        delivered.clear();
+        evidenceFailed = false;
+        rawFallback = false;
+        // Labelling only: the planner may shorten the query it sends ("price of gold"), so the prompt's own wording
+        // ("right now") decides too. The answer gate stays the narrower isCurrentResearch.
+        currentTurn = ArcRoutingLearning.isTimeSensitiveLookup(prompt);
+        String spoken = ArcDelivery.speakable(reply);
         try (ChatMemoryStore memory = new ChatMemoryStore(this)) {
             ArcDelegationSkills.Lessons lessons = loadLessons();
             SharedPreferences settings = getSharedPreferences("settings", MODE_PRIVATE);
@@ -181,6 +198,8 @@ public final class ArcTaskService extends Service {
                         Update result = runJob(job, memory, turn, lessons);
                         record(job.capability.name(), result);
                         reply = ArcOrchestrator.report(job, result);
+                        // A learned shortcut runs no evidence check, so close any unchecked label it showed.
+                        if (ArcDelivery.hasUnchecked(delivered)) reply = ArcDelivery.afterEvidenceCheck(reply, true, delivered);
                         reply = offerRepair(reply, ArcHarness.Tool.HERMES_REQUEST, result, target, settings);
                     }
                 } else if (privateTurn) {
@@ -194,14 +213,25 @@ public final class ArcTaskService extends Service {
                 record("HARNESS", Update.problem(State.FAILED, "", "", Cause.UNKNOWN));
                 reply = "Arc couldn't complete the request. Check your connection and settings, then try again.";
             }
-            memory.completeTurn(turn, reply, System.currentTimeMillis());
+            ArcDelivery.Reply last = ArcDelivery.finalReply(reply, delivered);
+            // The evidence gate used to withhold a reply grading skipped as sensitive. Now that Boris's result is
+            // shown, keep such a reply on this device only and give model history a placeholder instead.
+            // After a failed check, model history keeps the warning and any new text but not Boris's raw answer, as
+            // the evidence gate did before results were shown early.
+            // A fallback reply likewise keeps only its status text: the raw agent output it appends stays on the device.
+            String recall = !evidenceFailed && !rawFallback ? reply : last.saved != null ? last.saved
+                    : evidenceFailed ? ArcDelivery.UNVERIFIED_NOTE : ArcDelivery.SHOWN_RECALL;
+            if (ArcDelivery.borisShown(delivered) && ArcRoutingLearning.sensitiveText(recall)) recall = ArcDelivery.SENSITIVE_RECALL;
+            memory.completeTurn(turn, last.saved, recall, System.currentTimeMillis());
+            spoken = last.spoken;
             saved = true;
         } catch (Exception storageFailure) {
             journal.edit().remove(APPROVAL).apply();
             reply = "Arc couldn't save this exchange. Check the laptop before retrying any desktop request.";
+            spoken = ArcDelivery.speakable(reply);
         }
         journal.edit().putBoolean("in_flight", false).apply();
-        String finalReply = reply;
+        String finalReply = spoken;
         boolean finalSaved = saved;
         main.post(() -> {
             answerSaved = finalSaved;
@@ -209,6 +239,15 @@ public final class ArcTaskService extends Service {
             changed();
             speak(finalReply);
         });
+    }
+
+    // Shows a finished agent result now, before any planner or grading call that could delay or replace it.
+    private void deliver(ChatMemoryStore memory, ChatMemoryStore.Turn turn, ArcDelivery.Shown result) {
+        if (result == null) return;
+        try {
+            memory.addLocalResult(turn, result.message, System.currentTimeMillis());
+            delivered.add(result);
+        } catch (RuntimeException ignored) { /* The final reply still carries the result if this save fails. */ }
     }
 
     private void saveDelivery(ChatMemoryStore memory, ChatMemoryStore.Turn turn, Update update) {
@@ -225,7 +264,7 @@ public final class ArcTaskService extends Service {
             record("HARNESS", Update.problem(State.BLOCKED, "", "", Cause.MODEL_UNAVAILABLE));
             return "Set an OpenRouter API key and tool-capable model in Settings to use Arc.";
         }
-        EnumSet<ArcHarness.Tool> tools = EnumSet.of(ArcHarness.Tool.ARC_WEB);
+        EnumSet<ArcHarness.Tool> tools = EnumSet.noneOf(ArcHarness.Tool.class);
         SlackClient slack = new SlackClient(this, new SecretStore(this));
         if (slack.isConnectedAsArc()) {
             if (SlackTaskClient.configured(settings, false)) tools.add(ArcHarness.Tool.BORIS_LOOKUP);
@@ -235,7 +274,7 @@ public final class ArcTaskService extends Service {
         String binding = binding(settings);
         String learningTarget = learningBinding(settings);
         ArcRoutingLearning learning = loadRoutingLearning(learningTarget);
-        boolean compareResearch = tools.contains(ArcHarness.Tool.BORIS_LOOKUP);
+        boolean gradeResearch = tools.contains(ArcHarness.Tool.BORIS_LOOKUP);
         boolean currentResearch = ArcRoutingLearning.isCurrentResearch(prompt)
                 && !ArcHarness.privateRequest(prompt) && !ArcHarness.liveLaptopRequest(prompt);
         JSONObject specs = object(SPECS);
@@ -244,13 +283,14 @@ public final class ArcTaskService extends Service {
         String hints = (savedSpecs ? "Recent Hermes laptop specs: " + specs.optString("detail") + "\n" : "")
                 + (tools.contains(ArcHarness.Tool.HERMES_REQUEST) ? "" : "Hermes handoffs are not configured.\n")
                 + (tools.contains(ArcHarness.Tool.BORIS_LOOKUP) ? "" : "Boris handoffs are not configured.\n")
-                + learning.hint(prompt, tools, System.currentTimeMillis())
                 + "Recent delivery and completion outcomes:\n" + diagnosticSummary(true);
         // Keep live laptop observations in the local transcript, not recallable model history.
         ChatMemoryStore.ContextSnapshot context = ArcHarness.liveLaptopRequest(prompt) ? null : memory.buildContext(turn, prompt);
         ArcHarness.Planner planner = OpenRouterClient.planner(key, model, prompt, context, tools, hints);
         boolean[] finishedAnswer = {false};
         List<ArcHarness.Result> outcomes = new ArrayList<>();
+        List<ArcHarness.Result> steps = new ArrayList<>();
+        List<String> lookups = new ArrayList<>();
         ArcHarness.Result[] repair = {null};
         long[] started = {SystemClock.elapsedRealtime()};
         String reply = ArcHarness.run(prompt, tools, results -> {
@@ -260,17 +300,14 @@ public final class ArcTaskService extends Service {
         }, (tool, input) -> {
             started[0] = SystemClock.elapsedRealtime();
             switch (tool) {
-                case ARC_WEB:
-                    try {
-                        String lookup = OpenRouterClient.lookup(key, model, input);
-                        return lookup != null ? Update.of(State.COMPLETED, lookup)
-                                : Update.problem(State.BLOCKED, "", "Arc web research returned no sources.", Cause.INVALID_RESULT);
-                    } catch (Exception failure) {
-                        return Update.problem(State.FAILED, "", "Arc couldn't complete the web lookup.", Cause.MODEL_UNAVAILABLE);
-                    }
                 case BORIS_LOOKUP:
                     String publicQuery = input.replaceFirst("(?i)^(?:please )?(?:look up|search (?:the web|online)(?: for)?) +", "");
-                    return runJob(new ArcOrchestrator.Job(Capability.CLOUD_LOOKUP, "Look up " + publicQuery, true), memory, turn, lessons);
+                    // The approved query, as sent to Boris, is what evidence decisions check for time wording.
+                    lookups.add("Look up " + publicQuery);
+                    // A time-sensitive turn keeps its freshness requirement as a flag, even if the planner shortened the
+                    // query away from it, without changing the request that channel authorization checks.
+                    return runJob(new ArcOrchestrator.Job(Capability.CLOUD_LOOKUP, "Look up " + publicQuery, true,
+                            currentTurn), memory, turn, lessons);
                 case HERMES_SPECS:
                     return runJob(new ArcOrchestrator.Job(Capability.LAPTOP_SPECS, ""), memory, turn, lessons);
                 case HERMES_HEALTH:
@@ -283,7 +320,8 @@ public final class ArcTaskService extends Service {
                 default: throw new IllegalStateException("Unsupported tool");
             }
         }, cancelled::get, result -> {
-            if (result.tool == ArcHarness.Tool.ARC_WEB || result.tool == ArcHarness.Tool.BORIS_LOOKUP) outcomes.add(result);
+            if (result.tool == ArcHarness.Tool.BORIS_LOOKUP) outcomes.add(result);
+            if (result.tool != null) steps.add(result);
             record(result.tool == null ? "HARNESS" : result.tool.name(), result.update,
                     Math.max(0L, SystemClock.elapsedRealtime() - started[0]));
             started[0] = SystemClock.elapsedRealtime();
@@ -292,8 +330,11 @@ public final class ArcTaskService extends Service {
             }
             if (ArcHarness.repairable(result.tool, result.update)) repair[0] = result;
         });
+        // Grading scores the first eligible answer, so time-sensitive lookups go first: a background answer such as
+        // "who wrote Hamlet" must not take the only grade from "the time in Paris". The sort is stable.
+        Collections.sort(outcomes, (a, b) -> Boolean.compare(timeMarked(b), timeMarked(a)));
         String[] grades = {null};
-        if ((compareResearch || currentResearch) && finishedAnswer[0] && !cancelled.get()
+        if (gradeResearch && finishedAnswer[0] && !cancelled.get()
                 && learningTarget.equals(learningBinding(settings))) {
             String before = learning.snapshot();
             grades[0] = learning.learn(prompt, outcomes,
@@ -303,15 +344,63 @@ public final class ArcTaskService extends Service {
                 saveObject(LEARNING, learningTarget, after);
             }
         }
-        if (currentResearch && finishedAnswer[0] && !cancelled.get()) {
-            boolean sourceVerified = ArcRoutingLearning.mayPublishCurrentAnswer(prompt, outcomes, grades[0]);
-            record("CURRENT_VERIFY", sourceVerified ? Update.of(State.COMPLETED, "")
-                    : Update.problem(State.BLOCKED, "", "", Cause.INVALID_RESULT));
-            if (!sourceVerified) {
-                reply = "I couldn't verify this current claim against fetched first-party sources, so I won't present it as fact.";
+        // A shown answer labelled unchecked needs the evidence result too, even when the prompt's own wording didn't
+        // mark the turn as time-sensitive (e.g. "look up the time in Paris").
+        boolean uncheckedShown = ArcDelivery.hasUnchecked(delivered);
+        rawFallback = !finishedAnswer[0] || cancelled.get();
+        if (!uncheckedShown && !currentResearch && !lookups.isEmpty() && !ArcDelivery.borisShown(delivered)
+                && ArcRoutingLearning.asksForPresentFacts(prompt) && finishedAnswer[0] && !cancelled.get()) {
+            // A live-fact question Boris returned nothing for: no unchecked summary, only the gate's message and
+            // each step's final status.
+            String statuses = unfinishedSteps(steps);
+            reply = statuses.isEmpty() ? ArcDelivery.UNSUPPORTED_CURRENT : ArcDelivery.UNSUPPORTED_CURRENT + "\n\n" + statuses;
+        } else if (uncheckedShown && (!finishedAnswer[0] || cancelled.get())) {
+            // Planning failed, hit its limit or was cancelled, so no check will run: close the label offline.
+            reply = ArcDelivery.afterEvidenceCheck(reply, true, delivered);
+        } else if ((currentResearch || uncheckedShown) && finishedAnswer[0] && !cancelled.get()) {
+            List<ArcHarness.Result> eligible = ArcRoutingLearning.eligibleResearchAnswers(outcomes);
+            // A gated turn keeps its original gate: publication needs a passing grade, and a skipped grade (e.g. the
+            // reply held an email address) blocks it. Outside a gated turn, a grade that scored an unchecked answer
+            // shown can fail it, even if another went ungraded; without one, the note says Arc can't confirm it.
+            boolean sourceSupported = currentResearch
+                    ? ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, outcomes, grades[0])
+                    : grades[0] == null || !ArcDelivery.scoresUnchecked(delivered, eligible, currentTurn)
+                            || ArcRoutingLearning.allCurrentClaimsSupported(grades[0], eligible.size());
+            // Diagnostics record the gate's decision for gated turns only, exactly as before this change.
+            if (currentResearch) {
+                record("CURRENT_EVIDENCE", sourceSupported ? Update.of(State.COMPLETED, "")
+                        : Update.problem(State.BLOCKED, "", "", Cause.INVALID_RESULT));
             }
+            evidenceFailed = !sourceSupported;
+            // A failed check withholds the planner's synthesis where the turn or a lookup itself asks for time-sensitive
+            // facts, since it may add claims Boris never made. A lookup labelled only because of incidental wording
+            // elsewhere in the prompt ("I installed Python yesterday") keeps its synthesis, after the warning.
+            boolean withhold = !sourceSupported && (currentResearch || ArcRoutingLearning.asksForPresentFacts(prompt)
+                    || ArcDelivery.timeSensitiveLookupShown(delivered));
+            // Withholding the synthesis must not drop another step's final status, such as a Hermes or Boris timeout,
+            // which is only reported in the reply.
+            reply = ArcDelivery.afterEvidenceCheck(withhold ? unfinishedSteps(steps) : reply, sourceSupported, delivered);
         }
         return repair[0] == null ? reply : offerRepair(reply, repair[0].tool, repair[0].update, binding, settings);
+    }
+
+    private static boolean timeMarked(ArcHarness.Result result) {
+        return result.call != null && ArcRoutingLearning.isTimeSensitiveLookup(result.call.input);
+    }
+
+    // Final statuses of agent steps that didn't complete; completed ones were already shown as they arrived.
+    private static String unfinishedSteps(List<ArcHarness.Result> steps) {
+        StringBuilder text = new StringBuilder();
+        for (ArcHarness.Result step : steps) {
+            if (step.update.state == State.COMPLETED) continue;
+            String detail = step.update.detail == null || step.update.detail.trim().isEmpty()
+                    ? "didn't complete (" + step.update.state.name().toLowerCase(java.util.Locale.ROOT) + ")."
+                    : step.update.detail.trim();
+            if (text.length() > 0) text.append("\n\n");
+            // Only the agent and its status: the planner's call may hold text the tool policy rejected.
+            text.append(step.tool == ArcHarness.Tool.BORIS_LOOKUP ? "Boris: " : "Hermes: ").append(detail);
+        }
+        return text.toString();
     }
 
     private String offerRepair(String reply, ArcHarness.Tool tool, Update update, String binding, SharedPreferences settings) {
@@ -339,6 +428,7 @@ public final class ArcTaskService extends Service {
             lessons.observe(job, result);
             saveLessons(lessons);
         }
+        deliver(memory, turn, ArcDelivery.immediate(job, result, currentTurn));
         publish();
         return result;
     }
@@ -519,8 +609,11 @@ public final class ArcTaskService extends Service {
                 @Override public void onDone(String id) { main.post(ArcTaskService.this::finish); }
                 @Override public void onError(String id) { main.post(ArcTaskService.this::finish); }
             });
-            String speech = ArcReplyFormat.parse(result).text.replaceAll("https?://\\S+", "");
-            if (speech.length() > 1200) speech = speech.substring(0, 1200) + ". See Arc for the full result.";
+            // finalReply already rendered this for speech; rendering again could expand literal table text.
+            String speech = result;
+            if (speech.length() > ArcDelivery.SPEECH_LIMIT) {
+                speech = speech.substring(0, ArcDelivery.SPEECH_LIMIT) + ". See Arc for the full result.";
+            }
             if (tts.speak(speech, TextToSpeech.QUEUE_FLUSH, null, "arc-final") == TextToSpeech.ERROR) finish();
         }));
     }

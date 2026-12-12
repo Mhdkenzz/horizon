@@ -1,0 +1,224 @@
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from horizon.ade_api import plan_items
+from horizon.ledger import Ledger
+from horizon.store import Store
+
+from test_ade import ScriptedProvider, application, finish, text, use
+from test_recovery import repo  # noqa: F401  (fixture)
+from test_ade import bubblewrap  # noqa: F401  (fixture)
+
+ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
+SUB = ["python3", "-c", "import calc; assert calc.sub(5, 3) == 2"]
+
+
+def test_plan_items_accept_bound_checks_and_reject_bad_shapes():
+    assert plan_items(["Adds numbers", {"description": "Subtracts", "check": SUB}]) == [
+        "Adds numbers", {"description": "Subtracts", "check": SUB}]
+    assert plan_items([{"description": "Same"}, "Same"]) == ["Same"]
+    for bad in ([], ["x"] * 7, [{"description": "x", "check": "not argv"}],
+                [{"description": "x", "extra": 1}], [{"check": ADD}]):
+        with pytest.raises(ValueError):
+            plan_items(bad)
+
+
+def test_coverage_flags_shared_and_missing_checks(tmp_path):
+    store = Store(tmp_path / "c.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "coding", "goal", {"verification": ADD})["id"]
+    ledger.set_plan(run, ["Adds numbers", "Keeps the API", {"description": "Subtracts", "check": SUB}])
+    report = ledger.coverage(run)
+    by_text = {item["description"]: item for item in report["criteria"]}
+    assert by_text["Subtracts"]["own_check"] and by_text["Subtracts"]["command"] == SUB
+    assert by_text["Adds numbers"]["command"] == ADD and by_text["Adds numbers"]["shared_with"] == 1
+    assert {item["warning"] for item in report["warnings"]} == {"shared_check"}
+    other = store.create_conversation()["id"]
+    bare = ledger.start(other, "ollama", "m", "coding", "goal", {})["id"]
+    ledger.set_plan(bare, ["Untestable"])
+    assert ledger.coverage(bare)["warnings"][0]["warning"] == "no_check"
+    ledger.finish(bare, "incomplete")
+    chat = ledger.start(other, "ollama", "m", "chat", "goal", {})["id"]
+    ledger.set_plan(chat, ["Answered"])
+    assert ledger.coverage(chat)["warnings"] == []
+
+
+def test_draft_plan_returns_editable_criteria_without_starting_a_run(tmp_path):
+    provider = ScriptedProvider(lambda *_: text('["Fix overflow.", "Invented requirement"]'))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        draft = client.post("/api/plan/draft", json={"content": "Fix overflow. Keep the signature."})
+        assert draft.status_code == 200, draft.text
+        assert draft.json() == {"criteria": ["Fix overflow."], "source": "model"}
+        assert client.post("/api/plan/draft", json={"content": " "}).status_code == 422
+        assert client.get("/api/conversations").json()["conversations"] == []
+
+
+def test_criterion_bound_to_its_own_check_needs_that_check(tmp_path, repo, bubblewrap):  # noqa: F811
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a + b\n")
+    import subprocess
+    from horizon.coding import ENV
+    subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
+                           "commit", "-qam", "sub"], env=ENV)
+    seen = {}
+
+    def respond(turn, messages, _):
+        system = messages[0]["content"]
+        criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
+        adds = next(item["id"] for item in criteria if item["description"] == "Adds numbers")
+        subs = next(item["id"] for item in criteria if item["description"] == "Subtracts numbers")
+        last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
+        if turn == 1:
+            return use("run_verification", criteria=[adds, subs])
+        if turn == 2:
+            seen["mixed"] = last
+            return use("run_verification", criteria=[adds])
+        if turn == 3:
+            seen["adds_step"] = last["step_id"]
+            # The shared command passed; it must not count as evidence for the bound criterion.
+            return use("check_criterion", criterion_id=subs, step_id=last["step_id"], note="exit 0")
+        if turn == 4:
+            seen["wrong_link"] = last
+            return use("check_criterion", criterion_id=adds, step_id=seen["adds_step"], note="exit 0")
+        if turn == 5:
+            return use("run_verification", criteria=[subs])
+        if turn == 6:
+            seen["subs"] = last
+            return text("Subtraction is still broken.")
+        return text("done")
+
+    provider = ScriptedProvider(respond)
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        response = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Make add and sub work.", "mode": "coding", "task_id": task["id"], "verification": ADD,
+            "criteria": ["Adds numbers", {"description": "Subtracts numbers", "check": SUB}]})
+        assert response.status_code == 200, response.text
+        run = response.json()["run"]["id"]
+        detail = finish(client, run)
+    assert "different checks" in seen["mixed"]["error"]
+    assert "did not name this criterion" in seen["wrong_link"]["error"]
+    assert seen["subs"]["returncode"] != 0 and seen["subs"]["argv"] == SUB
+    assert detail["run"]["status"] == "incomplete"
+    coverage = {item["description"]: item for item in detail["coverage"]["criteria"]}
+    assert coverage["Adds numbers"]["status"] == "verified"
+    assert coverage["Adds numbers"]["evidence_command"] == ADD
+    assert coverage["Subtracts numbers"]["status"] == "pending" and coverage["Subtracts numbers"]["own_check"]
+
+
+def test_duplicate_description_keeps_its_explicit_check():
+    assert plan_items(["Subtracts", {"description": "Subtracts", "check": SUB}]) == [
+        {"description": "Subtracts", "check": SUB}]
+    with pytest.raises(ValueError, match="two different checks"):
+        plan_items([{"description": "Subtracts", "check": SUB}, {"description": "Subtracts", "check": ADD}])
+
+
+def test_chat_runs_refuse_per_criterion_checks(tmp_path):
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1") as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        response = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Do it.", "criteria": [{"description": "Works", "check": ADD}]})
+        assert response.status_code in (409, 422) and "coding task" in response.text
+
+
+def test_bound_check_without_matching_receipt_cannot_verify_even_outside_coding(tmp_path):
+    store = Store(tmp_path / "c.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "chat", "goal", {})["id"]
+    ledger.set_plan(run, [{"description": "Subtracts", "check": SUB}])
+    step = ledger.begin_step(run, "tool", "list_files", None, {})
+    ledger.finish_step(step, "succeeded", {"entries": []})
+    criterion = ledger.criteria(run)[0]["id"]
+    assert "error" in ledger.check(run, criterion, step, "listed files")
+
+
+def test_resume_keeps_each_criterions_own_check(tmp_path):
+    store = Store(tmp_path / "c.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "coding", "goal", {"verification": ADD})["id"]
+    ledger.set_plan(run, ["Adds", {"description": "Subtracts", "check": SUB}])
+    ledger.finish(run, "incomplete")
+    child = ledger.start(conversation, "ollama", "m", "coding", "goal", {"verification": ADD}, parent_id=run)["id"]
+    assert [item["check"] for item in ledger.criteria(child)] == [None, SUB]
+
+
+def test_refused_mixed_verification_does_not_clear_existing_evidence(tmp_path, repo, bubblewrap):  # noqa: F811
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n")
+    import subprocess
+    from horizon.coding import ENV
+    subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
+                           "commit", "-qam", "sub"], env=ENV)
+    seen = {}
+
+    def respond(turn, messages, _):
+        system = messages[0]["content"]
+        criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
+        adds = next(item["id"] for item in criteria if item["description"] == "Adds numbers")
+        subs = next(item["id"] for item in criteria if item["description"] == "Subtracts numbers")
+        last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
+        if turn == 1:
+            return use("run_verification", criteria=[adds])
+        if turn == 2:
+            seen["adds_step"] = last["step_id"]
+            return use("run_verification", criteria=[adds, subs])
+        if turn == 3:
+            seen["mixed"] = last
+            return use("check_criterion", criterion_id=adds, step_id=seen["adds_step"], note="exit 0")
+        if turn == 4:
+            seen["link"] = last
+            return use("run_verification", criteria=[subs])
+        if turn == 5:
+            return use("check_criterion", criterion_id=subs, step_id=last["step_id"], note="exit 0")
+        return text("done")
+
+    app = application(tmp_path, ScriptedProvider(respond))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Make add and sub work.", "mode": "coding", "task_id": task["id"], "verification": ADD,
+            "criteria": ["Adds numbers", {"description": "Subtracts numbers", "check": SUB}]}).json()["run"]["id"]
+        detail = finish(client, run)
+    assert "different checks" in seen["mixed"]["error"]
+    assert seen["link"].get("verified"), seen["link"]
+    assert detail["run"]["status"] == "completed", detail["run"]
+
+
+def test_continuation_inherits_checks_only_for_the_same_task_and_mode(tmp_path, repo):  # noqa: F811
+    from horizon.coding import Workspaces
+    store = Store(tmp_path / "c.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    t1, t2 = workspaces.create(repository)["id"], workspaces.create(repository)["id"]
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "coding", "goal", {"verification": ADD}, task_id=t1)["id"]
+    ledger.set_plan(run, [{"description": "Subtracts", "check": SUB}])
+    ledger.finish(run, "incomplete")
+    chat = ledger.start(conversation, "ollama", "m", "chat", "goal", {}, parent_id=run)["id"]
+    assert ledger.criteria(chat) == []
+    ledger.finish(chat, "incomplete")
+    other = ledger.start(conversation, "ollama", "m", "coding", "goal", {}, parent_id=chat, task_id=t2)["id"]
+    assert ledger.criteria(other) == []
+    ledger.finish(other, "incomplete")
+    fresh = ledger.start(conversation, "ollama", "m", "coding", "goal", {"criteria": ["New"]},
+                         parent_id=other, task_id=t2)["id"]
+    assert ledger.criteria(fresh) == []
+
+
+def test_coding_conversation_accepts_checks_without_repeating_mode(tmp_path, repo):  # noqa: F811
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        thread = client.post("/api/conversations", json={"mode": "coding"}).json()["conversation"]["id"]
+        response = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Fix it.", "task_id": task["id"], "criteria": [{"description": "Works", "check": ADD}]})
+        assert response.status_code == 200, response.text

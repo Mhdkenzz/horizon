@@ -66,6 +66,23 @@ export const api = {
   run(id) { return request(`/runs/${encodeURIComponent(id)}`); },
   async runSteps(id) { return listFrom(await request(`/runs/${encodeURIComponent(id)}/steps`), "steps"); },
   artifact(id, step) { return request(`/runs/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(step)}`); },
+  async conversationRuns(id) {
+    const body = await request(`/conversations/${encodeURIComponent(id)}/runs`);
+    const runs = listFrom(body, "runs");
+    return { runs, total: Number(body?.total ?? runs.length) };
+  },
+  async uncertainSteps(id) {
+    const body = await request(`/runs/${encodeURIComponent(id)}/uncertain`);
+    if (!Array.isArray(body?.steps)) throw new Error("Unknown actions could not be read");
+    return body.steps;
+  },
+  resolveStep(runId, stepId, outcome, note = "") {
+    return request(`/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/resolution`, {
+      method: "POST", body: JSON.stringify({ outcome, note }),
+    });
+  },
+  exportRun(id) { return request(`/runs/${encodeURIComponent(id)}/export`); },
+  deleteAgent(name) { return request(`/agents/${encodeURIComponent(name)}`, { method: "DELETE" }); },
   resumeRun(id) { return request(`/runs/${encodeURIComponent(id)}/resume`, { method: "POST" }); },
   async agents() {
     const body = await request("/agents");
