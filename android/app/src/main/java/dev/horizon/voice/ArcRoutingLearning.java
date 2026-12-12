@@ -99,7 +99,37 @@ final class ArcRoutingLearning {
 
     static boolean mayPublishCurrentAnswerWithEvidence(String prompt, List<ArcHarness.Result> results, String grades) {
         if (!isCurrentResearch(prompt) || sensitive(prompt) || ArcHarness.liveLaptopRequest(prompt)) return true;
-        return allCurrentClaimsSupported(grades, eligibleResearchAnswers(results).size());
+        return citedClaimsSupported(grades, eligibleResearchAnswers(results));
+    }
+
+    // A web link Boris cites, in Markdown, Slack or bare form.
+    private static final Pattern SOURCE_LINK = Pattern.compile("(?i)https?://[a-z0-9.-]+\\.[a-z]{2,}");
+    // A calendar date: "December 8, 2026", "8 December 2026", "Dec 8" or 2026-12-08.
+    private static final String MONTH = "(?:january|february|march|april|may|june|july|august|september|october"
+            + "|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\\.?";
+    private static final Pattern DATED = Pattern.compile("(?i)\\b(?:\\d{4}-\\d{2}-\\d{2}\\b"
+            + "|" + MONTH + " \\d{1,2}(?:st|nd|rd|th)?\\b|\\d{1,2}(?:st|nd|rd|th)? " + MONTH + " \\d{4}\\b)");
+
+    /** Whether an answer cites a web source and a date, as Boris is told to for time-sensitive facts. */
+    static boolean citesDatedSource(String answer) {
+        return answer != null && SOURCE_LINK.matcher(answer).find() && DATED.matcher(answer).find();
+    }
+
+    /**
+     * Whether every graded answer may be shown with only the "can't independently confirm" note. The grader can't
+     * open links, so a relevant answer (1) that itself cites a dated web source counts the same as a 2; it is still
+     * never called verified. 0, NA or a missing grade fails as before.
+     */
+    static boolean citedClaimsSupported(String grades, List<ArcHarness.Result> answers) {
+        if (grades == null || answers.isEmpty() || !grades.matches("[0-2](?:[ \\t]*,[ \\t]*[0-2]){0,3}")) return false;
+        String[] values = grades.split(",");
+        if (values.length != answers.size()) return false;
+        for (int i = 0; i < values.length; i++) {
+            String value = values[i].trim();
+            if ("2".equals(value)) continue;
+            if (!"1".equals(value) || !citesDatedSource(answers.get(i).update.detail)) return false;
+        }
+        return true;
     }
 
     String summary(long now) {

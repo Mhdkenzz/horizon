@@ -16,6 +16,7 @@ public final class ArcRoutingLearningTest {
         scoresBorisAnswersRatherThanDelivery();
         keepsCurrentResearchSeparateFromTechnicalTopics();
         currentAnswerNeedsSupportedEvidence();
+        citedDatedAnswerIsNotFailedForUnopenableLinks();
         persistsBoundedBorisQualityGrades();
         rejectsBadGradesAndSensitiveText();
         System.out.println("Boris research quality tests passed");
@@ -94,6 +95,29 @@ public final class ArcRoutingLearningTest {
         memory.learn(TECH, List.of(result(Tool.BORIS_LOOKUP, State.COMPLETED, "Contact someone@example.test")),
                 ignored -> { throw new AssertionError("Sensitive reply graded"); }, NOW);
         require(memory.snapshot().isEmpty(), "Malformed grades, errors, and sensitive turns must not change memory");
+    }
+
+    private static void citedDatedAnswerIsNotFailedForUnopenableLinks() {
+        String prompt = "Look up latest official Python version today";
+        String slack = "Python 3.15.3 is the latest stable release as of December 12, 2026. It was released on December 8, 2026. "
+                + "<https://www.python.org/downloads/release/python-3153/|Official Python release page>";
+        List<ArcHarness.Result> cited = List.of(result(Tool.BORIS_LOOKUP, State.COMPLETED, slack));
+        require(ArcRoutingLearning.citesDatedSource(slack), "A Slack-linked answer with a date cites a dated source");
+        require(ArcRoutingLearning.citesDatedSource("Per [python.org](https://python.org) on 2026-12-08, 3.15.3."),
+                "Markdown links and ISO dates count");
+        require(ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, cited, "1"),
+                "A relevant answer the grader couldn't confirm still passes when it cites a dated source");
+        require(ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, cited, "2"), "A 2 still passes");
+        require(!ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, cited, "0"), "An unusable answer still fails");
+        require(!ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, cited, "NA"), "A declined grade still fails");
+        List<ArcHarness.Result> undated = List.of(result(Tool.BORIS_LOOKUP, State.COMPLETED,
+                "Python 3.15.3 is the latest. <https://www.python.org/downloads/|Downloads>"));
+        require(!ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, undated, "1"), "A 1 without a date still fails");
+        List<ArcHarness.Result> unlinked = List.of(result(Tool.BORIS_LOOKUP, State.COMPLETED,
+                "Python 3.15.3 came out on December 8, 2026, according to the release notes."));
+        require(!ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, unlinked, "1"), "A 1 without a link still fails");
+        require(!ArcRoutingLearning.citesDatedSource("The market 5 index is up. https://example.com"),
+                "Words that start like a month aren't dates");
     }
 
     private static ArcHarness.Result result(Tool tool, State state, String text) {

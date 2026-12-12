@@ -365,7 +365,7 @@ public final class ArcTaskService extends Service {
             boolean sourceSupported = currentResearch
                     ? ArcRoutingLearning.mayPublishCurrentAnswerWithEvidence(prompt, outcomes, grades[0])
                     : grades[0] == null || !ArcDelivery.scoresUnchecked(delivered, eligible, currentTurn)
-                            || ArcRoutingLearning.allCurrentClaimsSupported(grades[0], eligible.size());
+                            || ArcRoutingLearning.citedClaimsSupported(grades[0], eligible);
             // Diagnostics record the gate's decision for gated turns only, exactly as before this change.
             if (currentResearch) {
                 record("CURRENT_EVIDENCE", sourceSupported ? Update.of(State.COMPLETED, "")
