@@ -130,3 +130,64 @@ def test_runtime_runs_hold_a_lease_until_they_finish(tmp_path):
         assert finish(client, run)["run"]["status"] in ("completed", "incomplete")
         with app.state.store._connection() as conn:
             assert conn.execute("SELECT COUNT(*) FROM run_leases WHERE run_id=?", (run,)).fetchone()[0] == 0
+
+
+def test_heartbeat_spares_runs_started_while_it_renewed(tmp_path):
+    import asyncio
+    store, ledger, conversation = make(tmp_path)
+    runtime = Runtime(store, Toolbox(tmp_path), ScriptedProvider(lambda *_: text("done")))
+    ledger = runtime.ledger
+
+    async def scenario():
+        old = asyncio.create_task(asyncio.sleep(30))
+        runtime.tasks["old-run"] = old
+        late = asyncio.create_task(asyncio.sleep(30))
+        def renew(owner, seconds=30):
+            runtime.tasks["late-run"] = late  # Started after renewal looked, so absent from its result.
+            return {"old-run"}, set()
+        ledger.renew = renew
+        cancelled = []
+        runtime.cancel = lambda run_id: cancelled.append(run_id) or True
+        heartbeat = asyncio.create_task(runtime._renew_leases())
+        await asyncio.sleep(0.05)
+        heartbeat.cancel()
+        old.cancel(); late.cancel()
+        await asyncio.gather(heartbeat, old, late, return_exceptions=True)
+        return cancelled
+    assert asyncio.run(scenario()) == []
+
+
+def test_watcher_recovers_this_workers_orphaned_runs(tmp_path):
+    store, ledger, conversation = make(tmp_path)
+    orphan = ledger.start(conversation, "ollama", "m", "chat", "goal", {}, owner="me")["id"]
+    other = store.create_conversation()["id"]
+    alive = ledger.start(other, "ollama", "m", "chat", "goal", {}, owner="me")["id"]
+    later = time.time() + 3600
+    assert ledger.recover(now=later, exclude_runs={alive}) == 1
+    assert store.get_run(orphan)["status"] == "interrupted" and store.get_run(alive)["status"] == "running"
+
+
+def test_windows_too_small_for_the_tools_stop_the_run(tmp_path):
+    from horizon.providers import ProviderLimit
+    store, _, _ = make(tmp_path)
+    runtime = Runtime(store, Toolbox(tmp_path), ScriptedProvider(lambda *_: text()))
+    plain = {"budgets": budgets_for("chat", {})}
+    with pytest.raises(ProviderLimit):
+        runtime._context_budget("r", plain, Window(1024), reserved=2000)
+    from horizon.providers import Provider
+    env = {"OPENAI_MODEL": "m", "OPENAI_API_KEY": "k", "OPENAI_CONTEXT_TOKENS": "9500", "OPENAI_MAX_TOKENS": "9000"}
+    assert Provider("openai", env=env).prompt_tokens == 9500 - 8192  # Output is clamped as requests clamp it.
+
+
+def test_newest_tool_result_survives_a_long_user_turn():
+    from horizon.runtime import _bound_protocol_messages
+    call = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "read_file", "arguments": "{}"}}]}
+    result = {"role": "tool", "tool_call_id": "c1", "content": "RESULT " + "r" * 3000}
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "u" * 50_000}, call, result]
+    bounded = _bound_protocol_messages(messages, 10_000)
+    assert [item["role"] for item in bounded] == ["system", "user", "assistant", "tool"]
+    assert bounded[-1]["content"].startswith("RESULT")
+    long_history = [{"role": "system", "content": "s"}] + [
+        {"role": "user" if index % 2 == 0 else "assistant", "content": f"m{index}"} for index in range(60)]
+    assert len(_bound_protocol_messages(long_history, 200_000)) == 61

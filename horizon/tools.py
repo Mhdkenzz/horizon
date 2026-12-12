@@ -15,6 +15,7 @@ from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
 
 MAX_FILE_BYTES = 1_000_000
 MAX_LIST_ENTRIES = 500
+OUTPUT_TAIL_BYTES = 4096
 MAX_OUTPUT_BYTES = 20_000
 MAX_COMMAND_SECONDS = 10
 MAX_BROWSER_TEXT = 12_000
@@ -481,8 +482,9 @@ class Toolbox:
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not start command: {exc}") from exc
+        tails = {}
         async def drain(stream):
-            captured = bytearray()
+            captured, tail = bytearray(), bytearray()
             total = 0
             while True:
                 chunk = await stream.read(8192)
@@ -491,6 +493,8 @@ class Toolbox:
                 total += len(chunk)
                 if len(captured) < MAX_OUTPUT_BYTES:
                     captured.extend(chunk[:MAX_OUTPUT_BYTES - len(captured)])
+                tail = (tail + chunk)[-OUTPUT_TAIL_BYTES:]
+            tails[stream] = bytes(tail)
             return bytes(captured), total
 
         out_task, err_task = asyncio.create_task(drain(proc.stdout)), asyncio.create_task(drain(proc.stderr))
@@ -512,7 +516,10 @@ class Toolbox:
             raise
         return {"argv": argv, "returncode": proc.returncode, "stdout": out[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
                 "stderr": err[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"), "truncated": out_size > MAX_OUTPUT_BYTES or err_size > MAX_OUTPUT_BYTES,
-                "timed_out": timed_out}
+                "timed_out": timed_out,
+                # The end of long output, where final results and summaries usually are.
+                **({"stdout_tail": tails.get(proc.stdout, b"").decode("utf-8", "replace")}
+                   if out_size > MAX_OUTPUT_BYTES else {})}
 
     @staticmethod
     def _terminate_group(proc: asyncio.subprocess.Process) -> None:

@@ -353,7 +353,9 @@ def run_eval(args):
         return 2
     except KeyboardInterrupt:
         return 130
-    print(markdown(report))
+    text = markdown(report)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "replace").decode(encoding))  # Suite and model names may not fit a narrow console.
     ungraded = sum(row["grading_errors"] for row in report["summary"])
     if ungraded:
         print(f"horizon: {ungraded} attempt(s) could not be graded; see grade_error in the report", file=sys.stderr)

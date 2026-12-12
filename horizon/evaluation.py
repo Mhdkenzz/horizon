@@ -2,6 +2,8 @@
 
 Each attempt gets a fresh Git repository, database and worktree, so attempts cannot see each other.
 A run's own verdict is reported next to an independent grading check that the model never sees.
+The grade command only reports values, as JSON on its last line of output; Horizon compares them with
+the task's expected values outside the sandbox, so code under test cannot see or forge what passes.
 """
 from __future__ import annotations
 
@@ -14,8 +16,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import secrets
-
 from .coding import CodingTools, Workspaces, command_args, git, sandbox_profile
 from .ledger import Ledger, budgets_for
 from .runtime import Runtime
@@ -26,7 +26,10 @@ BUILTIN_SUITE = Path(__file__).parent / "evals" / "repair.json"
 
 
 def load_suite(path=None) -> dict[str, Any]:
-    suite = json.loads(Path(path or BUILTIN_SUITE).read_text(encoding="utf-8"))
+    return validate_suite(json.loads(Path(path or BUILTIN_SUITE).read_text(encoding="utf-8")))
+
+
+def validate_suite(suite) -> dict[str, Any]:
     if not isinstance(suite, dict) or not isinstance(suite.get("tasks"), list) or not suite["tasks"]:
         raise ValueError("A suite is a JSON object with a nonempty tasks list")
     names = set()
@@ -41,10 +44,11 @@ def load_suite(path=None) -> dict[str, Any]:
             raise ValueError(f"{task['name']}: files maps relative paths to text, with no Git metadata")
         if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
             raise ValueError(f"{task['name']}: prompt is required")
-        for key in ("verification", "grade"):
+        for key in ("verification", "grade", "expect"):
             if key not in task:
                 raise ValueError(f"{task['name']}: {key} is required")
-            command_args(task[key])
+        command_args(task["verification"])
+        command_args(task["grade"])
         sandbox_profile(task.get("sandbox"))
         budgets_for("coding", task.get("budgets", {}))
     return suite
@@ -88,17 +92,22 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
         run = runtime.start(conversation, task["prompt"], model=model, mode="coding", provider_id=provider_id,
                             config=config, task_id=workspace["id"])
     except (ValueError, RuntimeError) as exc:
-        return {**record, "status": "not_started", "error": str(exc)[:300], "graded": False}
+        workspaces.decide(workspace["id"], "discarded")
+        return {**record, "status": "not_started", "error": str(exc)[:300], "graded": False,
+                "grade_error": "The run could not start"}
     await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
     detail = ledger.detail(run["id"])
-    # The grader gets a fresh random token as its last argument and must print it as its final line.
-    # Code that exits early during import, before the assertions, therefore cannot pass.
-    token = secrets.token_hex(12)
-    grading = await CodingTools(workspace["path"], [*task["grade"], token], 120,
+    grading = await CodingTools(workspace["path"], task["grade"], 120,
                                 sandbox=sandbox_profile(task.get("sandbox"))).execute(
         "run_verification", {"criteria": []})
     grade_ran = grading.get("command_completed") is True and not grading.get("timed_out")
-    lines = (grading.get("stdout") or "").strip().splitlines()
+    output = grading.get("stdout_tail") if grading.get("truncated") and "stdout_tail" in grading else grading.get("stdout")
+    lines = (output or "").strip().splitlines()
+    try:
+        reported = json.loads(lines[-1]) if lines else None
+        parsed = bool(lines)
+    except ValueError:
+        reported, parsed = None, False
     events = store.events(run["id"])
     usage = [event["data"].get("usage") for event in events if event["kind"] == "model_step"]
     tokens = sum(int(item.get("total_tokens") or 0) for item in usage if isinstance(item, dict))
@@ -114,7 +123,7 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
         "error": detail["run"].get("error"),
         "criteria": len(detail["criteria"]),
         "criteria_verified": sum(item["status"] == "verified" for item in detail["criteria"]),
-        "graded": grade_ran and grading.get("returncode") == 0 and bool(lines) and lines[-1] == token,
+        "graded": grade_ran and grading.get("returncode") == 0 and parsed and reported == task["expect"],
         "grade_error": None if grade_ran else (grading.get("error") or "Grading did not run"),
         "grade_returncode": grading.get("returncode"),
         "model_turns": sum(step["kind"] == "model" for step in steps),
@@ -134,6 +143,7 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
         registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
     if not 1 <= repeat <= 20:
         raise ValueError("repeat must be between 1 and 20")
+    suite = validate_suite(suite)
     targets = [parse_target(item) if isinstance(item, str) else tuple(item) for item in targets]
     attempts = []
     owner = tempfile.TemporaryDirectory(prefix="horizon-eval-") if workdir is None else None
@@ -160,12 +170,13 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
         tokens = [item["tokens"] for item in mine if item.get("tokens")]
         summary.append({
             "provider": provider_id, "model": model, "attempts": len(mine),
+            # Attempts the harness could not grade are not counted against the model.
+            "graded_attempts": sum(not item.get("grade_error") for item in mine),
             "graded_pass": sum(item["graded"] for item in mine),
             "completed": sum(item["status"] == "completed" for item in mine),
             # A run that claims completion while the hidden grade fails is the failure that matters most.
             "false_completions": sum(item["status"] == "completed" and not item["graded"]
                                      and not item.get("grade_error") for item in mine),
-            # Attempts the harness could not grade are not counted against the model.
             "grading_errors": sum(bool(item.get("grade_error")) for item in mine),
             "median_seconds": statistics.median(seconds) if seconds else None,
             "median_tokens": statistics.median(tokens) if tokens else None,
@@ -180,7 +191,7 @@ def markdown(report) -> str:
              "| Model | Graded pass | Run completed | False completions | Not graded | Median s | Median tokens |",
              "|---|---|---|---|---|---|---|"]
     for row in report["summary"]:
-        lines.append(f"| {row['provider']}:{row['model']} | {row['graded_pass']}/{row['attempts']} | "
+        lines.append(f"| {row['provider']}:{row['model']} | {row['graded_pass']}/{row['graded_attempts']} | "
                      f"{row['completed']}/{row['attempts']} | {row['false_completions']} | {row['grading_errors']} | "
                      f"{row['median_seconds'] if row['median_seconds'] is not None else '-'} | "
                      f"{row['median_tokens'] if row['median_tokens'] is not None else '-'} |")

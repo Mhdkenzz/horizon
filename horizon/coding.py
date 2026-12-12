@@ -47,6 +47,11 @@ _SECRET_NAMES = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass", ".np
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".sqlite3")
 
 
+def _secret_name(name):
+    return (name.startswith(".env") or name in _SECRET_NAMES or name in (".git", ".horizon")
+            or name.startswith(("id_rsa", "id_ed25519", "id_ecdsa")) or name.endswith(_SECRET_SUFFIXES))
+
+
 def _mount_problem(path):
     """Scan an approved mount for things that must never enter the sandbox. Returns a reason or None."""
     count = 0
@@ -55,8 +60,7 @@ def _mount_problem(path):
             count += 1
             if count > MOUNT_SCAN_LIMIT:
                 return "is too large to check; mount a narrower directory"
-            if name.startswith(".env") or name in _SECRET_NAMES or name.startswith(("id_rsa", "id_ed25519", "id_ecdsa")) \
-                    or name.endswith(_SECRET_SUFFIXES):
+            if _secret_name(name):
                 return f"contains private data ({name})"
             entry = Path(directory) / name
             try:
@@ -106,8 +110,10 @@ def sandbox_profile(value, *, private_roots=()):
             raise ValueError(f"Mount a specific directory, not {mount}")
         if path.is_relative_to(Path("/usr")):
             raise ValueError(f"{mount} is already available read-only inside the sandbox")
+        # The mount itself and every directory above it get the same name check as its contents, so
+        # /srv/build/.docker is refused as surely as a .docker found inside a mount.
         if any(path.is_relative_to(item) or item.is_relative_to(path) for item in denied) or any(
-                part.startswith(".env") or part in (".git", ".horizon") for part in path.parts):
+                _secret_name(part) for part in path.parts[1:]):
             raise ValueError(f"Sandbox mount points at or contains private data: {mount}")
         problem = _mount_problem(path)
         if problem:
@@ -263,7 +269,9 @@ class Workspaces:
                 # A crash between `worktree add` and writing the marker. Under the root lock only Horizon
                 # creates checkouts at this fresh task path; require it to be untouched at the base commit.
                 head = git(path, "rev-parse", "HEAD").strip()
-                dirty = git(path, "status", "--porcelain", "--untracked-files=all").strip()
+                # --ignored too: a file such as .env added after the crash is ignored by Git but is still the
+                # person's data, and a checkout holding one is not Horizon's to delete.
+                dirty = git(path, "status", "--porcelain", "--untracked-files=all", "--ignored").strip()
                 marker = task["id"] if head == task["base"] and not dirty else None
             else:
                 marker = None
@@ -384,14 +392,17 @@ class Workspaces:
                 git(task["repository"], "worktree", "remove", "--force", str(owned))
             conn.execute("UPDATE coding_tasks SET status=?,commit_id=? WHERE id=?", (decision, commit, task_id))
             return {**task, "status": decision, "commit_id": commit}
-        result = self.store._transaction(decide)
-        owned = self._owned_worktree(result) if result and decision == "accepted" else None
-        if owned is not None:
-            try:
-                git(result["repository"], "worktree", "remove", "--force", str(owned))
-            except (ValueError, OSError, subprocess.TimeoutExpired):
-                return {**result, "cleanup_pending": True}
-        return result
+        # Hold the root lock across checking and removing a checkout, so a concurrent retry or startup
+        # cleanup cannot remove what another instance put at the same path in between.
+        with self._root_lock():
+            result = self.store._transaction(decide)
+            owned = self._owned_worktree(result) if result and decision == "accepted" else None
+            if owned is not None:
+                try:
+                    git(result["repository"], "worktree", "remove", "--force", str(owned))
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    return {**result, "cleanup_pending": True}
+            return result
 
 
 def schema(name, description, properties, required):

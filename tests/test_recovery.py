@@ -306,3 +306,48 @@ def test_run_history_and_export_cover_the_whole_lineage(tmp_path):
         assert [item["run"]["id"] for item in exported["lineage"]] == [run, child]
         assert all(item["events"] and "coverage" in item for item in exported["lineage"])
         assert client.get("/api/conversations/not-a-uuid/runs").status_code == 400
+
+
+def test_a_late_step_result_cannot_overwrite_a_persons_resolution(tmp_path):
+    from horizon.ledger import RunInactive
+    store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
+    ledger.resolve_step(run, step, "not_applied", "checked the file")
+    # The worker that lost the run finishes its edit afterwards.
+    with pytest.raises(RunInactive):
+        ledger.finish_step(step, "succeeded", {"path": "a"})
+    kept = next(item for item in ledger.steps(run) if item["id"] == step)
+    assert kept["status"] == "failed" and kept["result"]["resolution"] == "not_applied"
+
+
+def test_reconcile_keeps_an_unmarked_checkout_holding_ignored_files(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    (repo / ".gitignore").write_text(".env\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "ignore")
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    # A crash before the ownership marker was written, then someone left a secret file there.
+    admin = Path(horizon_git(Path(task["path"]), "rev-parse", "--path-format=absolute", "--git-dir").strip())
+    (admin / "horizon-task").unlink()
+    (Path(task["path"]) / ".env").write_text("TOKEN=keep-me\n")
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='creating' WHERE id=?", (task["id"],)))
+    report = workspaces.reconcile()
+    assert report["cleaned"] == [] and report["errors"]
+    assert (Path(task["path"]) / ".env").read_text() == "TOKEN=keep-me\n"
+
+
+def test_unknown_actions_from_another_workspace_do_not_block_resume(tmp_path, repo):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)
+    first, second = workspaces.create(repository["id"]), workspaces.create(repository["id"])
+    conversation = store.create_conversation(mode="coding")["id"]
+    run = ledger.start(conversation, "ollama", "m", "coding", "goal", {}, task_id=first["id"])["id"]
+    ledger.begin_step(run, "tool", "apply_patch", None, {"fingerprint": "f"}, mutates=True)
+    ledger.recover()
+    child = ledger.start(conversation, "ollama", "m", "coding", "goal", {}, task_id=second["id"], parent_id=run)["id"]
+    ledger.finish(child, "incomplete")
+    assert ledger.uncertain_steps(child) == []
+    assert len(ledger.uncertain_steps(run)) == 1

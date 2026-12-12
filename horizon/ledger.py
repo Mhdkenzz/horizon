@@ -262,12 +262,13 @@ class Ledger:
         self.store._notify_run(run_id)
         return bool(finished)
 
-    def recover(self, now=None, *, exclude_owner=None):
+    def recover(self, now=None, *, exclude_owner=None, exclude_runs=()):
         """Interrupt running runs whose worker is gone: no lease, or a lease that was not renewed.
 
         A run whose lease is still current belongs to a live worker sharing this database and is left alone.
         Each interruption re-checks the lease in its own transaction, so a renewal that lands after this
-        scan wins. ``exclude_owner`` skips the calling worker's own runs, which it knows are alive.
+        scan wins. ``exclude_owner`` skips every run of that worker; ``exclude_runs`` skips the runs the caller
+        is still executing, so its own runs whose task ended without recording a result are recovered too.
         """
         now = time.time() if now is None else now
         with self.store._connection() as conn:
@@ -275,6 +276,7 @@ class Ledger:
                 "SELECT r.id FROM runs r LEFT JOIN run_leases l ON l.run_id=r.id "
                 "WHERE r.status='running' AND (l.run_id IS NULL OR l.expires_at <= ?) "
                 "AND (l.owner IS NULL OR l.owner IS NOT ?)", (now, exclude_owner))]
+        ids = [run_id for run_id in ids if run_id not in set(exclude_runs)]
         return sum(bool(self.finish(run_id, "interrupted", error="Process restarted",
                                     only_if_lease_expired_at=now)) for run_id in ids)
 
@@ -319,7 +321,7 @@ class Ledger:
         """Mutating steps in this run's lineage whose outcome was never confirmed."""
         return [{"run_id": origin, "step_id": step["id"], "name": step["name"], "input": step["input"],
                  "started_at": step["started_at"]}
-                for origin in self.lineage(run_id) for step in self.steps(origin)
+                for origin in self.task_lineage(run_id) for step in self.steps(origin)
                 if step["mutates"] and step["status"] not in ("succeeded", "failed")]
 
     def resolve_step(self, run_id, step_id, outcome, note=""):
@@ -384,6 +386,11 @@ class Ledger:
             run_id = inputs["parent_id"] if inputs else None
         return list(reversed(lineage))
 
+    def task_lineage(self, run_id):
+        """The run's lineage restricted to runs in the same workspace: other tasks' actions say nothing here."""
+        task = (self.inputs(run_id) or {}).get("task_id")
+        return [origin for origin in self.lineage(run_id) if (self.inputs(origin) or {}).get("task_id") == task]
+
     def begin_step(self, run_id, kind, name, agent, data, *, mutates=False):
         step_id, now = str(uuid.uuid4()), _now()
         def insert(conn):
@@ -397,10 +404,13 @@ class Ledger:
 
     def finish_step(self, step_id, status, result, *, artifact=None):
         def finish(conn):
+            # Once a step's outcome was settled elsewhere (recovery marked it unknown, then a person may have
+            # resolved it), a late write from the worker that lost the run must not overwrite it.
+            if not conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=? AND status='running'",
+                                (status, encode(result), _now(), step_id)).rowcount:
+                raise RunInactive("This step's run stopped before the step finished")
             if artifact is not None:
                 conn.execute("INSERT INTO run_artifacts VALUES (?, ?)", (step_id, encode(artifact)))
-            conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=?",
-                         (status, encode(result), _now(), step_id))
             if status == "succeeded":
                 conn.execute("UPDATE criteria SET status='pending', evidence=NULL,note='Workspace changed; verify again' "
                              "WHERE status='verified' AND run_id=(SELECT run_id FROM run_steps WHERE id=? "

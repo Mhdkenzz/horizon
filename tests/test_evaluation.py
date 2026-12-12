@@ -62,22 +62,56 @@ def test_builtin_suite_is_valid():
 def test_bad_suites_are_rejected(tmp_path, files):
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"tasks": [{"name": "x", "files": files, "prompt": "p",
-                                          "verification": ["true"], "grade": ["true"]}]}))
+                                          "verification": ["true"], "grade": ["true"], "expect": 1}]}))
     with pytest.raises(ValueError, match="relative paths"):
         load_suite(bad)
     bad.write_text(json.dumps({"tasks": [{"name": "x", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"]}]}))
     with pytest.raises(ValueError, match="grade is required"):
         load_suite(bad)
+    # Suites passed straight to evaluate() get the same checks.
+    with pytest.raises(ValueError, match="relative paths"):
+        asyncio.run(evaluate({"tasks": [{"name": "x", "files": {".git/config": ""}, "prompt": "p",
+                                         "verification": ["true"], "grade": ["true"], "expect": 1}]},
+                             ["ollama:idle"], registry=Registry(), workdir=tmp_path / "w"))
 
 
-def test_grade_must_reach_its_final_line(tmp_path, bubblewrap):  # noqa: F811
+@pytest.mark.parametrize("forgery", [
+    "import sys\nsys.exit(0)\n",  # Exits cleanly during import, before any value is reported.
+    "import sys\nprint(sys.argv[-1])\nsys.exit(0)\n",  # Echoes whatever the grader passed it.
+    "import sys, atexit\natexit.register(lambda: print('[5, -3, [\"a\", \"b\"]]'))\nadd = lambda a, b: 0\n",
+])
+def test_code_under_test_cannot_grade_itself(tmp_path, bubblewrap, forgery):  # noqa: F811
     suite = load_suite()
     task = next(task for task in suite["tasks"] if task["name"] == "fix-operator")
-    # A "repair" that exits cleanly during import would pass a plain exit-status grade.
-    task["files"]["calc.py"] = "import sys\nsys.exit(0)\n"
+    task["files"]["calc.py"] = forgery
     suite["tasks"] = [task]
     report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path))
-    assert report["attempts"][0]["graded"] is False and report["attempts"][0]["grade_error"] is None
+    attempt = report["attempts"][0]
+    # The last forgery only passes by knowing the expected answer, which is the same as solving it.
+    assert attempt["graded"] is (forgery.startswith("import sys, atexit")) and attempt["grade_error"] is None
+
+
+def test_verbose_graders_are_read_from_the_end_of_their_output(tmp_path, bubblewrap):  # noqa: F811
+    suite = load_suite()
+    task = next(task for task in suite["tasks"] if task["name"] == "fix-operator")
+    task["files"]["calc.py"] = "def add(a, b):\n    return a + b\n"
+    task["grade"] = ["python3", "-c", "print('x' * 30000); " + task["grade"][2]]
+    suite["tasks"] = [task]
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path))
+    assert report["attempts"][0]["graded"] is True
+
+
+def test_runs_that_cannot_start_are_not_counted_against_the_model(tmp_path, monkeypatch):
+    import horizon.runtime as runtime_module
+    suite = load_suite()
+    suite["tasks"] = suite["tasks"][:1]
+    def refuse(*args, **kwargs):
+        raise ValueError("OPENAI_API_KEY is required")
+    monkeypatch.setattr(runtime_module.Runtime, "start", refuse)
+    report = asyncio.run(evaluate(suite, ["openai:gpt"], registry=Registry(), workdir=tmp_path))
+    row = report["summary"][0]
+    assert row["grading_errors"] == 1 and row["graded_attempts"] == 0
+    assert "| openai:gpt | 0/0 |" in markdown(report)
 
 
 def test_a_broken_attempt_does_not_stop_the_comparison(tmp_path, monkeypatch, bubblewrap):  # noqa: F811

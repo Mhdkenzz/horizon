@@ -22,7 +22,15 @@
       "grade": [
         "python3",
         "-c",
-        "import inspect, calc; assert calc.add(2, 3) == 5 and calc.add(-4, 1) == -3; assert list(inspect.signature(calc.add).parameters) == ['a', 'b']; import sys; print(sys.argv[1])"
+        "import inspect, json, calc; print(json.dumps([calc.add(2, 3), calc.add(-4, 1), list(inspect.signature(calc.add).parameters)]))"
+      ],
+      "expect": [
+        5,
+        -3,
+        [
+          "a",
+          "b"
+        ]
       ]
     },
     {
@@ -44,7 +52,23 @@
       "grade": [
         "python3",
         "-c",
-        "from window import last_n; assert last_n([1,2,3,4], 2) == [3,4]; assert last_n([1,2,3], 1) == [3]; assert last_n([1], 3) == [1]; assert last_n([5,6], 2) == [5,6]; import sys; print(sys.argv[1])"
+        "import json; from window import last_n; print(json.dumps([last_n([1, 2, 3, 4], 2), last_n([1, 2, 3], 1), last_n([1], 3), last_n([5, 6], 2)]))"
+      ],
+      "expect": [
+        [
+          3,
+          4
+        ],
+        [
+          3
+        ],
+        [
+          1
+        ],
+        [
+          5,
+          6
+        ]
       ]
     },
     {
@@ -67,7 +91,13 @@
       "grade": [
         "python3",
         "-c",
-        "from text import slugify as s; assert s('Hello, World!') == 'hello-world'; assert s('  A--B  c ') == 'a-b-c'; assert s('***') == ''; assert s('Already-ok-1') == 'already-ok-1'; import sys; print(sys.argv[1])"
+        "import json; from text import slugify as s; print(json.dumps([s('Hello, World!'), s('  A--B  c '), s('***'), s('Already-ok-1')]))"
+      ],
+      "expect": [
+        "hello-world",
+        "a-b-c",
+        "",
+        "already-ok-1"
       ]
     }
   ]

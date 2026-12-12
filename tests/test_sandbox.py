@@ -148,3 +148,14 @@ def test_sandbox_only_for_coding_runs(tmp_path):
         response = client.post(f"/api/conversations/{thread}/runs", json={
             "content": "Do it.", "sandbox": {"workspace": "scratch"}})
         assert response.status_code in (409, 422) and "coding" in response.text
+
+
+@pytest.mark.parametrize("name", [".docker", ".kube", "credentials", ".git", "keys.pem"])
+def test_a_mount_named_like_private_data_is_refused(outside_tmp, name):
+    folder = outside_tmp / "srv" / "build" / name
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="private data"):
+        sandbox_profile({"mounts": [str(folder)]})
+    with pytest.raises(ValueError, match="private data"):
+        sandbox_profile({"mounts": [str(folder / ".." / name)]})

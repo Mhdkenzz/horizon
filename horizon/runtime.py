@@ -118,21 +118,27 @@ class Runtime:
         from .ledger import LEASE_SECONDS
         while any(not task.done() for task in self.tasks.values()):
             try:
+                # Only runs that existed before renewal looked can be judged by it; one started meanwhile
+                # holds a fresh lease that the snapshot simply did not see.
+                active = {run_id for run_id, task in self.tasks.items() if not task.done()}
                 held, cancel = await asyncio.to_thread(self.ledger.renew, self.owner)
-                for run_id, task in list(self.tasks.items()):
-                    if not task.done() and (run_id not in held or run_id in cancel):
+                for run_id in active:
+                    task = self.tasks.get(run_id)
+                    if task is not None and not task.done() and (run_id not in held or run_id in cancel):
                         self.cancel(run_id)
             except Exception:  # A missed renewal is retried; the lease has slack for it.
                 pass
             await asyncio.sleep(LEASE_SECONDS / 3)
 
     async def watch_leases(self):
-        """Interrupt other workers' runs whose leases expire while this worker is serving."""
+        """Interrupt runs whose leases expire while this worker is serving: other workers' runs, and this
+        worker's own runs whose task ended without recording a result."""
         from .ledger import LEASE_SECONDS
         while True:
             await asyncio.sleep(LEASE_SECONDS)
             try:
-                await asyncio.to_thread(self.ledger.recover, exclude_owner=self.owner)
+                active = {run_id for run_id, task in self.tasks.items() if not task.done()}
+                await asyncio.to_thread(self.ledger.recover, exclude_runs=active)
             except Exception:
                 pass
 
@@ -150,10 +156,15 @@ class Runtime:
         window = getattr(provider, "prompt_tokens", None) if provider is not None else None
         if budgets.get("context_tokens"):
             tokens = min(budgets["context_tokens"], window) if window else budgets["context_tokens"]
-            return max(2000, min(int(tokens * ratio) - reserved, 1_200_000))
-        if window:
-            return max(2000, min(budgets["context_chars"], int(window * ratio) - reserved))
-        return budgets["context_chars"]
+            budget = min(int(tokens * ratio) - reserved, 1_200_000)
+        elif window:
+            budget = min(budgets["context_chars"], int(window * ratio) - reserved)
+        else:
+            return budgets["context_chars"]
+        if budget < 2000:
+            # Sending at least this much would overflow the window; stopping says why instead.
+            raise ProviderLimit("The model's context window is too small for this run and its tools")
+        return budget
 
     def _learn_token_ratio(self, run_id, messages, response):
         usage = response.get("usage") if isinstance(response, dict) else None
@@ -255,6 +266,8 @@ class Runtime:
         except asyncio.CancelledError:
             self._finish(run_id, "cancelled")
             raise
+        except RunInactive:
+            pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
             self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
         except Exception as exc:
@@ -291,7 +304,9 @@ class Runtime:
             items = config.get("criteria") or []
             if not items:
                 try:
-                    reply = await self._complete(run_id, provider, _criteria_prompt(goal), None, config, "plan")
+                    room = self._context_budget(run_id, config, provider) - 600  # The instruction itself.
+                    reply = await self._complete(run_id, provider, _criteria_prompt(goal[:max(1000, room)]),
+                                                 None, config, "plan")
                     items = _extract_criteria(goal, reply.get("content"))
                 except (RuntimeError, ValueError, AttributeError):
                     pass
@@ -906,7 +921,7 @@ class Runtime:
 
     def _receipts(self, run_id):
         facts = []
-        for origin in reversed(self.ledger.lineage(run_id)):
+        for origin in reversed(self.ledger.task_lineage(run_id)):
             for step in reversed(self.ledger.steps(origin)):
                 if step["kind"] != "tool" or step["name"] == "workspace_status" or not step["result"]:
                     continue
@@ -1615,9 +1630,24 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
     selected_indexes: set[int] = set()
     latest_user_index = next((i for i in range(len(groups) - 1, -1, -1)
                               if any(item.get("role") == "user" for item in groups[i])), None)
+    # The newest tool exchange is what the model must act on next, so it is kept ahead of everything
+    # else: its results are clipped to at most half the budget and the user turn yields the rest.
+    reserved: list[dict[str, Any]] = []
+    newest = len(groups) - 1
+    if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
+        exchange = [dict(message) for message in groups[newest]]
+        results = [message for message in exchange if message.get("role") == "tool"]
+        allowance = budget // 2 - _serialized_size(system) - _serialized_size(exchange[:1])
+        if results and _serialized_size(exchange) > budget // 2 and allowance > 200 * len(results):
+            for message in results:
+                message["content"] = _clip_message_content(message, allowance // len(results) - 50)
+        if _serialized_size(system + exchange) <= budget:
+            groups[newest] = exchange
+            selected_indexes.add(newest)
+            reserved = exchange
     if latest_user_index is not None:
         latest = groups[latest_user_index]
-        if _serialized_size(system + latest) > budget:
+        if _serialized_size(system + reserved + latest) > budget:
             latest = [dict(message) for message in latest]
             for message in latest:
                 if message.get("role") == "user":
@@ -1629,25 +1659,27 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
                     while low <= high:
                         middle = (low + high) // 2
                         message["content"] = original_content[:middle]
-                        if _serialized_size(system + latest) <= budget:
+                        if _serialized_size(system + reserved + latest) <= budget:
                             best = message["content"]
                             low = middle + 1
                         else:
                             high = middle - 1
                     message["content"] = best
                     break
-        if _serialized_size(system + latest) <= budget:
+        if _serialized_size(system + reserved + latest) <= budget:
             groups[latest_user_index] = latest
             selected_indexes.add(latest_user_index)
 
     current = system + [message for index, group in enumerate(groups) if index in selected_indexes
                         for message in group]
+    # A larger window carries proportionally more messages than the default cap.
+    message_cap = max(MAX_HISTORY_MESSAGES, MAX_HISTORY_MESSAGES * budget // MAX_CONTEXT_CHARS)
     for index in range(len(groups) - 1, -1, -1):
         if index in selected_indexes:
             continue
         group = groups[index]
         candidate = current + group
-        if len(candidate) > MAX_HISTORY_MESSAGES or _serialized_size(candidate) > budget:
+        if len(candidate) > message_cap or _serialized_size(candidate) > budget:
             continue
         selected_indexes.add(index)
         current = candidate
