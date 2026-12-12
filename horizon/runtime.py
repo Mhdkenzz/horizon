@@ -10,6 +10,7 @@ import re
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -106,6 +107,10 @@ class Runtime:
             self._heartbeat = asyncio.create_task(self._renew_leases())
         task.add_done_callback(lambda done, rid=run_id, cid=conversation_id: self._task_done(rid, cid, done))
         return run
+
+    def _private_roots(self):
+        path = getattr(self.store, "path", None)
+        return (Path(path).resolve().parent,) if path and path != ":memory:" else ()
 
     async def _renew_leases(self):
         """Keep this worker's run leases current while it has active runs."""
@@ -217,7 +222,7 @@ class Runtime:
                     toolbox = self.toolbox if not task else CodingTools(
                         task["path"], config.get("verification"), config["budgets"]["verification_seconds"],
                         bound_checks=any(item.get("check") for item in self.ledger.criteria(run_id)),
-                        sandbox=config.get("sandbox"))
+                        sandbox=config.get("sandbox"), private_roots=self._private_roots())
                     result = await self._run_chat(run_id, conversation_id, content, provider, skills, config, toolbox,
                                                  agent=config.get("bound_agent"))
                 if task_id and any(item["status"] != "verified" for item in self.ledger.criteria(run_id)):
@@ -341,7 +346,7 @@ class Runtime:
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
                                       {"command_id": command_id, "revision": revision})
         result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
-                                   sandbox=config.get("sandbox")).execute(
+                                   sandbox=config.get("sandbox"), private_roots=self._private_roots()).execute(
             "run_verification", {"criteria": []})
         observed_at = datetime.datetime.now(datetime.timezone.utc)
         completed = (isinstance(result, dict) and result.get("command_completed") is True
@@ -975,7 +980,10 @@ class Runtime:
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
             latest = None
+            current_task = (self.ledger.inputs(run_id) or {}).get("task_id")
             for origin in self.ledger.lineage(run_id)[:-1]:
+                if (self.ledger.inputs(origin) or {}).get("task_id") != current_task:
+                    continue  # A receipt from another workspace says nothing about this one.
                 for old in self.ledger.steps(origin):
                     if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
                         continue
@@ -1213,13 +1221,30 @@ class Runtime:
 
 def _patch_path(header):
     """Decode a unified-diff file header path, including Git's C-style quoting, without the a/ b/ prefix."""
-    header = header.split("\t", 1)[0].strip()
-    if header.startswith('"') and header.endswith('"') and len(header) > 1:
+    header = header.rstrip("\n")
+    if header.startswith('"'):
+        raw, index = bytearray(), 1
+        escapes = {"n": 10, "t": 9, '"': 34, "\\": 92, "a": 7, "b": 8, "f": 12, "r": 13, "v": 11}
+        while index < len(header) and header[index] != '"':
+            char = header[index]
+            if char == "\\" and index + 1 < len(header):
+                following = header[index + 1]
+                if following in "01234567" and re.fullmatch(r"[0-7]{3}", header[index + 1:index + 4] or ""):
+                    raw.append(int(header[index + 1:index + 4], 8))
+                    index += 4
+                    continue
+                raw.append(escapes.get(following, ord(following) if ord(following) < 128 else 63))
+                index += 2
+                continue
+            raw.extend(char.encode("utf-8"))
+            index += 1
         try:
-            header = header[1:-1].encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8")
-        except (UnicodeError, ValueError):
+            header = raw.decode("utf-8")
+        except UnicodeDecodeError:
             return None
-    if header == "/dev/null":
+    else:
+        header = header.split("\t", 1)[0].strip()
+    if header == "/dev/null" or not header:
         return None
     return header[2:] if header[:2] in ("a/", "b/") else header
 

@@ -8,15 +8,15 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
-import shutil
 import statistics
-import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from .coding import ENV, CodingTools, Workspaces, command_args, sandbox_profile
+import secrets
+
+from .coding import CodingTools, Workspaces, command_args, git, sandbox_profile
 from .ledger import Ledger, budgets_for
 from .runtime import Runtime
 from .store import Store
@@ -36,12 +36,15 @@ def load_suite(path=None) -> dict[str, Any]:
         names.add(task["name"])
         if not isinstance(task.get("files"), dict) or not task["files"] or any(
                 not isinstance(path, str) or Path(path).is_absolute() or ".." in Path(path).parts
+                or any(part.startswith(".git") for part in Path(path).parts)
                 or not isinstance(text, str) for path, text in task["files"].items()):
-            raise ValueError(f"{task['name']}: files maps relative paths to text")
+            raise ValueError(f"{task['name']}: files maps relative paths to text, with no Git metadata")
         if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
             raise ValueError(f"{task['name']}: prompt is required")
-        command_args(task["verification"])
-        command_args(task["grade"])
+        for key in ("verification", "grade"):
+            if key not in task:
+                raise ValueError(f"{task['name']}: {key} is required")
+            command_args(task[key])
         sandbox_profile(task.get("sandbox"))
         budgets_for("coding", task.get("budgets", {}))
     return suite
@@ -61,9 +64,10 @@ def _repository(directory: Path, files: dict[str, str]) -> Path:
         target = directory / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
-    for args in (["init", "-q"], ["add", "-A"],
-                 ["-c", "user.name=Horizon eval", "-c", "user.email=eval@localhost", "commit", "-qm", "fixture"]):
-        subprocess.run(["git", "-C", str(directory), *args], check=True, env=ENV, capture_output=True)
+    # Horizon's git helper disables hooks and ignores system and global configuration.
+    git(directory, "init", "-q")
+    git(directory, "add", "-A")
+    git(directory, "-c", "user.name=Horizon eval", "-c", "user.email=eval@localhost", "commit", "-qm", "fixture")
     return directory
 
 
@@ -87,14 +91,22 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
         return {**record, "status": "not_started", "error": str(exc)[:300], "graded": False}
     await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
     detail = ledger.detail(run["id"])
-    grading = await CodingTools(workspace["path"], task["grade"], 120,
+    # The grader gets a fresh random token as its last argument and must print it as its final line.
+    # Code that exits early during import, before the assertions, therefore cannot pass.
+    token = secrets.token_hex(12)
+    grading = await CodingTools(workspace["path"], [*task["grade"], token], 120,
                                 sandbox=sandbox_profile(task.get("sandbox"))).execute(
         "run_verification", {"criteria": []})
+    grade_ran = grading.get("command_completed") is True and not grading.get("timed_out")
+    lines = (grading.get("stdout") or "").strip().splitlines()
     events = store.events(run["id"])
     usage = [event["data"].get("usage") for event in events if event["kind"] == "model_step"]
     tokens = sum(int(item.get("total_tokens") or 0) for item in usage if isinstance(item, dict))
     steps = detail["steps"]
-    review = workspaces.review(workspace["id"])
+    try:
+        diff = workspaces.review(workspace["id"])["diff"]
+    except ValueError:
+        diff = None  # Too large to review; reported, not fatal to the comparison.
     workspaces.decide(workspace["id"], "discarded")
     return {
         **record,
@@ -102,23 +114,24 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
         "error": detail["run"].get("error"),
         "criteria": len(detail["criteria"]),
         "criteria_verified": sum(item["status"] == "verified" for item in detail["criteria"]),
-        "graded": grading.get("command_completed") is True and grading.get("returncode") == 0,
+        "graded": grade_ran and grading.get("returncode") == 0 and bool(lines) and lines[-1] == token,
+        "grade_error": None if grade_ran else (grading.get("error") or "Grading did not run"),
         "grade_returncode": grading.get("returncode"),
         "model_turns": sum(step["kind"] == "model" for step in steps),
         "tool_calls": sum(step["kind"] == "tool" for step in steps),
         "failed_tool_calls": sum(step["kind"] == "tool" and step["status"] != "succeeded" for step in steps),
         "tokens": tokens or None,
-        "diff_lines": sum(line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
-                          for line in review["diff"].splitlines()),
+        "diff_lines": None if diff is None else sum(
+            line.startswith(("+", "-")) and not line.startswith(("+++", "---")) for line in diff.splitlines()),
         "seconds": round(time.monotonic() - started, 2),
     }
 
 
-async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None) -> dict[str, Any]:
+async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, provider_timeout=None) -> dict[str, Any]:
     """Run every task against every target ``repeat`` times and summarize the results."""
     if registry is None:
         from .providers import ProviderRegistry
-        registry = ProviderRegistry()
+        registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
     if not 1 <= repeat <= 20:
         raise ValueError("repeat must be between 1 and 20")
     targets = [parse_target(item) if isinstance(item, str) else tuple(item) for item in targets]
@@ -131,7 +144,12 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None) -> 
             for task in suite["tasks"]:
                 for _ in range(repeat):
                     number += 1
-                    attempts.append(await _attempt(task, provider_id, model, registry, base / f"attempt-{number}"))
+                    record = {"task": task["name"], "provider": provider_id, "model": model}
+                    try:
+                        attempts.append(await _attempt(task, provider_id, model, registry, base / f"attempt-{number}"))
+                    except Exception as exc:  # One broken attempt must not lose the rest of the comparison.
+                        attempts.append({**record, "status": "harness_error", "error": f"{type(exc).__name__}: "
+                                         f"{str(exc)[:300]}", "graded": False, "grade_error": "Attempt failed"})
     finally:
         if owner:
             owner.cleanup()
@@ -145,7 +163,10 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None) -> 
             "graded_pass": sum(item["graded"] for item in mine),
             "completed": sum(item["status"] == "completed" for item in mine),
             # A run that claims completion while the hidden grade fails is the failure that matters most.
-            "false_completions": sum(item["status"] == "completed" and not item["graded"] for item in mine),
+            "false_completions": sum(item["status"] == "completed" and not item["graded"]
+                                     and not item.get("grade_error") for item in mine),
+            # Attempts the harness could not grade are not counted against the model.
+            "grading_errors": sum(bool(item.get("grade_error")) for item in mine),
             "median_seconds": statistics.median(seconds) if seconds else None,
             "median_tokens": statistics.median(tokens) if tokens else None,
         })
@@ -156,11 +177,11 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None) -> 
 
 def markdown(report) -> str:
     lines = [f"Suite: {report['suite']}", "",
-             "| Model | Graded pass | Run completed | False completions | Median s | Median tokens |",
-             "|---|---|---|---|---|---|"]
+             "| Model | Graded pass | Run completed | False completions | Not graded | Median s | Median tokens |",
+             "|---|---|---|---|---|---|---|"]
     for row in report["summary"]:
         lines.append(f"| {row['provider']}:{row['model']} | {row['graded_pass']}/{row['attempts']} | "
-                     f"{row['completed']}/{row['attempts']} | {row['false_completions']} | "
+                     f"{row['completed']}/{row['attempts']} | {row['false_completions']} | {row['grading_errors']} | "
                      f"{row['median_seconds'] if row['median_seconds'] is not None else '-'} | "
                      f"{row['median_tokens'] if row['median_tokens'] is not None else '-'} |")
     return "\n".join(lines)

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -39,7 +41,10 @@ _PRIVATE_HOME = (".ssh", ".gnupg", ".aws", ".azure", ".config", ".codex", ".clau
 
 
 MOUNT_SCAN_LIMIT = 100_000
-_SECRET_NAMES = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc", ".aws")
+_SECRET_NAMES = (".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass", ".npmrc", ".pypirc", ".aws",
+                 ".docker", ".kube", ".azure", ".gcloud", ".config", ".password-store", ".vault-token",
+                 "credentials", "credentials.json", ".htpasswd", ".horizon", ".codex", ".claude")
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".sqlite3")
 
 
 def _mount_problem(path):
@@ -50,8 +55,8 @@ def _mount_problem(path):
             count += 1
             if count > MOUNT_SCAN_LIMIT:
                 return "is too large to check; mount a narrower directory"
-            if name.startswith(".env") or name in _SECRET_NAMES or name.startswith("id_rsa") \
-                    or name.startswith("id_ed25519") or name == ".horizon":
+            if name.startswith(".env") or name in _SECRET_NAMES or name.startswith(("id_rsa", "id_ed25519", "id_ecdsa")) \
+                    or name.endswith(_SECRET_SUFFIXES):
                 return f"contains private data ({name})"
             entry = Path(directory) / name
             try:
@@ -120,32 +125,33 @@ def sandbox_profile(value, *, private_roots=()):
 
 def _scratch_copy(source, target):
     """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
-    disposable directory. Files are opened without following links and copied with a running byte
-    count, so a file swapped or grown during the copy cannot escape the size cap or the worktree."""
+    disposable directory. The walk holds a descriptor for each directory and opens entries relative to
+    it without following links, so swapping a file or a parent directory mid-copy cannot pull in host
+    files. Bytes are counted as they are copied, so growing files cannot pass the size cap."""
     total = 0
-    source = Path(source)
-    for directory, subdirectories, files in os.walk(source, followlinks=False):
-        relative_dir = Path(directory).relative_to(source)
-        if relative_dir == Path("."):
+    target = Path(target)
+    for directory, subdirectories, files, dir_fd in os.fwalk(source, follow_symlinks=False):
+        relative = Path(directory).relative_to(source)
+        if relative == Path("."):
             subdirectories[:] = [name for name in subdirectories if name != ".git"]
             files = [name for name in files if name != ".git"]
-        for name in subdirectories:
-            entry = Path(directory) / name
-            if entry.is_symlink():
-                (Path(target) / relative_dir / name).symlink_to(os.readlink(entry))
+        for name in list(subdirectories):
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                (target / relative / name).symlink_to(os.readlink(name, dir_fd=dir_fd))
+                subdirectories.remove(name)
             else:
-                (Path(target) / relative_dir / name).mkdir()
-        subdirectories[:] = [name for name in subdirectories if not (Path(directory) / name).is_symlink()]
+                (target / relative / name).mkdir()
         for name in files:
-            entry, destination = Path(directory) / name, Path(target) / relative_dir / name
-            mode = entry.lstat().st_mode
-            if stat.S_ISLNK(mode):
-                destination.symlink_to(os.readlink(entry))
+            destination = target / relative / name
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                destination.symlink_to(os.readlink(name, dir_fd=dir_fd))
                 continue
-            if not stat.S_ISREG(mode):
+            if not stat.S_ISREG(info.st_mode):
                 continue  # FIFOs, sockets and devices are not copied.
             try:
-                handle = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
             except OSError:
                 continue
             with os.fdopen(handle, "rb") as reader:
@@ -157,7 +163,7 @@ def _scratch_copy(source, target):
                         if total > SCRATCH_MAX_BYTES:
                             raise ValueError("Worktree is too large for a scratch verification copy")
                         writer.write(chunk)
-            os.chmod(destination, stat.S_IMODE(mode))
+            os.chmod(destination, stat.S_IMODE(info.st_mode))
 
 
 def command_args(value):
@@ -171,6 +177,17 @@ class Workspaces:
     def __init__(self, store, root):
         self.store = store
         self.root = Path(root).resolve()
+
+    @contextlib.contextmanager
+    def _root_lock(self):
+        """Serialize task creation and reconciliation across processes sharing this worktree root."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        with open(self.root / ".horizon-lock", "a+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
     def _rows(self, query, args=()):
         with self.store._connection() as conn:
@@ -208,23 +225,24 @@ class Workspaces:
         task_id = str(uuid.uuid4())
         path = self.root / task_id
         branch = f"horizon/task-{task_id}"
-        self.root.mkdir(parents=True, exist_ok=True)
-        # Record ownership before the worktree exists, so startup reconciliation can finish or undo a
-        # creation interrupted by a crash without guessing which directories belong to Horizon.
-        self.store._transaction(lambda c: c.execute("INSERT INTO coding_tasks VALUES (?,?,?,?,?,'creating',NULL)",
-                                                  (task_id, repository_id, str(path), base, branch)))
-        try:
-            git(source, "worktree", "add", "--detach", str(path), base)
-        except BaseException:
+        with self._root_lock():
+            # Record ownership before the worktree exists, so startup reconciliation can finish or undo a
+            # creation interrupted by a crash without guessing which directories belong to Horizon.
             self.store._transaction(lambda c: c.execute(
-                "UPDATE coding_tasks SET status='failed' WHERE id=? AND status='creating'", (task_id,)))
-            raise
-        # Mark the worktree's own Git admin directory. A later checkout at the same path gets a fresh admin
-        # directory without this marker, so reconciliation can tell Horizon's checkout from a person's.
-        admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
-        (admin / "horizon-task").write_text(task_id, encoding="utf-8")
-        self.store._transaction(lambda c: c.execute(
-            "UPDATE coding_tasks SET status='open' WHERE id=? AND status='creating'", (task_id,)))
+                "INSERT INTO coding_tasks VALUES (?,?,?,?,?,'creating',NULL)",
+                (task_id, repository_id, str(path), base, branch)))
+            try:
+                git(source, "worktree", "add", "--detach", str(path), base)
+            except BaseException:
+                self.store._transaction(lambda c: c.execute(
+                    "UPDATE coding_tasks SET status='failed' WHERE id=? AND status='creating'", (task_id,)))
+                raise
+            # Mark the worktree's own Git admin directory. A later checkout at the same path gets a fresh
+            # admin directory without this marker, so cleanup can tell Horizon's checkout from a person's.
+            admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+            (admin / "horizon-task").write_text(task_id, encoding="utf-8")
+            self.store._transaction(lambda c: c.execute(
+                "UPDATE coding_tasks SET status='open' WHERE id=? AND status='creating'", (task_id,)))
         return self.task(task_id)
 
     def _owned_worktree(self, task):
@@ -238,7 +256,17 @@ class Workspaces:
             source = Path(git(task["repository"], "rev-parse", "--path-format=absolute",
                               "--git-common-dir").strip()).resolve()
             admin = Path(git(path, "rev-parse", "--path-format=absolute", "--git-dir").strip())
-            marker = (admin / "horizon-task").read_text(encoding="utf-8").strip()
+            marker_file = admin / "horizon-task"
+            if marker_file.exists():
+                marker = marker_file.read_text(encoding="utf-8").strip()
+            elif task["status"] == "creating":
+                # A crash between `worktree add` and writing the marker. Under the root lock only Horizon
+                # creates checkouts at this fresh task path; require it to be untouched at the base commit.
+                head = git(path, "rev-parse", "HEAD").strip()
+                dirty = git(path, "status", "--porcelain", "--untracked-files=all").strip()
+                marker = task["id"] if head == task["base"] and not dirty else None
+            else:
+                marker = None
         except (ValueError, OSError, subprocess.TimeoutExpired):
             return None
         return path if top == path.resolve() and common == source and marker == task["id"] else None
@@ -250,6 +278,10 @@ class Workspaces:
         this database's coding_tasks, and only after checking each one is a real checkout of its task's
         repository under Horizon's root. Unrecorded directories under the root are reported, never removed.
         """
+        with self._root_lock():
+            return self._reconcile()
+
+    def _reconcile(self):
         report = {"cleaned": [], "missing": [], "abandoned": [], "unrecorded": [], "errors": []}
         tasks = self.tasks()
         for task in tasks:
@@ -277,7 +309,8 @@ class Workspaces:
                 report["missing"].append(task["id"])
         recorded = {Path(task["path"]).name for task in tasks}
         if self.root.is_dir():
-            report["unrecorded"] = sorted(child.name for child in self.root.iterdir() if child.name not in recorded)
+            report["unrecorded"] = sorted(child.name for child in self.root.iterdir()
+                                          if child.name not in recorded and child.name != ".horizon-lock")
         return report
 
     def _diff(self, task):
@@ -347,14 +380,15 @@ class Workspaces:
                     commit = existing
                 else:
                     git(task["repository"], "update-ref", f"refs/heads/{task['branch']}", commit, "0" * len(commit))
-            elif Path(task["path"]).exists():
-                git(task["repository"], "worktree", "remove", "--force", task["path"])
+            elif (owned := self._owned_worktree(task)) is not None:
+                git(task["repository"], "worktree", "remove", "--force", str(owned))
             conn.execute("UPDATE coding_tasks SET status=?,commit_id=? WHERE id=?", (decision, commit, task_id))
             return {**task, "status": decision, "commit_id": commit}
         result = self.store._transaction(decide)
-        if result and decision == "accepted" and Path(result["path"]).exists():
+        owned = self._owned_worktree(result) if result and decision == "accepted" else None
+        if owned is not None:
             try:
-                git(result["repository"], "worktree", "remove", "--force", result["path"])
+                git(result["repository"], "worktree", "remove", "--force", str(owned))
             except (ValueError, OSError, subprocess.TimeoutExpired):
                 return {**result, "cleanup_pending": True}
         return result
@@ -366,8 +400,10 @@ def schema(name, description, properties, required):
 
 
 class CodingTools(Toolbox):
-    def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None):
+    def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
+                 private_roots=()):
         super().__init__(path)
+        self.private_roots = tuple(private_roots)
         self.verification = verification
         self.bound_checks = bound_checks
         self.sandbox = sandbox or {}
@@ -405,7 +441,8 @@ class CodingTools(Toolbox):
                 # Validate the mounts again just before launch, so a path changed since the run was
                 # requested (or resumed) is refused rather than mounted.
                 if self.sandbox.get("mounts"):
-                    current = sandbox_profile({"mounts": self.sandbox["mounts"]}).get("mounts", [])
+                    current = sandbox_profile({"mounts": self.sandbox["mounts"]},
+                                              private_roots=self.private_roots).get("mounts", [])
                     if current != self.sandbox["mounts"]:
                         return {"error": "A sandbox mount changed since it was approved; nothing was run"}
                 with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \

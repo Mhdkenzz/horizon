@@ -74,6 +74,7 @@ def parser():
     actions["run"].add_argument("--suite", help="Suite JSON file. Defaults to the built-in repair suite.")
     actions["run"].add_argument("--repeat", type=int, default=1, help="Attempts per task and model")
     actions["run"].add_argument("--output", help="Write the full JSON report here")
+    actions["run"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
     actions["draft"].add_argument("message", help="Task text, or - to read stdin")
     actions["draft"].add_argument("--provider")
@@ -336,15 +337,20 @@ def run_eval(args):
 
     from .evaluation import evaluate, load_suite, markdown
     try:
-        report = asyncio.run(evaluate(load_suite(args.suite), args.target, repeat=args.repeat))
+        report = asyncio.run(evaluate(load_suite(args.suite), args.target, repeat=args.repeat,
+                                       provider_timeout=args.provider_timeout))
+        if args.output:
+            Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
     except (ValueError, OSError) as exc:
         print(f"horizon: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130
-    if args.output:
-        Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(markdown(report))
+    ungraded = sum(row["grading_errors"] for row in report["summary"])
+    if ungraded:
+        print(f"horizon: {ungraded} attempt(s) could not be graded; see grade_error in the report", file=sys.stderr)
+        return 1
     return 0
 
 

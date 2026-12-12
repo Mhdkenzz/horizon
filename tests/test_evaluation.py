@@ -58,12 +58,42 @@ def test_builtin_suite_is_valid():
     assert {task["name"] for task in suite["tasks"]} == {"fix-operator", "off-by-one", "implement-slugify"}
 
 
-def test_bad_suites_are_rejected(tmp_path):
+@pytest.mark.parametrize("files", [{"../escape.py": ""}, {".git/config": "[filter]"}, {"a/.gitattributes": ""}])
+def test_bad_suites_are_rejected(tmp_path, files):
     bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps({"tasks": [{"name": "x", "files": {"../escape.py": ""}, "prompt": "p",
+    bad.write_text(json.dumps({"tasks": [{"name": "x", "files": files, "prompt": "p",
                                           "verification": ["true"], "grade": ["true"]}]}))
     with pytest.raises(ValueError, match="relative paths"):
         load_suite(bad)
+    bad.write_text(json.dumps({"tasks": [{"name": "x", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"]}]}))
+    with pytest.raises(ValueError, match="grade is required"):
+        load_suite(bad)
+
+
+def test_grade_must_reach_its_final_line(tmp_path, bubblewrap):  # noqa: F811
+    suite = load_suite()
+    task = next(task for task in suite["tasks"] if task["name"] == "fix-operator")
+    # A "repair" that exits cleanly during import would pass a plain exit-status grade.
+    task["files"]["calc.py"] = "import sys\nsys.exit(0)\n"
+    suite["tasks"] = [task]
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path))
+    assert report["attempts"][0]["graded"] is False and report["attempts"][0]["grade_error"] is None
+
+
+def test_a_broken_attempt_does_not_stop_the_comparison(tmp_path, monkeypatch, bubblewrap):  # noqa: F811
+    import horizon.evaluation as evaluation
+    suite = load_suite()
+    suite["tasks"] = [task for task in suite["tasks"] if task["name"] == "fix-operator"]
+    real = evaluation._attempt
+    async def flaky(task, provider_id, model, registry, root):
+        if model == "broken":
+            raise RuntimeError("boom")
+        return await real(task, provider_id, model, registry, root)
+    monkeypatch.setattr(evaluation, "_attempt", flaky)
+    report = asyncio.run(evaluate(suite, ["ollama:broken", "ollama:fixer"], registry=Registry(), workdir=tmp_path))
+    rows = {row["model"]: row for row in report["summary"]}
+    assert rows["broken"]["grading_errors"] == 1 and rows["broken"]["false_completions"] == 0
+    assert rows["fixer"]["graded_pass"] == 1
 
 
 def test_evaluation_grades_each_model_independently(tmp_path, bubblewrap):  # noqa: F811
@@ -77,6 +107,6 @@ def test_evaluation_grades_each_model_independently(tmp_path, bubblewrap):  # no
     assert rows["fixer"]["false_completions"] == rows["idle"]["false_completions"] == 0
     fixer = next(item for item in report["attempts"] if item["model"] == "fixer")
     assert fixer["criteria_verified"] == fixer["criteria"] == 2 and fixer["diff_lines"] == 2
-    assert "| ollama:fixer | 1/1 | 1/1 | 0 |" in markdown(report)
+    assert "| ollama:fixer | 1/1 | 1/1 | 0 | 0 |" in markdown(report)
     # Every attempt starts from a fresh fixture repository.
     assert "a - b" in (tmp_path / "attempt-2" / "repo" / "calc.py").read_text()

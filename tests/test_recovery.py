@@ -196,11 +196,57 @@ def test_reconcile_spares_a_persons_checkout_at_a_reused_task_path(tmp_path, rep
     assert (Path(task["path"]) / "calc.py").read_text() == "# my edits\n"
 
 
+def test_repeated_accept_spares_a_persons_checkout_at_the_old_path(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    (Path(task["path"]) / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    digest = workspaces.review(task["id"])["digest"]
+    assert workspaces.decide(task["id"], "accepted", digest)["status"] == "accepted"
+    assert not Path(task["path"]).exists()
+    horizon_git(repo, "worktree", "add", "--detach", task["path"], "HEAD")
+    (Path(task["path"]) / "notes.txt").write_text("mine")
+    assert workspaces.decide(task["id"], "accepted", digest)["status"] == "accepted"
+    assert (Path(task["path"]) / "notes.txt").read_text() == "mine"
+
+
+def test_receipts_from_another_task_are_not_reused(tmp_path, repo):
+    import asyncio
+    import hashlib
+    from horizon.ledger import encode
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    a, b = workspaces.create(repository)["id"], workspaces.create(repository)["id"]
+    conversation = store.create_conversation()["id"]
+    args = {"path": "calc.py", "before": "a - b", "after": "a + b"}
+    fingerprint = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
+    first = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=a)["id"]
+    step = ledger.begin_step(first, "tool", "replace_text", None, {"fingerprint": fingerprint}, mutates=True)
+    ledger.finish_step(step, "succeeded", {"path": "calc.py"})
+    ledger.finish(first, "incomplete")
+    second = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=b, parent_id=first)["id"]
+    calls = []
+
+    class Tools(Toolbox):
+        async def execute(self, name, arguments):
+            calls.append(name)
+            return {"path": "calc.py"}
+
+    runtime = Runtime(store, Tools(tmp_path), ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+    result = asyncio.run(runtime._tool(second, "replace_text", args, None, None, Tools(tmp_path)))
+    assert calls == ["replace_text"] and not result.get("recovered")
+
+
 def test_patch_receipt_records_quoted_and_plain_paths():
     from horizon.runtime import Runtime as R
     patch = ('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n'
              '+++ "b/caf\\303\\251.txt"\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/new.txt\n')
     assert R._logged_arguments("apply_patch", {"patch": patch})["paths"] == ["café.txt", "new.txt"]
+    tabbed = '--- "a/x\\ty.txt"\n+++ "b/x\\ty.txt"\n--- "a/naïve.txt"\n'
+    assert R._logged_arguments("apply_patch", {"patch": tabbed})["paths"] == ["naïve.txt", "x\ty.txt"]
 
 
 def test_applied_resolution_of_an_edit_invalidates_earlier_verification(tmp_path):
