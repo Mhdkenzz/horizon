@@ -4,7 +4,8 @@ import json
 import pytest
 
 from horizon.providers import ProviderRegistry
-from horizon.evaluation import evaluate, load_suite, markdown, parse_target
+from horizon.evaluation import (check_suite, compare, comparison_markdown, evaluate, load_suite, markdown,
+                                parse_target, select_tasks)
 from test_ade import bubblewrap, text, use  # noqa: F401  (fixture)
 
 
@@ -53,9 +54,66 @@ def test_targets_keep_colons_in_model_names():
         parse_target("ollama")
 
 
-def test_builtin_suite_is_valid():
+def test_builtin_suites_are_valid():
+    assert {task["name"] for task in load_suite("repair")["tasks"]} == {"fix-operator", "off-by-one",
+                                                                        "implement-slugify"}
+    core = load_suite()
+    assert core["name"] == "core" and len(core["tasks"]) >= 20
+    assert {"fix-operator", "off-by-one", "implement-slugify"} <= {task["name"] for task in core["tasks"]}
+    # Every core task is tagged and carries a reference solution, so check_suite can prove it solvable.
+    assert all(task.get("tags") and task.get("reference") for task in core["tasks"])
+    tags = {tag for task in core["tasks"] for tag in task["tags"]}
+    assert {"bugfix", "feature", "refactor", "tests", "navigation", "memory", "long-horizon",
+            "family:cli-flag"} <= tags
+
+
+def test_builtin_suite_tasks_are_solvable_and_unsolved(tmp_path, bubblewrap):  # noqa: F811
+    results = asyncio.run(check_suite(load_suite(), workdir=tmp_path))
+    assert [item for item in results if not item["ok"]] == []
+
+
+def test_check_suite_reports_broken_tasks(tmp_path, bubblewrap):  # noqa: F811
+    task = next(task for task in load_suite("core")["tasks"] if task["name"] == "fix-operator")
+    solved = {**task, "name": "already-solved", "files": {**task["files"], **task["reference"]}}
+    wrong = {**task, "name": "bad-reference", "reference": {"calc.py": "def add(a, b):\n    return a * b\n"}}
+    bare = {key: value for key, value in task.items() if key != "reference"}
+    results = asyncio.run(check_suite({"tasks": [solved, wrong, bare]}, workdir=tmp_path))
+    problems = {item["task"]: " ".join(item["problems"]) for item in results}
+    assert "already pass" in problems["already-solved"]
+    assert "fails the grade" in problems["bad-reference"] and "verification" in problems["bad-reference"]
+    assert "no reference" in problems["fix-operator"]
+
+
+def test_tasks_can_be_selected_by_name_or_tag():
     suite = load_suite()
-    assert {task["name"] for task in suite["tasks"]} == {"fix-operator", "off-by-one", "implement-slugify"}
+    assert [task["name"] for task in select_tasks(suite, ["off-by-one"])["tasks"]] == ["off-by-one"]
+    memory = select_tasks(suite, tags=["memory"])["tasks"]
+    assert memory and all("memory" in task["tags"] for task in memory)
+    assert select_tasks(suite) == suite
+    with pytest.raises(ValueError, match="Unknown task"):
+        select_tasks(suite, ["nope"])
+    with pytest.raises(ValueError, match="No task"):
+        select_tasks(suite, tags=["nope"])
+
+
+@pytest.mark.parametrize("field,value", [("tags", "bugfix"), ("memories", [{"kind": "note", "key": "k", "content": "c"}]),
+                                         ("memories", [{"kind": "decision", "key": "", "content": "c"}]),
+                                         ("reference", {"../x.py": ""})])
+def test_bad_task_metadata_is_rejected(field, value):
+    from horizon.evaluation import validate_suite
+    task = {"name": "x", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"], "grade": ["true"],
+            "expect": 1, field: value}
+    with pytest.raises(ValueError, match=field.rstrip("s") if field != "tags" else "tags"):
+        validate_suite({"tasks": [task]})
+
+
+@pytest.mark.parametrize("memories", [True, False])
+def test_seeded_memories_reach_the_run(tmp_path, bubblewrap, memories):  # noqa: F811
+    suite = select_tasks(load_suite(), ["memory-error-format"])
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path, memories=memories))
+    attempt = report["attempts"][0]
+    assert attempt["memories_retrieved"] == (1 if memories else None) and attempt["tags"][0] == "memory"
+    assert report["memories"] is memories and attempt["graded"] is False
 
 
 @pytest.mark.parametrize("files", [{"../escape.py": ""}, {".git/config": "[filter]"}, {"a/.gitattributes": ""}])
@@ -119,10 +177,10 @@ def test_a_broken_attempt_does_not_stop_the_comparison(tmp_path, monkeypatch, bu
     suite = load_suite()
     suite["tasks"] = [task for task in suite["tasks"] if task["name"] == "fix-operator"]
     real = evaluation._attempt
-    async def flaky(task, provider_id, model, registry, root):
+    async def flaky(task, provider_id, model, registry, root, **options):
         if model == "broken":
             raise RuntimeError("boom")
-        return await real(task, provider_id, model, registry, root)
+        return await real(task, provider_id, model, registry, root, **options)
     monkeypatch.setattr(evaluation, "_attempt", flaky)
     report = asyncio.run(evaluate(suite, ["ollama:broken", "ollama:fixer"], registry=Registry(), workdir=tmp_path))
     rows = {row["model"]: row for row in report["summary"]}
@@ -141,7 +199,10 @@ def test_evaluation_grades_each_model_independently(tmp_path, bubblewrap):  # no
     assert rows["fixer"]["false_completions"] == rows["idle"]["false_completions"] == 0
     fixer = next(item for item in report["attempts"] if item["model"] == "fixer")
     assert fixer["criteria_verified"] == fixer["criteria"] == 2 and fixer["diff_lines"] == 2
-    assert "| ollama:fixer | 1/1 | 1/1 | 0 | 0 |" in markdown(report)
+    assert "| ollama:fixer | 1/1 | 1/1 | 0 | 0 | 0 |" in markdown(report)
+    assert rows["idle"]["no_tool_runs"] == 1 and rows["fixer"]["pass_rate"] == 1.0
+    assert rows["fixer"]["by_task"]["fix-operator"]["graded_pass"] == 1
+    assert rows["fixer"]["by_tag"]["bugfix"]["graded_pass"] == 1 and rows["idle"]["by_tag"]["easy"]["graded_pass"] == 0
     # Every attempt starts from a fresh fixture repository.
     assert "a - b" in (tmp_path / "attempt-2" / "repo" / "calc.py").read_text()
 
@@ -159,3 +220,41 @@ def test_non_json_numbers_never_match_and_suites_reject_them(tmp_path):
             "expect": float("nan")}
     with pytest.raises(ValueError, match="plain JSON"):
         validate_suite({"tasks": [task]})
+
+
+def _report(revision, passes, model="ollama:m", false_completions=0):
+    """A minimal report: passes maps task name to (graded_pass, graded_attempts)."""
+    provider, name = model.split(":", 1)
+    by_task = {task: {"attempts": attempts, "graded_attempts": attempts, "graded_pass": passed}
+               for task, (passed, attempts) in passes.items()}
+    return {"suite": "core", "horizon_revision": revision, "tasks": list(passes), "summary": [{
+        "provider": provider, "model": name, "attempts": sum(item["attempts"] for item in by_task.values()),
+        "graded_attempts": sum(item["graded_attempts"] for item in by_task.values()),
+        "graded_pass": sum(item["graded_pass"] for item in by_task.values()), "completed": 0,
+        "false_completions": false_completions, "grading_errors": 0, "median_seconds": 1, "median_tokens": None,
+        "by_task": by_task, "by_tag": {}}]}
+
+
+def test_compare_scores_a_change_on_shared_tasks():
+    before = _report("aaa", {"a": (0, 2), "b": (2, 2), "c": (1, 2), "gone": (2, 2)}, false_completions=2)
+    after = _report("bbb", {"a": (2, 2), "b": (1, 2), "c": (1, 2), "new": (0, 2)})
+    after["summary"].append(_report("bbb", {"a": (1, 1)}, model="openai:x")["summary"][0])
+    result = compare(before, after)
+    row = result["models"][0]
+    assert row["model"] == "ollama:m" and row["tasks"] == 3
+    assert row["fixed"] == ["a"] and row["regressed"] == ["b"]
+    # Tasks only one side ran are left out of the rates: 3/6 before, 4/6 after.
+    assert (row["pass_rate_before"], row["pass_rate_after"], row["change"]) == (0.5, 0.667, 0.167)
+    assert result["only_in_report"] == ["openai:x"] and result["only_in_baseline"] == []
+    text = comparison_markdown(result)
+    assert "Baseline aaa -> bbb" in text and "| ollama:m | 3 | 0.500 | 0.667 | +0.167 | 2 -> 0 | a | b |" in text
+
+
+def test_eval_cli_compares_reports(tmp_path, capsys):
+    from horizon.cli import main
+    paths = []
+    for name, passes in (("old", {"a": (0, 1)}), ("new", {"a": (1, 1)})):
+        paths.append(tmp_path / f"{name}.json")
+        paths[-1].write_text(json.dumps(_report(name, passes)))
+    assert main(["eval", "compare", *map(str, paths)]) == 0
+    assert "| ollama:m | 1 | 0.000 | 1.000 | +1.000 | 0 -> 0 | a | - |" in capsys.readouterr().out

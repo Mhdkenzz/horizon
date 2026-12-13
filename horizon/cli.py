@@ -70,13 +70,23 @@ def parser():
     options(actions["artifact"], "step")
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
     message_options(actions["start"])
-    actions = subcommands(groups.add_parser("eval", help="Compare models on repository tasks, headless"), "run")
+    actions = subcommands(groups.add_parser("eval", help="Compare models on repository tasks, headless"),
+                          "run compare check")
     actions["run"].add_argument("--target", action="append", required=True, metavar="PROVIDER:MODEL",
                                 help="Model to evaluate, e.g. ollama:qwen3:4b-instruct. Repeat to compare.")
-    actions["run"].add_argument("--suite", help="Suite JSON file. Defaults to the built-in repair suite.")
+    for action in ("run", "check"):
+        actions[action].add_argument("--suite", help="Built-in suite name (core, repair) or a suite JSON file. "
+                                                     "Defaults to core.")
+        actions[action].add_argument("--task", action="append", help="Only this task. Repeat for more.")
+        actions[action].add_argument("--tag", action="append", help="Only tasks with this tag. Repeat for more.")
     actions["run"].add_argument("--repeat", type=int, default=1, help="Attempts per task and model")
     actions["run"].add_argument("--output", help="Write the full JSON report here")
     actions["run"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
+    actions["run"].add_argument("--baseline", help="An earlier JSON report to score this run against")
+    actions["run"].add_argument("--no-memories", action="store_true",
+                                help="Do not seed the memories tasks define, to measure what memory adds")
+    actions["compare"].add_argument("baseline", help="Earlier JSON report")
+    actions["compare"].add_argument("report", help="Later JSON report")
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
     actions["draft"].add_argument("message", help="Task text, or - to read stdin")
     actions["draft"].add_argument("--provider")
@@ -344,14 +354,32 @@ def _ascii_only():
     return (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "") not in ("utf8", "utf16", "utf32")
 
 
+def _print(text):
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "replace").decode(encoding))  # Suite and model names may not fit a narrow console.
+
+
 def run_eval(args):
     """Run an evaluation in this process; it needs no server and touches no Horizon data."""
     import asyncio
 
-    from .evaluation import evaluate, load_suite, markdown
+    from .evaluation import (check_suite, compare, comparison_markdown, evaluate, load_suite, markdown,
+                             select_tasks)
     try:
-        report = asyncio.run(evaluate(load_suite(args.suite), args.target, repeat=args.repeat,
-                                       provider_timeout=args.provider_timeout))
+        if args.action == "compare":
+            _print(comparison_markdown(compare(*(json.loads(Path(path).read_text(encoding="utf-8"))
+                                                 for path in (args.baseline, args.report)))))
+            return 0
+        suite = select_tasks(load_suite(args.suite), args.task, args.tag)
+        if args.action == "check":
+            results = asyncio.run(check_suite(suite))
+            for item in results:
+                _print(("ok    " if item["ok"] else "FAIL  ") + item["task"] +
+                       "".join("\n      " + problem for problem in item["problems"]))
+            return 0 if all(item["ok"] for item in results) else 1
+        baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
+        report = asyncio.run(evaluate(suite, args.target, repeat=args.repeat,
+                                      provider_timeout=args.provider_timeout, memories=not args.no_memories))
         if args.output:
             Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
     except (ValueError, OSError) as exc:
@@ -359,9 +387,7 @@ def run_eval(args):
         return 2
     except KeyboardInterrupt:
         return 130
-    text = markdown(report)
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    print(text.encode(encoding, "replace").decode(encoding))  # Suite and model names may not fit a narrow console.
+    _print(markdown(report) + ("\n\n" + comparison_markdown(compare(baseline, report)) if baseline else ""))
     ungraded = sum(row["grading_errors"] for row in report["summary"])
     if ungraded:
         print(f"horizon: {ungraded} attempt(s) could not be graded; see grade_error in the report", file=sys.stderr)

@@ -1,0 +1,76 @@
+# Evaluations
+
+`horizon eval run` is Horizon's scoreboard: the same repository tasks, run against every model you name, graded by checks the model never sees. Use it before and after a harness change to see what the change did for each model.
+
+## Scoring a change
+
+```bash
+# Before the change
+horizon eval run --target ollama:qwen3:4b-instruct --target codex:YOUR_MODEL --repeat 3 --output before.json
+# After the change
+horizon eval run --target ollama:qwen3:4b-instruct --target codex:YOUR_MODEL --repeat 3 --output after.json \
+  --baseline before.json
+```
+
+The comparison lists, per model, the pass rate before and after over the tasks both reports ran, false completions before and after, and which tasks were fixed or regressed. `horizon eval compare before.json after.json` prints the same table later. Each report records the Horizon commit it ran on.
+
+Small local models are slow, so start with a subset: `--tag easy`, `--tag memory` or `--task trace-failing-test`. Use `--repeat 3` or more before trusting a difference of one or two tasks.
+
+## What the report measures
+
+| Column | Meaning |
+|---|---|
+| Graded pass | Attempts whose hidden grade matched, out of attempts that could be graded. |
+| Run completed | Runs that finished with every criterion verified. |
+| False completions | Runs that claimed completion while the hidden grade failed. |
+| Not graded | Attempts the harness could not grade; never counted against the model. |
+| No tool calls | Runs where the model made no tool call at all, typically a model writing calls as plain text. |
+| Median s, tokens, model turns | Cost per attempt. |
+
+The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model).
+
+## How the suite maps to the roadmap
+
+- **Per-model settings and text tool-call fallback**: watch `No tool calls`, failed tool calls and graded passes for small models, especially on `easy` tasks.
+- **Persistent Codex session**: median seconds and model turns for Codex targets on the same tasks.
+- **Automatic memory**: the `memory` tasks need a team convention that is only in saved memory. Run with and without `--no-memories` to see what memory adds. Today the memories are seeded; once memory is extracted automatically, these tasks can seed a prior conversation instead.
+- **Self-written skills**: tasks in the same `family:` tag (for example `family:cli-flag`) are similar, so a skill learned on one should help the other. Keep a skill only when `--baseline` shows no regressions.
+
+## Core tasks
+
+| Task | Tags | Prompt |
+|---|---|---|
+| `fix-operator` | bugfix, easy | The add function in calc.py returns the wrong result. Fix it so the existing tests pass. Keep the function sig… |
+| `off-by-one` | bugfix, easy | last_n in window.py returns one item too many. Fix the bug; the existing tests must pass. |
+| `implement-slugify` | feature, easy | Implement slugify in text.py as its docstring describes. The existing test must pass. |
+| `fix-date-order` | bugfix, easy | parse_iso in dates.py mixes up the month and the day. Fix it so the tests pass. |
+| `rename-across-modules` | refactor, multi-file, medium | Rename the function get_usr to get_user everywhere in the accounts package and in tests/. Keep get_usr… |
+| `trace-failing-test` | bugfix, navigation, multi-file, medium | tests/test_cart.py fails. Find the cause in the shop package and fix it without changing the tests. |
+| `cli-flag-textstats` | feature, family:cli-flag, easy | Add a --lines option to textstats.py that prints the number of lines in the input instead of the number of… |
+| `cli-flag-todo` | feature, family:cli-flag, medium | Add two options to todo.py: --pending lists only tasks that are not done, and --limit N prints at most N… |
+| `write-tests` | tests, medium | duration.py has no tests. Write unit tests in test_duration.py that cover its documented behaviour,… |
+| `config-types` | bugfix, easy | Environment overrides in settings.py come through as strings. Make load() convert them as its docstring says. |
+| `csv-summary` | feature, medium | Implement summarize in report.py as its docstring describes. sales.csv is a sample input. |
+| `ttl-cache` | feature, medium | Entries in TTLCache (cache.py) never expire. Implement expiry as the class docstring describes. |
+| `retry-backoff` | feature, medium | Implement retry in retry.py as its docstring describes, and add tests for it. |
+| `follow-repo-docs` | feature, navigation, repo-docs, medium | Implement format_price in prices.py. It must follow our conventions. |
+| `memory-error-format` | memory, feature, medium | get_item in api.py crashes when the item does not exist. Make it return an error response in our standard erro… |
+| `memory-timestamp-format` | memory, feature, medium | Add a created field to the output of export_record in export.py, taken from the record's created datetime and … |
+| `extract-shared-validator` | refactor, multi-file, long-horizon, hard | The four handlers in handlers/ (signup, invite, profile, newsletter) each check email addresses with their own… |
+| `priority-order` | bugfix, easy | Bug report: high priority tickets show up after low priority ones in the support queue (tickets.py). Fix it. |
+| `log-levels` | feature, easy | Implement count_levels in logstats.py as its docstring describes. |
+| `build-order` | feature, hard | Implement build_order in deps.py as its docstring describes, and add tests for it. |
+
+## Suite format
+
+A suite is a JSON object with a `tasks` list. Each task has:
+
+- `name`, `prompt`, and `files` (relative path to text) for the starting repository.
+- `verification`: the check the model may run, as an argument list.
+- `grade` and `expect`: a hidden command whose last output line is JSON, and the value it must equal exactly.
+- Optional `criteria`, `budgets` and `sandbox`, as for any coding run.
+- Optional `tags`: category, difficulty (`easy`, `medium`, `hard`) and `family:NAME` for similar tasks.
+- Optional `reference`: files that solve the task. They are never shown to the model; `horizon eval check` uses them to prove the starting files fail the grade and the reference passes both the grade and the verification check.
+- Optional `memories`: `{"kind": "preference" or "decision", "key": ..., "content": ...}` entries saved for the task's repository before the run.
+
+Grades run in the same Bubblewrap sandbox as verification, with a read-only workspace and a temporary `/tmp`.
