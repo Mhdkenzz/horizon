@@ -27,7 +27,7 @@ def test_builtin_profiles_fit_the_kind_of_model():
     assert resolve_profile("ollama", "qwen2.5-coder:32b").name == "ollama"
     assert not resolve_profile("ollama", "qwen2.5-coder:32b").instructions
     codex = resolve_profile("codex", "gpt-5")
-    assert codex.name == "codex" and not codex.text_tool_calls and codex.budgets_for("coding")["context_tokens"]
+    assert codex.name == "codex" and codex.timeout == 600 and not codex.text_tool_calls and codex.budgets_for("coding")["context_tokens"]
     assert resolve_profile("openai", "anything").describe()["name"] == "default"
     assert small.budgets_for("chat") == {}
 

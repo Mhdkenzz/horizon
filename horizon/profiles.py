@@ -66,7 +66,7 @@ def _builtin(provider: str, model: str) -> ModelProfile:
         return ModelProfile("ollama", **local)
     if provider == "codex":
         # Reasoning models think before answering, and have large windows.
-        return ModelProfile("codex", timeout=300,
+        return ModelProfile("codex", timeout=600,
                             budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
     return ModelProfile("default")
 
