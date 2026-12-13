@@ -75,8 +75,6 @@ class Provider:
         if self.provider_id not in PROVIDER_LABELS:
             raise ValueError(f"Unknown provider: {self.provider_id}")
         self._codex = None
-        # Tokens available for the prompt, where Horizon knows them; None means not known.
-        self.prompt_tokens = None
         if self.provider_id == "ollama":
             self.endpoint = _clean_base_url(self._env.get("OLLAMA_ENDPOINT", DEFAULT_OLLAMA_ENDPOINT))
             self.model = model or self._env.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
@@ -98,28 +96,45 @@ class Provider:
             self.api_key = self._env.get("OPENAI_API_KEY", "")
             if not self.model:
                 raise ValueError("OPENAI_COMPATIBLE_MODEL or OPENAI_MODEL must be set")
+            if not self.api_key and _is_openai_cloud(self.endpoint):
+                raise ValueError("OPENAI_API_KEY is required for the OpenAI cloud endpoint")
+        self._apply(self._settings(self.model))
+
+    def _settings(self, model: str) -> dict[str, Any]:
+        """Effective limits for one model: its profile first, then the environment, then defaults.
+
+        An explicit timeout (from the caller) still wins over the profile's."""
+        profile = resolve_profile(self.provider_id, model, self._env)
+        settings = {"profile": profile, "timeout": self._timeout_override or profile.timeout or DEFAULT_TIMEOUT,
+                    "context_tokens": None, "output_tokens": None, "prompt_tokens": None}
+        if self.provider_id == "ollama":
+            context = profile.context_tokens or OLLAMA_CONTEXT
+            output = min(profile.output_tokens or OLLAMA_OUTPUT, context // 2)
+            settings.update(context_tokens=context, output_tokens=output, prompt_tokens=context - output)
+        elif self.provider_id == "openai":
             try:
-                window = int(self._env.get("OPENAI_CONTEXT_TOKENS", "0"))
+                window = profile.context_tokens or int(self._env.get("OPENAI_CONTEXT_TOKENS", "0"))
             except ValueError:
                 window = 0
             try:
-                output = int(self._env.get("OPENAI_MAX_TOKENS", "1024"))
+                output = profile.output_tokens or int(self._env.get("OPENAI_MAX_TOKENS", "1024"))
             except ValueError:
                 output = 1024
             output = max(1, min(output, 8192))  # As requests clamp it.
+            settings["output_tokens"] = output
             if window > 0:
                 if window - output < 1024:
-                    raise ValueError("OPENAI_CONTEXT_TOKENS must leave room for the prompt after OPENAI_MAX_TOKENS")
-                self.prompt_tokens = window - output
-            if not self.api_key and _is_openai_cloud(self.endpoint):
-                raise ValueError("OPENAI_API_KEY is required for the OpenAI cloud endpoint")
-        # Per-model settings; an explicit timeout (from the caller) still wins over the profile's.
-        self.profile = resolve_profile(self.provider_id, self.model, self._env)
-        self.timeout = timeout or self.profile.timeout or DEFAULT_TIMEOUT
-        if self.provider_id == "ollama":
-            self.context_tokens = self.profile.context_tokens or OLLAMA_CONTEXT
-            self.output_tokens = min(self.profile.output_tokens or OLLAMA_OUTPUT, self.context_tokens // 2)
-            self.prompt_tokens = self.context_tokens - self.output_tokens
+                    raise ValueError("The context window must leave room for the prompt after the output tokens "
+                                     "(OPENAI_CONTEXT_TOKENS, OPENAI_MAX_TOKENS or the model profile)")
+                settings.update(context_tokens=window, prompt_tokens=window - output)
+        return settings
+
+    def _apply(self, settings: dict[str, Any]) -> None:
+        self.profile = settings["profile"]
+        self.timeout = settings["timeout"]
+        self.context_tokens = settings["context_tokens"]
+        self.output_tokens = settings["output_tokens"]
+        self.prompt_tokens = settings["prompt_tokens"]  # Tokens for the prompt; None means not known.
 
     def get_profile(self) -> dict[str, Any]:
         if self._codex:
@@ -143,8 +158,16 @@ class Provider:
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict] | None = None,
                        model: str | None = None) -> dict[str, Any]:
         """Return an OpenAI-style assistant message, issuing one bounded chat request."""
+        settings = {"profile": self.profile, "timeout": self.timeout, "context_tokens": self.context_tokens,
+                    "output_tokens": self.output_tokens}
+        if model and model != self.model:
+            try:
+                settings = self._settings(model)  # Another model's own limits, not this one's.
+            except ValueError as exc:
+                raise ProviderError(str(exc)) from None
+        profile, timeout = settings["profile"], settings["timeout"]
         if self._codex:
-            return await self._codex.complete(messages, tools, model or self.model, self.timeout)
+            return await self._codex.complete(messages, tools, model or self.model, timeout)
         request: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,
@@ -162,29 +185,25 @@ class Provider:
         if self.provider_id == "ollama":
             # The native route avoids an incorrect missing /v1 prefix and supports bounded context.
             request["think"] = False
-            request["options"] = {"num_ctx": self.context_tokens, "num_predict": self.output_tokens,
-                                  **({"temperature": self.profile.temperature}
-                                     if self.profile.temperature is not None else {})}
+            request["options"] = {"num_ctx": settings["context_tokens"], "num_predict": settings["output_tokens"],
+                                  **({"temperature": profile.temperature}
+                                     if profile.temperature is not None else {})}
             request["messages"] = _ollama_messages(messages)
             url = f"{self.endpoint}/api/chat"
             native = await _json_request(url, method="POST", body=request,
-                                         headers=headers, timeout=self.timeout, transport=self._transport)
+                                         headers=headers, timeout=timeout, transport=self._transport)
             return _normalize_ollama(native)
         request["messages"] = [{key: value for key, value in item.items() if key != "name"}
                                if item.get("role") == "tool" else item for item in messages]
         token_field = self._env.get("OPENAI_TOKEN_FIELD", "max_tokens")
         if token_field not in ("max_tokens", "max_completion_tokens"):
             token_field = "max_tokens"
-        try:
-            max_tokens = int(self._env.get("OPENAI_MAX_TOKENS", "1024"))
-        except ValueError:
-            max_tokens = 1024
-        request[token_field] = max(1, min(max_tokens, 8192))
-        if self.profile.temperature is not None:
-            request["temperature"] = self.profile.temperature
+        request[token_field] = settings["output_tokens"]
+        if profile.temperature is not None:
+            request["temperature"] = profile.temperature
         url = self.endpoint if self.endpoint.endswith("/chat/completions") else f"{self.endpoint}/chat/completions"
         result = await _json_request(url, method="POST", body=request,
-                                     headers=headers, timeout=self.timeout, transport=self._transport)
+                                     headers=headers, timeout=timeout, transport=self._transport)
         if not isinstance(result, dict):
             raise ProviderError("Provider response did not contain an assistant message")
         try:

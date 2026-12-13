@@ -15,6 +15,8 @@ _TAGGED = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL | re
 # A reply that is nothing but one fenced block, optionally marked json. A fence inside prose is an example
 # in an answer (a code sample, a suggested call), not a call, so it is left alone.
 _FENCED = re.compile(r"\A\s*```(?:json)?[ \t]*\n(.*?)```\s*\Z", re.DOTALL | re.IGNORECASE)
+# Quoted code: a fence (closed or running to the end) or an inline code span. A tag inside one is an example.
+_QUOTED = re.compile(r"```.*?(?:```|\Z)|`[^`\n]+`", re.DOTALL)
 MAX_TEXT_CALLS = 8
 
 
@@ -70,10 +72,18 @@ def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict
     if not isinstance(content, str) or not content.strip():
         return [], content
     exposed = set(tools)
-    tagged = _TAGGED.findall(content)
+    quoted = [match.span() for match in _QUOTED.finditer(content)]
+    tagged = [match for match in _TAGGED.finditer(content)
+              if not any(start <= match.start() < end for start, end in quoted)]
     if tagged:
-        calls = _calls(value for block in tagged for value in _objects(block))
-        remaining = _TAGGED.sub("", content)
+        calls, remaining, kept = [], [], 0
+        for match in tagged:
+            found = _calls(_objects(match.group(1)))[:MAX_TEXT_CALLS - len(calls)]
+            if found:  # Remove only the blocks that became calls; anything else stays in the text.
+                calls += found
+                remaining.append(content[kept:match.start()])
+                kept = match.end()
+        remaining = "".join(remaining) + content[kept:]
     else:
         fenced = _FENCED.match(content)
         if fenced and "```" not in fenced.group(1):
