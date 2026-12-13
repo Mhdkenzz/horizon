@@ -45,6 +45,152 @@ def setup_client(tmp_path):
     return client, app
 
 
+def test_api_authentication_login_cookie_and_frame_headers(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_API_TOKEN", "fixture-token")
+    client, _ = setup_client(tmp_path)
+    shell = client.get("/")
+    assert shell.status_code == 200
+    assert shell.headers["x-frame-options"] == "DENY"
+    client.headers.pop("Authorization")
+    assert client.get("/api/config").status_code == 401
+    assert client.get("/api/config", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    authorized = client.get("/api/config", headers={"Authorization": "Bearer fixture-token"})
+    assert authorized.status_code == 200
+    assert authorized.headers["x-frame-options"] == "DENY"
+    assert "frame-ancestors 'none'" in authorized.headers["content-security-policy"]
+    login = client.post("/auth/login", json={"token": "fixture-token"},
+                        headers={"Origin": "http://127.0.0.1:8787"})
+    assert login.status_code == 204
+    assert "httponly" in login.headers["set-cookie"].lower()
+    cookie = login.headers["set-cookie"].lower()
+    assert "samesite=strict" in cookie
+    assert "path=/api" in cookie
+    assert "max-age=" not in cookie and "expires=" not in cookie
+    assert "fixture-token" not in login.headers["set-cookie"]
+    session = client.cookies.get("horizon_session")
+    assert session != "fixture-token"
+    assert client.get("/api/config").status_code == 200
+    rejected = client.get("/api/config", headers={"Host": "attacker.example"})
+    assert rejected.status_code == 400
+    assert rejected.headers["x-frame-options"] == "DENY"
+    assert "frame-ancestors 'none'" in rejected.headers["content-security-policy"]
+
+
+def test_api_rejects_invalid_browser_login(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_API_TOKEN", "fixture-token")
+    client, _ = setup_client(tmp_path)
+    client.headers.pop("Authorization")
+    assert client.post("/auth/login", json={"token": "wrong"},
+                       headers={"Origin": "http://127.0.0.1:8787"}).status_code == 401
+    assert client.get("/api/config").status_code == 401
+
+
+def test_browser_login_rejects_cross_origin_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_API_TOKEN", "fixture-token")
+    client, _ = setup_client(tmp_path)
+    client.headers.pop("Authorization")
+    response = client.post("/auth/login", json={"token": "fixture-token"},
+                           headers={"Origin": "https://attacker.example"})
+    assert response.status_code == 403
+    assert "horizon_session" not in client.cookies
+
+
+def test_api_default_token_is_private_file_and_login_page_is_public(tmp_path, monkeypatch):
+    monkeypatch.delenv("HORIZON_API_TOKEN", raising=False)
+    monkeypatch.setattr("horizon.api.state_root", lambda: tmp_path / "state")
+    client, _ = setup_client(tmp_path)
+    client.headers.pop("Authorization")
+    assert client.get("/login").status_code == 200
+    token_file = tmp_path / "state" / "api-token"
+    assert token_file.stat().st_mode & 0o777 == 0o600
+    token = token_file.read_text().strip()
+    assert token
+    assert client.post("/auth/login", json={"token": token},
+                       headers={"Origin": "http://127.0.0.1:8787"}).status_code == 204
+    assert client.get("/api/config").status_code == 200
+
+
+def test_browser_session_rejects_unknown_cookie(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_API_TOKEN", "fixture-token")
+    client, _ = setup_client(tmp_path)
+    client.headers.pop("Authorization")
+    client.cookies.set("horizon_session", "not-a-session", path="/api")
+    assert client.get("/api/config").status_code == 401
+
+
+def test_token_file_symlink_is_rejected_without_reading_target(tmp_path, monkeypatch):
+    import pytest
+    from horizon.api import _api_token
+
+    monkeypatch.delenv("HORIZON_API_TOKEN", raising=False)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    outside = tmp_path / "outside"
+    outside.write_text("do-not-read")
+    (state / "api-token").symlink_to(outside)
+    with pytest.raises((OSError, RuntimeError)):
+        _api_token(state)
+
+
+def test_token_file_with_permissive_mode_is_rejected(tmp_path, monkeypatch):
+    import pytest
+    from horizon.api import _api_token
+
+    monkeypatch.delenv("HORIZON_API_TOKEN", raising=False)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    token_file = state / "api-token"
+    token_file.write_text("existing-token")
+    token_file.chmod(0o644)
+    with pytest.raises(RuntimeError, match="permissions"):
+        _api_token(state)
+
+
+def test_browser_session_validates_even_with_invalid_bearer_header(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_API_TOKEN", "fixture-token")
+    client, _ = setup_client(tmp_path)
+    client.headers.pop("Authorization")
+    login = client.post("/auth/login", json={"token": "fixture-token"},
+                        headers={"Origin": "http://127.0.0.1:8787"})
+    assert login.status_code == 204
+    response = client.get("/api/config", headers={"Authorization": "Bearer stale"})
+    assert response.status_code == 200
+
+
+def test_cli_token_command_reports_unsafe_token_path(tmp_path, monkeypatch, capsys):
+    from horizon.cli import main
+
+    monkeypatch.delenv("HORIZON_API_TOKEN", raising=False)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    (state / "api-token").symlink_to(tmp_path / "outside")
+    monkeypatch.setattr("horizon.api.state_root", lambda: state)
+    assert main(["auth-token"]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_cli_token_action_retrieves_local_owner_token(tmp_path, monkeypatch, capsys):
+    from horizon.cli import main
+
+    monkeypatch.delenv("HORIZON_API_TOKEN", raising=False)
+    state = tmp_path / "state"
+    monkeypatch.setattr("horizon.api.state_root", lambda: state)
+    state.mkdir()
+    token_file = state / "api-token"
+    token_file.write_text("fixture-token\n")
+    token_file.chmod(0o600)
+    assert main(["auth-token"]) == 0
+    assert capsys.readouterr().out.strip() == token_file.read_text().strip()
+
+
+def test_cli_token_action_uses_configured_environment_token(monkeypatch, capsys):
+    from horizon.cli import main
+
+    monkeypatch.setenv("HORIZON_API_TOKEN", "configured-fixture")
+    assert main(["auth-token"]) == 0
+    assert capsys.readouterr().out.strip() == "configured-fixture"
+
+
 def test_config_and_conversation_round_trip(tmp_path):
     client, _ = setup_client(tmp_path)
     config = client.get("/api/config").json()

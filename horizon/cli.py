@@ -44,6 +44,7 @@ def parser():
     root = argparse.ArgumentParser(prog="horizon", description="Operate your local Horizon workspace.")
     root.add_argument("--url", default=os.getenv("HORIZON_URL", "http://127.0.0.1:8787"), help="Local Horizon API base URL")
     groups = root.add_subparsers(dest="group", required=True)
+    groups.add_parser("auth-token", help="Print the local owner API token")
     serve = groups.add_parser("serve", help="Start the local server")
     serve.add_argument("--port", type=int, default=8787)
     message_options(groups.add_parser("send", help="Send a chat message"))
@@ -135,13 +136,16 @@ def parser():
 
 
 class Client:
-    def __init__(self, url):
+    def __init__(self, url, token=None):
         address = urlsplit(url)
         host = address.hostname
         if (address.scheme not in {"http", "https"} or not host or address.username or address.password
                 or address.path not in {"", "/"} or address.query or address.fragment or not self.loopback(host)):
             raise ValueError("Horizon URL must be a loopback HTTP origin")
         self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=45, trust_env=False)
+        credential = token or os.getenv("HORIZON_API_TOKEN")
+        if credential:
+            self.http.headers["Authorization"] = f"Bearer {credential}"
 
     @staticmethod
     def loopback(host):
@@ -406,6 +410,24 @@ def main(argv=None):
         return 0
     if args.group == "eval":
         return run_eval(args)
+    if args.group == "auth-token":
+        configured = os.getenv("HORIZON_API_TOKEN")
+        if configured:
+            try:
+                print(configured)
+            except BrokenPipeError:
+                return 0
+            return 0
+        try:
+            from .api import _api_token, state_root
+            token = _api_token(state_root())
+            if not token:
+                raise ValueError("Local API token is empty")
+            print(token)
+            return 0
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"horizon: {exc}", file=sys.stderr)
+            return 2
     try:
         client = Client(args.url)
         with client.http:
