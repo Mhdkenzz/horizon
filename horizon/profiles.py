@@ -116,5 +116,8 @@ def resolve_profile(provider: str, model: str, env: Mapping[str, str] | None = N
     for entry in load_overrides(env or {}):
         if entry["provider"] == provider and fnmatch.fnmatchcase(model or "", entry.get("model", "*")):
             settings = {key: entry[key] for key in FIELDS if key in entry}
+            if "budgets" in entry:  # Merged by mode and budget, so one override keeps the other defaults.
+                settings["budgets"] = {mode: {**profile.budgets.get(mode, {}), **entry["budgets"].get(mode, {})}
+                                       for mode in {*profile.budgets, *entry["budgets"]}}
             return replace(profile, name=entry.get("name", f"custom:{provider}:{entry.get('model', '*')}"), **settings)
     return profile

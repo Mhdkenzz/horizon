@@ -304,3 +304,12 @@ def test_long_text_tool_call_is_run_not_clipped(tmp_path):
     run = asyncio.run(go())
     assert run["status"] == "completed", run
     assert (tmp_path / "chat" / "long.txt").read_text() == body
+
+
+def test_a_partial_budget_override_keeps_the_other_defaults(tmp_path):
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "ollama", "budgets": {"coding": {"seconds": 60},
+                                                                   "chat": {"model_turns": 5}}}]))
+    profile = resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)})
+    assert profile.budgets == {"coding": {"context_tokens": 14000, "seconds": 60, "model_turns": 40},
+                               "chat": {"model_turns": 5}}
