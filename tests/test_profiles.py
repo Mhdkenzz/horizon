@@ -73,6 +73,38 @@ def test_ollama_requests_use_the_profile_window():
     assert provider.prompt_tokens == 16384 - 2048 and provider.get_profile()["model_profile"]["name"] == "ollama"
 
 
+def test_openai_requests_use_the_profile_limits(tmp_path):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
+
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "openai", "model": "m", "context_tokens": 4096, "output_tokens": 128}]))
+    env = {"OPENAI_MODEL": "m", "OPENAI_API_KEY": "k", "HORIZON_MODEL_PROFILES": str(path)}
+    provider = Provider("openai", env=env, transport=httpx.MockTransport(handler))
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert bodies[0]["max_tokens"] == 128 and provider.prompt_tokens == 4096 - 128
+
+
+def test_a_model_override_uses_that_models_settings():
+    bodies, timeouts = [], []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "hi"}})
+
+    transport = httpx.MockTransport(handler)
+    provider = Provider("ollama", model="mistral-large:123b", env={}, transport=transport)
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}], model="qwen3:4b-instruct"))
+    assert bodies[0]["options"]["temperature"] == 0.2 and timeouts[0] == 300
+    fixed = Provider("ollama", model="mistral-large:123b", env={}, timeout=45, transport=transport)
+    asyncio.run(fixed.complete([{"role": "user", "content": "x"}], model="qwen3:4b-instruct"))
+    assert timeouts[1] == 45 and bodies[1]["options"]["temperature"] == 0.2
+
+
 @pytest.mark.parametrize("content,expected,rest", [
     ('<tool_call>\n{"name": "read_file", "arguments": {"path": "a.py"}}\n</tool_call>', [("read_file", {"path": "a.py"})], ""),
     ('Let me look.\n<tool_call>{"name": "read_file", "arguments": "{\\"path\\": \\"b\\"}"}</tool_call>',
