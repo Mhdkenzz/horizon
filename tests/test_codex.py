@@ -240,3 +240,92 @@ async def test_codex_rejects_api_key_auth_and_accepts_official_login(codex_regis
 
     monkeypatch.setattr(codex, "app_server", api_key_server)
     assert (await codex.describe(refresh=True))["connection"] == "sign_in"
+
+
+def _queued_session(messages):
+    import asyncio
+
+    from horizon.codex import _Session
+
+    queue = asyncio.Queue()
+    for message in messages:
+        queue.put_nowait(message)
+    return _Session("t1", "m", "", queue, "", turn_id="turn-1")
+
+
+async def test_tool_call_followed_by_usage_returns_instead_of_hanging():
+    import asyncio
+
+    from horizon.codex import Codex
+
+    call = {"id": 7, "method": "item/tool/call",
+            "params": {"turnId": "turn-1", "callId": "c1", "tool": "read_file", "arguments": {"path": "a"}}}
+    usage = {"method": "thread/tokenUsage/updated",
+             "params": {"turnId": "turn-1", "tokenUsage": {"last": {"inputTokens": 900, "outputTokens": 20,
+                                                                     "totalTokens": 920}}}}
+    session = _queued_session([call, usage])
+    reply = await asyncio.wait_for(Codex({})._collect(session), 5)
+    assert [item["function"]["name"] for item in reply["tool_calls"]] == ["read_file"]
+    assert reply["usage"]["prompt_tokens"] == 900  # The step's own usage, not left for the next step.
+
+    # The next step skips a late usage update from the step before and reports its own.
+    session.pending, session.resumed = [], True
+    done = {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}
+    answer = {"method": "item/completed", "params": {"turnId": "turn-1",
+                                                      "item": {"type": "agentMessage", "text": "Done"}}}
+    late = json.loads(json.dumps(usage))
+    own = json.loads(json.dumps(usage))
+    own["params"]["tokenUsage"]["last"]["inputTokens"] = 1500
+    for message in (late, answer, own, done):
+        session.queue.put_nowait(message)
+    reply = await asyncio.wait_for(Codex({})._collect(session, continuing=True), 5)
+    assert reply["content"] == "Done" and reply["usage"]["prompt_tokens"] == 1500
+
+
+def test_threads_are_not_shared_by_conversations_that_only_end_alike():
+    from horizon.codex import _history_key
+
+    one = [{"role": "user", "content": "fix it"}, {"role": "assistant", "content": "Which file?"},
+           {"role": "user", "content": "go"}]
+    two = [{"role": "user", "content": "add docs"}, {"role": "assistant", "content": "Sure?"},
+           {"role": "user", "content": "go"}]
+    assert _history_key(one) != _history_key(two) and _history_key(one) == _history_key(list(one))
+    # In a tool run, call ids name the run, so trimming older messages keeps the key.
+    calls = [{"role": "user", "content": "go"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "call_abc_chat_0"}]},
+             {"role": "tool", "tool_call_id": "call_abc_chat_0", "content": "x"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "call_abc_chat_1"}]}]
+    other_run = [dict(item) for item in calls]
+    other_run[3] = {"role": "assistant", "content": "", "tool_calls": [{"id": "call_def_chat_1"}]}
+    assert _history_key([calls[0], calls[3]]) == _history_key(calls[:1] + calls[3:])
+    assert _history_key(calls) != _history_key(other_run)
+
+
+async def test_released_thread_answers_waiting_calls_and_never_hangs(monkeypatch):
+    import asyncio
+
+    import horizon.codex as codex
+
+    monkeypatch.setattr(codex, "RELEASE_TIMEOUT", 0.2)
+
+    class Silent:
+        closed = False
+
+        def __init__(self):
+            self.responses = []
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def respond(self, ident, result):
+            self.responses.append((ident, result["success"]))
+
+        async def request(self, method, params=None):
+            await asyncio.Event().wait()  # Never answered.
+
+    provider, server = codex.Codex({}), Silent()
+    session = _queued_session([])
+    session.pending = [{"id": 3}, {"id": 4}]
+    provider._forget(server, session)
+    await asyncio.wait_for(asyncio.gather(*provider._background), 2)
+    assert server.responses == [(3, False), (4, False)] and session.pending == []
