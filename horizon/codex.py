@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import json
 import os
@@ -196,6 +197,10 @@ class _Session:
     call_ids: list = field(default_factory=list)
     anchor: tuple | None = None
     user_key: str = ""
+    digest: str = ""  # The exact history the thread has seen, to notice withdrawn or rewritten messages.
+    owner: str | None = None  # The run and agent prefix of the Horizon call ids this thread answers.
+    seen: dict = field(default_factory=dict)  # Codex's running token totals for this thread.
+    reported: dict = field(default_factory=dict)  # Those totals as of the last reply.
     resumed: bool = False  # The current turn continued by answering Codex's tool calls.
     used_at: float = field(default_factory=time.monotonic)
     busy: bool = False
@@ -404,8 +409,10 @@ class Codex:
             await asyncio.gather(self._login, return_exceptions=True)
         if self._reaper:
             self._reaper.cancel()
+        # Stop the child first, so release requests fail at once instead of waiting out their timeouts.
+        async with self._server_lock:
+            await self._discard_server()
         await asyncio.gather(*self._background, return_exceptions=True)
-        await self._discard_server()
 
     async def _sign_in(self, ready):
         try:
@@ -471,6 +478,11 @@ class Codex:
         system = _system(messages)
         history = [item for item in messages if item["role"] != "system"]
         session, new, anchor = self._resume(history, tools, model)
+        if session is not None and self._stale(session, system, history[:len(history) - len(new) - 1], anchor):
+            # Codex would keep content Horizon has withdrawn; replay the current context on a fresh thread.
+            self._drop(session)
+            session.busy = False
+            session = None
         if session is None:
             params = self._thread_params(system + TOOL_NOTE, model)
             params["dynamicTools"] = [_dynamic_tool(tool) for tool in tools]
@@ -495,7 +507,7 @@ class Codex:
             else:
                 await self._advance(server, session, new, system, anchor)
             reply = await self._collect(session, continuing=anchor is not None and bool(new))
-            session.user_key = _history_key(history)
+            session.user_key, session.digest = _history_key(history), _digest(history)
             return reply
         except BaseException:
             self._drop(session)
@@ -520,6 +532,15 @@ class Codex:
             return session, new, anchor
         return None, None, None
 
+    @staticmethod
+    def _stale(session, system, before, anchor):
+        """Whether the thread holds instructions or history Horizon no longer sends."""
+        if session.digest != _digest(before) or _withdrawn(session.system, system):
+            return True
+        owners = {_owner(call.get("id")) for call in anchor.get("tool_calls") or [] if isinstance(call, dict)}
+        # Tool results go only to the run whose calls this thread made.
+        return bool(session.pending) and (len(owners) != 1 or session.owner not in (None, *owners))
+
     async def _start_turn(self, server, session, messages, *, replay, update=""):
         if len(messages) == 1 and messages[0]["role"] == "user":
             text = messages[0]["content"]
@@ -542,6 +563,7 @@ class Codex:
         session.resumed = True
         # Horizon renumbers tool calls, so its call ids line up with Codex's by position.
         ids = [str(call.get("id")) for call in anchor.get("tool_calls") or []]
+        session.owner = session.owner or (_owner(ids[0]) if ids else None)
         results = {str(item.get("tool_call_id")): item for item in new if item["role"] == "tool"}
         extra = [item for item in new if item["role"] not in {"tool", "assistant"}]
         note = "\n\n".join(part for part in (
@@ -558,16 +580,17 @@ class Codex:
                 items.append({"type": "inputText", "text": note})
             await server.respond(request["id"], {"contentItems": items, "success": success})
 
-    async def _collect(self, session, continuing=False):
-        answer, commentary, usage = "", "", {}
-        # A step that answers tool calls can first receive the previous step's late token usage.
+    async def _collect(self, session, continuing=False, clip=True):
+        answer, commentary, prompt = "", "", None
+        # A step that answers tool calls can first receive the previous step's late token usage. Its tokens
+        # still count toward this reply's totals; only its prompt size belongs to the earlier step.
         fresh = not (continuing and session.resumed)
         while True:
             if session.pending:
                 try:
                     message = await asyncio.wait_for(session.queue.get(), TOOL_CALL_GRACE)
                 except TimeoutError:
-                    return self._calls_reply(session, answer or commentary, usage)
+                    return self._calls_reply(session, answer or commentary, _take_usage(session, prompt))
             else:
                 message = await session.queue.get()
             if isinstance(message, Exception):
@@ -577,8 +600,9 @@ class Codex:
                 continue
             method = message.get("method")
             if method == "thread/tokenUsage/updated":
-                if fresh:
-                    usage = _token_usage(params["tokenUsage"])
+                step_prompt = _absorb_usage(session, params.get("tokenUsage") or {})
+                if fresh and step_prompt is not None:
+                    prompt = step_prompt
                 continue
             fresh = True
             if method == "item/tool/call" and "id" in message:
@@ -596,8 +620,10 @@ class Codex:
                 if not answer.strip():
                     raise ProviderError("Codex returned an empty assistant response")
                 session.anchor = ("text", answer[:MAX_CONTENT_CHARS])
-                return {"role": "assistant", "content": answer[:MAX_CONTENT_CHARS], "tool_calls": [],
-                        "finish_reason": "stop", "usage": usage, "refused": False}
+                # The JSON fallback decodes the whole reply (already bounded by the transport) and clips after.
+                return {"role": "assistant", "content": answer[:MAX_CONTENT_CHARS] if clip else answer,
+                        "tool_calls": [], "finish_reason": "stop", "usage": _take_usage(session, prompt),
+                        "refused": False}
 
     @staticmethod
     def _calls_reply(session, content, usage):
@@ -633,7 +659,7 @@ class Codex:
                 turn_params["outputSchema"] = TOOL_REPLY
             session.turn_id = (await server.request("turn/start", turn_params))["turn"]["id"]
             turn_id = session.turn_id
-            reply = await self._collect(session)
+            reply = await self._collect(session, clip=not tools)
             return _reply(reply["content"], reply["usage"], tools, turn_id)
         finally:
             self._forget(server, session)
@@ -708,6 +734,29 @@ def _history_key(history):
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
 
+def _digest(history):
+    return hashlib.sha256(json.dumps([[item.get("role"), item.get("content"), item.get("tool_calls"),
+                                       item.get("tool_call_id")] for item in history],
+                                     ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _owner(call_id):
+    return str(call_id or "").rsplit("_", 1)[0]
+
+
+def _withdrawn(before, after):
+    """Whether new instructions drop lines the thread saw, rather than only add or rewrite lines in place.
+
+    A context update can say "this line now reads", but cannot make Codex forget a line that is simply gone.
+    """
+    old, new = before.splitlines(), after.splitlines()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        dropped = [line for line in old[i1:i2] if line.strip()]
+        if (tag == "delete" and dropped) or (tag == "replace" and len(dropped) > j2 - j1):
+            return True
+    return False
+
+
 def _matches(anchor, message):
     if anchor is None:
         return False
@@ -725,7 +774,12 @@ def _failed(content):
         result = json.loads(content)
     except ValueError:
         return False
-    return isinstance(result, dict) and bool(result.get("error"))
+    # Match how Horizon itself marks a tool step failed: a nonzero exit is a failure, not a success.
+    return isinstance(result, dict) and bool(
+        result.get("error") or result.get("timed_out")
+        or (type(result.get("returncode")) is int and result["returncode"] != 0)
+        or result.get("status") == "failed"
+        or result.get("outcome") in {"failed", "timeout", "infrastructure_error"})
 
 
 def _context_update(before, after):
@@ -738,10 +792,40 @@ def _context_update(before, after):
             + after[start:])
 
 
-def _token_usage(usage):
-    tokens = usage.get("last") or usage.get("total") or {}
-    return _usage({"prompt_tokens": tokens.get("inputTokens"), "completion_tokens": tokens.get("outputTokens"),
-                   "total_tokens": tokens.get("totalTokens")})
+USAGE_KEYS = ("inputTokens", "outputTokens", "totalTokens")
+
+
+def _absorb_usage(session, usage):
+    """Fold one tokenUsage update into the thread's running totals; return that request's input size.
+
+    Codex reports ``total`` (running for the thread) and ``last`` (the latest model request). Totals are
+    kept so every request is counted once even when one reply spans several updates.
+    """
+    last = usage.get("last") if isinstance(usage.get("last"), dict) else {}
+    total = usage.get("total") if isinstance(usage.get("total"), dict) else None
+    if total is not None and all(type(total.get(key)) is int for key in USAGE_KEYS):
+        session.seen = {key: total[key] for key in USAGE_KEYS}
+    elif last:
+        session.seen = {key: session.seen.get(key, 0) + (last.get(key) if type(last.get(key)) is int else 0)
+                        for key in USAGE_KEYS}
+    source = last or total or {}
+    return source.get("inputTokens") if type(source.get("inputTokens")) is int else None
+
+
+def _take_usage(session, prompt):
+    """Usage for one reply: tokens spent since the previous reply on this thread.
+
+    ``prompt_tokens`` is the latest request's input, not a sum, because Runtime learns characters per
+    token from it; ``completion_tokens`` and ``total_tokens`` are the deltas the evaluation adds up.
+    """
+    delta = {key: session.seen.get(key, 0) - session.reported.get(key, 0) for key in USAGE_KEYS}
+    session.reported = dict(session.seen)
+    if not session.seen:
+        return {}
+    usage = {"completion_tokens": delta["outputTokens"], "total_tokens": delta["totalTokens"]}
+    if prompt is not None:
+        usage["prompt_tokens"] = prompt
+    return _usage(usage)
 
 
 def _reply(answer, usage, tools, turn_id):

@@ -35,10 +35,16 @@ threads = {}
 waiting = {}
 turns = 0
 
+spent = {}
+
 def finish(event, answer):
     emit({"method": "item/completed", "params": {**event, "item": {"type": "agentMessage", "text": answer}}})
+    # Like Codex, "total" runs for the whole thread and "last" is the latest request.
+    spent[event["threadId"]] = spent.get(event["threadId"], 0) + 1
+    count = spent[event["threadId"]]
     emit({"method": "thread/tokenUsage/updated", "params": {**event, "tokenUsage": {
-        "total": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}
+        "total": {"inputTokens": 12 * count, "outputTokens": 4 * count, "totalTokens": 16 * count},
+        "last": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}
     }}})
     emit({"method": "turn/completed", "params": {**event, "turn": {"id": event["turnId"], "status": "completed"}}})
 
@@ -329,3 +335,94 @@ async def test_released_thread_answers_waiting_calls_and_never_hangs(monkeypatch
     provider._forget(server, session)
     await asyncio.wait_for(asyncio.gather(*provider._background), 2)
     assert server.responses == [(3, False), (4, False)] and session.pending == []
+
+
+async def test_close_stops_the_child_before_waiting_on_release_tasks():
+    import asyncio
+
+    import horizon.codex as codex
+
+    provider, stopped = codex.Codex({}), asyncio.Event()
+
+    class Server:
+        async def close(self):
+            stopped.set()
+
+    provider._server = Server()
+    provider._in_background(stopped.wait())  # A release that only ends once the child is gone.
+    await asyncio.wait_for(provider.close(), 2)
+
+
+def test_withdrawn_context_or_history_starts_a_fresh_thread():
+    from horizon.codex import _digest, _Session, _withdrawn, Codex
+
+    memory = "Rules\nMemory: tests pass (verified)\nReceipts: []"
+    assert _withdrawn(memory, "Rules\nReceipts: []")  # A removed verification memory.
+    assert not _withdrawn(memory, "Rules\nMemory: tests pass (verified)\nReceipts: [1]")  # Rewritten in place.
+    assert not _withdrawn(memory, memory + "\nPlan: step 2")  # Only added.
+    history = [{"role": "user", "content": "go"}]
+    session = _Session("t1", "m", "", None, memory, digest=_digest(history))
+    anchor = {"role": "assistant", "content": "Which file?"}
+    assert not Codex._stale(session, memory, history, anchor)
+    assert Codex._stale(session, "Rules\nReceipts: []", history, anchor)
+    assert Codex._stale(session, memory, [{"role": "user", "content": "go (edited)"}], anchor)
+
+
+def test_tool_results_only_answer_the_run_that_owns_the_thread():
+    from horizon.codex import _digest, _Session, Codex
+
+    session = _Session("t1", "m", "", None, "", digest=_digest([]), owner="call_aaa_chat", pending=[{"id": 1}])
+    mine = {"role": "assistant", "tool_calls": [{"id": "call_aaa_chat_3"}]}
+    theirs = {"role": "assistant", "tool_calls": [{"id": "call_bbb_chat_3"}]}
+    mixed = {"role": "assistant", "tool_calls": [{"id": "call_aaa_chat_3"}, {"id": "call_bbb_chat_4"}]}
+    assert not Codex._stale(session, "", [], mine)
+    assert Codex._stale(session, "", [], theirs) and Codex._stale(session, "", [], mixed)
+
+
+def test_nonzero_exit_is_reported_to_codex_as_failure():
+    from horizon.codex import _failed
+
+    assert _failed(json.dumps({"returncode": 1, "stdout": "1 failed"}))
+    assert _failed(json.dumps({"timed_out": True})) and _failed(json.dumps({"outcome": "failed"}))
+    assert not _failed(json.dumps({"returncode": 0, "stdout": "ok"})) and not _failed("plain text")
+
+
+async def test_json_fallback_decodes_long_arguments_before_clipping():
+    import asyncio
+
+    from horizon.codex import _reply, Codex
+    from horizon.providers import MAX_CONTENT_CHARS
+
+    patch = "x" * (MAX_CONTENT_CHARS + 5_000)
+    answer = json.dumps({"content": "", "tool_calls": [{"name": "apply_patch",
+                                                        "arguments": json.dumps({"patch": patch})}]})
+    session = _queued_session([
+        {"method": "item/completed", "params": {"turnId": "turn-1", "item": {"type": "agentMessage", "text": answer}}},
+        {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}])
+    reply = await asyncio.wait_for(Codex({})._collect(session, clip=False), 5)
+    calls = _reply(reply["content"], reply["usage"], [{"type": "function"}], "turn-1")["tool_calls"]
+    assert json.loads(calls[0]["function"]["arguments"])["patch"] == patch
+
+
+async def test_token_usage_counts_every_update_once():
+    import asyncio
+
+    from horizon.codex import Codex
+
+    def update(last, total):
+        return {"method": "thread/tokenUsage/updated", "params": {"turnId": "turn-1", "tokenUsage": {
+            "last": {"inputTokens": last - 10, "outputTokens": 10, "totalTokens": last},
+            "total": {"inputTokens": total - 20, "outputTokens": 20, "totalTokens": total}}}}
+
+    answer = {"method": "item/completed", "params": {"turnId": "turn-1",
+                                                      "item": {"type": "agentMessage", "text": "Done"}}}
+    done = {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}
+    session = _queued_session([update(100, 100), update(150, 250), answer, done])
+    reply = await asyncio.wait_for(Codex({})._collect(session), 5)
+    # Both requests count; the prompt size is the latest request's, for Runtime's chars-per-token estimate.
+    assert reply["usage"] == {"prompt_tokens": 140, "completion_tokens": 20, "total_tokens": 250}
+    session.turn_id = "turn-1"
+    for message in (update(60, 310), answer, done):
+        session.queue.put_nowait(message)
+    reply = await asyncio.wait_for(Codex({})._collect(session), 5)
+    assert reply["usage"]["total_tokens"] == 60  # Only what this reply spent.
