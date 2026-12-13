@@ -1,7 +1,7 @@
 """Recover tool calls that a model wrote as text instead of using the structured tool-call interface.
 
 Small local models often answer with the call itself: a <tool_call> block in the Hermes and Qwen
-style, a fenced JSON block, or a bare JSON object such as {"name": "read_file", "arguments": {...}}.
+style, a reply that is only a fenced JSON block, or a bare JSON object such as {"name": "read_file", "arguments": {...}}.
 Such a reply would otherwise end the run as if it were the final answer. A tagged call is always taken;
 an untagged one only when it names a tool exposed to the run, so ordinary JSON in an answer is left alone.
 """
@@ -12,7 +12,9 @@ import re
 from typing import Any, Iterable
 
 _TAGGED = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
-_FENCED = re.compile(r"```[a-zA-Z_]*\s*\n(.*?)```", re.DOTALL)
+# A reply that is nothing but one fenced block, optionally marked json. A fence inside prose is an example
+# in an answer (a code sample, a suggested call), not a call, so it is left alone.
+_FENCED = re.compile(r"\A\s*```(?:json)?[ \t]*\n(.*?)```\s*\Z", re.DOTALL | re.IGNORECASE)
 MAX_TEXT_CALLS = 8
 
 
@@ -73,10 +75,12 @@ def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict
         calls = _calls(value for block in tagged for value in _objects(block))
         remaining = _TAGGED.sub("", content)
     else:
-        fenced = _FENCED.findall(content)
-        if fenced:
-            calls = _calls(value for block in fenced for value in _objects(block))
-            remaining = _FENCED.sub("", content)
+        fenced = _FENCED.match(content)
+        if fenced and "```" not in fenced.group(1):
+            block = fenced.group(1).strip()
+            # The block, like a bare reply, must be only the call.
+            calls = _calls(_objects(block)) if block[:1] in "{[" and block[-1:] in "}]" else []
+            remaining = ""
         else:
             stripped = content.strip()
             # Only a reply that is nothing but the call; JSON inside prose is an answer, not a call.

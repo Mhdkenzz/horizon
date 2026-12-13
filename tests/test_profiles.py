@@ -27,7 +27,7 @@ def test_builtin_profiles_fit_the_kind_of_model():
     assert resolve_profile("ollama", "qwen2.5-coder:32b").name == "ollama"
     assert not resolve_profile("ollama", "qwen2.5-coder:32b").instructions
     codex = resolve_profile("codex", "gpt-5")
-    assert codex.name == "codex" and not codex.text_tool_calls and codex.budgets_for("coding")["context_tokens"]
+    assert codex.name == "codex" and codex.timeout == 600 and not codex.text_tool_calls and codex.budgets_for("coding")["context_tokens"]
     assert resolve_profile("openai", "anything").describe()["name"] == "default"
     assert small.budgets_for("chat") == {}
 
@@ -99,6 +99,10 @@ def test_text_tool_calls_are_recovered(content, expected, rest):
     '{"name": "shell", "arguments": {"cmd": "rm -rf /"}}',  # Untagged, and not an exposed tool.
     '```json\n{"ok": true, "data": [1, 2]}\n```',  # An answer that happens to be JSON.
     '<tool_call>not json</tool_call>',
+    # Example calls shown in a final answer are not run.
+    'Fixed. To check it yourself, call:\n```json\n{"name": "read_file", "arguments": {"path": "calc.py"}}\n```',
+    '```python\nwrite_file = {"name": "write_file", "arguments": {"path": "x", "content": ""}}\n```',
+    '```json\n{"name": "read_file", "arguments": {"path": "a"}}\n```\nThen ```json\n{"name": "read_file"}\n```',
 ])
 def test_ordinary_answers_are_not_mistaken_for_calls(content):
     assert parse_text_tool_calls(content, TOOLS) == ([], content)
@@ -188,12 +192,14 @@ def test_profile_budgets_apply_under_user_budgets(tmp_path):
         store = Store(tmp_path / "db.sqlite3")
         runtime = Runtime(store, Toolbox(tmp_path / "chat"), OneRegistry())
         budgets = []
-        for overrides in ({}, {"seconds": 30}):
+        for overrides in ({}, {"seconds": 30}, {"context_chars": 8000}):
             conversation = store.create_conversation(title="x", mode="coding")["id"]
             run = runtime.start(conversation, "hi", mode="coding", config={"budgets": overrides})
             await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
             budgets.append(runtime.ledger.inputs(run["id"])["config"]["budgets"])
         return budgets
-    profiled, overridden = asyncio.run(go())
+    profiled, overridden, capped = asyncio.run(go())
     assert profiled["seconds"] == 900 and profiled["context_tokens"] == 14000 and profiled["model_turns"] == 40
     assert overridden["seconds"] == 30 and overridden["context_tokens"] == 14000
+    # A character cap the user set is not overridden by the profile's token window.
+    assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 900

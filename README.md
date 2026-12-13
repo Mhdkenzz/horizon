@@ -157,7 +157,7 @@ horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
 
 ### Model profiles
 
-Each model gets settings that suit it, matched by provider and model name. Small Ollama models (9B or fewer, read from the tag such as `qwen3:4b-instruct`) get a 300 second reply timeout, a 16k window, temperature 0.2, extra step-by-step guidance and longer coding budgets. Other Ollama models get the same timeout and window without the guidance. Codex gets a 300 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
+Each model gets settings that suit it, matched by provider and model name. Small Ollama models (9B or fewer, read from the tag such as `qwen3:4b-instruct`) get a 300 second reply timeout, a 16k window, temperature 0.2, extra step-by-step guidance and longer coding budgets. Other Ollama models get the same timeout and window without the guidance. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
 
 To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry matching the provider and `model` glob is applied over the built-in profile:
 
