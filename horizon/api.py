@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ade_api
@@ -316,7 +316,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         digest = hashlib.sha256(candidate.encode()).digest() if isinstance(candidate, str) else b""
         if not secrets.compare_digest(digest, token_digest):
             raise HTTPException(401, "Invalid token")
-        response = JSONResponse({}, status_code=204)
+        response = Response(status_code=204)
         session = secrets.token_urlsafe(32)
         expiry = datetime.now(timezone.utc) + timedelta(hours=8)
         browser_sessions[hashlib.sha256(session.encode()).digest()] = expiry.timestamp()

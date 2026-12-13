@@ -61,6 +61,7 @@ def test_api_authentication_login_cookie_and_frame_headers(tmp_path, monkeypatch
     login = client.post("/auth/login", json={"token": "fixture-token"},
                         headers={"Origin": "http://127.0.0.1:8787"})
     assert login.status_code == 204
+    assert login.content == b""
     assert "httponly" in login.headers["set-cookie"].lower()
     cookie = login.headers["set-cookie"].lower()
     assert "samesite=strict" in cookie
