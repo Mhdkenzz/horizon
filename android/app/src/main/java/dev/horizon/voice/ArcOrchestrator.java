@@ -61,14 +61,21 @@ final class ArcOrchestrator {
         final Capability capability;
         final String request;
         final boolean publicLookup;
+        // The turn needs current information even if the request's own wording no longer says so. It only shapes
+        // Boris's instructions and grading; authorization always uses the unchanged request.
+        final boolean fresh;
         final long timeoutMs = 120_000;
         Job(Capability capability, String request) {
             this(capability, request, false);
         }
         Job(Capability capability, String request, boolean publicLookup) {
+            this(capability, request, publicLookup, false);
+        }
+        Job(Capability capability, String request, boolean publicLookup, boolean fresh) {
             this.capability = capability;
             this.request = request;
             this.publicLookup = publicLookup;
+            this.fresh = fresh;
         }
     }
 

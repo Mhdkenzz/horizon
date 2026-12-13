@@ -180,6 +180,10 @@ final class SlackTaskClient {
                 query = query.replaceFirst("(?i)^(?:please )?(?:ask|tell) boris to ", "");
                 rules = "Look up public information only. Do not access personal accounts or modify anything. Lead with the answer, use one to three short sentences when enough, and cite public sources using labeled Markdown links. Use bullets instead of tables if needed.";
         }
+        if (job.capability == ArcOrchestrator.Capability.CLOUD_LOOKUP
+                && (job.fresh || ArcRoutingLearning.isTimeSensitiveLookup(job.request))) {
+            rules += " For time-sensitive facts, verify against a relevant first-party source, include its date and a labeled source link, and say when you cannot confirm it.";
+        }
         return "ARC_TASK " + job.id + " " + job.capability.name() + "\n"
                 + "Reply only in this thread; do not mention any agents. Keep the status line plain, with no code fences. "
                 + "If sending an interim acknowledgment, use ARC_ACCEPTED " + job.id + ". "

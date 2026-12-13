@@ -15,6 +15,8 @@ final class ArcReplyFormat {
     private static final Pattern INLINE = Pattern.compile(
             "\\\\([\\\\`*_\\[\\]])|(`++)([^`]++)\\2|\\[([^\\[\\]]++)\\]\\(([^\\s()]++(?:\\([^\\s()]*+\\)[^\\s()]*+)?+)\\)"
             + "|\\*\\*([^*\\s](?:[^*]*?[^*\\s])?)\\*\\*|(?<!\\*)\\*([^*\\s](?:[^*]*?[^*\\s])?)\\*(?!\\*)"
+            // Slack's own link syntax, <https://example.com|label> or <https://example.com>, as agents' Slack replies use it.
+            + "|<(https?://[^\\s|<>]+)(?:\\|([^<>\\n]+))?>"
             + "|\\bhttps?://[^\\s<>\\[\\]`]+", Pattern.CASE_INSENSITIVE);
 
     static final class Style {
@@ -133,6 +135,12 @@ final class ArcReplyFormat {
                 boolean bold = tokens.group(6) != null;
                 text.append(tokens.group(bold ? 6 : 7));
                 style(styles, bold ? "bold" : "italic", null, start, text.length());
+            } else if (tokens.group(8) != null) {
+                String url = tokens.group(8);
+                String label = tokens.group(9) == null ? url : tokens.group(9).trim();
+                if (label.isEmpty()) label = url;
+                text.append(label);
+                if (webLink(url)) style(styles, "link", url, start, text.length());
             } else {
                 String raw = tokens.group();
                 String url = raw.replaceFirst("[.,;:!?)}]+$", "");
