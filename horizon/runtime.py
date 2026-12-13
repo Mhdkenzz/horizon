@@ -85,6 +85,9 @@ class Runtime:
         # The model's profile sets defaults; budgets the user gave win.
         profile = getattr(selected, "profile", None)
         defaults = profile.budgets_for(mode) if profile is not None else {}
+        if "context_chars" in budget_overrides and "context_tokens" not in budget_overrides:
+            # A character cap the user set would lose to the profile's token window, which is checked first.
+            defaults.pop("context_tokens", None)
         config["budgets"] = budgets_for(mode, {**defaults, **budget_overrides})
         if config.get("agent_profiles") and "tool_calls" not in budget_overrides:
             config["budgets"]["tool_calls"] = max(config["budgets"]["tool_calls"], len(config["agent_profiles"]))
