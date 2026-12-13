@@ -313,3 +313,40 @@ def test_a_partial_budget_override_keeps_the_other_defaults(tmp_path):
     profile = resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)})
     assert profile.budgets == {"coding": {"context_tokens": 14000, "seconds": 60, "model_turns": 40},
                                "chat": {"model_turns": 5}}
+
+
+def test_room_agents_get_the_model_profile_instructions(tmp_path):
+    from horizon.runtime import Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    systems = []
+
+    class Small:
+        provider_id = "ollama"
+        model = "qwen3:4b-instruct"
+        profile = resolve_profile("ollama", "qwen3:4b-instruct")
+
+        async def complete(self, messages, tools=None):
+            if tools is None:
+                return text("[]")
+            systems.append(messages[0]["content"])
+            return text("ok")
+
+    class OneRegistry(ProviderRegistry):
+        def __init__(self):
+            pass
+
+        def resolve(self, provider_id=None, model=None):
+            return Small()
+
+    async def go():
+        store = Store(tmp_path / "db.sqlite3")
+        runtime = Runtime(store, Toolbox(tmp_path / "chat"), OneRegistry())
+        conversation = store.create_conversation(title="x", mode="agent_room")["id"]
+        run = runtime.start(conversation, "discuss", mode="room", config={"budgets": {}})
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+        return runtime.ledger.detail(run["id"])["run"]
+    run = asyncio.run(go())
+    assert run["status"] == "completed", run
+    assert len(systems) == 3 and all(SMALL_MODEL_GUIDANCE in system for system in systems)
