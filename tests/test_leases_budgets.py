@@ -59,7 +59,7 @@ def test_context_budget_follows_provider_window_and_measured_ratio(tmp_path):
     assert runtime._context_budget("r", plain, Window(4000)) == 12000
     assert runtime._context_budget("r", plain, Window(4000), reserved=3000) == 9000
     explicit = {"budgets": budgets_for("chat", {"context_tokens": 100_000})}
-    assert runtime._context_budget("r", explicit) == 300_000
+    assert runtime._context_budget("r", explicit) == 24000
     assert runtime._context_budget("r", explicit, Window(7168)) == 21504
     # Substantial reported prompts move the ratio halfway toward the measurement, within 2.5 to 6.
     messages = [{"role": "user", "content": "x" * 8000}]

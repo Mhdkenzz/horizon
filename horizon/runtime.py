@@ -163,9 +163,10 @@ class Runtime:
         budgets = config["budgets"]
         ratio = self._chars_per_token.get(run_id, 3.0)
         window = getattr(provider, "prompt_tokens", None) if provider is not None else None
+        char_limit = budgets["context_chars"]
         if budgets.get("context_tokens"):
             tokens = min(budgets["context_tokens"], window) if window else budgets["context_tokens"]
-            budget = min(int(tokens * ratio) - reserved, 1_200_000)
+            budget = min(char_limit, int(tokens * ratio) - reserved, 1_200_000)
         elif window:
             budget = min(budgets["context_chars"], int(window * ratio) - reserved)
         else:

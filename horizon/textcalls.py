@@ -17,6 +17,7 @@ _TAGGED = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL | re
 _FENCED = re.compile(r"\A\s*```(?:json)?[ \t]*\n(.*?)```\s*\Z", re.DOTALL | re.IGNORECASE)
 # Quoted code: a fence (closed or running to the end) or an inline code span. A tag inside one is an example.
 _QUOTED = re.compile(r"```.*?(?:```|\Z)|`[^`\n]+`", re.DOTALL)
+_DOUBLE_QUOTED = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
 MAX_TEXT_CALLS = 8
 
 
@@ -72,13 +73,28 @@ def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict
     if not isinstance(content, str) or not content.strip():
         return [], content
     exposed = set(tools)
-    quoted = [match.span() for match in _QUOTED.finditer(content)]
-    tagged = [match for match in _TAGGED.finditer(content)
-              if not any(start <= match.start() < end for start, end in quoted)]
+    quoted = [match.span() for pattern in (_QUOTED, _DOUBLE_QUOTED) for match in pattern.finditer(content)]
+    tagged = []
+    for match in _TAGGED.finditer(content):
+        if any(start <= match.start() < end for start, end in quoted):
+            continue
+        if re.match(r"(?is)^\s*example\s*:\s*$", content[:match.start()]):
+            continue
+        tagged.append(match)
     if tagged:
         calls, remaining, kept = [], [], 0
         for match in tagged:
-            found = _calls(_objects(match.group(1)))[:MAX_TEXT_CALLS - len(calls)]
+            payload = match.group(1).strip()
+            # A tag must contain exactly one JSON call envelope; embedded/example JSON stays inert.
+            values = []
+            if payload[:1] in "{[" and payload[-1:] in "}]":
+                try:
+                    envelope = json.loads(payload)
+                    values = envelope if isinstance(envelope, list) else [envelope]
+                except ValueError:
+                    pass
+            found = _calls(values)[:MAX_TEXT_CALLS - len(calls)]
+            found = [call for call in found if call[0] in exposed]
             if found:  # Remove only the blocks that became calls; anything else stays in the text.
                 calls += found
                 remaining.append(content[kept:match.start()])
