@@ -732,24 +732,31 @@ class Runtime:
                 response_content = ""
             if not isinstance(response_content, str):
                 raise RuntimeError("Provider returned invalid assistant content")
-            clipped = len(response_content) > MAX_ASSISTANT_CHARS
+            stopped = response.get("finish_reason") in {"length", "max_tokens", "content_filter"}
+            refused = response.get("refused")
+            tool_calls = [] if stopped or refused else response.get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                tool_calls = []
+            text_calls = False
+            profile = getattr(provider, "profile", None)
+            if not tool_calls and not stopped and not refused and profile is not None and profile.text_tool_calls:
+                # A call written as text would otherwise end the run as if it were the final answer. It is
+                # parsed from the whole reply, since its arguments may be long; each call's arguments are
+                # checked on their own below, and only the text left over is clipped for display.
+                tool_calls, remaining = parse_text_tool_calls(response_content, definitions)
+                if tool_calls:
+                    text_calls = True
+                    response_content = remaining
+                    self._event(run_id, "text_tool_calls", {
+                        "agent": agent, "tools": [call["function"]["name"] for call in tool_calls]})
+            clipped = len(response_content) > MAX_ASSISTANT_CHARS and not text_calls
             assistant_message = {
                 "role": "assistant",
                 "content": response_content[:MAX_ASSISTANT_CHARS],
             }
-            truncated = response.get("finish_reason") in {"length", "max_tokens", "content_filter"} or clipped
-            refused = response.get("refused")
-            tool_calls = [] if truncated or refused else response.get("tool_calls") or []
-            if not isinstance(tool_calls, list):
+            truncated = stopped or clipped
+            if clipped:
                 tool_calls = []
-            profile = getattr(provider, "profile", None)
-            if not tool_calls and not truncated and not refused and profile is not None and profile.text_tool_calls:
-                # A call written as text would otherwise end the run as if it were the final answer.
-                tool_calls, remaining = parse_text_tool_calls(response_content, definitions)
-                if tool_calls:
-                    assistant_message["content"] = remaining[:MAX_ASSISTANT_CHARS]
-                    self._event(run_id, "text_tool_calls", {
-                        "agent": agent, "tools": [call["function"]["name"] for call in tool_calls]})
             tool_calls = [_normalize_tool_call(call, index, run_id, calls_used)
                           for index, call in enumerate(tool_calls[:MAX_CALLS_PER_RESPONSE])]
             if self.ledger:

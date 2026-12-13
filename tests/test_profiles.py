@@ -216,3 +216,46 @@ def test_profile_budgets_apply_under_user_budgets(tmp_path):
     assert overridden["seconds"] == 30 and overridden["context_tokens"] == 14000
     # A character cap the user set is not overridden by the profile's token window.
     assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 900
+
+
+def test_long_text_tool_call_is_run_not_clipped(tmp_path):
+    from horizon.runtime import MAX_ASSISTANT_CHARS, Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    body = "x" * (MAX_ASSISTANT_CHARS + 4000)
+
+    class Writer:
+        provider_id = "ollama"
+        model = "qwen3:4b-instruct"
+        profile = resolve_profile("ollama", "qwen3:4b-instruct")
+
+        def __init__(self):
+            self.turn = 0
+
+        async def complete(self, messages, tools=None):
+            if tools is None:
+                return text("[]")
+            self.turn += 1
+            if self.turn == 1:
+                call = {"name": "write_file", "arguments": {"path": "long.txt", "content": body}}
+                return text(f"<tool_call>{json.dumps(call)}</tool_call>")
+            return text("Written.")
+
+    class OneRegistry(ProviderRegistry):
+        def __init__(self):
+            pass
+
+        def resolve(self, provider_id=None, model=None):
+            return Writer()
+
+    async def go():
+        store = Store(tmp_path / "db.sqlite3")
+        runtime = Runtime(store, Toolbox(tmp_path / "chat"), OneRegistry())
+        conversation = store.create_conversation(title="x")["id"]
+        run = runtime.start(conversation, "write it", config={"budgets": {}})
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+        return runtime.ledger.detail(run["id"])["run"]
+    run = asyncio.run(go())
+    assert run["status"] == "completed", run
+    assert (tmp_path / "chat" / "long.txt").read_text() == body
