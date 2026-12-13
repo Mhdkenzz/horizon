@@ -27,6 +27,8 @@ MAX_SESSIONS = 8
 # After Codex asks for a tool, wait this long for parallel calls and the step's token usage before handing
 # the calls to Horizon. Codex does not say when it has sent every call, so the queue is never left blocking.
 TOOL_CALL_GRACE = 0.25
+# Keep shutdown bounded even when a killed child does not reap promptly.
+PROCESS_WAIT_TIMEOUT = 1
 # Requests that release a Codex thread give up after this long, so shutdown never hangs on them.
 RELEASE_TIMEOUT = 5
 TOOL_NOTE = ("\nHorizon runs the workspace tools you call and returns their output. "
@@ -180,7 +182,10 @@ class AppServer:
                 self.process.kill()
             except ProcessLookupError:
                 pass
-        await self.process.wait()
+        try:
+            await asyncio.wait_for(self.process.wait(), PROCESS_WAIT_TIMEOUT)
+        except TimeoutError:
+            pass
 
 
 @dataclass
@@ -270,8 +275,10 @@ class Codex:
         try:
             yield server, workdir.name
         finally:
-            await server.close()
-            workdir.cleanup()
+            try:
+                await server.close()
+            finally:
+                workdir.cleanup()
 
     async def _shared(self):
         """The app server kept open across model turns, started on first use and after a crash."""
@@ -301,8 +308,12 @@ class Codex:
         self._server = self._workdir = None
         self._sessions = []
         if server is not None:
-            await server.close()
-        if workdir is not None:
+            try:
+                await server.close()
+            finally:
+                if workdir is not None:
+                    workdir.cleanup()
+        elif workdir is not None:
             workdir.cleanup()
 
     async def _reap(self):
@@ -582,13 +593,19 @@ class Codex:
 
     async def _collect(self, session, continuing=False, clip=True):
         answer, commentary, prompt = "", "", None
+        tool_deadline = None
         # A step that answers tool calls can first receive the previous step's late token usage. Its tokens
         # still count toward this reply's totals; only its prompt size belongs to the earlier step.
         fresh = not (continuing and session.resumed)
         while True:
             if session.pending:
                 try:
-                    message = await asyncio.wait_for(session.queue.get(), TOOL_CALL_GRACE)
+                    if tool_deadline is None:
+                        tool_deadline = time.monotonic() + TOOL_CALL_GRACE
+                    remaining = tool_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    message = await asyncio.wait_for(session.queue.get(), remaining)
                 except TimeoutError:
                     return self._calls_reply(session, answer or commentary, _take_usage(session, prompt))
             else:
@@ -607,6 +624,8 @@ class Codex:
             fresh = True
             if method == "item/tool/call" and "id" in message:
                 session.pending.append(message)  # Codex can ask for several tools at once.
+                if tool_deadline is None:
+                    tool_deadline = time.monotonic() + TOOL_CALL_GRACE
             elif method == "item/completed" and (params.get("item") or {}).get("type") == "agentMessage":
                 item = params["item"]
                 if item.get("phase") == "commentary":

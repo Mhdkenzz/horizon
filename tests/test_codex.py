@@ -288,6 +288,94 @@ async def test_tool_call_followed_by_usage_returns_instead_of_hanging():
     assert reply["content"] == "Done" and reply["usage"]["prompt_tokens"] == 1500
 
 
+async def test_spaced_usage_notices_do_not_extend_tool_call_deadline(monkeypatch):
+    import asyncio
+
+    import horizon.codex as codex
+
+    monkeypatch.setattr(codex, "TOOL_CALL_GRACE", 0.2)
+    call = {"id": 7, "method": "item/tool/call",
+            "params": {"turnId": "turn-1", "callId": "c1", "tool": "read_file", "arguments": {}}}
+    usage = {"method": "thread/tokenUsage/updated", "params": {"turnId": "turn-1", "tokenUsage": {}}}
+    session = _queued_session([call])
+
+    async def notices():
+        for _ in range(5):
+            await asyncio.sleep(0.12)
+            session.queue.put_nowait(usage)
+
+    producer = asyncio.create_task(notices())
+    started = asyncio.get_running_loop().time()
+    reply = await codex.Codex({})._collect(session)
+    elapsed = asyncio.get_running_loop().time() - started
+    await producer
+    assert len(reply["tool_calls"]) == 1
+    assert elapsed < 0.35
+
+
+async def test_app_server_close_bounds_wait_and_context_cleans_workdir(monkeypatch):
+    import asyncio
+
+    import horizon.codex as codex
+
+    monkeypatch.setattr(codex, "PROCESS_WAIT_TIMEOUT", 0.01)
+    class Process:
+        returncode = None
+
+        def kill(self):
+            pass
+
+        async def wait(self):
+            await asyncio.Event().wait()
+
+    class Reader:
+        def cancel(self):
+            pass
+
+        def __await__(self):
+            async def done():
+                return None
+            return done().__await__()
+
+    server = object.__new__(codex.AppServer)
+    server._reader = Reader()
+    server.process = Process()
+    await asyncio.wait_for(server.close(), 0.2)
+
+    class SlowClose:
+        async def close(self):
+            await asyncio.sleep(0.02)
+
+    provider = codex.Codex({})
+    workdir = tempfile.TemporaryDirectory()
+    path = workdir.name
+
+    async def spawn():
+        return SlowClose(), workdir
+
+    monkeypatch.setattr(provider, "_spawn", spawn)
+    async with provider.app_server():
+        pass
+    assert not os.path.exists(path)
+
+
+async def test_discard_server_cleans_workdir_when_close_raises():
+    import horizon.codex as codex
+
+    class RaisingClose:
+        async def close(self):
+            raise RuntimeError("close failed")
+
+    provider = codex.Codex({})
+    workdir = tempfile.TemporaryDirectory()
+    path = workdir.name
+    provider._server, provider._workdir = RaisingClose(), workdir
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        await provider._discard_server()
+    assert not os.path.exists(path)
+
+
 def test_threads_are_not_shared_by_conversations_that_only_end_alike():
     from horizon.codex import _history_key
 
