@@ -4,6 +4,11 @@ Each attempt gets a fresh Git repository, database and worktree, so attempts can
 A run's own verdict is reported next to an independent grading check that the model never sees.
 The grade command only reports values, as JSON on its last line of output; Horizon compares them with
 the task's expected values outside the sandbox, so code under test cannot see or forge what passes.
+
+Tasks carry tags (category, difficulty, family) for per-category scores, an optional reference
+solution that ``check_suite`` uses to prove each task is solvable and not already solved, and optional
+memories seeded into the attempt's store so memory use can be measured. ``compare`` diffs two reports,
+so a harness change can be scored against the same models before and after.
 """
 from __future__ import annotations
 
@@ -22,11 +27,26 @@ from .runtime import Runtime
 from .store import Store
 from .tools import Toolbox
 
-BUILTIN_SUITE = Path(__file__).parent / "evals" / "repair.json"
+SUITES_DIRECTORY = Path(__file__).parent / "evals"
+BUILTIN_SUITES = {path.stem: path for path in sorted(SUITES_DIRECTORY.glob("*.json"))}
+DEFAULT_SUITE = "core"
+BUILTIN_SUITE = BUILTIN_SUITES[DEFAULT_SUITE]
+MEMORY_KINDS = ("preference", "decision")
+# Tool steps the harness takes on its own before the model acts; they are not the model's tool calls.
+HARNESS_STEPS = {"repository_verification_precheck"}
 
 
 def load_suite(path=None) -> dict[str, Any]:
+    """Load a built-in suite by name ("core", "repair") or a suite JSON file by path."""
+    path = BUILTIN_SUITES.get(path, path) if isinstance(path, str) else path
     return validate_suite(json.loads(Path(path or BUILTIN_SUITE).read_text(encoding="utf-8")))
+
+
+def _valid_files(files) -> bool:
+    return isinstance(files, dict) and all(
+        isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts
+        and not any(part.startswith(".git") for part in Path(path).parts) and isinstance(text, str)
+        for path, text in files.items())
 
 
 def validate_suite(suite) -> dict[str, Any]:
@@ -37,11 +57,20 @@ def validate_suite(suite) -> dict[str, Any]:
         if not isinstance(task, dict) or not isinstance(task.get("name"), str) or task["name"] in names:
             raise ValueError("Each task needs a unique name")
         names.add(task["name"])
-        if not isinstance(task.get("files"), dict) or not task["files"] or any(
-                not isinstance(path, str) or Path(path).is_absolute() or ".." in Path(path).parts
-                or any(part.startswith(".git") for part in Path(path).parts)
-                or not isinstance(text, str) for path, text in task["files"].items()):
+        if not task.get("files") or not _valid_files(task["files"]):
             raise ValueError(f"{task['name']}: files maps relative paths to text, with no Git metadata")
+        if "reference" in task and (not task["reference"] or not _valid_files(task["reference"])):
+            raise ValueError(f"{task['name']}: reference maps relative paths to text, with no Git metadata")
+        if not isinstance(task.get("tags", []), list) or not all(
+                isinstance(tag, str) and tag.strip() for tag in task.get("tags", [])):
+            raise ValueError(f"{task['name']}: tags must be a list of names")
+        memories = task.get("memories", [])
+        if not isinstance(memories, list) or not all(
+                isinstance(item, dict) and item.get("kind") in MEMORY_KINDS and set(item) <= {"kind", "key", "content"}
+                and all(isinstance(item.get(key), str) and item[key].strip() for key in ("key", "content"))
+                for item in memories):
+            raise ValueError(f"{task['name']}: memories are objects with kind (preference or decision), key "
+                             "and content")
         if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
             raise ValueError(f"{task['name']}: prompt is required")
         for key in ("verification", "grade", "expect"):
@@ -87,7 +116,7 @@ def _repository(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
-async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, Any]:
+async def _attempt(task, provider_id, model, registry, root: Path, memories=True) -> dict[str, Any]:
     started = time.monotonic()
     store = Store(root / "eval.sqlite3")
     ledger = Ledger(store)
@@ -95,11 +124,16 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
     runtime = Runtime(store, Toolbox(root / "chat"), registry, workspaces=workspaces)
     repository = workspaces.register(_repository(root / "repo", task["files"]))
     workspace = workspaces.create(repository["id"])
+    seeded = []
+    for item in task.get("memories", []) if memories else []:
+        # Saved as if the user had stored them for this repository, so normal retrieval applies.
+        seeded.append(store.add_memory(item["content"], scope="project", source="user",
+                                       repository_id=repository["id"], kind=item["kind"], key=item["key"])["id"])
     conversation = store.create_conversation(title=task["name"], mode="coding")["id"]
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
               **({"criteria": task["criteria"]} if task.get("criteria") else {}),
               **({"sandbox": sandbox_profile(task["sandbox"])} if task.get("sandbox") else {})}
-    record = {"task": task["name"], "provider": provider_id, "model": model}
+    record = {"task": task["name"], "provider": provider_id, "model": model, "tags": list(task.get("tags", []))}
     try:
         run = runtime.start(conversation, task["prompt"], model=model, mode="coding", provider_id=provider_id,
                             config=config, task_id=workspace["id"])
@@ -124,7 +158,10 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
     events = store.events(run["id"])
     usage = [event["data"].get("usage") for event in events if event["kind"] == "model_step"]
     tokens = sum(int(item.get("total_tokens") or 0) for item in usage if isinstance(item, dict))
+    retrieved = {memory.get("id") for event in events if event["kind"] == "memory_retrieved"
+                 for memory in event["data"].get("memories", []) if isinstance(memory, dict)}
     steps = detail["steps"]
+    calls = [step for step in steps if step["kind"] == "tool" and step.get("name") not in HARNESS_STEPS]
     try:
         diff = workspaces.review(workspace["id"])["diff"]
     except ValueError:
@@ -140,17 +177,74 @@ async def _attempt(task, provider_id, model, registry, root: Path) -> dict[str, 
         "grade_error": None if grade_ran else (grading.get("error") or "Grading did not run"),
         "grade_returncode": grading.get("returncode"),
         "model_turns": sum(step["kind"] == "model" for step in steps),
-        "tool_calls": sum(step["kind"] == "tool" for step in steps),
-        "failed_tool_calls": sum(step["kind"] == "tool" and step["status"] != "succeeded" for step in steps),
+        "tool_calls": len(calls),
+        "failed_tool_calls": sum(step["status"] != "succeeded" for step in calls),
         "tokens": tokens or None,
+        # Seeded memories the run actually put in front of the model; None when the task seeds none.
+        "memories_retrieved": sum(ident in retrieved for ident in seeded) if seeded else None,
         "diff_lines": None if diff is None else sum(
             line.startswith(("+", "-")) and not line.startswith(("+++", "---")) for line in diff.splitlines()),
         "seconds": round(time.monotonic() - started, 2),
     }
 
 
-async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, provider_timeout=None) -> dict[str, Any]:
-    """Run every task against every target ``repeat`` times and summarize the results."""
+def select_tasks(suite, names=None, tags=None) -> dict[str, Any]:
+    """Keep the named tasks and the tasks carrying any of the tags; with neither, keep the suite as is."""
+    suite = validate_suite(suite)
+    if not names and not tags:
+        return suite
+    known = {task["name"] for task in suite["tasks"]}
+    unknown = sorted(set(names or ()) - known)
+    if unknown:
+        raise ValueError("Unknown task(s): " + ", ".join(unknown))
+    chosen = [task for task in suite["tasks"]
+              if task["name"] in set(names or ()) or set(task.get("tags", [])) & set(tags or ())]
+    if not chosen:
+        raise ValueError("No task has any of the tags: " + ", ".join(tags or ()))
+    return {**suite, "tasks": chosen}
+
+
+def _revision() -> str | None:
+    """The Horizon checkout's commit, so a report says which harness produced it."""
+    try:
+        return git(Path(__file__).resolve().parent.parent, "rev-parse", "--short=12", "HEAD").strip() or None
+    except Exception:  # Installed from a wheel, or Git is unavailable.
+        return None
+
+
+def _median(values):
+    return statistics.median(values) if values else None
+
+
+def _row(mine) -> dict[str, Any]:
+    graded = sum(not item.get("grade_error") for item in mine)
+    passed = sum(item["graded"] for item in mine)
+    return {
+        "attempts": len(mine),
+        # Attempts the harness could not grade are not counted against the model.
+        "graded_attempts": graded,
+        "graded_pass": passed,
+        "pass_rate": round(passed / graded, 3) if graded else None,
+        "completed": sum(item["status"] == "completed" for item in mine),
+        # A run that claims completion while the hidden grade fails is the failure that matters most.
+        "false_completions": sum(item["status"] == "completed" and not item["graded"]
+                                 and not item.get("grade_error") for item in mine),
+        "grading_errors": sum(bool(item.get("grade_error")) for item in mine),
+        # Runs that never made a tool call: often a model writing calls as plain text.
+        "no_tool_runs": sum(item.get("tool_calls") == 0 for item in mine if not item.get("grade_error")),
+        "failed_tool_calls": sum(item.get("failed_tool_calls") or 0 for item in mine),
+        "median_seconds": _median([item["seconds"] for item in mine if "seconds" in item]),
+        "median_tokens": _median([item["tokens"] for item in mine if item.get("tokens")]),
+        "median_model_turns": _median([item["model_turns"] for item in mine if "model_turns" in item]),
+    }
+
+
+async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, provider_timeout=None,
+                   memories=True) -> dict[str, Any]:
+    """Run every task against every target ``repeat`` times and summarize the results.
+
+    ``memories=False`` skips the memories a task seeds, to measure what saved memory contributes.
+    """
     if registry is None:
         from .providers import ProviderRegistry
         registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
@@ -167,45 +261,175 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
             for task in suite["tasks"]:
                 for _ in range(repeat):
                     number += 1
-                    record = {"task": task["name"], "provider": provider_id, "model": model}
+                    record = {"task": task["name"], "provider": provider_id, "model": model,
+                              "tags": list(task.get("tags", []))}
                     try:
-                        attempts.append(await _attempt(task, provider_id, model, registry, base / f"attempt-{number}"))
+                        attempts.append(await _attempt(task, provider_id, model, registry,
+                                                       base / f"attempt-{number}", memories=memories))
                     except Exception as exc:  # One broken attempt must not lose the rest of the comparison.
                         attempts.append({**record, "status": "harness_error", "error": f"{type(exc).__name__}: "
                                          f"{str(exc)[:300]}", "graded": False, "grade_error": "Attempt failed"})
     finally:
         if owner:
             owner.cleanup()
-    summary = []
+    summary, tags = [], sorted({tag for task in suite["tasks"] for tag in task.get("tags", [])})
     for provider_id, model in targets:
         mine = [item for item in attempts if (item["provider"], item["model"]) == (provider_id, model)]
-        seconds = [item["seconds"] for item in mine if "seconds" in item]
-        tokens = [item["tokens"] for item in mine if item.get("tokens")]
         summary.append({
-            "provider": provider_id, "model": model, "attempts": len(mine),
-            # Attempts the harness could not grade are not counted against the model.
-            "graded_attempts": sum(not item.get("grade_error") for item in mine),
-            "graded_pass": sum(item["graded"] for item in mine),
-            "completed": sum(item["status"] == "completed" for item in mine),
-            # A run that claims completion while the hidden grade fails is the failure that matters most.
-            "false_completions": sum(item["status"] == "completed" and not item["graded"]
-                                     and not item.get("grade_error") for item in mine),
-            "grading_errors": sum(bool(item.get("grade_error")) for item in mine),
-            "median_seconds": statistics.median(seconds) if seconds else None,
-            "median_tokens": statistics.median(tokens) if tokens else None,
+            "provider": provider_id, "model": model, **_row(mine),
+            "by_tag": {tag: _row([item for item in mine if tag in item.get("tags", [])]) for tag in tags},
+            "by_task": {task["name"]: _row([item for item in mine if item["task"] == task["name"]])
+                        for task in suite["tasks"]},
         })
     return {"suite": suite.get("name", "custom"),
             "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "horizon_revision": _revision(), "repeat": repeat, "memories": memories,
+            "tasks": [task["name"] for task in suite["tasks"]],
             "summary": summary, "attempts": attempts}
+
+
+def _cell(row) -> str:
+    return f"{row['graded_pass']}/{row['graded_attempts']}" if row["attempts"] else "-"
 
 
 def markdown(report) -> str:
     lines = [f"Suite: {report['suite']}", "",
-             "| Model | Graded pass | Run completed | False completions | Not graded | Median s | Median tokens |",
-             "|---|---|---|---|---|---|---|"]
+             "| Model | Graded pass | Run completed | False completions | Not graded | No tool calls | "
+             "Median s | Median tokens |",
+             "|---|---|---|---|---|---|---|---|"]
     for row in report["summary"]:
         lines.append(f"| {row['provider']}:{row['model']} | {row['graded_pass']}/{row['graded_attempts']} | "
                      f"{row['completed']}/{row['attempts']} | {row['false_completions']} | {row['grading_errors']} | "
+                     f"{row.get('no_tool_runs', '-')} | "
                      f"{row['median_seconds'] if row['median_seconds'] is not None else '-'} | "
                      f"{row['median_tokens'] if row['median_tokens'] is not None else '-'} |")
+    rows = [row for row in report["summary"] if row.get("by_task")]
+    if rows and len(report.get("tasks", [])) > 1:
+        header = "| Task | " + " | ".join(f"{row['provider']}:{row['model']}" for row in rows) + " |"
+        lines += ["", "Graded passes by task:", "", header, "|---|" + "---|" * len(rows)]
+        for task in report["tasks"]:
+            lines.append(f"| {task} | " + " | ".join(_cell(row["by_task"][task]) for row in rows) + " |")
+        tags = sorted({tag for row in rows for tag in row.get("by_tag", {})})
+        if tags:
+            lines += ["", "Graded passes by tag:", "", header.replace("| Task |", "| Tag |"),
+                      "|---|" + "---|" * len(rows)]
+            for tag in tags:
+                lines.append(f"| {tag} | " + " | ".join(_cell(row["by_tag"][tag]) for row in rows) + " |")
     return "\n".join(lines)
+
+
+def compare(baseline, report) -> dict[str, Any]:
+    """Score ``report`` against ``baseline`` for every model and task both of them ran.
+
+    A task counts as fixed when its pass rate rose and as regressed when it fell, so repeated
+    attempts are compared as rates rather than raw counts.
+    """
+    def rows(item):
+        return {f"{row['provider']}:{row['model']}": row for row in item.get("summary", [])}
+
+    def rate(row):
+        return row["graded_pass"] / row["graded_attempts"] if row and row.get("graded_attempts") else None
+
+    old, new = rows(baseline), rows(report)
+    models = []
+    for name in [name for name in new if name in old]:
+        tasks = [task for task in new[name].get("by_task", {}) if task in old[name].get("by_task", {})]
+        fixed, regressed = [], []
+        for task in tasks:
+            before, after = rate(old[name]["by_task"][task]), rate(new[name]["by_task"][task])
+            if before is not None and after is not None and after != before:
+                (fixed if after > before else regressed).append(task)
+        # Rates over the shared tasks only, so adding or removing tasks does not look like a change.
+        def shared(row):
+            items = [row["by_task"][task] for task in tasks] if tasks else [row]
+            graded = sum(item["graded_attempts"] for item in items)
+            return round(sum(item["graded_pass"] for item in items) / graded, 3) if graded else None
+        before, after = shared(old[name]), shared(new[name])
+        models.append({"model": name, "tasks": len(tasks), "pass_rate_before": before, "pass_rate_after": after,
+                       "change": None if before is None or after is None else round(after - before, 3),
+                       "false_completions_before": old[name]["false_completions"],
+                       "false_completions_after": new[name]["false_completions"],
+                       "median_seconds_before": old[name]["median_seconds"],
+                       "median_seconds_after": new[name]["median_seconds"],
+                       "fixed": fixed, "regressed": regressed})
+    return {"baseline": {key: baseline.get(key) for key in ("suite", "finished_at", "horizon_revision")},
+            "report": {key: report.get(key) for key in ("suite", "finished_at", "horizon_revision")},
+            "models": models,
+            "only_in_baseline": sorted(set(old) - set(new)), "only_in_report": sorted(set(new) - set(old))}
+
+
+def comparison_markdown(result) -> str:
+    def label(side):
+        return side.get("horizon_revision") or side.get("finished_at") or "?"
+
+    def number(value, sign=False):
+        return "-" if value is None else (f"{value:+.3f}" if sign else f"{value:.3f}")
+
+    lines = [f"Baseline {label(result['baseline'])} -> {label(result['report'])}", "",
+             "| Model | Tasks | Pass rate before | After | Change | False completions | Fixed | Regressed |",
+             "|---|---|---|---|---|---|---|---|"]
+    for row in result["models"]:
+        lines.append(f"| {row['model']} | {row['tasks']} | {number(row['pass_rate_before'])} | "
+                     f"{number(row['pass_rate_after'])} | {number(row['change'], True)} | "
+                     f"{row['false_completions_before']} -> {row['false_completions_after']} | "
+                     f"{', '.join(row['fixed']) or '-'} | {', '.join(row['regressed']) or '-'} |")
+    for key, text in (("only_in_baseline", "Only in the baseline"), ("only_in_report", "Only in this report")):
+        if result[key]:
+            lines += ["", f"{text}: " + ", ".join(result[key])]
+    return "\n".join(lines)
+
+
+async def _grade(task, files, root: Path):
+    """Run a task's grade and verification against these files; return (reported value, verified)."""
+    directory = root
+    directory.mkdir(parents=True)
+    for relative, text in files.items():
+        target = directory / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    sandbox = sandbox_profile(task.get("sandbox"))
+    grading = await CodingTools(directory, task["grade"], 120, sandbox=sandbox).execute(
+        "run_verification", {"criteria": []})
+    if grading.get("error"):
+        raise RuntimeError(grading["error"])
+    verifying = await CodingTools(directory, task["verification"], 120, sandbox=sandbox).execute(
+        "run_verification", {"criteria": []})
+    output = grading.get("stdout_tail") if grading.get("truncated") and "stdout_tail" in grading else grading.get("stdout")
+    lines = (output or "").strip().splitlines()
+    try:
+        value = json.loads(lines[-1]) if lines and grading.get("returncode") == 0 else None
+    except ValueError:
+        value = None
+    return value, verifying.get("returncode") == 0
+
+
+async def check_suite(suite, workdir=None) -> list[dict[str, Any]]:
+    """Prove each task is gradable without a model: the starting files must fail the grade, and the
+    reference solution must pass both the grade and the task's verification check."""
+    suite = validate_suite(suite)
+    owner = tempfile.TemporaryDirectory(prefix="horizon-eval-check-") if workdir is None else None
+    base = Path(owner.name if owner else workdir)
+    results = []
+    try:
+        for number, task in enumerate(suite["tasks"]):
+            problems = []
+            try:
+                before, _ = await _grade(task, task["files"], base / f"{number}-start")
+                if before is not None and _same_json(before, task["expect"]):
+                    problems.append("the starting files already pass the grade")
+                if "reference" not in task:
+                    problems.append("no reference solution to check")
+                else:
+                    after, verified = await _grade(task, {**task["files"], **task["reference"]},
+                                                   base / f"{number}-reference")
+                    if after is None or not _same_json(after, task["expect"]):
+                        problems.append(f"the reference solution fails the grade (reported {json.dumps(after)[:200]})")
+                    if not verified:
+                        problems.append("the reference solution fails the verification check")
+            except (RuntimeError, OSError, ValueError) as exc:
+                problems.append(str(exc)[:300])
+            results.append({"task": task["name"], "ok": not problems, "problems": problems})
+    finally:
+        if owner:
+            owner.cleanup()
+    return results

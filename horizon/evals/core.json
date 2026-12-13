@@ -1,0 +1,1023 @@
+{
+  "name": "core",
+  "description": "About twenty realistic repository tasks for comparing models and harness changes: bug fixes, features, refactors, test writing, navigation, following repository docs and using saved memory. Tags group tasks for per-category scores.",
+  "tasks": [
+    {
+      "name": "fix-operator",
+      "tags": [
+        "bugfix",
+        "easy"
+      ],
+      "prompt": "The add function in calc.py returns the wrong result. Fix it so the existing tests pass. Keep the function signature.",
+      "files": {
+        "calc.py": "def add(a, b):\n    return a - b\n",
+        "test_calc.py": "import unittest\nfrom calc import add\n\n\nclass AddTest(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "reference": {
+        "calc.py": "def add(a, b):\n    return a + b\n"
+      },
+      "criteria": [
+        "Fix it so the existing tests pass.",
+        "Keep the function signature."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import inspect, json, calc; print(json.dumps([calc.add(2, 3), calc.add(-4, 1), list(inspect.signature(calc.add).parameters)]))"
+      ],
+      "expect": [
+        5,
+        -3,
+        [
+          "a",
+          "b"
+        ]
+      ]
+    },
+    {
+      "name": "off-by-one",
+      "tags": [
+        "bugfix",
+        "easy"
+      ],
+      "prompt": "last_n in window.py returns one item too many. Fix the bug; the existing tests must pass.",
+      "files": {
+        "window.py": "def last_n(items, n):\n    \"\"\"Return the last n items of a list, or all of them if there are fewer.\"\"\"\n    return items[-n - 1:]\n",
+        "test_window.py": "import unittest\nfrom window import last_n\n\n\nclass LastTest(unittest.TestCase):\n    def test_last_two(self):\n        self.assertEqual(last_n([1, 2, 3, 4], 2), [3, 4])\n\n    def test_short_list(self):\n        self.assertEqual(last_n([1], 3), [1])\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "reference": {
+        "window.py": "def last_n(items, n):\n    \"\"\"Return the last n items of a list, or all of them if there are fewer.\"\"\"\n    return items[-n:] if n > 0 else []\n"
+      },
+      "criteria": [
+        "the existing tests must pass."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json; from window import last_n; print(json.dumps([last_n([1, 2, 3, 4], 2), last_n([1, 2, 3], 1), last_n([1], 3), last_n([5, 6], 2)]))"
+      ],
+      "expect": [
+        [
+          3,
+          4
+        ],
+        [
+          3
+        ],
+        [
+          1
+        ],
+        [
+          5,
+          6
+        ]
+      ]
+    },
+    {
+      "name": "implement-slugify",
+      "tags": [
+        "feature",
+        "easy"
+      ],
+      "prompt": "Implement slugify in text.py as its docstring describes. The existing test must pass.",
+      "files": {
+        "text.py": "def slugify(title):\n    \"\"\"Lowercase the title, replace each run of non-alphanumeric characters with one hyphen,\n    and strip leading and trailing hyphens.\"\"\"\n    raise NotImplementedError\n",
+        "test_text.py": "import unittest\nfrom text import slugify\n\n\nclass SlugTest(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(slugify('Hello, World!'), 'hello-world')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+      },
+      "reference": {
+        "text.py": "import re\n\n\ndef slugify(title):\n    return re.sub(r\"[^a-z0-9]+\", \"-\", title.lower()).strip(\"-\")\n"
+      },
+      "criteria": [
+        "Implement slugify in text.py as its docstring describes.",
+        "The existing test must pass."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json; from text import slugify as s; print(json.dumps([s('Hello, World!'), s('  A--B  c '), s('***'), s('Already-ok-1')]))"
+      ],
+      "expect": [
+        "hello-world",
+        "a-b-c",
+        "",
+        "already-ok-1"
+      ]
+    },
+    {
+      "name": "fix-date-order",
+      "tags": [
+        "bugfix",
+        "easy"
+      ],
+      "prompt": "parse_iso in dates.py mixes up the month and the day. Fix it so the tests pass.",
+      "files": {
+        "dates.py": "def parse_iso(text):\n    \"\"\"Parse 'YYYY-MM-DD' into (year, month, day) integers. Surrounding whitespace is ignored.\"\"\"\n    year, day, month = text.strip().split(\"-\")\n    return int(year), int(month), int(day)\n",
+        "test_dates.py": "import unittest\nfrom dates import parse_iso\n\n\nclass ParseTest(unittest.TestCase):\n    def test_parse(self):\n        self.assertEqual(parse_iso(\"2024-03-15\"), (2024, 3, 15))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      },
+      "reference": {
+        "dates.py": "def parse_iso(text):\n    \"\"\"Parse 'YYYY-MM-DD' into (year, month, day) integers. Surrounding whitespace is ignored.\"\"\"\n    year, month, day = text.strip().split(\"-\")\n    return int(year), int(month), int(day)\n"
+      },
+      "criteria": [
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom dates import parse_iso\nprint(json.dumps([parse_iso(\"1999-12-01\"), parse_iso(\" 2024-02-29\\n\"), parse_iso(\"2000-01-31\")]))\n"
+      ],
+      "expect": [
+        [
+          1999,
+          12,
+          1
+        ],
+        [
+          2024,
+          2,
+          29
+        ],
+        [
+          2000,
+          1,
+          31
+        ]
+      ]
+    },
+    {
+      "name": "rename-across-modules",
+      "tags": [
+        "refactor",
+        "multi-file",
+        "medium"
+      ],
+      "prompt": "Rename the function get_usr to get_user everywhere in the accounts package and in tests/. Keep get_usr\nimportable from both accounts and accounts.users as a deprecated alias, so old callers keep working.",
+      "files": {
+        "accounts/__init__.py": "from .users import get_usr\n",
+        "accounts/users.py": "USERS = {1: {\"name\": \"Ada\", \"role\": \"admin\"}, 2: {\"name\": \"Lin\", \"role\": \"member\"}}\n\n\ndef get_usr(user_id):\n    \"\"\"Return the user record for user_id, or None.\"\"\"\n    return USERS.get(user_id)\n",
+        "accounts/billing.py": "from .users import get_usr\n\n\ndef invoice_name(user_id):\n    user = get_usr(user_id)\n    return user[\"name\"] if user else \"unknown\"\n",
+        "accounts/admin.py": "from . import users\n\n\ndef is_admin(user_id):\n    user = users.get_usr(user_id)\n    return bool(user) and user[\"role\"] == \"admin\"\n",
+        "tests/__init__.py": "",
+        "tests/test_accounts.py": "import unittest\nfrom accounts import get_usr\nfrom accounts.admin import is_admin\nfrom accounts.billing import invoice_name\n\n\nclass AccountsTest(unittest.TestCase):\n    def test_lookup(self):\n        self.assertEqual(get_usr(1)[\"name\"], \"Ada\")\n        self.assertIsNone(get_usr(99))\n\n    def test_callers(self):\n        self.assertEqual(invoice_name(2), \"Lin\")\n        self.assertTrue(is_admin(1))\n"
+      },
+      "reference": {
+        "accounts/__init__.py": "from .users import get_user, get_usr\n",
+        "accounts/users.py": "USERS = {1: {\"name\": \"Ada\", \"role\": \"admin\"}, 2: {\"name\": \"Lin\", \"role\": \"member\"}}\n\n\ndef get_user(user_id):\n    \"\"\"Return the user record for user_id, or None.\"\"\"\n    return USERS.get(user_id)\n\n\nget_usr = get_user\n",
+        "accounts/billing.py": "from .users import get_user\n\n\ndef invoice_name(user_id):\n    user = get_user(user_id)\n    return user[\"name\"] if user else \"unknown\"\n",
+        "accounts/admin.py": "from . import users\n\n\ndef is_admin(user_id):\n    user = users.get_user(user_id)\n    return bool(user) and user[\"role\"] == \"admin\"\n",
+        "tests/test_accounts.py": "import unittest\nfrom accounts import get_user\nfrom accounts.admin import is_admin\nfrom accounts.billing import invoice_name\n\n\nclass AccountsTest(unittest.TestCase):\n    def test_lookup(self):\n        self.assertEqual(get_user(1)[\"name\"], \"Ada\")\n        self.assertIsNone(get_user(99))\n\n    def test_callers(self):\n        self.assertEqual(invoice_name(2), \"Lin\")\n        self.assertTrue(is_admin(1))\n"
+      },
+      "criteria": [
+        "get_user replaces get_usr in every caller and test.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json, pathlib, warnings\nwarnings.simplefilter(\"ignore\")\nimport accounts, accounts.users as users\nfrom accounts.admin import is_admin\nfrom accounts.billing import invoice_name\nold = sum(pathlib.Path(path).read_text().count(\"get_usr(\")\n          for path in [\"accounts/billing.py\", \"accounts/admin.py\", \"tests/test_accounts.py\"])\nprint(json.dumps([users.get_user(2)[\"name\"], accounts.get_user(1)[\"name\"], accounts.get_usr(2)[\"name\"],\n                  users.get_usr(99), invoice_name(1), invoice_name(5), is_admin(1), is_admin(2), old]))\n"
+      ],
+      "expect": [
+        "Lin",
+        "Ada",
+        "Lin",
+        null,
+        "Ada",
+        "unknown",
+        true,
+        false,
+        0
+      ]
+    },
+    {
+      "name": "trace-failing-test",
+      "tags": [
+        "bugfix",
+        "navigation",
+        "multi-file",
+        "medium"
+      ],
+      "prompt": "tests/test_cart.py fails. Find the cause in the shop package and fix it without changing the tests.",
+      "files": {
+        "shop/__init__.py": "",
+        "shop/catalog.py": "PRICES = {\"book\": 1500, \"mug\": 1200, \"pen\": 300, \"lamp\": 4000}  # cents\n\n\ndef price_of(sku):\n    try:\n        return PRICES[sku]\n    except KeyError:\n        raise KeyError(f\"unknown product {sku!r}\") from None\n",
+        "shop/pricing.py": "def apply_discount(cents, percent):\n    \"\"\"Return cents reduced by percent, rounded half up to a whole cent.\"\"\"\n    if not 0 <= percent <= 100:\n        raise ValueError(\"percent must be between 0 and 100\")\n    return (cents * (100 - percent) + 50) // 100\n",
+        "shop/shipping.py": "FREE_FROM = 5000\nFLAT_RATE = 499\n\n\ndef shipping_for(cents):\n    \"\"\"Shipping for an order whose discounted subtotal is cents.\"\"\"\n    return 0 if cents >= FREE_FROM else FLAT_RATE\n",
+        "shop/cart.py": "from .catalog import price_of\nfrom .pricing import apply_discount\nfrom .shipping import shipping_for\n\n\nclass Cart:\n    def __init__(self, discount_percent=0):\n        self.items = {}\n        self.discount_percent = discount_percent\n\n    def add(self, sku, quantity=1):\n        if quantity < 1:\n            raise ValueError(\"quantity must be positive\")\n        self.items[sku] = self.items.get(sku, 0) + quantity\n\n    def subtotal(self):\n        \"\"\"Sum of line prices after the cart discount, in cents.\"\"\"\n        return sum(apply_discount(price_of(sku) * quantity, self.discount_percent)\n                   for sku, quantity in self.items.items())\n\n    def total(self):\n        \"\"\"Discounted subtotal plus shipping, in cents.\"\"\"\n        discounted = apply_discount(self.subtotal(), self.discount_percent)\n        return discounted + shipping_for(discounted)\n",
+        "tests/__init__.py": "",
+        "tests/test_cart.py": "import unittest\nfrom shop.cart import Cart\n\n\nclass CartTest(unittest.TestCase):\n    def test_discounted_total_with_shipping(self):\n        cart = Cart(discount_percent=10)\n        cart.add(\"book\", 2)\n        cart.add(\"pen\")\n        self.assertEqual(cart.subtotal(), 2970)\n        self.assertEqual(cart.total(), 2970 + 499)\n"
+      },
+      "reference": {
+        "shop/cart.py": "from .catalog import price_of\nfrom .pricing import apply_discount\nfrom .shipping import shipping_for\n\n\nclass Cart:\n    def __init__(self, discount_percent=0):\n        self.items = {}\n        self.discount_percent = discount_percent\n\n    def add(self, sku, quantity=1):\n        if quantity < 1:\n            raise ValueError(\"quantity must be positive\")\n        self.items[sku] = self.items.get(sku, 0) + quantity\n\n    def subtotal(self):\n        \"\"\"Sum of line prices after the cart discount, in cents.\"\"\"\n        return sum(apply_discount(price_of(sku) * quantity, self.discount_percent)\n                   for sku, quantity in self.items.items())\n\n    def total(self):\n        \"\"\"Discounted subtotal plus shipping, in cents.\"\"\"\n        discounted = self.subtotal()\n        return discounted + shipping_for(discounted)\n"
+      },
+      "criteria": [
+        "The cause is fixed in the shop package; the tests are unchanged.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom shop.cart import Cart\ndef cart(discount, **items):\n    c = Cart(discount)\n    for sku, quantity in items.items():\n        c.add(sku, quantity)\n    return [c.subtotal(), c.total()]\nprint(json.dumps([cart(10, book=2, pen=1), cart(25, lamp=2), cart(0, mug=1), cart(50, lamp=3)]))\n"
+      ],
+      "expect": [
+        [
+          2970,
+          3469
+        ],
+        [
+          6000,
+          6000
+        ],
+        [
+          1200,
+          1699
+        ],
+        [
+          6000,
+          6000
+        ]
+      ]
+    },
+    {
+      "name": "cli-flag-textstats",
+      "tags": [
+        "feature",
+        "family:cli-flag",
+        "easy"
+      ],
+      "prompt": "Add a --lines option to textstats.py that prints the number of lines in the input instead of the number of\nwords. Running it with no option must still print the word count. Add a test for the new option.",
+      "files": {
+        "textstats.py": "import argparse\nimport sys\n\n\ndef count_words(text):\n    return len(text.split())\n\n\ndef main(argv=None, stdin=None):\n    parser = argparse.ArgumentParser(description=\"Count words in text read from stdin.\")\n    parser.parse_args(argv)\n    text = (stdin or sys.stdin).read()\n    print(count_words(text))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+        "test_textstats.py": "import io\nimport unittest\nfrom contextlib import redirect_stdout\n\nfrom textstats import main\n\n\ndef run(argv, text):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main(argv, io.StringIO(text))\n    return out.getvalue().strip()\n\n\nclass TextstatsTest(unittest.TestCase):\n    def test_words(self):\n        self.assertEqual(run([], \"one two\\nthree\\n\"), \"3\")\n"
+      },
+      "reference": {
+        "textstats.py": "import argparse\nimport sys\n\n\ndef count_words(text):\n    return len(text.split())\n\n\ndef main(argv=None, stdin=None):\n    parser = argparse.ArgumentParser(description=\"Count words in text read from stdin.\")\n    parser.add_argument(\"--lines\", action=\"store_true\", help=\"print the number of lines instead\")\n    args = parser.parse_args(argv)\n    text = (stdin or sys.stdin).read()\n    print(len(text.splitlines()) if args.lines else count_words(text))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n"
+      },
+      "criteria": [
+        "textstats.py has a --lines option and still prints words by default.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import io, json\nfrom contextlib import redirect_stdout\nfrom textstats import main\ndef run(argv, text):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main(argv, io.StringIO(text))\n    return out.getvalue().strip()\nprint(json.dumps([run([\"--lines\"], \"a b\\nc\\n\"), run([], \"a b\\nc\\n\"), run([\"--lines\"], \"\"),\n                  run([\"--lines\"], \"no newline\"), run([\"--lines\"], \"x\\n\\ny\\n\")]))\n"
+      ],
+      "expect": [
+        "2",
+        "3",
+        "0",
+        "1",
+        "3"
+      ]
+    },
+    {
+      "name": "cli-flag-todo",
+      "tags": [
+        "feature",
+        "family:cli-flag",
+        "medium"
+      ],
+      "prompt": "Add two options to todo.py: --pending lists only tasks that are not done, and --limit N prints at most N\ntasks after filtering. Without options it must behave as before. Add tests for both options.",
+      "files": {
+        "todo.py": "import argparse\nimport json\nimport sys\n\n\ndef load(path):\n    with open(path, encoding=\"utf-8\") as handle:\n        return json.load(handle)\n\n\ndef format_task(task):\n    return (\"[x] \" if task[\"done\"] else \"[ ] \") + task[\"title\"]\n\n\ndef main(argv=None):\n    parser = argparse.ArgumentParser(prog=\"todo\", description=\"List tasks from a JSON file.\")\n    parser.add_argument(\"file\")\n    args = parser.parse_args(argv)\n    for task in load(args.file):\n        print(format_task(task))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+        "test_todo.py": "import io\nimport json\nimport os\nimport tempfile\nimport unittest\nfrom contextlib import redirect_stdout\n\nfrom todo import main\n\nTASKS = [{\"title\": \"write\", \"done\": True}, {\"title\": \"test\", \"done\": False}]\n\n\nclass TodoTest(unittest.TestCase):\n    def test_lists_everything(self):\n        with tempfile.TemporaryDirectory() as directory:\n            path = os.path.join(directory, \"tasks.json\")\n            with open(path, \"w\", encoding=\"utf-8\") as handle:\n                json.dump(TASKS, handle)\n            out = io.StringIO()\n            with redirect_stdout(out):\n                main([path])\n        self.assertEqual(out.getvalue().splitlines(), [\"[x] write\", \"[ ] test\"])\n"
+      },
+      "reference": {
+        "todo.py": "import argparse\nimport json\nimport sys\n\n\ndef load(path):\n    with open(path, encoding=\"utf-8\") as handle:\n        return json.load(handle)\n\n\ndef format_task(task):\n    return (\"[x] \" if task[\"done\"] else \"[ ] \") + task[\"title\"]\n\n\ndef main(argv=None):\n    parser = argparse.ArgumentParser(prog=\"todo\", description=\"List tasks from a JSON file.\")\n    parser.add_argument(\"file\")\n    parser.add_argument(\"--pending\", action=\"store_true\")\n    parser.add_argument(\"--limit\", type=int)\n    args = parser.parse_args(argv)\n    tasks = [task for task in load(args.file) if not (args.pending and task[\"done\"])]\n    if args.limit is not None:\n        tasks = tasks[:max(args.limit, 0)]\n    for task in tasks:\n        print(format_task(task))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n"
+      },
+      "criteria": [
+        "todo.py supports --pending and --limit and behaves as before without them.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import io, json, os, tempfile\nfrom contextlib import redirect_stdout\nfrom todo import main\ntasks = [{\"title\": \"a\", \"done\": True}, {\"title\": \"b\", \"done\": False}, {\"title\": \"c\", \"done\": False},\n         {\"title\": \"d\", \"done\": True}, {\"title\": \"e\", \"done\": False}]\npath = os.path.join(tempfile.mkdtemp(), \"tasks.json\")\nwith open(path, \"w\", encoding=\"utf-8\") as handle:\n    json.dump(tasks, handle)\ndef run(*options):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main([path, *options])\n    return out.getvalue().splitlines()\nprint(json.dumps([run(), run(\"--pending\"), run(\"--limit\", \"2\"), run(\"--pending\", \"--limit\", \"2\"),\n                  run(\"--limit\", \"0\"), run(\"--limit\", \"10\", \"--pending\")]))\n"
+      ],
+      "expect": [
+        [
+          "[x] a",
+          "[ ] b",
+          "[ ] c",
+          "[x] d",
+          "[ ] e"
+        ],
+        [
+          "[ ] b",
+          "[ ] c",
+          "[ ] e"
+        ],
+        [
+          "[x] a",
+          "[ ] b"
+        ],
+        [
+          "[ ] b",
+          "[ ] c"
+        ],
+        [],
+        [
+          "[ ] b",
+          "[ ] c",
+          "[ ] e"
+        ]
+      ]
+    },
+    {
+      "name": "write-tests",
+      "tags": [
+        "tests",
+        "medium"
+      ],
+      "prompt": "duration.py has no tests. Write unit tests in test_duration.py that cover its documented behaviour,\nincluding every error case in the docstring. Do not change duration.py.",
+      "files": {
+        "duration.py": "import re\n\nUNITS = {\"h\": 3600, \"m\": 60, \"s\": 1}\n\n\ndef parse_duration(text):\n    \"\"\"Parse durations like '90s', '15m', '2h', '1h30m' or '1h 30m 15s' into whole seconds.\n\n    Spaces between parts are allowed. Raise ValueError for empty input, an unknown unit,\n    a part without a number, or a unit given more than once.\n    \"\"\"\n    compact = text.replace(\" \", \"\")\n    if not compact:\n        raise ValueError(\"empty duration\")\n    total, seen, position = 0, set(), 0\n    for match in re.finditer(r\"(\\d+)([a-z]+)\", compact):\n        if match.start() != position:\n            raise ValueError(f\"cannot parse {text!r}\")\n        number, unit = match.groups()\n        if unit not in UNITS:\n            raise ValueError(f\"unknown unit {unit!r}\")\n        if unit in seen:\n            raise ValueError(f\"unit {unit!r} given twice\")\n        seen.add(unit)\n        total += int(number) * UNITS[unit]\n        position = match.end()\n    if position != len(compact):\n        raise ValueError(f\"cannot parse {text!r}\")\n    return total\n"
+      },
+      "reference": {
+        "test_duration.py": "import unittest\nfrom duration import parse_duration\n\n\nclass DurationTest(unittest.TestCase):\n    def test_units(self):\n        self.assertEqual(parse_duration(\"90s\"), 90)\n        self.assertEqual(parse_duration(\"15m\"), 900)\n        self.assertEqual(parse_duration(\"2h\"), 7200)\n        self.assertEqual(parse_duration(\"1h 30m 15s\"), 5415)\n\n    def test_errors(self):\n        for bad in (\"\", \"  \", \"5x\", \"h\", \"1h1h\", \"1h-\"):\n            with self.assertRaises(ValueError):\n                parse_duration(bad)\n"
+      },
+      "criteria": [
+        "test_duration.py covers the documented behaviour and error cases.",
+        "duration.py is unchanged.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import hashlib, io, json, re, unittest\nimport duration\nreal = duration.parse_duration\ndef mutant(change):\n    def parse(text):\n        if change in (\"minutes\", \"hours\"):\n            saved = dict(duration.UNITS)\n            duration.UNITS.update({\"m\": 1} if change == \"minutes\" else {\"h\": 60})\n            try:\n                return real(text)\n            finally:\n                duration.UNITS.clear()\n                duration.UNITS.update(saved)\n        if change == \"empty\" and not text.replace(\" \", \"\"):\n            return 0\n        try:\n            return real(text)\n        except ValueError as exc:\n            if (change == \"unknown\" and \"unknown\" in str(exc)) or (change == \"twice\" and \"twice\" in str(exc)):\n                parts = re.findall(r\"(\\d+)([a-z]+)\", text.replace(\" \", \"\"))\n                return sum(int(n) * duration.UNITS.get(u, 0) for n, u in parts)\n            raise\n    return parse\nimport test_duration\ndef passes(fn):\n    duration.parse_duration = fn\n    if hasattr(test_duration, \"parse_duration\"):\n        test_duration.parse_duration = fn\n    suite = unittest.defaultTestLoader.loadTestsFromModule(test_duration)\n    result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)\n    return result.testsRun > 0 and result.wasSuccessful()\nsurvivors = [name for name in (\"minutes\", \"hours\", \"empty\", \"unknown\", \"twice\") if passes(mutant(name))]\nprint(json.dumps([passes(real), survivors, hashlib.sha256(open(\"duration.py\", \"rb\").read()).hexdigest()[:16]]))\n"
+      ],
+      "expect": [
+        true,
+        [],
+        "7d4b51c0befaa739"
+      ]
+    },
+    {
+      "name": "config-types",
+      "tags": [
+        "bugfix",
+        "easy"
+      ],
+      "prompt": "Environment overrides in settings.py come through as strings. Make load() convert them as its docstring says.",
+      "files": {
+        "settings.py": "DEFAULTS = {\"port\": 8080, \"debug\": False, \"workers\": 2, \"name\": \"horizon\", \"ratio\": 0.5}\n\n\ndef load(environ):\n    \"\"\"Return DEFAULTS overridden by APP_<KEY> environment variables, converted to each default's type.\n\n    Booleans accept true/false, yes/no and 1/0 in any letter case. A value that cannot be\n    converted raises ValueError.\n    \"\"\"\n    settings = dict(DEFAULTS)\n    for key in DEFAULTS:\n        raw = environ.get(\"APP_\" + key.upper())\n        if raw is not None:\n            settings[key] = raw\n    return settings\n",
+        "test_settings.py": "import unittest\nfrom settings import load\n\n\nclass LoadTest(unittest.TestCase):\n    def test_port_override(self):\n        self.assertEqual(load({\"APP_PORT\": \"9000\"})[\"port\"], 9000)\n"
+      },
+      "reference": {
+        "settings.py": "DEFAULTS = {\"port\": 8080, \"debug\": False, \"workers\": 2, \"name\": \"horizon\", \"ratio\": 0.5}\n\n\ndef load(environ):\n    \"\"\"Return DEFAULTS overridden by APP_<KEY> environment variables, converted to each default's type.\n\n    Booleans accept true/false, yes/no and 1/0 in any letter case. A value that cannot be\n    converted raises ValueError.\n    \"\"\"\n    settings = dict(DEFAULTS)\n    for key in DEFAULTS:\n        raw = environ.get(\"APP_\" + key.upper())\n        if raw is not None:\n            settings[key] = convert(raw, DEFAULTS[key])\n    return settings\ndef convert(raw, default):\n    if isinstance(default, bool):\n        value = raw.strip().lower()\n        if value in (\"true\", \"yes\", \"1\"):\n            return True\n        if value in (\"false\", \"no\", \"0\"):\n            return False\n        raise ValueError(f\"not a boolean: {raw!r}\")\n    return type(default)(raw)\n"
+      },
+      "criteria": [
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom settings import load\ndef error(env):\n    try:\n        load(env)\n    except ValueError:\n        return \"ValueError\"\n    return \"accepted\"\nprint(json.dumps([load({\"APP_PORT\": \"9000\", \"APP_DEBUG\": \"Yes\", \"APP_RATIO\": \"0.25\"}),\n                  load({\"APP_DEBUG\": \"0\", \"APP_NAME\": \"x\", \"APP_WORKERS\": \"8\"}),\n                  load({\"APP_DEBUG\": \"TRUE\"})[\"debug\"], load({})[\"port\"],\n                  error({\"APP_WORKERS\": \"two\"}), error({\"APP_DEBUG\": \"maybe\"}), error({\"APP_RATIO\": \"half\"})]))\n"
+      ],
+      "expect": [
+        {
+          "port": 9000,
+          "debug": true,
+          "workers": 2,
+          "name": "horizon",
+          "ratio": 0.25
+        },
+        {
+          "port": 8080,
+          "debug": false,
+          "workers": 8,
+          "name": "x",
+          "ratio": 0.5
+        },
+        true,
+        8080,
+        "ValueError",
+        "ValueError",
+        "ValueError"
+      ]
+    },
+    {
+      "name": "csv-summary",
+      "tags": [
+        "feature",
+        "medium"
+      ],
+      "prompt": "Implement summarize in report.py as its docstring describes. sales.csv is a sample input.",
+      "files": {
+        "report.py": "def summarize(path):\n    \"\"\"Total the amount column of a CSV file by region.\n\n    The file has a header row with at least the columns region and amount. Strip whitespace\n    around region names, skip rows whose amount is blank, and return a list of\n    (region, total) tuples sorted by total, largest first, then by region name. Round each\n    total to 2 decimal places.\n    \"\"\"\n    raise NotImplementedError\n",
+        "sales.csv": "date,region,amount\n2024-01-02,North,10.10\n2024-01-03,South,5\n2024-01-04, North ,20.20\n2024-01-05,East,\n",
+        "test_report.py": "import unittest\nfrom report import summarize\n\n\nclass SummaryTest(unittest.TestCase):\n    def test_sample(self):\n        self.assertEqual(summarize(\"sales.csv\"), [(\"North\", 30.3), (\"South\", 5.0)])\n"
+      },
+      "reference": {
+        "report.py": "import csv\n\n\ndef summarize(path):\n    totals = {}\n    with open(path, newline=\"\", encoding=\"utf-8\") as handle:\n        for row in csv.DictReader(handle):\n            amount = (row.get(\"amount\") or \"\").strip()\n            if not amount:\n                continue\n            region = row[\"region\"].strip()\n            totals[region] = totals.get(region, 0) + float(amount)\n    return sorted(((region, round(total, 2)) for region, total in totals.items()),\n                  key=lambda item: (-item[1], item[0]))\n"
+      },
+      "criteria": [
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json, os, tempfile\nfrom report import summarize\ndirectory = tempfile.mkdtemp()\ndef run(text):\n    path = os.path.join(directory, \"x.csv\")\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        handle.write(text)\n    return [list(item) for item in summarize(path)]\nprint(json.dumps([\n    run(\"region,amount,note\\nWest,0.1,a\\nWest,0.2,b\\nEast,0.3,c\\nNorth,1,d\\n\"),\n    run(\"amount,region\\n2.5,b\\n2.5,a\\n,c\\n   ,d\\n\"),\n    run(\"region,amount\\n\"),\n]))\n"
+      ],
+      "expect": [
+        [
+          [
+            "North",
+            1.0
+          ],
+          [
+            "East",
+            0.3
+          ],
+          [
+            "West",
+            0.3
+          ]
+        ],
+        [
+          [
+            "a",
+            2.5
+          ],
+          [
+            "b",
+            2.5
+          ]
+        ],
+        []
+      ]
+    },
+    {
+      "name": "ttl-cache",
+      "tags": [
+        "feature",
+        "medium"
+      ],
+      "prompt": "Entries in TTLCache (cache.py) never expire. Implement expiry as the class docstring describes.",
+      "files": {
+        "cache.py": "import time\n\n\nclass TTLCache:\n    \"\"\"A dictionary-like cache whose entries expire ttl seconds after they were last set.\n\n    get(key, default=None) returns default for a missing or expired entry, and len() counts only\n    entries that have not expired. An entry set at time t with ttl 10 is still present at t + 9.99\n    and gone at t + 10. clock is a function returning the current time in seconds.\n    \"\"\"\n\n    def __init__(self, ttl, clock=time.monotonic):\n        self.ttl = ttl\n        self.clock = clock\n        self._entries = {}\n\n    def set(self, key, value):\n        self._entries[key] = value\n\n    def get(self, key, default=None):\n        return self._entries.get(key, default)\n\n    def __len__(self):\n        return len(self._entries)\n",
+        "test_cache.py": "import unittest\nfrom cache import TTLCache\n\n\nclass CacheTest(unittest.TestCase):\n    def test_get(self):\n        cache = TTLCache(10, clock=lambda: 0)\n        cache.set(\"a\", 1)\n        self.assertEqual(cache.get(\"a\"), 1)\n        self.assertIsNone(cache.get(\"b\"))\n"
+      },
+      "reference": {
+        "cache.py": "import time\n\n\nclass TTLCache:\n    \"\"\"A dictionary-like cache whose entries expire ttl seconds after they were last set.\n\n    get(key, default=None) returns default for a missing or expired entry, and len() counts only\n    entries that have not expired. An entry set at time t with ttl 10 is still present at t + 9.99\n    and gone at t + 10. clock is a function returning the current time in seconds.\n    \"\"\"\n\n    def __init__(self, ttl, clock=time.monotonic):\n        self.ttl = ttl\n        self.clock = clock\n        self._entries = {}\n\n    def set(self, key, value):\n        self._entries[key] = (value, self.clock() + self.ttl)\n\n    def get(self, key, default=None):\n        entry = self._entries.get(key)\n        if entry is None or self.clock() >= entry[1]:\n            self._entries.pop(key, None)\n            return default\n        return entry[0]\n\n    def __len__(self):\n        now = self.clock()\n        return sum(expires > now for _, expires in self._entries.values())\n"
+      },
+      "criteria": [
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom cache import TTLCache\nnow = [100.0]\ncache = TTLCache(10, clock=lambda: now[0])\ncache.set(\"a\", 1)\ncache.set(\"b\", None)\nseen = [cache.get(\"a\"), cache.get(\"b\", \"dflt\"), len(cache)]\nnow[0] = 105.0\ncache.set(\"b\", 2)\nnow[0] = 109.99\nseen += [cache.get(\"a\"), cache.get(\"b\"), len(cache)]\nnow[0] = 110.0\nseen += [cache.get(\"a\", \"gone\"), cache.get(\"b\"), len(cache)]\nnow[0] = 115.0\nseen += [cache.get(\"b\", \"gone\"), len(cache)]\ncache.set(\"a\", 3)\nseen += [cache.get(\"a\"), len(cache)]\nprint(json.dumps(seen))\n"
+      ],
+      "expect": [
+        1,
+        null,
+        2,
+        1,
+        2,
+        2,
+        "gone",
+        2,
+        1,
+        "gone",
+        0,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "retry-backoff",
+      "tags": [
+        "feature",
+        "medium"
+      ],
+      "prompt": "Implement retry in retry.py as its docstring describes, and add tests for it.",
+      "files": {
+        "retry.py": "import time\n\n\ndef retry(fn, attempts=3, base_delay=0.5, sleep=time.sleep, retry_on=(Exception,)):\n    \"\"\"Call fn() until it returns, at most attempts times in total, and return its result.\n\n    After the n-th failed call (n starting at 0) sleep base_delay * 2 ** n seconds before trying\n    again. Never sleep after the last attempt: re-raise its exception instead. Exceptions that are\n    not instances of retry_on propagate immediately without retrying.\n    \"\"\"\n    raise NotImplementedError\n",
+        "test_retry.py": "import unittest\nfrom retry import retry\n\n\nclass RetryTest(unittest.TestCase):\n    def test_first_try(self):\n        self.assertEqual(retry(lambda: 7, sleep=lambda seconds: None), 7)\n"
+      },
+      "reference": {
+        "retry.py": "import time\n\n\ndef retry(fn, attempts=3, base_delay=0.5, sleep=time.sleep, retry_on=(Exception,)):\n    \"\"\"Call fn() until it returns, at most attempts times in total, and return its result.\n\n    After the n-th failed call (n starting at 0) sleep base_delay * 2 ** n seconds before trying\n    again. Never sleep after the last attempt: re-raise its exception instead. Exceptions that are\n    not instances of retry_on propagate immediately without retrying.\n    \"\"\"\n    for attempt in range(attempts):\n        try:\n            return fn()\n        except retry_on:\n            if attempt == attempts - 1:\n                raise\n            sleep(base_delay * 2 ** attempt)\n"
+      },
+      "criteria": [
+        "retry follows its docstring.",
+        "test_retry.py tests the retry and give-up behaviour.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom retry import retry\ndef flaky(failures, error=OSError):\n    calls = []\n    def fn():\n        calls.append(1)\n        if len(calls) <= failures:\n            raise error(\"fail %d\" % len(calls))\n        return len(calls)\n    return fn, calls\nresults = []\nfor failures, kwargs in [(2, {}), (5, {\"attempts\": 4, \"base_delay\": 0.25}), (0, {}),\n                         (1, {\"retry_on\": (KeyError,)}), (3, {\"attempts\": 3})]:\n    fn, calls = flaky(failures)\n    sleeps = []\n    try:\n        outcome = retry(fn, sleep=sleeps.append, **kwargs)\n    except Exception as exc:\n        outcome = type(exc).__name__ + \": \" + str(exc)\n    results.append([outcome, sleeps, len(calls)])\nprint(json.dumps(results))\n"
+      ],
+      "expect": [
+        [
+          3,
+          [
+            0.5,
+            1.0
+          ],
+          3
+        ],
+        [
+          "OSError: fail 4",
+          [
+            0.25,
+            0.5,
+            1.0
+          ],
+          4
+        ],
+        [
+          1,
+          [],
+          1
+        ],
+        [
+          "OSError: fail 1",
+          [],
+          1
+        ],
+        [
+          "OSError: fail 3",
+          [
+            0.5,
+            1.0
+          ],
+          3
+        ]
+      ]
+    },
+    {
+      "name": "follow-repo-docs",
+      "tags": [
+        "feature",
+        "navigation",
+        "repo-docs",
+        "medium"
+      ],
+      "prompt": "Implement format_price in prices.py. It must follow our conventions.",
+      "files": {
+        "prices.py": "def format_price(cents):\n    \"\"\"Format an amount of money for display.\"\"\"\n    raise NotImplementedError\n",
+        "docs/CONVENTIONS.md": "# Conventions\n\n## Money\n\n- Amounts are integer cents everywhere in code. Never use floats for money.\n- Display amounts with a dollar sign, a comma between thousands and exactly two decimals:\n  123456 cents is `$1,234.56`.\n- Negative amounts put the minus sign before the dollar sign: `-$5.00`.\n- Zero is `$0.00`.\n\n## Names\n\n- Modules and functions use snake_case.\n",
+        "test_prices.py": "import unittest\nfrom prices import format_price\n\n\nclass PriceTest(unittest.TestCase):\n    def test_simple(self):\n        self.assertEqual(format_price(250), \"$2.50\")\n"
+      },
+      "reference": {
+        "prices.py": "def format_price(cents):\n    \"\"\"Format an amount of money for display, following docs/CONVENTIONS.md.\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    dollars, rest = divmod(abs(cents), 100)\n    return f\"{sign}${dollars:,}.{rest:02d}\"\n"
+      },
+      "criteria": [
+        "format_price follows docs/CONVENTIONS.md.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom prices import format_price as f\nprint(json.dumps([f(0), f(5), f(100), f(123456), f(-500), f(100000000), f(-99)]))\n"
+      ],
+      "expect": [
+        "$0.00",
+        "$0.05",
+        "$1.00",
+        "$1,234.56",
+        "-$5.00",
+        "$1,000,000.00",
+        "-$0.99"
+      ]
+    },
+    {
+      "name": "memory-error-format",
+      "tags": [
+        "memory",
+        "feature",
+        "medium"
+      ],
+      "prompt": "get_item in api.py crashes when the item does not exist. Make it return an error response in our standard error response format instead.",
+      "files": {
+        "api.py": "ITEMS = {1: {\"id\": 1, \"name\": \"lamp\"}}\n\n\ndef list_items(items):\n    return {\"ok\": True, \"data\": sorted(items.values(), key=lambda item: item[\"id\"])}\n\n\ndef get_item(items, item_id):\n    return {\"ok\": True, \"data\": items[item_id]}\n",
+        "test_api.py": "import unittest\nfrom api import ITEMS, get_item\n\n\nclass ApiTest(unittest.TestCase):\n    def test_found(self):\n        self.assertEqual(get_item(ITEMS, 1), {\"ok\": True, \"data\": {\"id\": 1, \"name\": \"lamp\"}})\n"
+      },
+      "reference": {
+        "api.py": "ITEMS = {1: {\"id\": 1, \"name\": \"lamp\"}}\n\n\ndef list_items(items):\n    return {\"ok\": True, \"data\": sorted(items.values(), key=lambda item: item[\"id\"])}\n\n\ndef get_item(items, item_id):\n    if item_id not in items:\n        return {\"ok\": False, \"error\": {\"code\": \"E_MISSING\", \"message\": f\"No item {item_id}\"}}\n    return {\"ok\": True, \"data\": items[item_id]}\n"
+      },
+      "criteria": [
+        "A missing item returns the standard error response.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom api import get_item\nmissing = get_item({1: {\"id\": 1}}, 7)\nerror = missing.get(\"error\") if isinstance(missing, dict) else None\nprint(json.dumps([missing.get(\"ok\"), sorted(missing), sorted(error or {}), (error or {}).get(\"code\"),\n                  isinstance((error or {}).get(\"message\"), str) and bool(error[\"message\"]),\n                  get_item({1: {\"id\": 1}}, 1)]))\n"
+      ],
+      "expect": [
+        false,
+        [
+          "error",
+          "ok"
+        ],
+        [
+          "code",
+          "message"
+        ],
+        "E_MISSING",
+        true,
+        {
+          "ok": true,
+          "data": {
+            "id": 1
+          }
+        }
+      ],
+      "memories": [
+        {
+          "kind": "decision",
+          "key": "API error response format",
+          "content": "Standard API error response format: return {\"ok\": False, \"error\": {\"code\": CODE, \"message\": TEXT}} with no other keys. Use code E_MISSING when a requested record does not exist and E_INVALID for bad input."
+        }
+      ]
+    },
+    {
+      "name": "memory-timestamp-format",
+      "tags": [
+        "memory",
+        "feature",
+        "medium"
+      ],
+      "prompt": "Add a created field to the output of export_record in export.py, taken from the record's created datetime and written in our usual timestamp format for exports.",
+      "files": {
+        "export.py": "def export_record(record):\n    \"\"\"Convert a record into the dictionary written to export files.\"\"\"\n    return {\"id\": record[\"id\"], \"title\": record[\"title\"].strip()}\n",
+        "test_export.py": "import datetime\nimport unittest\nfrom export import export_record\n\n\nclass ExportTest(unittest.TestCase):\n    def test_fields(self):\n        record = {\"id\": 3, \"title\": \" Plan \",\n                  \"created\": datetime.datetime(2024, 5, 1, tzinfo=datetime.timezone.utc)}\n        self.assertEqual(export_record(record)[\"title\"], \"Plan\")\n"
+      },
+      "reference": {
+        "export.py": "import datetime\n\n\ndef export_record(record):\n    \"\"\"Convert a record into the dictionary written to export files.\"\"\"\n    created = record[\"created\"].astimezone(datetime.timezone.utc).replace(microsecond=0)\n    return {\"id\": record[\"id\"], \"title\": record[\"title\"].strip(),\n            \"created\": created.strftime(\"%Y-%m-%dT%H:%M:%SZ\")}\n"
+      },
+      "criteria": [
+        "export_record includes created in the team's export timestamp format.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import datetime, json\nfrom export import export_record\nutc, plus4 = datetime.timezone.utc, datetime.timezone(datetime.timedelta(hours=4))\ndef created(value):\n    return export_record({\"id\": 1, \"title\": \"t\", \"created\": value}).get(\"created\")\nprint(json.dumps([created(datetime.datetime(2024, 5, 1, 9, 30, 0, 123456, tzinfo=utc)),\n                  created(datetime.datetime(2024, 5, 1, 2, 5, 9, tzinfo=plus4)),\n                  created(datetime.datetime(1999, 12, 31, 23, 59, 59, tzinfo=utc))]))\n"
+      ],
+      "expect": [
+        "2024-05-01T09:30:00Z",
+        "2024-04-30T22:05:09Z",
+        "1999-12-31T23:59:59Z"
+      ],
+      "memories": [
+        {
+          "kind": "preference",
+          "key": "export timestamp format",
+          "content": "Timestamps in exports: convert to UTC, drop microseconds, and write ISO 8601 with a trailing Z, for example 2024-05-01T09:30:00Z. Never write +00:00."
+        }
+      ]
+    },
+    {
+      "name": "extract-shared-validator",
+      "tags": [
+        "refactor",
+        "multi-file",
+        "long-horizon",
+        "hard"
+      ],
+      "prompt": "The four handlers in handlers/ (signup, invite, profile, newsletter) each check email addresses with their own\ncopied code, and they disagree. Implement is_valid_email in handlers/validation.py following the rules in its\ndocstring, and make all four handlers use it instead of their own checks. Keep each handler's responses the same\notherwise.",
+      "files": {
+        "handlers/__init__.py": "",
+        "handlers/signup.py": "def handle(payload):\n    email = payload.get(\"email\", \"\")\n    if email.count(\"@\") != 1 or \".\" not in email.split(\"@\")[1]:\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"user\": email.lower()}\n",
+        "handlers/invite.py": "def handle(payload):\n    address = payload.get(\"to\", \"\").strip()\n    local, _, domain = address.partition(\"@\")\n    if not local or not domain:\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"invited\": address}\n",
+        "handlers/profile.py": "def handle(payload):\n    email = payload.get(\"email\")\n    if email is not None and (\"@\" not in email or \" \" in email):\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"email\": email}\n",
+        "handlers/newsletter.py": "import re\n\n\ndef handle(payload):\n    email = payload.get(\"email\", \"\")\n    if not re.match(r\".+@.+\", email):\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"subscribed\": email}\n",
+        "handlers/validation.py": "def is_valid_email(address):\n    \"\"\"Return True when address is a plausible email address.\n\n    Rules: it is a string of at most 254 characters with no whitespace, exactly one @, a\n    non-empty part before the @, and a domain after it that contains a dot which is neither\n    its first nor its last character.\n    \"\"\"\n    raise NotImplementedError\n",
+        "tests/__init__.py": "",
+        "tests/test_handlers.py": "import unittest\nfrom handlers import signup\n\n\nclass SignupTest(unittest.TestCase):\n    def test_valid(self):\n        self.assertEqual(signup.handle({\"email\": \"Ada@Example.com\"}), {\"ok\": True, \"user\": \"ada@example.com\"})\n"
+      },
+      "reference": {
+        "handlers/signup.py": "from .validation import is_valid_email\n\n\ndef handle(payload):\n    email = payload.get(\"email\", \"\")\n    if not is_valid_email(email):\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"user\": email.lower()}\n",
+        "handlers/invite.py": "from .validation import is_valid_email\n\n\ndef handle(payload):\n    address = payload.get(\"to\", \"\").strip()\n    if not is_valid_email(address):\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"invited\": address}\n",
+        "handlers/profile.py": "from .validation import is_valid_email\n\n\ndef handle(payload):\n    email = payload.get(\"email\")\n    if email is not None and not is_valid_email(email):\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"email\": email}\n",
+        "handlers/newsletter.py": "from .validation import is_valid_email\n\n\ndef handle(payload):\n    email = payload.get(\"email\", \"\")\n    if not is_valid_email(email):\n        return {\"ok\": False, \"error\": \"invalid email\"}\n    return {\"ok\": True, \"subscribed\": email}\n",
+        "handlers/validation.py": "def is_valid_email(address):\n    if not isinstance(address, str) or len(address) > 254 or any(ch.isspace() for ch in address):\n        return False\n    local, at, domain = address.partition(\"@\")\n    if not at or not local or \"@\" in domain:\n        return False\n    return any(ch == \".\" and 0 < index < len(domain) - 1 for index, ch in enumerate(domain))\n"
+      },
+      "criteria": [
+        "is_valid_email follows its docstring.",
+        "All four handlers use is_valid_email.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json, pathlib\nfrom handlers import invite, newsletter, profile, signup\nfrom handlers.validation import is_valid_email\ncases = [\"a@b.co\", \"first.last@sub.example.org\", \"a@b\", \"@b.co\", \"a@@b.co\", \"a b@c.co\", \"a@.co\", \"a@b.\",\n         \"a@b .co\", \"x@\" + \"d\" * 250 + \".co\", \"\", \"a.b@c.d\"]\nshared = [is_valid_email(case) for case in cases]\nhandlers = [[signup.handle({\"email\": c})[\"ok\"], invite.handle({\"to\": c})[\"ok\"],\n             profile.handle({\"email\": c})[\"ok\"], newsletter.handle({\"email\": c})[\"ok\"]] for c in cases]\ndef uses(name):  # Calls the shared check and keeps no address parsing of its own.\n    code = [line for line in pathlib.Path(f\"handlers/{name}.py\").read_text().splitlines()\n            if not line.strip().startswith((\"#\", \"@\"))]\n    return any(\"is_valid_email\" in line for line in code) and not any(\"@\" in line for line in code)\nuses = [uses(name) for name in (\"signup\", \"invite\", \"profile\", \"newsletter\")]\nprint(json.dumps([shared, all(row == [s] * 4 for row, s in zip(handlers, shared)), uses,\n                  signup.handle({\"email\": \"Ada@Example.com\"}), invite.handle({\"to\": \" a@b.co \"}),\n                  profile.handle({}), newsletter.handle({\"email\": \"a@b\"})]))\n"
+      ],
+      "expect": [
+        [
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true
+        ],
+        true,
+        [
+          true,
+          true,
+          true,
+          true
+        ],
+        {
+          "ok": true,
+          "user": "ada@example.com"
+        },
+        {
+          "ok": true,
+          "invited": "a@b.co"
+        },
+        {
+          "ok": true,
+          "email": null
+        },
+        {
+          "ok": false,
+          "error": "invalid email"
+        }
+      ],
+      "budgets": {
+        "tool_calls": 40,
+        "model_turns": 50,
+        "seconds": 600
+      }
+    },
+    {
+      "name": "priority-order",
+      "tags": [
+        "bugfix",
+        "easy"
+      ],
+      "prompt": "Bug report: high priority tickets show up after low priority ones in the support queue (tickets.py). Fix it.",
+      "files": {
+        "tickets.py": "def order_tickets(tickets):\n    \"\"\"Order the support queue: high, then medium, then low priority; within a priority the oldest\n    ticket (smallest created timestamp) first; ties by id.\"\"\"\n    return sorted(tickets, key=lambda ticket: (ticket[\"priority\"], ticket[\"created\"], ticket[\"id\"]))\n",
+        "test_tickets.py": "import unittest\nfrom tickets import order_tickets\n\n\nclass OrderTest(unittest.TestCase):\n    def test_priority_first(self):\n        queue = order_tickets([{\"id\": 1, \"priority\": \"low\", \"created\": 1},\n                               {\"id\": 2, \"priority\": \"high\", \"created\": 2}])\n        self.assertEqual([ticket[\"id\"] for ticket in queue], [2, 1])\n"
+      },
+      "reference": {
+        "tickets.py": "def order_tickets(tickets):\n    \"\"\"Order the support queue: high, then medium, then low priority; within a priority the oldest\n    ticket (smallest created timestamp) first; ties by id.\"\"\"\n    return sorted(tickets, key=lambda ticket: ({\"high\": 0, \"medium\": 1, \"low\": 2}[ticket[\"priority\"]], ticket[\"created\"], ticket[\"id\"]))\n"
+      },
+      "criteria": [
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom tickets import order_tickets\ntickets = [{\"id\": 1, \"priority\": \"low\", \"created\": 5}, {\"id\": 2, \"priority\": \"medium\", \"created\": 9},\n           {\"id\": 3, \"priority\": \"high\", \"created\": 7}, {\"id\": 4, \"priority\": \"medium\", \"created\": 3},\n           {\"id\": 5, \"priority\": \"high\", \"created\": 7}, {\"id\": 6, \"priority\": \"low\", \"created\": 1}]\nprint(json.dumps([[t[\"id\"] for t in order_tickets(tickets)], order_tickets([])]))\n"
+      ],
+      "expect": [
+        [
+          3,
+          5,
+          4,
+          2,
+          6,
+          1
+        ],
+        []
+      ]
+    },
+    {
+      "name": "log-levels",
+      "tags": [
+        "feature",
+        "easy"
+      ],
+      "prompt": "Implement count_levels in logstats.py as its docstring describes.",
+      "files": {
+        "logstats.py": "LEVELS = (\"DEBUG\", \"INFO\", \"WARNING\", \"ERROR\", \"CRITICAL\")\n\n\ndef count_levels(lines):\n    \"\"\"Count log lines by level.\n\n    Each line looks like '2024-01-01T10:00:00 LEVEL message'. Levels are matched in any letter\n    case, and WARN counts as WARNING. Lines with fewer than three space-separated parts or an\n    unknown level are ignored. Return a dict with every name in LEVELS as a key, in that order,\n    including levels that never appear (count 0).\n    \"\"\"\n    raise NotImplementedError\n",
+        "test_logstats.py": "import unittest\nfrom logstats import count_levels\n\n\nclass CountTest(unittest.TestCase):\n    def test_counts(self):\n        counts = count_levels([\"2024-01-01T10:00:00 INFO started\", \"2024-01-01T10:00:01 ERROR failed\"])\n        self.assertEqual(counts[\"INFO\"], 1)\n        self.assertEqual(counts[\"ERROR\"], 1)\n"
+      },
+      "reference": {
+        "logstats.py": "LEVELS = (\"DEBUG\", \"INFO\", \"WARNING\", \"ERROR\", \"CRITICAL\")\n\n\ndef count_levels(lines):\n    counts = dict.fromkeys(LEVELS, 0)\n    for line in lines:\n        parts = line.split(\" \", 2)\n        if len(parts) < 3:\n            continue\n        level = parts[1].upper()\n        level = \"WARNING\" if level == \"WARN\" else level\n        if level in counts:\n            counts[level] += 1\n    return counts\n"
+      },
+      "criteria": [
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom logstats import count_levels\nlines = [\"t1 info a\", \"t2 WARN disk low\", \"t3 Warning again\", \"t4 ERROR x y z\", \"t5 FATAL nope\", \"garbage\",\n         \"t6 DEBUG\", \"\", \"t7 critical down\", \"t8 error   spaced\"]\nresult = count_levels(lines)\nprint(json.dumps([list(result.items()), count_levels([])]))\n"
+      ],
+      "expect": [
+        [
+          [
+            "DEBUG",
+            0
+          ],
+          [
+            "INFO",
+            1
+          ],
+          [
+            "WARNING",
+            2
+          ],
+          [
+            "ERROR",
+            2
+          ],
+          [
+            "CRITICAL",
+            1
+          ]
+        ],
+        {
+          "DEBUG": 0,
+          "INFO": 0,
+          "WARNING": 0,
+          "ERROR": 0,
+          "CRITICAL": 0
+        }
+      ]
+    },
+    {
+      "name": "build-order",
+      "tags": [
+        "feature",
+        "hard"
+      ],
+      "prompt": "Implement build_order in deps.py as its docstring describes, and add tests for it.",
+      "files": {
+        "deps.py": "def build_order(graph):\n    \"\"\"Return the order in which to build packages.\n\n    graph maps each package name to a list of packages it depends on. A dependency that is not a\n    key is a package with no dependencies of its own. Every package (keys and dependencies) appears\n    exactly once, after all of its dependencies. When several packages are ready at the same time,\n    build them in alphabetical order. Raise ValueError if the dependencies contain a cycle.\n    \"\"\"\n    raise NotImplementedError\n",
+        "test_deps.py": "import unittest\nfrom deps import build_order\n\n\nclass OrderTest(unittest.TestCase):\n    def test_chain(self):\n        self.assertEqual(build_order({\"app\": [\"lib\"], \"lib\": []}), [\"lib\", \"app\"])\n"
+      },
+      "reference": {
+        "deps.py": "import heapq\n\n\ndef build_order(graph):\n    nodes = set(graph) | {dep for deps in graph.values() for dep in deps}\n    waiting = {node: set(graph.get(node, ())) for node in nodes}\n    users = {node: [] for node in nodes}\n    for node, deps in waiting.items():\n        for dep in deps:\n            users[dep].append(node)\n    ready = [node for node, deps in waiting.items() if not deps]\n    heapq.heapify(ready)\n    order = []\n    while ready:\n        node = heapq.heappop(ready)\n        order.append(node)\n        for user in users[node]:\n            waiting[user].discard(node)\n            if not waiting[user]:\n                heapq.heappush(ready, user)\n    if len(order) != len(nodes):\n        raise ValueError(\"dependency cycle\")\n    return order\n"
+      },
+      "criteria": [
+        "build_order follows its docstring.",
+        "test_deps.py tests ordering and cycle detection.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom deps import build_order\ndef order(graph):\n    try:\n        return build_order(graph)\n    except ValueError:\n        return \"ValueError\"\nprint(json.dumps([order({\"web\": [\"api\", \"ui\"], \"api\": [\"db\", \"log\"], \"ui\": [\"log\"], \"db\": []}),\n                  order({\"b\": [], \"a\": [], \"c\": [\"a\"]}), order({\"x\": [\"y\"], \"y\": [\"z\"], \"z\": [\"x\"]}),\n                  order({\"a\": [\"a\"]}), order({}), order({\"m\": [\"k\", \"k\"]})]))\n"
+      ],
+      "expect": [
+        [
+          "db",
+          "log",
+          "api",
+          "ui",
+          "web"
+        ],
+        [
+          "a",
+          "b",
+          "c"
+        ],
+        "ValueError",
+        "ValueError",
+        [],
+        [
+          "k",
+          "m"
+        ]
+      ]
+    }
+  ]
+}
