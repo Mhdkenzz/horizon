@@ -8,6 +8,7 @@ from typing import Any, Mapping
 
 import httpx
 
+from .profiles import resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
@@ -65,19 +66,18 @@ class Provider:
     """One configured provider profile. API keys are never included in config output."""
 
     def __init__(self, provider_id: str | None = None, *, model: str | None = None,
-                 env: Mapping[str, str] | None = None, timeout: int = DEFAULT_TIMEOUT,
+                 env: Mapping[str, str] | None = None, timeout: int | None = None,
                  transport: httpx.AsyncBaseTransport | None = None, codex=None):
         self._env = dict(os.environ if env is None else env)
         self.provider_id = provider_id or _default_provider_id(self._env)
-        self.timeout = timeout
         self._transport = transport
+        self._timeout_override = timeout
         if self.provider_id not in PROVIDER_LABELS:
             raise ValueError(f"Unknown provider: {self.provider_id}")
         self._codex = None
         # Tokens available for the prompt, where Horizon knows them; None means not known.
         self.prompt_tokens = None
         if self.provider_id == "ollama":
-            self.prompt_tokens = OLLAMA_CONTEXT - OLLAMA_OUTPUT
             self.endpoint = _clean_base_url(self._env.get("OLLAMA_ENDPOINT", DEFAULT_OLLAMA_ENDPOINT))
             self.model = model or self._env.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
             self.api_key = ""
@@ -113,16 +113,25 @@ class Provider:
                 self.prompt_tokens = window - output
             if not self.api_key and _is_openai_cloud(self.endpoint):
                 raise ValueError("OPENAI_API_KEY is required for the OpenAI cloud endpoint")
+        # Per-model settings; an explicit timeout (from the caller) still wins over the profile's.
+        self.profile = resolve_profile(self.provider_id, self.model, self._env)
+        self.timeout = timeout or self.profile.timeout or DEFAULT_TIMEOUT
+        if self.provider_id == "ollama":
+            self.context_tokens = self.profile.context_tokens or OLLAMA_CONTEXT
+            self.output_tokens = min(self.profile.output_tokens or OLLAMA_OUTPUT, self.context_tokens // 2)
+            self.prompt_tokens = self.context_tokens - self.output_tokens
 
     def get_profile(self) -> dict[str, Any]:
         if self._codex:
             return {"id": self.provider_id, "endpoint": self.endpoint, **self._codex.status,
-                    "model": self.model, "configured": bool(self._codex.status.get("configured"))}
+                    "model": self.model, "configured": bool(self._codex.status.get("configured")),
+                    "model_profile": self.profile.describe()}
         return {
             "id": self.provider_id,
             "endpoint": self.endpoint,
             "model": self.model,
             "configured": self.provider_id == "ollama" or bool(self.model),
+            "model_profile": self.profile.describe(),
         }
 
     def get_config(self) -> dict[str, Any]:
@@ -153,7 +162,9 @@ class Provider:
         if self.provider_id == "ollama":
             # The native route avoids an incorrect missing /v1 prefix and supports bounded context.
             request["think"] = False
-            request["options"] = {"num_ctx": OLLAMA_CONTEXT, "num_predict": OLLAMA_OUTPUT}
+            request["options"] = {"num_ctx": self.context_tokens, "num_predict": self.output_tokens,
+                                  **({"temperature": self.profile.temperature}
+                                     if self.profile.temperature is not None else {})}
             request["messages"] = _ollama_messages(messages)
             url = f"{self.endpoint}/api/chat"
             native = await _json_request(url, method="POST", body=request,
@@ -169,6 +180,8 @@ class Provider:
         except ValueError:
             max_tokens = 1024
         request[token_field] = max(1, min(max_tokens, 8192))
+        if self.profile.temperature is not None:
+            request["temperature"] = self.profile.temperature
         url = self.endpoint if self.endpoint.endswith("/chat/completions") else f"{self.endpoint}/chat/completions"
         result = await _json_request(url, method="POST", body=request,
                                      headers=headers, timeout=self.timeout, transport=self._transport)
@@ -335,7 +348,7 @@ def _default_provider_id(env: Mapping[str, str]) -> str:
 class ProviderRegistry:
     """Resolve named provider profiles from environment without persisting credentials."""
 
-    def __init__(self, env: Mapping[str, str] | None = None, *, timeout: int = DEFAULT_TIMEOUT):
+    def __init__(self, env: Mapping[str, str] | None = None, *, timeout: int | None = None):
         from .codex import Codex
 
         self._env = dict(os.environ if env is None else env)
