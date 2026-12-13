@@ -94,6 +94,8 @@ Browser UI
 
 Run activity is persisted and can be replayed when the browser reconnects. Interrupted runs are reported honestly; automatic process-level continuation of an interrupted tool call is not implemented.
 
+Each run holds a lease that its server renews every 10 seconds. At startup, and every 30 seconds while serving, Horizon interrupts runs whose lease lapsed, so a crashed worker never blocks a thread. Several servers may share one database. Cancelling a run owned by another server queues a request that its owner carries out. Startup also reconciles coding worktrees: it removes only checkouts it can prove are its own and reports anything else (`horizon code reconcile`).
+
 See [BUILD_PLAN.md](BUILD_PLAN.md) for module contracts and scope.
 
 ## Horizon CLI
@@ -127,9 +129,48 @@ horizon code accept TASK_ID --digest REVIEW_DIGEST
 
 A coding workspace starts from the source repository's committed `HEAD`. Horizon edits the isolated worktree, shows the exact diff, and links observed tool steps to the acceptance checklist. Run verification requires Linux with Bubblewrap and working user namespaces. The approved command receives a restricted environment, a read-only worktree, and no network access. Commands needing dependencies outside the system mounts or writing into the checkout need a different setup.
 
-Acceptance records the reviewed snapshot on a dedicated Git branch. Discard removes the task worktree. An interrupted run can resume from recorded evidence when the outcome of every prior mutation is known. An uncertain change requires manual inspection.
+Acceptance records the reviewed snapshot on a dedicated Git branch. Discard removes the task worktree. An interrupted run can resume from recorded evidence when the outcome of every prior mutation is known. When an edit's outcome is unknown, inspect the worktree and record what happened, in **Tasks** or with `horizon run uncertain RUN_ID` and `horizon run resolve RUN_ID STEP_ID applied|not_applied`. Resume stays blocked until each one is resolved.
 
-Set `--budgets '{"tool_calls":24,"model_turns":30,"seconds":360,"context_chars":24000,"verification_seconds":60}'` to override limits. Store a default profile with `horizon agent set NAME` or a workspace model default with `horizon model select PROVIDER MODEL`. Pass `--read-only` for an inspection run. The browser distinguishes a completed response from a user-confirmed task outcome. Coding runs require linked passing evidence for every criterion to complete.
+### Plans and per-criterion checks
+
+Draft and edit the checklist before anything runs, and bind a criterion to its own check when one command cannot prove everything:
+
+```bash
+horizon plan draft "Fix rounding and keep the API"
+horizon code start REPO_ID "Fix rounding and keep the API" --verify '["python3","-m","unittest"]' \
+  --plan '[{"description":"Rounding tests pass","check":["python3","-m","unittest","test_round"]},
+           {"description":"The public signature is unchanged","check":["python3","check_api.py"]}]'
+```
+
+A criterion bound to a check can only be verified by a passing run of that exact command. The run detail and **Tasks** show coverage warnings for criteria no approved command can verify.
+
+### Verification sandbox
+
+`--sandbox` takes a declarative profile for the verification command:
+
+```bash
+horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
+  --sandbox '{"workspace":"scratch","mounts":["/opt/toolchains/zig-0.14"],"memory_mb":2048,"cpu_seconds":300}'
+```
+
+`workspace` is `read_only` (default) or `scratch`, a disposable writable copy for build output. `mounts` are at most eight host directories bound read-only, never under home's private folders, temporary or runtime directories, or anything named like credentials. `memory_mb`, `cpu_seconds`, `file_mb` and `open_files` apply to each process of the check, not to the check as a whole.
+
+### Comparing models
+
+`horizon eval run` runs a suite of repository repairs headlessly. It needs no server and touches no Horizon data:
+
+```bash
+horizon eval run --target ollama:qwen3:4b-instruct --target openai:YOUR_MODEL --repeat 3 \
+  --provider-timeout 300 --output report.json
+```
+
+Each attempt gets a fresh repository, database and worktree. A hidden grade command reports values as JSON, and Horizon compares them with the task's expected values outside the sandbox. The report lists graded passes, runs that claimed completion while the grade failed, attempts the harness could not grade, and median time and tokens. Pass `--suite FILE` for your own tasks; see `horizon/evals/repair.json` for the format.
+
+### Comparing attempts
+
+**Tasks** lists every run in the thread with its model, status and verified criteria. Open any of them, or export one with its predecessors as JSON. From the CLI: `horizon run list` and `horizon run export RUN_ID --output attempt.json`.
+
+Set `--budgets '{"tool_calls":24,"model_turns":30,"seconds":360,"context_chars":24000,"verification_seconds":60}'` to override limits. Add `"context_tokens"` to budget in tokens instead: Horizon converts with each run's measured characters per token and never exceeds the provider's known window (8192 for Ollama, or `OPENAI_CONTEXT_TOKENS`). Store a default profile with `horizon agent set NAME` or a workspace model default with `horizon model select PROVIDER MODEL`. Pass `--read-only` for an inspection run. The browser distinguishes a completed response from a user-confirmed task outcome. Coding runs require linked passing evidence for every criterion to complete.
 
 See [the ADE development board](docs/ADE_BOARD.md) for verification results and remaining work.
 

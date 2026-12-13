@@ -1,0 +1,412 @@
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from horizon.coding import ENV, Workspaces, git as horizon_git
+from horizon.ledger import Ledger
+from horizon.runtime import Runtime
+from horizon.store import Store
+from horizon.tools import Toolbox
+
+from test_ade import ScriptedProvider, application, text
+
+
+def git(repository, *args):
+    return subprocess.check_output(["git", "-C", str(repository), *args], env=ENV, text=True).strip()
+
+
+@pytest.fixture
+def repo(tmp_path):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    git(repository, "init", "-q")
+    (repository / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    git(repository, "add", "calc.py")
+    git(repository, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "initial")
+    return repository
+
+
+def interrupted_run_with_unknown_write(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "test-model", "chat", "do task", {})["id"]
+    step = ledger.begin_step(run, "tool", "write_file", None, {"path": "a", "fingerprint": "f"}, mutates=True)
+    ledger.recover()
+    return store, ledger, run, step
+
+
+def test_unknown_mutation_blocks_resume_until_a_person_resolves_it(tmp_path):
+    store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
+    runtime = Runtime(store, Toolbox(tmp_path), ScriptedProvider(lambda *_: text()))
+    assert [item["step_id"] for item in ledger.uncertain_steps(run)] == [step]
+    with pytest.raises(ValueError, match=step):
+        runtime.resume(run)
+    with pytest.raises(ValueError, match="applied or not_applied"):
+        ledger.resolve_step(run, step, "maybe")
+    resolved = ledger.resolve_step(run, step, "applied", "File a exists with the expected text")
+    assert resolved["resolution"] == "applied"
+    assert ledger.steps(run)[0]["status"] == "succeeded"
+    assert ledger.uncertain_steps(run) == []
+    assert "step_resolved" in [event["kind"] for event in store.events(run)]
+    with pytest.raises(ValueError, match="unknown outcome can be resolved"):
+        ledger.resolve_step(run, step, "not_applied")
+    assert ledger.resolve_step(run, "missing-step", "applied") is None
+
+
+def test_step_cannot_be_resolved_while_its_run_is_active(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "test-model", "chat", "do task", {})["id"]
+    step = ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+    with pytest.raises(ValueError, match="Wait for the run"):
+        ledger.resolve_step(run, step, "not_applied")
+
+
+def test_resolution_api_and_cli_unblock_resume(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("finished"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        ledger, store = app.state.ledger, app.state.store
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = ledger.start(thread, "ollama", "test-model", "chat", "do task", {"budgets": {
+            "tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+            "verification_seconds": 60}})["id"]
+        step = ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+        ledger.recover()
+        assert client.post(f"/api/runs/{run}/resume").status_code == 409
+        assert client.get(f"/api/runs/{run}/uncertain").json()["steps"][0]["step_id"] == step
+        bad = client.post(f"/api/runs/{run}/steps/{step}/resolution", json={"outcome": "unsure"})
+        assert bad.status_code == 409
+        done = client.post(f"/api/runs/{run}/steps/{step}/resolution", json={"outcome": "not_applied"})
+        assert done.status_code == 200, done.text
+        assert client.post(f"/api/runs/{run}/resume").status_code == 200
+
+
+def test_reconcile_cleans_only_recorded_horizon_worktrees(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    root = tmp_path / "isolated"
+    workspaces = Workspaces(store, root)
+    repository = workspaces.register(repo)
+    vanished = workspaces.create(repository["id"])
+    closed = workspaces.create(repository["id"])
+    interrupted = workspaces.create(repository["id"])
+    horizon_git(repo, "worktree", "remove", "--force", vanished["path"])
+    # A crash after the task was closed but before its worktree was removed.
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='discarded' WHERE id=?", (closed["id"],)))
+    # A crash after `git worktree add` but before the task was marked open.
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='creating' WHERE id=?",
+                                           (interrupted["id"],)))
+    # A person's own worktree of the same repository under the root is not Horizon's to delete.
+    manual = root / "my-own-checkout"
+    horizon_git(repo, "worktree", "add", "--detach", str(manual), "HEAD")
+    (manual / "calc.py").write_text("# uncommitted work\n")
+
+    report = workspaces.reconcile()
+
+    assert report["missing"] == [vanished["id"]]
+    assert workspaces.task(vanished["id"])["status"] == "missing"
+    assert sorted(report["cleaned"]) == sorted([closed["id"], interrupted["id"]])
+    assert not Path(closed["path"]).exists() and not Path(interrupted["path"]).exists()
+    assert report["abandoned"] == [interrupted["id"]]
+    assert workspaces.task(interrupted["id"])["status"] == "failed"
+    assert report["unrecorded"] == ["my-own-checkout"]
+    assert (manual / "calc.py").read_text() == "# uncommitted work\n"
+    assert "a - b" in (repo / "calc.py").read_text()
+    again = workspaces.reconcile()
+    assert again["cleaned"] == again["missing"] == again["abandoned"] == again["errors"] == []
+
+
+def test_reconcile_never_follows_a_symlink_from_a_closed_task(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    precious = tmp_path / "precious"
+    horizon_git(repo, "worktree", "add", "--detach", str(precious), "HEAD")
+    (precious / "calc.py").write_text("# keep me\n")
+    Path(task["path"]).symlink_to(precious)
+    report = workspaces.reconcile()
+    assert report["cleaned"] == [] and report["errors"][0]["task_id"] == task["id"]
+    assert (precious / "calc.py").read_text() == "# keep me\n"
+
+
+def _replay(tmp_path, statuses):
+    """Record identical write_file attempts with the given outcomes, then replay the call on resume."""
+    import asyncio
+    import hashlib
+    from horizon.ledger import encode
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "m", "chat", "do task", {})["id"]
+    args = {"path": "a", "content": "x"}
+    fingerprint = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
+    for status in statuses:
+        step = ledger.begin_step(run, "tool", "write_file", None, {"path": "a", "fingerprint": fingerprint},
+                                 mutates=True)
+        if status in ("succeeded", "failed"):
+            ledger.finish_step(step, status, {"path": "a"} if status == "succeeded" else {"error": "no"})
+    ledger.recover()
+    for step in ledger.uncertain_steps(run):
+        ledger.resolve_step(run, step["step_id"], statuses[-1])
+    calls = []
+
+    class Tools(Toolbox):
+        async def execute(self, name, arguments):
+            calls.append(name)
+            return {"path": "a", "bytes_written": 1}
+
+    runtime = Runtime(store, Tools(tmp_path), ScriptedProvider(lambda *_: text()))
+    child = ledger.start(conversation, "ollama", "m", "chat", "do task", {}, parent_id=run)["id"]
+    result = asyncio.run(runtime._tool(child, "write_file", args, None, None, Tools(tmp_path)))
+    return calls, result
+
+
+def test_not_applied_resolution_lets_an_identical_call_run_again(tmp_path):
+    calls, result = _replay(tmp_path, ["succeeded", "not_applied"])
+    assert calls == ["write_file"] and not result.get("recovered")
+
+
+def test_ordinary_failure_after_success_keeps_the_success_receipt(tmp_path):
+    calls, result = _replay(tmp_path, ["succeeded", "failed"])
+    assert calls == [] and result["recovered"]
+
+
+def test_applied_resolution_reuses_the_receipt(tmp_path):
+    calls, result = _replay(tmp_path, ["applied"])
+    assert calls == [] and result["recovered"]
+
+
+def test_reconcile_spares_a_persons_checkout_at_a_reused_task_path(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    horizon_git(repo, "worktree", "add", "--detach", task["path"], "HEAD")
+    (Path(task["path"]) / "calc.py").write_text("# my edits\n")
+    report = workspaces.reconcile()
+    assert report["cleaned"] == [] and report["errors"][0]["task_id"] == task["id"]
+    assert (Path(task["path"]) / "calc.py").read_text() == "# my edits\n"
+
+
+def test_repeated_accept_spares_a_persons_checkout_at_the_old_path(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    (Path(task["path"]) / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    digest = workspaces.review(task["id"])["digest"]
+    assert workspaces.decide(task["id"], "accepted", digest)["status"] == "accepted"
+    assert not Path(task["path"]).exists()
+    horizon_git(repo, "worktree", "add", "--detach", task["path"], "HEAD")
+    (Path(task["path"]) / "notes.txt").write_text("mine")
+    assert workspaces.decide(task["id"], "accepted", digest)["status"] == "accepted"
+    assert (Path(task["path"]) / "notes.txt").read_text() == "mine"
+
+
+def test_receipts_from_another_task_are_not_reused(tmp_path, repo):
+    import asyncio
+    import hashlib
+    from horizon.ledger import encode
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    a, b = workspaces.create(repository)["id"], workspaces.create(repository)["id"]
+    conversation = store.create_conversation()["id"]
+    args = {"path": "calc.py", "before": "a - b", "after": "a + b"}
+    fingerprint = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
+    first = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=a)["id"]
+    step = ledger.begin_step(first, "tool", "replace_text", None, {"fingerprint": fingerprint}, mutates=True)
+    ledger.finish_step(step, "succeeded", {"path": "calc.py"})
+    ledger.finish(first, "incomplete")
+    second = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=b, parent_id=first)["id"]
+    calls = []
+
+    class Tools(Toolbox):
+        async def execute(self, name, arguments):
+            calls.append(name)
+            return {"path": "calc.py"}
+
+    runtime = Runtime(store, Tools(tmp_path), ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+    result = asyncio.run(runtime._tool(second, "replace_text", args, None, None, Tools(tmp_path)))
+    assert calls == ["replace_text"] and not result.get("recovered")
+
+
+def test_patch_receipt_records_quoted_and_plain_paths():
+    from horizon.runtime import Runtime as R
+    patch = ('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n'
+             '+++ "b/caf\\303\\251.txt"\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/new.txt\n')
+    assert R._logged_arguments("apply_patch", {"patch": patch})["paths"] == ["café.txt", "new.txt"]
+    tabbed = '--- "a/x\\ty.txt"\n+++ "b/x\\ty.txt"\n--- "a/naïve.txt"\n'
+    assert R._logged_arguments("apply_patch", {"patch": tabbed})["paths"] == ["naïve.txt", "x\ty.txt"]
+
+
+def test_applied_resolution_of_an_edit_invalidates_earlier_verification(tmp_path):
+    store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
+    ledger.set_plan(run, ["Works"])
+    with store._connection() as conn:
+        conn.execute("UPDATE criteria SET status='verified', evidence='x' WHERE run_id=?", (run,))
+    ledger.resolve_step(run, step, "applied")
+    assert ledger.criteria(run)[0]["status"] == "pending"
+
+
+def test_uncertain_endpoint_accepts_any_uuid_spelling(tmp_path):
+    provider = ScriptedProvider(lambda *_: text())
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        ledger = app.state.ledger
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = ledger.start(thread, "ollama", "m", "chat", "do task", {})["id"]
+        ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+        ledger.recover()
+        assert len(client.get(f"/api/runs/{run.replace('-', '')}/uncertain").json()["steps"]) == 1
+        assert client.get("/api/coding/reconcile").json()["report"]["errors"] == []
+
+
+def test_closed_or_missing_workspace_cannot_start_a_coding_run(tmp_path, repo):
+    provider = ScriptedProvider(lambda *_: text())
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        assert client.post(f"/api/coding/tasks/{task['id']}/decision", json={"decision": "discarded"}).status_code == 200
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        response = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Fix it.", "mode": "coding", "task_id": task["id"], "criteria": ["Fixed"]})
+        assert response.status_code in (409, 422) and "discarded" in response.text
+
+
+def test_run_history_and_export_cover_the_whole_lineage(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("finished"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        ledger = app.state.ledger
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = ledger.start(thread, "ollama", "test-model", "chat", "do task", {"budgets": {
+            "tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+            "verification_seconds": 60}})["id"]
+        ledger.set_plan(run, ["Task is done"])
+        ledger.finish(run, "incomplete")
+        child = client.post(f"/api/runs/{run}/resume").json()["run"]["id"]
+        from test_ade import finish
+        finish(client, child)
+        history = client.get(f"/api/conversations/{thread}/runs").json()["runs"]
+        assert [item["id"] for item in history] == [child, run]
+        assert history[0]["parent_id"] == run and history[1]["criteria"] == 1
+        exported = client.get(f"/api/runs/{child}/export").json()
+        assert exported["format"] == "horizon-run-export/1"
+        assert [item["run"]["id"] for item in exported["lineage"]] == [run, child]
+        assert all(item["events"] and "coverage" in item for item in exported["lineage"])
+        assert client.get("/api/conversations/not-a-uuid/runs").status_code == 400
+
+
+def test_a_late_step_result_cannot_overwrite_a_persons_resolution(tmp_path):
+    from horizon.ledger import RunInactive
+    store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
+    ledger.resolve_step(run, step, "not_applied", "checked the file")
+    # The worker that lost the run finishes its edit afterwards.
+    with pytest.raises(RunInactive):
+        ledger.finish_step(step, "succeeded", {"path": "a"})
+    kept = next(item for item in ledger.steps(run) if item["id"] == step)
+    assert kept["status"] == "failed" and kept["result"]["resolution"] == "not_applied"
+
+
+def test_reconcile_keeps_an_unmarked_checkout_holding_ignored_files(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    (repo / ".gitignore").write_text(".env\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "ignore")
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    # A crash before the ownership marker was written, then someone left a secret file there.
+    admin = Path(horizon_git(Path(task["path"]), "rev-parse", "--path-format=absolute", "--git-dir").strip())
+    (admin / "horizon-task").unlink()
+    (Path(task["path"]) / ".env").write_text("TOKEN=keep-me\n")
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='creating' WHERE id=?", (task["id"],)))
+    report = workspaces.reconcile()
+    assert report["cleaned"] == [] and report["errors"]
+    assert (Path(task["path"]) / ".env").read_text() == "TOKEN=keep-me\n"
+
+
+def test_unknown_actions_from_another_workspace_do_not_block_resume(tmp_path, repo):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)
+    first, second = workspaces.create(repository["id"]), workspaces.create(repository["id"])
+    conversation = store.create_conversation(mode="coding")["id"]
+    run = ledger.start(conversation, "ollama", "m", "coding", "goal", {}, task_id=first["id"])["id"]
+    ledger.begin_step(run, "tool", "apply_patch", None, {"fingerprint": "f"}, mutates=True)
+    ledger.recover()
+    child = ledger.start(conversation, "ollama", "m", "coding", "goal", {}, task_id=second["id"], parent_id=run)["id"]
+    ledger.finish(child, "incomplete")
+    assert ledger.uncertain_steps(child) == []
+    assert len(ledger.uncertain_steps(run)) == 1
+
+
+def test_reconcile_keeps_a_marked_creating_checkout_holding_ignored_files(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    (repo / ".gitignore").write_text(".env\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "ignore")
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    (Path(task["path"]) / ".env").write_text("TOKEN=keep-me\n")  # Marker present, task never marked open.
+    store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='creating' WHERE id=?", (task["id"],)))
+    assert workspaces.reconcile()["cleaned"] == []
+    assert (Path(task["path"]) / ".env").exists()
+
+
+def test_export_redacts_credentials_and_resume_follows_the_profile(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("finished"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        ledger = app.state.ledger
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        assert client.put("/api/agents/reviewer", json={"instructions": "Review"}).status_code == 200
+        from horizon.ade_api import run_config
+        config = run_config({"agent": "reviewer"}, app.state.store)
+        run = ledger.start(thread, "ollama", "test-model", "chat", "use OPENAI_API_KEY=sk-live-abcdefghijklmnop1234",
+                           config)["id"]
+        ledger.finish(run, "incomplete")
+        exported = json.dumps(client.get(f"/api/runs/{run}/export").json())
+        assert "abcdefghijklmnop1234" not in exported and "[redacted]" in exported
+        client.put("/api/agents/reviewer", json={"instructions": "Review", "allow_writes": False})
+        resumed = client.post(f"/api/runs/{run}/resume").json()["run"]["id"]
+        assert ledger.inputs(resumed)["config"]["allow_writes"] is False
+        from test_ade import finish
+        finish(client, resumed)
+        client.delete("/api/agents/reviewer")
+        assert client.post(f"/api/runs/{resumed}/resume").status_code == 409
+        assert client.get(f"/api/conversations/{thread}/runs").json()["total"] == 2
+
+
+def test_export_tolerates_huge_numbers_and_cli_json_stays_valid_on_ascii_consoles(tmp_path, capsys, monkeypatch):
+    import io, sys
+    from horizon import cli
+    provider = ScriptedProvider(lambda *_: text("finished"))
+    app = application(tmp_path, provider)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        goal = json.dumps({"login": {"password": "hunter2-very-secret"}, "n": 0}).replace("0}", "9" * 5000 + "}")
+        run = app.state.ledger.start(thread, "ollama", "test-model", "chat", goal, {})["id"]
+        app.state.ledger.finish(run, "incomplete")
+        response = client.get(f"/api/runs/{run}/export")
+        assert response.status_code == 200 and "hunter2-very-secret" not in response.text
+        assert response.json()["format"] == "horizon-run-export/1"
+    ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", ascii_out)
+    cli.output({"title": "release 😀"})
+    ascii_out.seek(0)
+    assert json.loads(ascii_out.buffer.getvalue().decode("ascii")) == {"title": "release 😀"}

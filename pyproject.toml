@@ -24,7 +24,7 @@ horizon = "horizon.cli:main"
 include = ["horizon*"]
 
 [tool.setuptools.package-data]
-horizon = ["skills/*/SKILL.md"]
+horizon = ["skills/*/SKILL.md", "evals/*.json"]
 
 [tool.setuptools.data-files]
 "share/horizon/web" = ["web/index.html", "web/styles.css"]

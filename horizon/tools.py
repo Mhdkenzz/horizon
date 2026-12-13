@@ -15,6 +15,7 @@ from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
 
 MAX_FILE_BYTES = 1_000_000
 MAX_LIST_ENTRIES = 500
+OUTPUT_TAIL_BYTES = 16_384
 MAX_OUTPUT_BYTES = 20_000
 MAX_COMMAND_SECONDS = 10
 MAX_BROWSER_TEXT = 12_000
@@ -467,19 +468,23 @@ class Toolbox:
             pending.unlink(missing_ok=True)
         return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8"))}
 
-    async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=()) -> dict[str, Any]:
+    async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=(), limits=None,
+                           cwd=None) -> dict[str, Any]:
         if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) for arg in argv):
             raise ValueError("argv must be a non-empty list of strings")
         if any("\x00" in arg for arg in argv):
             raise ValueError("argv contains a null byte")
+        if limits:
+            argv = _limited(argv, limits)
         try:
-            proc = await asyncio.create_subprocess_exec(*argv, cwd=self.workspace, start_new_session=True,
+            proc = await asyncio.create_subprocess_exec(*argv, cwd=cwd or self.workspace, start_new_session=True,
                 env=env if env is not None else {"PATH": os.defpath, "LANG": "C.UTF-8"},
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not start command: {exc}") from exc
+        tails = {}
         async def drain(stream):
-            captured = bytearray()
+            captured, tail = bytearray(), bytearray()
             total = 0
             while True:
                 chunk = await stream.read(8192)
@@ -488,6 +493,8 @@ class Toolbox:
                 total += len(chunk)
                 if len(captured) < MAX_OUTPUT_BYTES:
                     captured.extend(chunk[:MAX_OUTPUT_BYTES - len(captured)])
+                tail = (tail + chunk)[-OUTPUT_TAIL_BYTES:]
+            tails[stream] = bytes(tail)
             return bytes(captured), total
 
         out_task, err_task = asyncio.create_task(drain(proc.stdout)), asyncio.create_task(drain(proc.stderr))
@@ -509,7 +516,10 @@ class Toolbox:
             raise
         return {"argv": argv, "returncode": proc.returncode, "stdout": out[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
                 "stderr": err[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"), "truncated": out_size > MAX_OUTPUT_BYTES or err_size > MAX_OUTPUT_BYTES,
-                "timed_out": timed_out}
+                "timed_out": timed_out,
+                # The end of long output, where final results and summaries usually are.
+                **({"stdout_tail": tails.get(proc.stdout, b"").decode("utf-8", "replace")}
+                   if out_size > MAX_OUTPUT_BYTES else {})}
 
     @staticmethod
     def _terminate_group(proc: asyncio.subprocess.Process) -> None:
@@ -517,3 +527,26 @@ class Toolbox:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def _limited(argv, limits):
+    """Prefix argv with prlimit. Each limit is clamped to this process's hard limit, so a request above
+    what the service may grant lowers to that ceiling instead of failing before the check starts."""
+    import resource
+    import shutil as _shutil
+    prlimit = _shutil.which("prlimit")
+    if not prlimit:
+        raise ValueError("prlimit (util-linux) is required for sandbox resource limits")
+    table = {"memory_mb": ("--as", resource.RLIMIT_AS, 1024 * 1024),
+             "cpu_seconds": ("--cpu", resource.RLIMIT_CPU, 1),
+             "file_mb": ("--fsize", resource.RLIMIT_FSIZE, 1024 * 1024),
+             "open_files": ("--nofile", resource.RLIMIT_NOFILE, 1)}
+    flags = []
+    for name, value in limits.items():
+        if name not in table:
+            continue
+        flag, kind, scale = table[name]
+        hard = resource.getrlimit(kind)[1]
+        amount = value * scale if hard == resource.RLIM_INFINITY else min(value * scale, hard)
+        flags.append(f"{flag}={amount}")
+    return [prlimit, *flags, "--", *argv]

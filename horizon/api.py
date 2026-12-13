@@ -186,10 +186,19 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ledger.recover()
+        try:
+            app.state.reconcile_report = workspaces.reconcile()
+        except Exception as exc:  # Startup must not fail because a worktree is in a bad state.
+            app.state.reconcile_report = {"errors": [{"error": type(exc).__name__}]}
         monitor_task = asyncio.create_task(monitor.run())
+        lease_task = (asyncio.create_task(runtime.watch_leases())
+                      if runtime is not None and hasattr(runtime, "watch_leases") and getattr(runtime, "ledger", None)
+                      else None)
         yield
         monitor_task.cancel()
-        await asyncio.gather(monitor_task, return_exceptions=True)
+        if lease_task:
+            lease_task.cancel()
+        await asyncio.gather(monitor_task, *([lease_task] if lease_task else []), return_exceptions=True)
         if runtime is not None:
             tasks = list(getattr(runtime, "tasks", {}).values())
             for task in tasks:
@@ -197,6 +206,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            if hasattr(runtime, "close"):
+                await runtime.close()
         if codex:
             await codex.close()
 
@@ -457,20 +468,23 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     if len(members) == 1:
                         if body.get("agent", members[0]) != members[0]:
                             raise ValueError("This conversation is bound to its saved agent profile")
-                        config = ade_api.run_config({**body, "agent": members[0]}, store)
+                        config = ade_api.run_config({**body, "agent": members[0], "mode": mode}, store)
                         config["bound_agent"] = members[0]
                     else:
                         if "agent" in body:
                             raise ValueError("This conversation is bound to its saved agent profiles")
-                        config = ade_api.run_config({key: value for key, value in body.items() if key != "agent"}, store)
+                        config = ade_api.run_config({**{key: value for key, value in body.items() if key != "agent"}, "mode": mode}, store)
                         config["agent_profiles"] = [
                             {"name": name, "config": profile} for name, profile in zip(members, profiles)]
                         config["allow_writes"] = False
                 else:
-                    config = ade_api.run_config(body, store)
+                    config = ade_api.run_config({**body, "mode": mode}, store)
                 task_id = _valid_id(body.get("task_id")) if mode == "coding" else None
-                if mode == "coding" and workspaces.task(task_id) is None:
+                coding_task = workspaces.task(task_id) if mode == "coding" else None
+                if mode == "coding" and coding_task is None:
                     raise ValueError("Coding workspace not found")
+                if coding_task is not None and coding_task["status"] != "open":
+                    raise ValueError(f"Coding workspace is {coding_task['status']}; start a new task")
                 thread_choice = ledger.conversation_model(conversation_id)
                 workspace_choice = _preferred_model(store)
                 selected_provider = ((config.get("provider") or provider_id) if members else
@@ -580,9 +594,13 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             result = runtime.cancel(run_id)
             if hasattr(result, "__await__"):
                 result = await result
+            requested = False
+            if not result and getattr(runtime, "ledger", None):
+                # Another worker may own this run; it picks the request up on its next lease renewal.
+                requested = runtime.ledger.request_cancel(run_id)
         except Exception:
             raise HTTPException(503, "Could not cancel run") from None
-        return {"cancelled": bool(result)}
+        return {"cancelled": bool(result), **({"requested": True} if requested else {})}
 
     @app.get("/api/episodes")
     async def list_episodes(limit: int = 100, offset: int = 0):

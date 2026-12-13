@@ -434,3 +434,16 @@ kbd { font-family: inherit; color: #77746d; font-size: 10px; border: 1px solid #
 .history-load-more[hidden] { display: none; }
 .history-load-more:hover { border-color: #624632; color: var(--text); }
 .history-load-more:disabled { opacity: .65; cursor: progress; }
+
+.run-history-panel { margin-block: 4px 12px; font-size: 12px; }
+.run-history-panel summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.run-history { list-style: none; padding: 0; margin: 6px 0 0; display: grid; gap: 4px; }
+.run-history li { display: flex; gap: 6px; align-items: stretch; }
+.run-history-item { flex: 1; display: grid; gap: 2px; text-align: left; padding: 6px 8px; border: 1px solid #37312a; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; font: inherit; }
+.run-history-item.is-current { border-color: #c49a6f; }
+.run-history-item small { color: #a39888; font-size: 11px; }
+.run-history-export { padding: 0 8px; border: 1px solid #37312a; border-radius: 5px; background: transparent; color: inherit; font: inherit; font-size: 11px; cursor: pointer; }
+.coverage-warning { font-size: 11px; color: #d8b06a; margin: 4px 0; line-height: 1.4; }
+.task-check.uncertain strong { color: #d8b06a; }
+.agent-form-delete { margin-right: auto; }
+.agent-readonly { display: flex; gap: 6px; align-items: center; font-size: 12px; }

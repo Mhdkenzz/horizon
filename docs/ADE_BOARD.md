@@ -8,10 +8,17 @@
 | Acceptance checklist | Criteria are extracted from exact prompt excerpts, with a prompt-derived fallback and explicit overrides. The workspace updates after tool actions. Coding criteria require a passing command receipt from the current workspace. Edits and more recent checks invalidate stale evidence. | Planner, failed/stale evidence, and live browser checks. |
 | Context and tools | Compact action receipts survive context trimming. Large results live in separate artifacts. Tools validate arguments. Agents can search code, read line ranges, discover skills by summary and request details, and retrieve scoped memory. | Long-result, context, validation, and memory tests. |
 | Execution and review | Isolated Git worktrees, targeted edits, an approved sandboxed verification command, reviewed-diff digest, branch acceptance, and discard. The source checkout remains intact. | Scripted coding coverage and a live Qwen 4B run accepted through the browser. |
+| Plan coverage | Checklists can be drafted and edited before a run (`POST /api/plan/draft`, `horizon plan draft`). Each criterion can bind its own check command; only a passing run of that exact command verifies it. Run detail reports per-criterion coverage and warns when no approved command can verify a coding criterion. | `tests/test_coverage.py`. |
+| Crash reconciliation | Worktree creation is recorded before `git worktree add` and marked inside the checkout's Git directory. Startup removes only checkouts proven to be Horizon's (path, repository, marker, or untouched and clean including ignored files), reports everything else, and never prunes the repository. People resolve unknown actions as applied or not applied in Tasks or the CLI; an applied edit invalidates earlier verification. | `tests/test_recovery.py`. |
+| Verification sandbox | Declarative profile: read-only or scratch-copy workspace, up to eight read-only dependency mounts scanned for credentials and sockets and revalidated at launch, and per-process memory, CPU, file-size and open-file limits. | `tests/test_sandbox.py`, run under Bubblewrap. |
+| Headless evaluation | `horizon eval run` runs a suite against several `provider:model` targets with fresh repositories, and grades with hidden checks compared outside the sandbox. Reports graded passes, false completions, ungraded attempts, median time and tokens. | `tests/test_evaluation.py`, including forged-grade cases. |
+| Leases and budgets | Runs hold renewable leases; expired runs are interrupted at startup and while serving, so several servers can share a database. Cancellation crosses workers. `context_tokens` budgets use the provider's window and a measured characters-per-token ratio, reserve room for tool schemas, and keep the newest tool result. | `tests/test_leases_budgets.py`. |
+| Run history and export | Tasks lists every run in a thread, opens any of them, and exports a run with its predecessors as JSON (`horizon run export`). The profile editor can mark a profile read-only and delete it. | API test plus a headless-browser check of resolving an unknown action and resuming. |
 | Recovery and completion | Atomic terminal state, episode and terminal event. Durable steps; restart marks uncertain in-flight steps. Resume preserves the worktree, suppresses exact repeats of confirmed mutations, and refuses unknown mutations. Truncation and budget exhaustion are incomplete. Model steps record timing, finish reason and reported token usage. | Transaction failure, restart, duplicate mutation, truncation and budget tests. |
 
 ## Test results
 
+- Harness work in December 2026: the suite grew from **92 to 171 passed** (one existing Starlette deprecation warning). The new browser flow was checked in headless Chromium: an interrupted edit appeared under unknown outcomes, resolving it enabled Resume, and the resumed run joined the run history with no console errors.
 - Final suite **50 passed** with one existing Starlette test-client deprecation warning. JavaScript syntax and Git whitespace checks passed. The offline wheel build verified that the built-in skill and frontend assets ship together.
 - Baseline before changes had **35 passed, 2 failed**. The two preexisting runtime failures were resolved.
 - A CLI-created thread appeared and became selected in the already open browser without a refresh. A second local server was prevented from taking over the active SQLite database.
@@ -21,14 +28,15 @@
 
 ## Remaining issues and architectural weaknesses
 
+The P0 to P2 items from the previous board are implemented above. Each change was independently reviewed by a separate model through the Codex CLI, over six rounds, and every finding was fixed or is listed here.
+
 | Priority | Issue | Next step |
 |---|---|---|
-| P0 | A passing command proves its own exit status. It may not cover every criterion the model linked. A model can also omit a constraint during extraction. | Let users edit the plan before execution and bind individual criteria to explicit verification assertions. Add plan coverage checks and report what each command demonstrably covered. |
-| P0 | Recovery is conservative. Unknown writes block resume. Git worktree setup and SQLite cannot commit as one operation. | Reconcile orphan worktrees and open tasks at startup. Add a review step for reconciling uncertain mutations and a durable checkpoint format. |
-| P1 | Verification is Linux-specific, read-only, and uses system tools. Projects needing writable build output, containers, or cached dependencies need more support. | Add a declarative sandbox profile with separate writable build output, controlled dependency mounts, and resource limits. |
-| P1 | Small-model quality is measured on one successful live task. Chat task success still depends on the user. | Add a headless evaluation suite of real repo tasks, including test failure and repair, and compare 4B, 8B, and a cloud model on the same tasks. |
-| P1 | Local single-user state and in-process execution limit concurrency. Character budgets do not represent every model's token limit. | Add run ownership leases before supporting multiple workers; adopt provider-aware budgeting and deterministic context summaries for longer tasks. |
-| P2 | The browser shows the latest run by default. Some administration is CLI-first. | Add a browser run history, profile editor, and CLI event export for comparing attempts. |
+| P1 | Small models still struggle on this laptop. With the default 90-second provider timeout, Qwen 4B passed 0 of 3 repair tasks because every model call timed out. With `--provider-timeout 300` it passed 1 of 3 by the hidden grade (fix-operator). All three runs used up the 360-second run budget after 5 or 6 model turns, about 11k to 13k tokens each, so none verified its criteria or claimed completion, and there were no false completions. | Give local models a longer run budget in the suite, add an 8B and a cloud model, and grow the suite past three tasks. |
+| P1 | Sandbox limits apply to each process, not to the check as a whole, so a check that forks many processes can use more in total. | Use cgroups (systemd-run --user --scope) where available. |
+| P2 | Bubblewrap 0.9 binds mounts by path. A directory swapped between launch revalidation and the bind is not caught. | Bind by file descriptor once Bubblewrap supports it. |
+| P2 | Worktrees created before this change have no ownership marker, so startup reports rather than removes them. A creator killed during `git worktree add` can leave its Git child running after startup marked the task failed. | Remove reported checkouts by hand; a later cleanup can retry. |
+| P2 | Leases depend on wall-clock time across servers. | Keep servers on one host or with synchronized clocks. |
 
 ## Recommended future skills
 
