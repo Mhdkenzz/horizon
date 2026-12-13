@@ -108,6 +108,19 @@ def test_ordinary_answers_are_not_mistaken_for_calls(content):
     assert parse_text_tool_calls(content, TOOLS) == ([], content)
 
 
+def test_quoted_tagged_examples_are_neither_run_nor_removed():
+    example = 'Use it like ```\n<tool_call>{"name": "write_file", "arguments": {"path": "x"}}</tool_call>\n```'
+    inline = 'or `<tool_call>{"name": "write_file", "arguments": {}}</tool_call>`.'
+    assert parse_text_tool_calls(example, TOOLS) == ([], example)
+    assert parse_text_tool_calls(inline, TOOLS) == ([], inline)
+    broken = '<tool_call>not json</tool_call>'
+    real = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>'
+    calls, remaining = parse_text_tool_calls(f"{example}\n{broken}\n{real}\nDone.", TOOLS)
+    assert [call["function"]["name"] for call in calls] == ["read_file"]
+    # Only the block that became a call is removed; the example and the unparsable block stay.
+    assert remaining == f"{example}\n{broken}\n\nDone."
+
+
 class TextAgent:
     """Repairs calc.py but writes every tool call as Hermes-style text, as small local models do."""
 
