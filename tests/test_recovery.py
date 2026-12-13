@@ -97,7 +97,7 @@ def test_reconcile_cleans_only_recorded_horizon_worktrees(tmp_path, repo):
     closed = workspaces.create(repository["id"])
     interrupted = workspaces.create(repository["id"])
     horizon_git(repo, "worktree", "remove", "--force", vanished["path"])
-    # A crash after the task was closed but before its worktree was removed.
+    # A closed task retains its worktree; startup must not remove it.
     store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='discarded' WHERE id=?", (closed["id"],)))
     # A crash after `git worktree add` but before the task was marked open.
     store._transaction(lambda c: c.execute("UPDATE coding_tasks SET status='creating' WHERE id=?",
@@ -111,8 +111,8 @@ def test_reconcile_cleans_only_recorded_horizon_worktrees(tmp_path, repo):
 
     assert report["missing"] == [vanished["id"]]
     assert workspaces.task(vanished["id"])["status"] == "missing"
-    assert sorted(report["cleaned"]) == sorted([closed["id"], interrupted["id"]])
-    assert not Path(closed["path"]).exists() and not Path(interrupted["path"]).exists()
+    assert report["cleaned"] == [interrupted["id"]]
+    assert Path(closed["path"]).exists() and not Path(interrupted["path"]).exists()
     assert report["abandoned"] == [interrupted["id"]]
     assert workspaces.task(interrupted["id"])["status"] == "failed"
     assert report["unrecorded"] == ["my-own-checkout"]
@@ -128,12 +128,14 @@ def test_reconcile_never_follows_a_symlink_from_a_closed_task(tmp_path, repo):
     workspaces = Workspaces(store, tmp_path / "isolated")
     task = workspaces.create(workspaces.register(repo)["id"])
     assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    old_path = Path(task["path"])
+    horizon_git(repo, "worktree", "remove", "--force", str(old_path))
     precious = tmp_path / "precious"
     horizon_git(repo, "worktree", "add", "--detach", str(precious), "HEAD")
     (precious / "calc.py").write_text("# keep me\n")
-    Path(task["path"]).symlink_to(precious)
+    old_path.symlink_to(precious)
     report = workspaces.reconcile()
-    assert report["cleaned"] == [] and report["errors"][0]["task_id"] == task["id"]
+    assert report["cleaned"] == report["errors"] == []
     assert (precious / "calc.py").read_text() == "# keep me\n"
 
 
@@ -190,10 +192,11 @@ def test_reconcile_spares_a_persons_checkout_at_a_reused_task_path(tmp_path, rep
     workspaces = Workspaces(store, tmp_path / "isolated")
     task = workspaces.create(workspaces.register(repo)["id"])
     assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
+    horizon_git(repo, "worktree", "remove", "--force", task["path"])
     horizon_git(repo, "worktree", "add", "--detach", task["path"], "HEAD")
     (Path(task["path"]) / "calc.py").write_text("# my edits\n")
     report = workspaces.reconcile()
-    assert report["cleaned"] == [] and report["errors"][0]["task_id"] == task["id"]
+    assert report["cleaned"] == report["errors"] == []
     assert (Path(task["path"]) / "calc.py").read_text() == "# my edits\n"
 
 
@@ -205,11 +208,85 @@ def test_repeated_accept_spares_a_persons_checkout_at_the_old_path(tmp_path, rep
     (Path(task["path"]) / "calc.py").write_text("def add(a, b):\n    return a + b\n")
     digest = workspaces.review(task["id"])["digest"]
     assert workspaces.decide(task["id"], "accepted", digest)["status"] == "accepted"
-    assert not Path(task["path"]).exists()
+    assert Path(task["path"]).exists()
+    horizon_git(repo, "worktree", "remove", "--force", task["path"])
     horizon_git(repo, "worktree", "add", "--detach", task["path"], "HEAD")
     (Path(task["path"]) / "notes.txt").write_text("mine")
     assert workspaces.decide(task["id"], "accepted", digest)["status"] == "accepted"
     assert (Path(task["path"]) / "notes.txt").read_text() == "mine"
+
+
+def test_accept_and_discard_preserve_ignored_and_staged_changes(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    (repo / ".gitignore").write_text(".private-note\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "ignore private note")
+    repository = workspaces.register(repo)["id"]
+
+    accepted = workspaces.create(repository)
+    accepted_path = Path(accepted["path"])
+    (accepted_path / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (accepted_path / ".private-note").write_text("keep this")
+    assert git(accepted_path, "check-ignore", ".private-note")
+    horizon_git(accepted_path, "add", "--", "calc.py")
+    (accepted_path / "staged-only.txt").write_text("keep staged")
+    horizon_git(accepted_path, "add", "--", "staged-only.txt")
+    (accepted_path / "staged-only.txt").unlink()
+    review = workspaces.review(accepted["id"])
+    assert workspaces.decide(accepted["id"], "accepted", review["digest"])["status"] == "accepted"
+    assert accepted_path.exists()
+    assert (accepted_path / ".private-note").read_text() == "keep this"
+    assert git(accepted_path, "diff", "--cached", "--", "staged-only.txt")
+
+    discarded = workspaces.create(repository)
+    discarded_path = Path(discarded["path"])
+    (discarded_path / ".private-note").write_text("also keep")
+    assert git(discarded_path, "check-ignore", ".private-note")
+    (discarded_path / "staged-only.txt").write_text("staged")
+    horizon_git(discarded_path, "add", "--", "staged-only.txt")
+    assert workspaces.decide(discarded["id"], "discarded")["status"] == "discarded"
+    assert discarded_path.exists()
+    assert (discarded_path / ".private-note").read_text() == "also keep"
+    assert (discarded_path / "staged-only.txt").read_text() == "staged"
+
+
+def test_approval_digest_is_bound_to_exact_tree_bytes(tmp_path, repo, monkeypatch):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    path = Path(task["path"])
+    (path / "calc.py").write_bytes(b"def add(a, b):\n    return a + b\n")
+    review = workspaces.review(task["id"])
+
+    original_snapshot = workspaces._snapshot
+
+    def changed_snapshot(current):
+        diff, tree = original_snapshot(current)
+        return diff, tree[:-1] + ("0" if tree[-1] != "0" else "1")
+
+    monkeypatch.setattr(workspaces, "_snapshot", changed_snapshot)
+    with pytest.raises(ValueError, match="changed"):
+        workspaces.decide(task["id"], "accepted", review["digest"])
+    assert workspaces.task(task["id"])["status"] == "open"
+    assert not git(repo, "branch", "--list", task["branch"])
+
+
+def test_post_review_edit_invalidates_approval_without_losing_edit(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    path = Path(task["path"])
+    (path / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    review = workspaces.review(task["id"])
+    (path / "after-review.txt").write_text("retain")
+    with pytest.raises(ValueError, match="changed"):
+        workspaces.decide(task["id"], "accepted", review["digest"])
+    assert (path / "after-review.txt").read_text() == "retain"
+    assert workspaces.task(task["id"])["status"] == "open"
 
 
 def test_receipts_from_another_task_are_not_reused(tmp_path, repo):
