@@ -116,8 +116,6 @@ def test_a_model_override_uses_that_models_settings():
      [("read_file", {"path": "e"}), ("read_file", {"path": "f"})], ""),
     # An unclosed tag at the end of a reply is still a call.
     ('<tool_call>{"name": "read_file", "arguments": {"path": "g"}}', [("read_file", {"path": "g"})], ""),
-    # A tagged call to a tool that is not exposed is kept, so the model is told what it can use.
-    ('<tool_call>{"name": "shell", "arguments": {"cmd": "ls"}}</tool_call>', [("shell", {"cmd": "ls"})], ""),
 ])
 def test_text_tool_calls_are_recovered(content, expected, rest):
     calls, remaining = parse_text_tool_calls(content, TOOLS)
@@ -134,6 +132,8 @@ def test_text_tool_calls_are_recovered(content, expected, rest):
     # Example calls shown in a final answer are not run.
     'Fixed. To check it yourself, call:\n```json\n{"name": "read_file", "arguments": {"path": "calc.py"}}\n```',
     '```python\nwrite_file = {"name": "write_file", "arguments": {"path": "x", "content": ""}}\n```',
+    'Example: <tool_call>{"name": "read_file", "arguments": {"path": "x"}}</tool_call>',
+    'Quoted: "<tool_call>{"name": "read_file", "arguments": {"path": "x"}}</tool_call>"',
     '```json\n{"name": "read_file", "arguments": {"path": "a"}}\n```\nThen ```json\n{"name": "read_file"}\n```',
 ])
 def test_ordinary_answers_are_not_mistaken_for_calls(content):
@@ -145,12 +145,31 @@ def test_quoted_tagged_examples_are_neither_run_nor_removed():
     inline = 'or `<tool_call>{"name": "write_file", "arguments": {}}</tool_call>`.'
     assert parse_text_tool_calls(example, TOOLS) == ([], example)
     assert parse_text_tool_calls(inline, TOOLS) == ([], inline)
+    labeled = 'Example: <tool_call>{"name": "read_file", "arguments": {"path": "x"}}</tool_call>'
+    assert parse_text_tool_calls(labeled, TOOLS) == ([], labeled)
     broken = '<tool_call>not json</tool_call>'
     real = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>'
     calls, remaining = parse_text_tool_calls(f"{example}\n{broken}\n{real}\nDone.", TOOLS)
     assert [call["function"]["name"] for call in calls] == ["read_file"]
     # Only the block that became a call is removed; the example and the unparsable block stay.
     assert remaining == f"{example}\n{broken}\n\nDone."
+
+
+def test_tagged_envelope_rejects_trailing_json_and_prose():
+    content = '<tool_call>{"name":"read_file","arguments":{"path":"a"}} then {"name":"read_file","arguments":{"path":"b"}}</tool_call>'
+    assert parse_text_tool_calls(content, TOOLS) == ([], content)
+
+
+def test_tagged_array_envelope_recovers_only_call_objects():
+    content = '<tool_call>[{"name":"read_file","arguments":{"path":"a"}},{"name":"read_file","arguments":{"path":"b"}}]</tool_call>'
+    calls, remaining = parse_text_tool_calls(content, TOOLS)
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == [{"path": "a"}, {"path": "b"}]
+    assert remaining == ""
+
+
+def test_tagged_unexposed_tool_call_is_inert():
+    content = '<tool_call>{"name":"shell","arguments":{"cmd":"ls"}}</tool_call>'
+    assert parse_text_tool_calls(content, TOOLS) == ([], content)
 
 
 class TextAgent:
@@ -261,6 +280,15 @@ def test_profile_budgets_apply_under_user_budgets(tmp_path):
     assert overridden["seconds"] == 30 and overridden["context_tokens"] == 14000
     # A character cap the user set is not overridden by the profile's token window.
     assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 900
+
+
+def test_context_token_budget_is_also_capped_by_context_chars():
+    from horizon.runtime import Runtime
+
+    runtime = object.__new__(Runtime)
+    runtime._chars_per_token = {"run": 3.0}
+    config = {"budgets": {"context_chars": 8000, "context_tokens": 14000}}
+    assert runtime._context_budget("run", config) == 8000
 
 
 def test_long_text_tool_call_is_run_not_clipped(tmp_path):
