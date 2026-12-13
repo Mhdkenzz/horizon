@@ -258,3 +258,29 @@ def test_eval_cli_compares_reports(tmp_path, capsys):
         paths[-1].write_text(json.dumps(_report(name, passes)))
     assert main(["eval", "compare", *map(str, paths)]) == 0
     assert "| ollama:m | 1 | 0.000 | 1.000 | +1.000 | 0 -> 0 | a | - |" in capsys.readouterr().out
+
+
+def test_evaluation_closes_the_registry_it_made_even_when_cancelled(monkeypatch, tmp_path):
+    import horizon.evaluation as evaluation
+    import horizon.providers as providers
+
+    closed = []
+
+    class Codex:
+        async def close(self):
+            closed.append(True)
+
+    class Made:
+        def __init__(self, **kwargs):
+            self.codex = Codex()
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(providers, "ProviderRegistry", Made)
+    monkeypatch.setattr(evaluation, "_attempt", cancelled)
+    suite = load_suite()
+    suite["tasks"] = suite["tasks"][:1]
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(evaluate(suite, ["ollama:idle"], workdir=tmp_path))
+    assert closed == [True]
