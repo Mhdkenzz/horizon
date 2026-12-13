@@ -210,7 +210,20 @@ def test_text_tool_calls_complete_a_coding_run(tmp_path, bubblewrap):  # noqa: F
     assert rows["strict"]["graded_pass"] == 0 and rows["strict"]["no_tool_runs"] == 1
     assert rows["texter"]["profile"]["name"] == "ollama-small"
     # The small-model guidance reaches the system prompt.
-    assert SMALL_MODEL_GUIDANCE in registry.agents[0].systems[0]
+    assert SMALL_MODEL_GUIDANCE in registry.agents[1].systems[0]  # agents[0] is the settings snapshot.
+
+
+def test_eval_reports_the_settings_each_attempt_used(tmp_path, bubblewrap):  # noqa: F811
+    class Timed(TextRegistry):
+        def resolve(self, provider_id=None, model=None):
+            agent = super().resolve(provider_id, model)
+            agent.timeout = 45 if len(self.agents) <= 2 else 999  # Settings change after the attempt.
+            return agent
+
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    report = asyncio.run(evaluate(suite, ["ollama:texter"], registry=Timed(), workdir=tmp_path))
+    assert report["attempts"][0]["profile"]["timeout"] == 45
+    assert report["summary"][0]["profile"]["timeout"] == 45
 
 
 def test_profile_budgets_apply_under_user_budgets(tmp_path):

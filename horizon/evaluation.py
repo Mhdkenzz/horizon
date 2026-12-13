@@ -118,6 +118,7 @@ def _repository(directory: Path, files: dict[str, str]) -> Path:
 
 async def _attempt(task, provider_id, model, registry, root: Path, memories=True) -> dict[str, Any]:
     started = time.monotonic()
+    profile = _profile(registry, provider_id, model)
     store = Store(root / "eval.sqlite3")
     ledger = Ledger(store)
     workspaces = Workspaces(store, root / "worktrees")
@@ -133,7 +134,8 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
               **({"criteria": task["criteria"]} if task.get("criteria") else {}),
               **({"sandbox": sandbox_profile(task["sandbox"])} if task.get("sandbox") else {})}
-    record = {"task": task["name"], "provider": provider_id, "model": model, "tags": list(task.get("tags", []))}
+    record = {"task": task["name"], "provider": provider_id, "model": model, "tags": list(task.get("tags", [])),
+              "profile": profile}
     try:
         run = runtime.start(conversation, task["prompt"], model=model, mode="coding", provider_id=provider_id,
                             config=config, task_id=workspace["id"])
@@ -216,12 +218,18 @@ def _revision() -> str | None:
 
 
 def _profile(registry, provider_id, model):
-    """The model profile the target ran with, so a report shows which settings produced it."""
+    """The settings the target runs with, taken when an attempt starts, so a report shows what produced it."""
     try:
-        profile = getattr(registry.resolve(provider_id, model), "profile", None)
-    except Exception:  # A target that cannot be configured was already reported per attempt.
+        provider = registry.resolve(provider_id, model)
+    except Exception:  # A target that cannot be configured is reported by its attempt.
         return None
-    return profile.describe() if profile is not None else None
+    profile = getattr(provider, "profile", None)
+    if profile is None:
+        return None
+    # The provider's effective limits, which a caller's timeout can override, not just the profile's.
+    effective = {key: getattr(provider, key) for key in ("timeout", "context_tokens", "output_tokens")
+                 if isinstance(getattr(provider, key, None), int)}
+    return {**profile.describe(), **effective}
 
 
 def _median(values):
@@ -289,7 +297,8 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
     for provider_id, model in targets:
         mine = [item for item in attempts if (item["provider"], item["model"]) == (provider_id, model)]
         summary.append({
-            "provider": provider_id, "model": model, "profile": _profile(registry, provider_id, model), **_row(mine),
+            "provider": provider_id, "model": model, "profile": next((item["profile"] for item in mine if item.get("profile")), None),
+            **_row(mine),
             "by_tag": {tag: _row([item for item in mine if tag in item.get("tags", [])]) for tag in tags},
             "by_task": {task["name"]: _row([item for item in mine if item["task"] == task["name"]])
                         for task in suite["tasks"]},
