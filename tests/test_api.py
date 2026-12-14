@@ -398,3 +398,14 @@ def test_expected_predecessor_requires_idempotency_request_id(tmp_path):
     })
     assert response.status_code == 422
     assert "request_id" in response.json()["detail"]
+
+
+def test_api_needs_no_login_and_denies_framing(tmp_path):
+    client = TestClient(create_app(tmp_path / "horizon.sqlite", tmp_path / "workspace"), base_url="http://127.0.0.1")
+    response = client.get("/api/config")
+    assert response.status_code == 200
+    assert response.headers["x-frame-options"] == "DENY"
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    for path in ("/login", "/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
+    assert client.get("/api/config", headers={"Host": "evil.example"}).status_code == 400

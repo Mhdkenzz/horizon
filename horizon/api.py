@@ -211,7 +211,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if codex:
             await codex.close()
 
-    app = FastAPI(title="Horizon", lifespan=lifespan)
+    app = FastAPI(title="Horizon", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.toolbox = store, toolbox
     app.state.registry, app.state.runtime = registry, runtime
     app.state.ledger, app.state.workspaces = ledger, workspaces
@@ -227,8 +227,14 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         else:
             hostname = host_value.rsplit(":", 1)[0] if host_value.count(":") == 1 else host_value
         if not _is_loopback(hostname):
-            return JSONResponse({"detail": "Host must be loopback"}, status_code=400)
-        return await call_next(request)
+            return _security_headers(JSONResponse({"detail": "Host must be loopback"}, status_code=400))
+        response = await call_next(request)
+        return _security_headers(response)
+
+    def _security_headers(response):
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        return response
 
     @app.get("/api/config")
     async def config(refresh: bool = False):
