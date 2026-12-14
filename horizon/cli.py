@@ -122,7 +122,7 @@ def parser():
         actions["create"].add_argument(f"--{flag}", required=True)
     actions = subcommands(groups.add_parser("repo"), "list add")
     options(actions["add"], "path")
-    actions = subcommands(groups.add_parser("code"), "list start review accept discard reconcile")
+    actions = subcommands(groups.add_parser("code"), "list start review accept discard reconcile cleanup")
     options(actions["start"], "repository")
     message_options(actions["start"], new=False)
     actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\'')
@@ -130,6 +130,9 @@ def parser():
                                   help='Verification sandbox, e.g. \'{"workspace":"scratch","mounts":["/opt/venv"],"memory_mb":2048}\'')
     for action in ("review", "accept", "discard"):
         options(actions[action], "id")
+    actions["discard"].add_argument("--yes", action="store_true", help="Confirm that the changes should be discarded")
+    actions["cleanup"].add_argument("--days", type=float, default=7,
+                                    help="Remove worktrees of accepted or discarded tasks older than this (default 7)")
     actions["accept"].add_argument("--digest", required=True, help="Digest returned by code review")
     return root
 
@@ -345,7 +348,12 @@ def dispatch(client, args):
         return client.call("GET", f"coding/tasks/{ident}/review")
     if action == "reconcile":
         return client.call("GET", "coding/reconcile")
-    payload = {"decision": "accepted", "digest": args.digest} if action == "accept" else {"decision": "discarded"}
+    if action == "cleanup":
+        return client.call("POST", "coding/cleanup", {"days": args.days})
+    if action == "discard" and not args.yes:
+        raise ValueError("Discarding needs confirmation: pass --yes")
+    payload = ({"decision": "accepted", "digest": args.digest} if action == "accept"
+               else {"decision": "discarded", "confirm": True})
     return client.call("POST", f"coding/tasks/{ident}/decision", payload)
 
 

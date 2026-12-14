@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -321,6 +322,75 @@ class Workspaces:
                                           if child.name not in recorded and child.name != ".horizon-lock")
         return report
 
+    def _stamp_decided(self, task, replace=False):
+        """Record when a task was decided, as a file in the worktree's Git admin directory."""
+        try:
+            admin = Path(git(task["path"], "rev-parse", "--path-format=absolute", "--git-dir").strip())
+            stamp = admin / "horizon-decided"
+            if replace or not stamp.exists():
+                stamp.write_text(str(int(time.time())), encoding="utf-8")
+            return float(stamp.read_text(encoding="utf-8"))
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+
+    def cleanup(self, max_age_days=7):
+        """Remove worktrees of accepted or discarded tasks decided more than max_age_days ago.
+
+        Never touches open, creating, failed or missing tasks, or a worktree with a running run. Removal
+        is non-forced. A worktree with ignored files or staged changes is skipped, since Git's own
+        snapshot cannot hold them. One with only unstaged or untracked edits has them saved as a patch under
+        ``<root>/archive/`` first. Tasks decided before this feature get their clock started on the first call.
+        """
+        if max_age_days < 0:
+            raise ValueError("Age must not be negative")
+        report = {"removed": [], "archived": [], "skipped": [], "errors": [], "pruned": False}
+        cutoff = time.time() - max_age_days * 86400
+        with self._root_lock():
+            for task in self.tasks():
+                if task["status"] not in ("accepted", "discarded") or not Path(task["path"]).exists():
+                    continue
+                try:
+                    self._cleanup_one(task, cutoff, report)
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    report["errors"].append({"task_id": task["id"], "error": str(exc)[:300]})
+            repositories = {task["repository"] for task in self.tasks()}
+            for repository in sorted(repositories):
+                try:
+                    git(repository, "worktree", "prune")
+                    report["pruned"] = True
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    report["errors"].append({"repository": repository, "error": str(exc)[:300]})
+        return report
+
+    def _cleanup_one(self, task, cutoff, report):
+        owned = self._owned_worktree(task)
+        if owned is None:
+            report["skipped"].append({"task_id": task["id"], "reason": "not this task's Horizon worktree"})
+            return
+        decided = self._stamp_decided(task)
+        if decided is None or decided > cutoff:
+            return
+        with self.store._connection() as conn:
+            if conn.execute("SELECT 1 FROM runs r JOIN run_inputs i ON r.id=i.run_id "
+                            "WHERE i.task_id=? AND r.status='running'", (task["id"],)).fetchone():
+                report["skipped"].append({"task_id": task["id"], "reason": "a run is active"})
+                return
+        status = git(owned, "status", "--porcelain", "--untracked-files=all", "--ignored")
+        lines = [line for line in status.splitlines() if line]
+        if any(line.startswith("!!") or (line[0] not in " ?") for line in lines):
+            report["skipped"].append({"task_id": task["id"], "reason": "has ignored files or staged changes"})
+            return
+        force = False
+        if lines:
+            diff, _ = self._snapshot(task)
+            archive = self.root / "archive"
+            archive.mkdir(exist_ok=True)
+            (archive / f"{task['id']}.patch").write_text(diff, encoding="utf-8")
+            report["archived"].append(task["id"])
+            force = True
+        git(task["repository"], "worktree", "remove", *(["--force"] if force else []), str(owned))
+        report["removed"].append(task["id"])
+
     def _diff(self, task):
         if task["status"] == "discarded":
             raise ValueError("Workspace was discarded")
@@ -397,6 +467,7 @@ class Workspaces:
                 else:
                     git(task["repository"], "update-ref", f"refs/heads/{task['branch']}", commit, "0" * len(commit))
             conn.execute("UPDATE coding_tasks SET status=?,commit_id=? WHERE id=?", (decision, commit, task_id))
+            self._stamp_decided(task)
             return {**task, "status": decision, "commit_id": commit}
         # Serialize decisions with task creation and recovery under the shared worktree root.
         with self._root_lock():

@@ -95,7 +95,7 @@ export const api = {
   task(id) { return request(`/coding/tasks/${encodeURIComponent(id)}`); },
   reviewTask(id) { return request(`/coding/tasks/${encodeURIComponent(id)}/review`); },
   decideTask(id, decision, digest) { return request(`/coding/tasks/${encodeURIComponent(id)}/decision`, {
-    method: "POST", body: JSON.stringify({ decision, digest }),
+    method: "POST", body: JSON.stringify({ decision, digest, ...(decision === "discarded" ? { confirm: true } : {}) }),
   }); },
   async memories(query = "") {
     const suffix = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";

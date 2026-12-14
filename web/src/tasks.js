@@ -13,7 +13,7 @@ function pretty(value) {
 
 export function createTaskPanel({ changed, notice, resume, getConversationId = () => null,
   getDraftKey = getConversationId, canConfigureRun = () => true }) {
-  let id = null, detail = null, checklist = null, review = null, task = null, pending = false;
+  let id = null, detail = null, checklist = null, review = null, task = null, pending = false, confirmingDiscard = false, discardTimer = null;
   let sequence = 0, repositories = [], agents = [], configurationPromise = null, configurationLoadedAt = 0, lastRunLoadAt = 0;
   let commitmentConversationId = null, commitments = [], commitmentsLoaded = false, commitmentLoading = false;
   let commitmentRequest = 0, commitmentError = "";
@@ -40,7 +40,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     const now = Date.now();
     if (!force && !reset && runId === id && runId && now - lastRunLoadAt < 750) return;
     if (runId !== id || reset) {
-      id = runId; detail = null; review = null; task = null; checklist = null;
+      id = runId; confirmingDiscard = false; clearTimeout(discardTimer); detail = null; review = null; task = null; checklist = null;
       uncertain = []; uncertainRun = null; uncertainKnown = false;
       changed();
     }
@@ -322,7 +322,12 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
           });
           container.append(el("div", { class: "skill-actions" },
             button("Accept reviewed diff", () => change("accepted"), busy || pending || !review.diff),
-            button("Discard changes", () => change("discarded"), busy || pending)));
+            button(confirmingDiscard ? "Confirm discard" : "Discard changes", () => {
+              if (confirmingDiscard) { confirmingDiscard = false; clearTimeout(discardTimer); change("discarded"); return; }
+              confirmingDiscard = true;
+              discardTimer = setTimeout(() => { confirmingDiscard = false; changed(); }, 5000);
+              changed();
+            }, busy || pending)));
         }
       }
       if (task && task.status !== "open") {

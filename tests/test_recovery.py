@@ -355,7 +355,7 @@ def test_closed_or_missing_workspace_cannot_start_a_coding_run(tmp_path, repo):
     with TestClient(app, base_url="http://127.0.0.1") as client:
         registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
         task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
-        assert client.post(f"/api/coding/tasks/{task['id']}/decision", json={"decision": "discarded"}).status_code == 200
+        assert client.post(f"/api/coding/tasks/{task['id']}/decision", json={"decision": "discarded", "confirm": True}).status_code == 200
         thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
         response = client.post(f"/api/conversations/{thread}/runs", json={
             "content": "Fix it.", "mode": "coding", "task_id": task["id"], "criteria": ["Fixed"]})
@@ -487,3 +487,63 @@ def test_export_tolerates_huge_numbers_and_cli_json_stays_valid_on_ascii_console
     cli.output({"title": "release 😀"})
     ascii_out.seek(0)
     assert json.loads(ascii_out.buffer.getvalue().decode("ascii")) == {"title": "release 😀"}
+
+
+def _age(task, days):
+    admin = Path(horizon_git(task["path"], "rev-parse", "--path-format=absolute", "--git-dir").strip())
+    stamp = admin / "horizon-decided"
+    old = stamp.stat().st_mtime - days * 86400
+    stamp.write_text(str(int(old)))
+
+
+def test_cleanup_removes_only_old_decided_worktrees_and_keeps_data(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    (repo / ".gitignore").write_text(".private-note\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "ignore")
+    repository = workspaces.register(repo)["id"]
+
+    def decided(decision, edit=None):
+        task = workspaces.create(repository)
+        if edit:
+            edit(Path(task["path"]))
+        digest = workspaces.review(task["id"])["digest"] if decision == "accepted" else None
+        workspaces.decide(task["id"], decision, digest)
+        _age(task, 30)
+        return task
+    clean = decided("discarded")
+    edited = decided("discarded", lambda p: (p / "calc.py").write_text("changed\n"))
+    ignored = decided("discarded", lambda p: (p / ".private-note").write_text("keep"))
+    recent = workspaces.create(repository)
+    workspaces.decide(recent["id"], "discarded")
+    active = workspaces.create(repository)
+
+    report = workspaces.cleanup(7)
+    assert sorted(report["removed"]) == sorted([clean["id"], edited["id"]])
+    assert report["archived"] == [edited["id"]]
+    assert "changed" in (tmp_path / "isolated" / "archive" / f"{edited['id']}.patch").read_text()
+    assert not Path(clean["path"]).exists() and not Path(edited["path"]).exists()
+    assert (Path(ignored["path"]) / ".private-note").read_text() == "keep"
+    assert [item["task_id"] for item in report["skipped"]] == [ignored["id"]]
+    assert Path(recent["path"]).exists() and Path(active["path"]).exists()
+    assert workspaces.task(active["id"])["status"] == "open"
+    assert workspaces.cleanup(7)["removed"] == []
+    with pytest.raises(ValueError):
+        workspaces.cleanup(-1)
+
+
+def test_discard_requires_confirmation_over_api(tmp_path, repo):
+    app = application(tmp_path, ScriptedProvider(lambda messages, turn: text("ok")))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        url = f"/api/coding/tasks/{task['id']}/decision"
+        rejected = client.post(url, json={"decision": "discarded"})
+        assert rejected.status_code == 400 and "confirm" in rejected.json()["detail"]
+        assert client.post(url, json={"decision": "discarded", "confirm": "yes"}).status_code == 400
+        assert client.get(f"/api/coding/tasks/{task['id']}").json()["task"]["status"] == "open"
+        assert client.post(url, json={"decision": "discarded", "confirm": True}).status_code == 200
+        assert client.post("/api/coding/cleanup", json={"days": 7}).json()["report"]["removed"] == []
+        assert client.post("/api/coding/cleanup", json={"days": -1}).status_code == 422
