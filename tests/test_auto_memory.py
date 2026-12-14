@@ -50,7 +50,7 @@ def test_embed_on_insert_and_fallback_when_embedder_errors(tmp_path):
     store = Store(tmp_path / "a.sqlite3", embedder=FakeEmbedder())
     store.add_memory("likes tea")
     blob = sqlite3.connect(tmp_path / "a.sqlite3").execute("SELECT embedding FROM memories").fetchone()[0]
-    assert blob and len(blob) == 12
+    assert blob and len(blob) == 16
     broken = Store(tmp_path / "b.sqlite3", embedder=FakeEmbedder(fail=True))
     broken.add_memory("likes tea")  # does not raise
     assert [m["content"] for m in broken.search_memories("tea")] == ["likes tea"]
