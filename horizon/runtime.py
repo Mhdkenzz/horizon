@@ -15,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from .builtin import BLOCKER_RECOVERY_GUIDANCE, BLOCKER_RECOVERY_SKILL, BUILTIN_SKILL_IDS, CLI_SKILL
+from .codex import RUN_ID
 from .coding import CodingTools, git, schema
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
 from .learning import propose_skill
@@ -227,6 +228,7 @@ class Runtime:
 
     async def _run(self, run_id: str, conversation_id: str, content: str,
                    mode: str, provider: Provider, config, task_id) -> None:
+        RUN_ID.set(run_id)  # Codex threads belong to the run that opened them.
         try:
             async with asyncio.timeout(config["budgets"]["seconds"]):
                 task = self.workspaces.task(task_id) if task_id else None

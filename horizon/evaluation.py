@@ -266,6 +266,7 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
 
     ``memories=False`` skips the memories a task seeds, to measure what saved memory contributes.
     """
+    owns_registry = registry is None
     if registry is None:
         from .providers import ProviderRegistry
         registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
@@ -293,6 +294,9 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
     finally:
         if owner:
             owner.cleanup()
+        if owns_registry:
+            # A registry made here may hold a Codex app server open; stop it even when cancelled.
+            await registry.codex.close()
     summary, tags = [], sorted({tag for task in suite["tasks"] for tag in task.get("tags", [])})
     for provider_id, model in targets:
         mine = [item for item in attempts if (item["provider"], item["model"]) == (provider_id, model)]

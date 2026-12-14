@@ -1,5 +1,7 @@
 import json
+import os
 import sys
+import tempfile
 from contextlib import asynccontextmanager
 
 import pytest
@@ -11,6 +13,10 @@ from horizon.providers import ProviderError, ProviderRegistry
 
 @pytest.fixture
 def codex_registry(tmp_path):
+    return _codex_registry(tmp_path)
+
+
+def _codex_registry(tmp_path, **extra):
     """A local protocol peer with the same stdio framing as the Codex CLI."""
     binary = tmp_path / "codex"
     binary.write_text(f"#!{sys.executable}\n" + """
@@ -24,10 +30,36 @@ def emit(message):
 assert "OPENAI_API_KEY" not in os.environ
 assert "CODEX_API_KEY" not in os.environ
 assert not any(name.startswith(("HORIZON_GMAIL_", "HORIZON_GITHUB_")) for name in os.environ)
+log = open(os.environ["CODEX_TEST_LOG"], "a")
+threads = {}
+waiting = {}
+turns = 0
+
+spent = {}
+
+def finish(event, answer):
+    emit({"method": "item/completed", "params": {**event, "item": {"type": "agentMessage", "text": answer}}})
+    # Like Codex, "total" runs for the whole thread and "last" is the latest request.
+    spent[event["threadId"]] = spent.get(event["threadId"], 0) + 1
+    count = spent[event["threadId"]]
+    emit({"method": "thread/tokenUsage/updated", "params": {**event, "tokenUsage": {
+        "total": {"inputTokens": 12 * count, "outputTokens": 4 * count, "totalTokens": 16 * count},
+        "last": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}
+    }}})
+    emit({"method": "turn/completed", "params": {**event, "turn": {"id": event["turnId"], "status": "completed"}}})
+
 for line in sys.stdin:
     message = json.loads(line)
+    log.write(json.dumps({"pid": os.getpid(), **message}) + "\\n")
+    log.flush()
     method = message.get("method")
     if method == "initialized":
+        continue
+    if method is None:
+        # Horizon's answer to a native tool call: report what it returned, then end the turn.
+        event = waiting.pop(message["id"])
+        text = message["result"]["contentItems"][0]["text"]
+        finish(event, "Workspace receipt received" if "sample" in text else "Tool output missing")
         continue
     params = message["params"]
     result = {}
@@ -46,9 +78,25 @@ for line in sys.stdin:
     elif method == "thread/start":
         assert params["model"] == "gpt-test"
         assert params["ephemeral"] and params["environments"] == [] and params["approvalPolicy"] == "never"
-        result = {"thread": {"id": "thread"}}
+        if os.environ.get("CODEX_TEST_NO_DYNAMIC") and "dynamicTools" in params:
+            emit({"id": message["id"], "error": {"code": -32600, "message": "unknown field dynamicTools"}})
+            continue
+        thread = f"thread-{len(threads)}"
+        threads[thread] = params
+        result = {"thread": {"id": thread}}
     elif method == "turn/start":
-        text = params["input"][0]["text"]
+        turns += 1
+        text = params["input"][-1]["text"]
+        event = {"threadId": params["threadId"], "turnId": f"turn-{turns}"}
+        result = {"turn": {"id": event["turnId"]}}
+        emit({"id": message["id"], "result": result})
+        native = "dynamicTools" in threads[params["threadId"]]
+        if native and "tool probe" in text:
+            waiting[1000 + turns] = event
+            emit({"id": 1000 + turns, "method": "item/tool/call", "params": {
+                **event, "callId": "call-1", "namespace": None, "tool": "horizon_read_file",
+                "arguments": {"path": "example.txt"}}})
+            continue
         answer = "Ready"
         if "outputSchema" in params:
             if "tool probe" in text and "tool_call_id" not in text:
@@ -59,19 +107,15 @@ for line in sys.stdin:
                 reply = {"content": "Workspace receipt received" if "tool_call_id" in text else "Ready",
                          "tool_calls": []}
             answer = json.dumps(reply)
-        event = {"threadId": "thread", "turnId": "turn"}
-        emit({"method": "item/completed", "params": {**event, "item": {"type": "agentMessage", "text": answer}}})
-        emit({"method": "thread/tokenUsage/updated", "params": {**event, "tokenUsage": {
-            "total": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}
-        }}})
-        emit({"method": "turn/completed", "params": {**event, "turn": {"id": "turn", "status": "completed"}}})
-        result = {"turn": {"id": "turn"}}
+        finish(event, answer)
+        continue
     emit({"id": message["id"], "result": result})
 """)
     binary.chmod(0o700)
     registry = ProviderRegistry({"HORIZON_CODEX_BIN": str(binary), "OPENAI_API_KEY": "test-key",
+                                 "CODEX_TEST_LOG": str(tmp_path / "codex.log"), "PATH": os.environ.get("PATH", ""),
                                  "CODEX_API_KEY": "test-key", "HORIZON_GMAIL_REFRESH_TOKEN": "test-gmail",
-                                 "HORIZON_GITHUB_NOTIFICATIONS_TOKEN": "test-github"})
+                                 "HORIZON_GITHUB_NOTIFICATIONS_TOKEN": "test-github", **extra})
     return registry
 
 
@@ -105,22 +149,84 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
         assert first_thread["messages"][-1]["content"] == "Workspace receipt received"
         assert first_thread["model_selection"] == cloud_choice
         assert client.get(second_path).json()["model_selection"] == local_choice
+        follow_up = client.post(f"{first_path}/runs", json={"content": "thanks"}).json()["run"]["id"]
+        client.get(f"/api/runs/{follow_up}/events").raise_for_status()
+        assert client.get(f"/api/runs/{follow_up}").json()["run"]["status"] == "completed"
+
+    log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
+    starts = [item for item in log if item.get("method") == "thread/start"]
+    native = [item for item in starts if "dynamicTools" in item["params"]]
+    assert len(native) == 1
+    turns = [item for item in log if item.get("method") == "turn/start"
+             and item["params"]["threadId"] == f"thread-{starts.index(native[0])}"]
+    # One kept-open server carries every model turn, and one Codex thread with native tools carries
+    # both runs of the conversation: each turn sends only what is new instead of replaying it.
+    assert len({item["pid"] for item in starts}) == 1
+    assert len(native) == 1 and native[0]["params"]["developerInstructions"].startswith("You are Horizon")
+    names = [tool["name"] for tool in native[0]["params"]["dynamicTools"]]
+    # Prefixed so Codex's built-in apply_patch cannot swallow Horizon's apply_patch calls.
+    assert "horizon_read_file" in names and all(name.startswith("horizon_") for name in names)
+    assert [turn["params"]["input"][-1]["text"] for turn in turns] == ["tool probe", "thanks"]
+    assert "outputSchema" not in turns[0]["params"]
+    answer = next(item for item in log if "result" in item and "contentItems" in item["result"])
+    assert "sample" in answer["result"]["contentItems"][0]["text"] and answer["result"]["success"]
+
+
+@pytest.mark.parametrize("setting", [{"HORIZON_CODEX_NATIVE_TOOLS": "0"}, {"CODEX_TEST_NO_DYNAMIC": "1"}])
+def test_codex_falls_back_to_json_tool_replies(tmp_path, setting):
+    registry = _codex_registry(tmp_path, **setting)
+    workspace = tmp_path / "workspace"
+    app = create_app(tmp_path / "horizon.sqlite", workspace, registry=registry)
+    (workspace / "example.txt").write_text("sample")
+    with TestClient(app, base_url="http://localhost") as client:
+        client.get("/api/config")
+        conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        client.put(f"/api/conversations/{conversation}/model", json={"provider": "codex", "model": "gpt-test"})
+        run_id = client.post(f"/api/conversations/{conversation}/runs", json={"content": "tool probe"}).json()["run"]["id"]
+        client.get(f"/api/runs/{run_id}/events").raise_for_status()
+        run = client.get(f"/api/runs/{run_id}").json()
+        assert run["run"]["status"] == "completed"
+        assert any(s["name"] == "read_file" and s["status"] == "succeeded" for s in run["steps"])
+        assert client.get(f"/api/conversations/{conversation}").json()["messages"][-1]["content"] == (
+            "Workspace receipt received")
+    assert registry.codex._native is False
+
+
+def test_context_update_sends_only_the_changed_tail():
+    from horizon.codex import _context_update, _matches
+
+    before = "Rules\nStay in the workspace.\nReceipts: []"
+    assert _context_update(before, before) == ""
+    update = _context_update(before, "Rules\nStay in the workspace.\nReceipts: [read_file]")
+    assert update.endswith("\nReceipts: [read_file]") and "Stay in" not in update
+    call = {"function": {"name": "read_file", "arguments": "{}"}}
+    assert _matches(("calls", [("read_file", "{}")]), {"role": "assistant", "content": "", "tool_calls": [call]})
+    assert not _matches(("calls", [("read_file", "{}")]), {"role": "assistant", "content": "Done"})
+    assert _matches(("text", "Done here"), {"role": "assistant", "content": "Done"})
 
 
 async def test_codex_rejects_api_key_auth_and_accepts_official_login(codex_registry, monkeypatch):
     codex = codex_registry.codex
 
     class ApiKeyServer:
+        closed = False
+
         async def request(self, method, params):
             assert method == "account/read"
             return {"account": {"type": "apiKey"}}
+
+        async def close(self):
+            self.closed = True
 
     @asynccontextmanager
     async def api_key_server():
         yield ApiKeyServer(), ""
 
+    async def api_key_spawn():
+        return ApiKeyServer(), tempfile.TemporaryDirectory()
+
     with monkeypatch.context() as patch:
-        patch.setattr(codex, "app_server", api_key_server)
+        patch.setattr(codex, "_spawn", api_key_spawn)
         with pytest.raises(ProviderError, match="Connect your ChatGPT account"):
             await codex_registry.resolve("codex").complete([{"role": "user", "content": "Hi"}])
 
@@ -142,3 +248,361 @@ async def test_codex_rejects_api_key_auth_and_accepts_official_login(codex_regis
 
     monkeypatch.setattr(codex, "app_server", api_key_server)
     assert (await codex.describe(refresh=True))["connection"] == "sign_in"
+
+
+def _queued_session(messages):
+    import asyncio
+
+    from horizon.codex import _Session
+
+    queue = asyncio.Queue()
+    for message in messages:
+        queue.put_nowait(message)
+    return _Session("t1", "m", "", queue, "", turn_id="turn-1")
+
+
+async def test_tool_call_followed_by_usage_returns_instead_of_hanging():
+    import asyncio
+
+    from horizon.codex import Codex
+
+    call = {"id": 7, "method": "item/tool/call",
+            "params": {"turnId": "turn-1", "callId": "c1", "tool": "read_file", "arguments": {"path": "a"}}}
+    usage = {"method": "thread/tokenUsage/updated",
+             "params": {"turnId": "turn-1", "tokenUsage": {"last": {"inputTokens": 900, "outputTokens": 20,
+                                                                     "totalTokens": 920}}}}
+    session = _queued_session([call, usage])
+    reply = await asyncio.wait_for(Codex({})._collect(session), 5)
+    assert [item["function"]["name"] for item in reply["tool_calls"]] == ["read_file"]
+    assert reply["usage"]["prompt_tokens"] == 900  # The step's own usage, not left for the next step.
+
+    # The next step skips a late usage update from the step before and reports its own.
+    session.pending, session.resumed = [], True
+    done = {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}
+    answer = {"method": "item/completed", "params": {"turnId": "turn-1",
+                                                      "item": {"type": "agentMessage", "text": "Done"}}}
+    late = json.loads(json.dumps(usage))
+    own = json.loads(json.dumps(usage))
+    own["params"]["tokenUsage"]["last"]["inputTokens"] = 1500
+    for message in (late, answer, own, done):
+        session.queue.put_nowait(message)
+    reply = await asyncio.wait_for(Codex({})._collect(session, continuing=True), 5)
+    assert reply["content"] == "Done" and reply["usage"]["prompt_tokens"] == 1500
+
+
+async def test_spaced_usage_notices_do_not_extend_tool_call_deadline(monkeypatch):
+    import asyncio
+
+    import horizon.codex as codex
+
+    monkeypatch.setattr(codex, "TOOL_CALL_GRACE", 0.2)
+    call = {"id": 7, "method": "item/tool/call",
+            "params": {"turnId": "turn-1", "callId": "c1", "tool": "read_file", "arguments": {}}}
+    usage = {"method": "thread/tokenUsage/updated", "params": {"turnId": "turn-1", "tokenUsage": {}}}
+    session = _queued_session([call])
+
+    async def notices():
+        for _ in range(5):
+            await asyncio.sleep(0.12)
+            session.queue.put_nowait(usage)
+
+    producer = asyncio.create_task(notices())
+    started = asyncio.get_running_loop().time()
+    reply = await codex.Codex({})._collect(session)
+    elapsed = asyncio.get_running_loop().time() - started
+    await producer
+    assert len(reply["tool_calls"]) == 1
+    assert elapsed < 0.35
+
+
+async def test_app_server_close_bounds_wait_and_context_cleans_workdir(monkeypatch):
+    import asyncio
+
+    import horizon.codex as codex
+
+    monkeypatch.setattr(codex, "PROCESS_WAIT_TIMEOUT", 0.01)
+    class Process:
+        returncode = None
+
+        def kill(self):
+            pass
+
+        async def wait(self):
+            await asyncio.Event().wait()
+
+    class Reader:
+        def cancel(self):
+            pass
+
+        def __await__(self):
+            async def done():
+                return None
+            return done().__await__()
+
+    server = object.__new__(codex.AppServer)
+    server._reader = Reader()
+    server.process = Process()
+    await asyncio.wait_for(server.close(), 0.2)
+
+    class SlowClose:
+        async def close(self):
+            await asyncio.sleep(0.02)
+
+    provider = codex.Codex({})
+    workdir = tempfile.TemporaryDirectory()
+    path = workdir.name
+
+    async def spawn():
+        return SlowClose(), workdir
+
+    monkeypatch.setattr(provider, "_spawn", spawn)
+    async with provider.app_server():
+        pass
+    assert not os.path.exists(path)
+
+
+async def test_discard_server_cleans_workdir_when_close_raises():
+    import horizon.codex as codex
+
+    class RaisingClose:
+        async def close(self):
+            raise RuntimeError("close failed")
+
+    provider = codex.Codex({})
+    workdir = tempfile.TemporaryDirectory()
+    path = workdir.name
+    provider._server, provider._workdir = RaisingClose(), workdir
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        await provider._discard_server()
+    assert not os.path.exists(path)
+
+
+def test_threads_are_not_shared_by_conversations_that_only_end_alike():
+    from horizon.codex import _history_key
+
+    one = [{"role": "user", "content": "fix it"}, {"role": "assistant", "content": "Which file?"},
+           {"role": "user", "content": "go"}]
+    two = [{"role": "user", "content": "add docs"}, {"role": "assistant", "content": "Sure?"},
+           {"role": "user", "content": "go"}]
+    assert _history_key(one) != _history_key(two) and _history_key(one) == _history_key(list(one))
+    # In a tool run, call ids name the run, so trimming older messages keeps the key.
+    calls = [{"role": "user", "content": "go"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "call_abc_chat_0"}]},
+             {"role": "tool", "tool_call_id": "call_abc_chat_0", "content": "x"},
+             {"role": "assistant", "content": "", "tool_calls": [{"id": "call_abc_chat_1"}]}]
+    other_run = [dict(item) for item in calls]
+    other_run[3] = {"role": "assistant", "content": "", "tool_calls": [{"id": "call_def_chat_1"}]}
+    assert _history_key([calls[0], calls[3]]) == _history_key(calls[:1] + calls[3:])
+    assert _history_key(calls) != _history_key(other_run)
+
+
+async def test_released_thread_answers_waiting_calls_and_never_hangs(monkeypatch):
+    import asyncio
+
+    import horizon.codex as codex
+
+    monkeypatch.setattr(codex, "RELEASE_TIMEOUT", 0.2)
+
+    class Silent:
+        closed = False
+
+        def __init__(self):
+            self.responses = []
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def respond(self, ident, result):
+            self.responses.append((ident, result["success"]))
+
+        async def request(self, method, params=None):
+            await asyncio.Event().wait()  # Never answered.
+
+    provider, server = codex.Codex({}), Silent()
+    session = _queued_session([])
+    session.pending = [{"id": 3}, {"id": 4}]
+    provider._forget(server, session)
+    await asyncio.wait_for(asyncio.gather(*provider._background), 2)
+    assert server.responses == [(3, False), (4, False)] and session.pending == []
+
+
+async def test_close_stops_the_child_before_waiting_on_release_tasks():
+    import asyncio
+
+    import horizon.codex as codex
+
+    provider, stopped = codex.Codex({}), asyncio.Event()
+
+    class Server:
+        async def close(self):
+            stopped.set()
+
+    provider._server = Server()
+    provider._in_background(stopped.wait())  # A release that only ends once the child is gone.
+    await asyncio.wait_for(provider.close(), 2)
+
+
+def test_withdrawn_context_or_history_starts_a_fresh_thread():
+    from horizon.codex import _digest, _Session, _withdrawn, Codex
+
+    memory = "Rules\nMemory: tests pass (verified)\nReceipts: []"
+    assert _withdrawn(memory, "Rules\nReceipts: []")  # A removed verification memory.
+    assert not _withdrawn(memory, "Rules\nMemory: tests pass (verified)\nReceipts: [1]")  # Rewritten in place.
+    assert not _withdrawn(memory, memory + "\nPlan: step 2")  # Only added.
+    history = [{"role": "user", "content": "go"}]
+    session = _Session("t1", "m", "", None, memory, digest=_digest(history))
+    anchor = {"role": "assistant", "content": "Which file?"}
+    assert not Codex._stale(session, memory, history, anchor)
+    assert Codex._stale(session, "Rules\nReceipts: []", history, anchor)
+    assert Codex._stale(session, memory, [{"role": "user", "content": "go (edited)"}], anchor)
+
+
+def test_tool_results_only_answer_the_run_that_owns_the_thread():
+    from horizon.codex import _digest, _Session, Codex
+
+    session = _Session("t1", "m", "", None, "", digest=_digest([]), owner="call_aaa_chat", pending=[{"id": 1}])
+    mine = {"role": "assistant", "tool_calls": [{"id": "call_aaa_chat_3"}]}
+    theirs = {"role": "assistant", "tool_calls": [{"id": "call_bbb_chat_3"}]}
+    mixed = {"role": "assistant", "tool_calls": [{"id": "call_aaa_chat_3"}, {"id": "call_bbb_chat_4"}]}
+    assert not Codex._stale(session, "", [], mine)
+    assert Codex._stale(session, "", [], theirs) and Codex._stale(session, "", [], mixed)
+
+
+def test_nonzero_exit_is_reported_to_codex_as_failure():
+    from horizon.codex import _failed
+
+    assert _failed(json.dumps({"returncode": 1, "stdout": "1 failed"}))
+    assert _failed(json.dumps({"timed_out": True})) and _failed(json.dumps({"outcome": "failed"}))
+    assert not _failed(json.dumps({"returncode": 0, "stdout": "ok"})) and not _failed("plain text")
+
+
+async def test_json_fallback_decodes_long_arguments_before_clipping():
+    import asyncio
+
+    from horizon.codex import _reply, Codex
+    from horizon.providers import MAX_CONTENT_CHARS
+
+    patch = "x" * (MAX_CONTENT_CHARS + 5_000)
+    answer = json.dumps({"content": "", "tool_calls": [{"name": "apply_patch",
+                                                        "arguments": json.dumps({"patch": patch})}]})
+    session = _queued_session([
+        {"method": "item/completed", "params": {"turnId": "turn-1", "item": {"type": "agentMessage", "text": answer}}},
+        {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}])
+    reply = await asyncio.wait_for(Codex({})._collect(session, clip=False), 5)
+    calls = _reply(reply["content"], reply["usage"], [{"type": "function"}], "turn-1")["tool_calls"]
+    assert json.loads(calls[0]["function"]["arguments"])["patch"] == patch
+
+
+async def test_token_usage_counts_every_update_once():
+    import asyncio
+
+    from horizon.codex import Codex
+
+    def update(last, total):
+        return {"method": "thread/tokenUsage/updated", "params": {"turnId": "turn-1", "tokenUsage": {
+            "last": {"inputTokens": last - 10, "outputTokens": 10, "totalTokens": last},
+            "total": {"inputTokens": total - 20, "outputTokens": 20, "totalTokens": total}}}}
+
+    answer = {"method": "item/completed", "params": {"turnId": "turn-1",
+                                                      "item": {"type": "agentMessage", "text": "Done"}}}
+    done = {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}
+    session = _queued_session([update(100, 100), update(150, 250), answer, done])
+    reply = await asyncio.wait_for(Codex({})._collect(session), 5)
+    # Both requests count; the prompt size is the latest request's, for Runtime's chars-per-token estimate.
+    assert reply["usage"] == {"prompt_tokens": 140, "completion_tokens": 20, "total_tokens": 250}
+    session.turn_id = "turn-1"
+    for message in (update(60, 310), answer, done):
+        session.queue.put_nowait(message)
+    reply = await asyncio.wait_for(Codex({})._collect(session), 5)
+    assert reply["usage"]["total_tokens"] == 60  # Only what this reply spent.
+
+
+async def test_identical_runs_never_share_a_codex_thread():
+    import asyncio
+
+    from horizon.codex import Codex, RUN_ID
+
+    class Server:
+        closed = False
+
+        def __init__(self):
+            self.count, self.responses = 0, []
+
+        def subscribe(self, thread_id):
+            return asyncio.Queue()
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def respond(self, ident, result):
+            self.responses.append((ident, result["contentItems"][0]["text"]))
+
+        async def request(self, method, params=None):
+            if method == "thread/start":
+                self.count += 1
+                return {"thread": {"id": f"thread-{self.count}"}}
+            return {"turn": {"id": "turn-1"}}
+
+    provider, server = Codex({}), Server()
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    prompt = [{"role": "system", "content": "S"}, {"role": "user", "content": "same prompt"}]
+
+    async def first_step(run_id):
+        RUN_ID.set(run_id)
+        task = asyncio.ensure_future(provider._native_turn(server, prompt, tools, "m"))
+        while not provider._sessions or provider._sessions[-1].run_id != run_id:
+            await asyncio.sleep(0)
+        session = provider._sessions[-1]
+        await asyncio.sleep(0)
+        session.queue.put_nowait({"id": 10 + len(provider._sessions), "method": "item/tool/call", "params": {
+            "turnId": "turn-1", "callId": "c", "tool": "read_file", "arguments": "{}"}})
+        return await asyncio.wait_for(task, 5)
+
+    a, b = await asyncio.gather(asyncio.create_task(first_step("a")), asyncio.create_task(first_step("b")))
+    assert {s.thread_id for s in provider._sessions} == {"thread-1", "thread-2"}
+    assert {s.run_id for s in provider._sessions} == {"a", "b"}
+    # Run b's follow-up carries the same transcript shape as a's; it may only match b's own thread.
+    for run_id, reply in (("b", b), ("a", a)):
+        RUN_ID.set(run_id)
+        history = [prompt[1], {"role": "assistant", "content": "", "tool_calls": reply["tool_calls"]},
+                   {"role": "tool", "tool_call_id": reply["tool_calls"][0]["id"], "content": "x"}]
+        session, _, _ = provider._resume(history, tools, "m")
+        assert session.run_id == run_id
+        session.busy = False
+    RUN_ID.set("c")
+    assert provider._resume(history, tools, "m") == (None, None, None)
+
+
+async def test_late_tool_call_is_refused_instead_of_leaking_into_the_next_step():
+    from horizon.codex import Codex
+
+    class Server:
+        def __init__(self):
+            self.responses = []
+
+        async def respond(self, ident, result):
+            self.responses.append((ident, result["success"]))
+
+    late = {"id": 9, "method": "item/tool/call", "params": {"turnId": "turn-1", "callId": "late"}}
+    other = {"method": "item/completed", "params": {"turnId": "turn-1", "item": {"type": "agentMessage", "text": "x"}}}
+    session = _queued_session([late, other])
+    server = Server()
+    await Codex._refuse_late_calls(server, session)
+    assert server.responses == [(9, False)]
+    assert session.queue.qsize() == 1 and session.queue.get_nowait() is other
+
+
+def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_threads_may_not():
+    from horizon.codex import RUN_ID, Codex, _Session, _history_key
+
+    history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Done"},
+               {"role": "user", "content": "more"}]
+    provider = Codex({})
+    session = _Session("t1", "m", "[]", None, "", anchor=("text", "Done"), user_key=_history_key(history[:1]),
+                       run_id="a")
+    provider._sessions.append(session)
+    RUN_ID.set("b")
+    assert provider._resume(history, [], "m")[0] is session and session.run_id == "b"
+    session.busy, session.run_id, session.anchor, session.pending = False, "a", ("calls", []), [{"id": 1}]
+    assert provider._resume(history, [], "m")[0] is None
