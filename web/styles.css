@@ -426,7 +426,6 @@ kbd { font-family: inherit; color: #77746d; font-size: 10px; border: 1px solid #
 .task-setup { display: grid; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .task-setup label { display: grid; gap: 4px; font-size: 12px; }
 .task-setup input,.task-setup select { width: 100%; min-width: 0; background: #201f1d; color: inherit; border: 1px solid #504438; border-radius: 5px; padding: 6px; font: inherit; }
-.task-repo-add { display: flex; gap: 6px; }
 .commitment-section { padding-top: 4px; }
 .commitment-section h3 { margin: 6px 0 8px; color: #d1ccc3; font-size: 13px; font-weight: 600; }
 .commitment-card { padding: 9px; margin: 6px 0; border: 1px solid #302f2b; border-radius: 7px; background: #1a1a18; }

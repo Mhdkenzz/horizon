@@ -27,7 +27,7 @@ include = ["horizon*"]
 horizon = ["skills/*/SKILL.md", "evals/*.json"]
 
 [tool.setuptools.data-files]
-"share/horizon/web" = ["web/index.html", "web/styles.css"]
+"share/horizon/web" = ["web/index.html", "web/styles.css", "web/workspace.css"]
 "share/horizon/web/src" = ["web/src/*.js"]
 
 [tool.pytest.ini_options]

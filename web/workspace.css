@@ -1,0 +1,71 @@
+/* Right-hand workspace panel: sections, cards, pills, chips. Loaded after styles.css. */
+.context-panel { background: linear-gradient(180deg, #171716 0%, #141413 100%); }
+.context-header { padding: 20px 18px 14px; }
+.context-header h2 { font-size: 15px; }
+.context-tabs { padding-inline: 10px; }
+.context-tab { font-weight: 500; letter-spacing: -.005em; }
+
+/* No visible scroll bars; still scrollable. */
+.context-panel, .context-panel * { scrollbar-width: none; -ms-overflow-style: none; }
+.context-panel *::-webkit-scrollbar, .context-panel::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.context-body { padding: 14px 14px 24px; display: flex; flex-direction: column; gap: 10px; overscroll-behavior: contain; }
+
+/* Section header */
+.ws-head, .task-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 2px 2px; }
+.ws-head h3, .task-heading h3, .commitment-section h3, .task-subheading, .task-setup h3 {
+  margin: 0; font-size: 10px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: #8c887f; }
+.ws-count { min-width: 20px; padding: 1px 7px; text-align: center; font-size: 10px; font-weight: 600; color: #b9b4aa; background: #232321; border: 1px solid #302f2b; border-radius: 99px; }
+.ws-section { display: flex; flex-direction: column; gap: 8px; }
+.commitment-section { padding-top: 0; }
+.task-subheading { margin: 14px 2px 2px; }
+.ws-note { margin: 0 2px; color: #7f7b73; font-size: 11px; line-height: 1.5; }
+.context-intro { padding: 10px 12px; margin: 0; border: 1px dashed #302f2b; border-radius: 10px; background: #181817; text-align: left; color: #86827a; font-size: 12px; }
+
+/* Status pills */
+.ws-pill, .task-heading span { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; font-size: 10px; font-weight: 600; letter-spacing: .03em; text-transform: capitalize; color: #c49a6f; background: #2a211a; border: 1px solid #45362a; border-radius: 99px; }
+.ws-pill::before, .task-heading span::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.ws-pill.is-completed, .ws-pill.is-done, .ws-pill.is-ok, .ws-pill.is-success { color: #9abb8b; background: #1c2419; border-color: #34452e; }
+.ws-pill.is-failed, .ws-pill.is-error, .ws-pill.is-cancelled, .ws-pill.is-interrupted { color: #d18b80; background: #2a1c1a; border-color: #503029; }
+.ws-pill.is-running { color: #e2a176; }
+
+/* Cards */
+.commitment-card, .task-check, .run-history-item, .task-result, .task-setup {
+  border: 1px solid #2f2d29; border-radius: 10px; background: #1a1a18; }
+.commitment-card { margin: 0; padding: 10px 12px; }
+.commitment-card > p { font-size: 12px; color: #d3cfc7; }
+.task-checklist { gap: 8px; margin: 0; }
+.task-check { padding: 10px 12px; gap: 4px; }
+.task-result { margin: 0; padding: 0; overflow: hidden; }
+.task-result + .task-result { margin-top: 0; }
+.task-result-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; font-size: 12px; color: #d3cfc7; border-bottom: 1px solid #292825; }
+.task-result-head strong { font-weight: 600; overflow-wrap: anywhere; }
+.task-result .tool-output { margin: 0; max-height: 160px; overflow: auto; border: 0; border-radius: 0; background: #141413; padding: 10px 12px; font-size: 11px; }
+.task-result > .small-primary { margin: 8px 12px 10px; }
+.task-diff { max-height: 20rem; }
+
+/* Run history: always-visible list */
+.run-history-panel { margin: 0; }
+.run-history { margin: 0; gap: 6px; }
+.run-history-item { padding: 9px 12px; gap: 3px; font-size: 12px; transition: border-color .15s, background .15s; }
+.run-history-item:hover { background: #20201e; }
+.run-history-item.is-current { border-color: #7a5a3f; background: #211c18; }
+.run-history-export { border-radius: 10px; border-color: #2f2d29; color: #a8a49b; }
+.run-history-export:hover { color: var(--text); border-color: #4a4034; }
+
+/* Next-run setup */
+.task-setup { padding: 12px; margin-top: 4px; gap: 10px; border-top: 1px solid #2f2d29; }
+.task-setup .ws-head { margin: 0; }
+.ws-field, .task-setup label { display: grid; gap: 6px; font-size: 12px; color: #b5b0a6; }
+.ws-label { font-size: 11px; color: #8c887f; }
+.task-setup input { background: #141413; border: 1px solid #38342e; border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+.task-setup input:focus, .commitment-form input:focus { outline: 0; border-color: #7a5a3f; }
+.commitment-form input { padding: 9px 10px; border-radius: 8px; font-size: 12px; }
+.commitment-form { margin: 0; }
+.task-memory-override-help { margin: 0; font-size: 11px; }
+
+/* Segmented control / chips replace dropdowns */
+.ws-segmented { display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; background: #141413; border: 1px solid #2f2d29; border-radius: 10px; }
+.ws-chip { flex: 1 1 auto; padding: 6px 10px; border: 0; border-radius: 7px; background: transparent; color: #8f8b83; font: inherit; font-size: 12px; cursor: pointer; transition: background .15s, color .15s; }
+.ws-chip:hover:not(:disabled) { color: var(--text); }
+.ws-chip[aria-checked="true"] { background: #2a211a; color: #e2a176; box-shadow: inset 0 0 0 1px #45362a; }
+.ws-chip:disabled { opacity: .55; cursor: default; }

@@ -7,6 +7,11 @@ function button(text, action, disabled = false) {
   return node;
 }
 
+function sectionHead(title, count = null) {
+  return el("header", { class: "ws-head" }, el("h3", {}, title),
+    count === null || count === "" ? null : el("span", { class: "ws-count" }, String(count)));
+}
+
 function pretty(value) {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
@@ -14,12 +19,12 @@ function pretty(value) {
 export function createTaskPanel({ changed, notice, resume, getConversationId = () => null,
   getDraftKey = getConversationId, canConfigureRun = () => true }) {
   let id = null, detail = null, checklist = null, review = null, task = null, pending = false, confirmingDiscard = false, discardTimer = null;
-  let sequence = 0, repositories = [], agents = [], configurationPromise = null, configurationLoadedAt = 0, lastRunLoadAt = 0;
+  let sequence = 0, agents = [], configurationPromise = null, configurationLoadedAt = 0, lastRunLoadAt = 0;
   let commitmentConversationId = null, commitments = [], commitmentsLoaded = false, commitmentLoading = false;
   let commitmentRequest = 0, commitmentError = "";
   let history = [], historyTotal = 0, historyConversationId = null, historyRequest = 0;
   let uncertain = [], uncertainRun = null, uncertainKnown = false;
-  const draft = { repository: "", directory: "", verification: "", agent: "" };
+  const draft = { agent: "" };
   const commitmentDrafts = new Map();
   const overrideDrafts = new Map();
 
@@ -144,9 +149,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       exportButton.addEventListener("click", () => downloadExport(run.id));
       list.append(el("li", {}, open, exportButton));
     }
-    container.append(el("details", { class: "run-history-panel", open: history.length > 1 },
-      el("summary", {}, `Run history (${historyTotal || history.length})`), list,
-      historyTotal > history.length ? el("p", { class: "context-intro" },
+    container.append(el("section", { class: "ws-section run-history-panel" },
+      sectionHead("Run history", historyTotal || history.length), list,
+      historyTotal > history.length ? el("p", { class: "ws-note" },
         `Showing the newest ${history.length}. Use horizon run export or the CLI for older runs.`) : null));
   }
 
@@ -154,12 +159,10 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     if (!force && configurationPromise) return configurationPromise;
     if (!force && configurationLoadedAt && Date.now() - configurationLoadedAt < 15000) return;
     if (force) configurationLoadedAt = 0;
-    const request = Promise.all([api.repositories(), api.agents()]).then(([repos, profiles]) => {
+    const request = api.agents().then(profiles => {
       if (configurationPromise !== request) return;
-      repositories = repos.repositories;
       agents = profiles.agents;
       if (!agents.some(item => item.name === draft.agent)) draft.agent = "";
-      if (!repositories.some(item => item.id === draft.repository)) draft.repository = "";
       configurationLoadedAt = Date.now();
       changed();
     }).finally(() => {
@@ -169,21 +172,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     return request;
   }
 
-  async function prepare(mode) {
-    const payload = draft.agent ? { agent: draft.agent } : {};
-    if (!draft.repository || mode === "room") return payload;
-    if (draft.verification.trim()) {
-      let argv;
-      try { argv = JSON.parse(draft.verification); }
-      catch { throw new Error("Enter the verification command as a JSON array of arguments."); }
-      if (!Array.isArray(argv) || !argv.length || argv.some(value => typeof value !== "string" || !value.trim())) {
-        throw new Error("Enter a non-empty verification command as a JSON array of strings.");
-      }
-      payload.verification = argv;
-    }
-    payload.mode = "coding";
-    payload.task_id = (await api.createTask(draft.repository)).task.id;
-    return payload;
+  // Runs always use the chat workspace; the repository picker was removed from the panel.
+  async function prepare() {
+    return draft.agent ? { agent: draft.agent } : {};
   }
 
   function trackCommitments(conversationId) {
@@ -219,7 +210,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
   }
 
   function renderCommitments(container, conversationId, busy) {
-    container.append(el("section", { class: "commitment-section" }, el("h3", {}, "Commitments")));
+    container.append(el("section", { class: "commitment-section ws-section" }, sectionHead("Commitments")));
     trackCommitments(conversationId);
     if (!conversationId) {
       container.append(el("p", { class: "context-intro" }, "Start a conversation to track open commitments."));
@@ -272,9 +263,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     renderHistory(container);
     const criteria = checklist ?? detail?.criteria ?? [];
     if (id || criteria.length) {
-      const heading = el("div", { class: "task-heading" },
+      const heading = el("div", { class: "task-heading ws-head" },
         el("h3", {}, "Acceptance criteria"),
-        detail?.run ? el("span", {}, detail.run.status) : null);
+        detail?.run ? el("span", { class: `ws-pill is-${detail.run.status}` }, detail.run.status) : null);
       container.append(heading);
       if (criteria.length) {
         const list = el("ol", { class: "task-checklist" });
@@ -295,8 +286,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       if (steps.length) {
         container.append(el("h3", { class: "task-subheading" }, "Tool results"));
         for (const step of steps) {
-          const result = el("details", { class: "task-result", id: `step-${step.id}` },
-            el("summary", {}, `${step.name} · ${step.status}`),
+          const result = el("div", { class: "task-result", id: `step-${step.id}` },
+            el("div", { class: "task-result-head" }, el("strong", {}, step.name),
+              el("span", { class: `ws-pill is-${step.status}` }, step.status)),
             el("pre", { class: "tool-output" }, pretty(step.result ?? step.input)));
           if (step.result?.artifact) {
             result.append(button("Load full output", async event => {
@@ -343,39 +335,15 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       }
     }
 
-    const setup = el("section", { class: "task-setup" }, el("h3", {}, "Next run"));
-    if (canConfigureRun()) {
-      const select = el("select", { "aria-label": "Repository", disabled: busy },
-        el("option", { value: "" }, "Chat workspace"),
-        ...repositories.map(repo => el("option", { value: repo.id }, repo.path)));
-      select.value = draft.repository;
-      select.addEventListener("change", () => { draft.repository = select.value; changed(); });
-      setup.append(el("label", {}, "Repository", select));
-      const path = el("input", { "aria-label": "Repository path", placeholder: "/path/to/repo", value: draft.directory, disabled: busy });
-      path.addEventListener("input", () => { draft.directory = path.value; });
-      setup.append(el("div", { class: "task-repo-add" }, path,
-        button("Add", () => call(async () => {
-          const value = await api.registerRepo(draft.directory.trim());
-          draft.repository = value.repository.id;
-          draft.directory = "";
-          repositories = [...repositories.filter(repo => repo.id !== value.repository.id), value.repository];
-          changed();
-          await configuration(true);
-        }), busy || pending)));
-      if (draft.repository) {
-        const verify = el("input", { "aria-label": "Verification command", placeholder: '["python3", "-m", "unittest"]',
-          value: draft.verification, disabled: busy });
-        verify.addEventListener("input", () => { draft.verification = verify.value; });
-        setup.append(el("label", {}, "Verification command (JSON arguments)", verify));
+    const setup = el("section", { class: "task-setup ws-section" }, sectionHead("Next run"));
+    if (canConfigureRun() && agents.length) {
+      const group = el("div", { class: "ws-segmented", role: "radiogroup", "aria-label": "Agent profile" });
+      for (const [value, label] of [["", "Default"], ...agents.map(agent => [agent.name, agent.name])]) {
+        const chip = el("button", { type: "button", role: "radio", class: "ws-chip", "aria-checked": String(draft.agent === value), disabled: busy }, label);
+        chip.addEventListener("click", () => { draft.agent = value; changed(); });
+        group.append(chip);
       }
-      if (agents.length) {
-        const profile = el("select", { "aria-label": "Agent profile", disabled: busy },
-          el("option", { value: "" }, "Default agent"),
-          ...agents.map(agent => el("option", { value: agent.name }, agent.name)));
-        profile.value = draft.agent;
-        profile.addEventListener("change", () => { draft.agent = profile.value; });
-        setup.append(el("label", {}, "Agent profile", profile));
-      }
+      setup.append(el("div", { class: "ws-field" }, el("span", { class: "ws-label" }, "Agent profile"), group));
     }
     const key = getDraftKey();
     const overrides = el("input", { type: "text", value: overrideDrafts.get(key) ?? "", placeholder: "e.g. preferred_editor, deploy_target", "aria-label": "Memory keys to override for the next run", disabled: busy });
