@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .tools import Toolbox
+from .tools import Toolbox, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
@@ -526,7 +526,7 @@ class CodingTools(Toolbox):
                     raise
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:
-                bubblewrap = shutil.which("bwrap")
+                bubblewrap = trusted_executable("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
                 # Validate the mounts again just before launch, so a path changed since the run was

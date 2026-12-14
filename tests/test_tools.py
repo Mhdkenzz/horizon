@@ -162,3 +162,18 @@ def test_workspace_overlapping_state_directory_is_rejected(tmp_path):
         create_app(db_path=tmp_path / "state" / "dev-v1.sqlite3", workspace=tmp_path / "state")
     with pytest.raises(ValueError, match="must not contain"):
         create_app(db_path=tmp_path / "state" / "dev-v1.sqlite3", workspace=tmp_path)
+
+
+def test_launchers_resolve_from_trusted_dirs_not_path(tmp_path, monkeypatch):
+    import os
+    from horizon.tools import trusted_executable
+    fake = tmp_path / "bwrap"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    found = trusted_executable("bwrap")
+    assert found is None or (os.path.isabs(found) and not found.startswith(str(tmp_path)))
+    monkeypatch.setenv("HORIZON_BWRAP_PATH", str(fake))
+    assert trusted_executable("bwrap") == str(fake)
+    monkeypatch.setenv("HORIZON_BWRAP_PATH", "bwrap")
+    assert trusted_executable("bwrap") is None

@@ -621,12 +621,29 @@ class Toolbox:
             pass
 
 
+TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin")
+
+
+def trusted_executable(name: str) -> str | None:
+    """Absolute path of a launcher from fixed system directories, never from the inherited PATH.
+
+    HORIZON_<NAME>_PATH (for example HORIZON_BWRAP_PATH) may name an absolute executable explicitly.
+    """
+    override = os.environ.get(f"HORIZON_{name.upper()}_PATH")
+    if override:
+        return override if os.path.isabs(override) and os.access(override, os.X_OK) else None
+    for directory in TRUSTED_BIN_DIRS:
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def _limited(argv, limits):
     """Prefix argv with prlimit. Each limit is clamped to this process's hard limit, so a request above
     what the service may grant lowers to that ceiling instead of failing before the check starts."""
     import resource
-    import shutil as _shutil
-    prlimit = _shutil.which("prlimit")
+    prlimit = trusted_executable("prlimit")
     if not prlimit:
         raise ValueError("prlimit (util-linux) is required for sandbox resource limits")
     table = {"memory_mb": ("--as", resource.RLIMIT_AS, 1024 * 1024),
