@@ -57,7 +57,7 @@ function buildShell() {
   const sidebarHeading = el("div", { class: "sidebar-section-label", id: "sidebar-heading" }, "RECENT");
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
   const workspaceToggle = el("button", { class: "workspace-chip", type: "button", id: "workspace-label", "aria-label": "Toggle workspace context" }, el("span", { class: "online-dot" }), el("span", {}, "Workspace"));
-  const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
+  const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")), el("button", { class: "provider-info", type: "button", id: "logout", "aria-label": "Sign out" }, icon("settings", 17), el("span", {}, "Sign out")));
   sidebar.append(brand, modeSwitch, newChat, sidebarHeading, convList, sideBottom);
 
   const main = el("main", { class: "main-column" });
@@ -1609,6 +1609,7 @@ ui.tasksTab.parentElement.addEventListener("keydown", event => {
   tabs[next].click();
 });
 document.querySelector("#provider-info").addEventListener("click", settings.open);
+document.querySelector("#logout").addEventListener("click", () => api.logout());
 ui.menuBtn.addEventListener("click", () => setSidebarOpen(!ui.sidebar.classList.contains("is-open")));
 document.addEventListener("click", event => { if (window.innerWidth <= 760 && ui.sidebar.classList.contains("is-open") && !event.target.closest("#sidebar") && !event.target.closest("#menu-toggle")) setSidebarOpen(false); });
 window.addEventListener("resize", () => setSidebarOpen(ui.sidebar.classList.contains("is-open")));

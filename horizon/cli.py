@@ -143,9 +143,17 @@ class Client:
                 or address.path not in {"", "/"} or address.query or address.fragment or not self.loopback(host)):
             raise ValueError("Horizon URL must be a loopback HTTP origin")
         self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=45, trust_env=False)
-        credential = token or os.getenv("HORIZON_API_TOKEN")
+        credential = token or self.stored_token()
         if credential:
             self.http.headers["Authorization"] = f"Bearer {credential}"
+
+    @staticmethod
+    def stored_token():
+        from .api import read_api_token
+        try:
+            return read_api_token()
+        except (OSError, RuntimeError):
+            return None
 
     @staticmethod
     def loopback(host):
@@ -163,6 +171,9 @@ class Client:
                 detail = response.json().get("detail")
             except ValueError:
                 detail = None
+            if response.status_code == 401 and "Authorization" not in response.request.headers:
+                detail = ("Authentication required: no API token found. Set HORIZON_API_TOKEN or start "
+                          "the server so it creates its token file (see `horizon auth-token`)")
             raise ValueError(detail or f"HTTP {response.status_code}")
 
     def call(self, method, path, body=None, **params):

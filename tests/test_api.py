@@ -545,3 +545,72 @@ def test_expected_predecessor_requires_idempotency_request_id(tmp_path):
     })
     assert response.status_code == 422
     assert "request_id" in response.json()["detail"]
+
+
+def test_logout_invalidates_session_and_clears_cookie(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_API_TOKEN", "fixture-token")
+    client, _ = setup_client(tmp_path)
+    client.headers.pop("Authorization")
+    origin = {"Origin": "http://127.0.0.1:8787"}
+    assert client.post("/auth/login", json={"token": "fixture-token"}, headers=origin).status_code == 204
+    session = client.cookies.get("horizon_session")
+    assert client.get("/api/config").status_code == 200
+    out = client.post("/api/auth/logout", headers=origin)
+    assert out.status_code == 204
+    assert "horizon_session" in out.headers["set-cookie"] and "max-age=0" in out.headers["set-cookie"].lower()
+    client.cookies.set("horizon_session", session, path="/api")
+    assert client.get("/api/config").status_code == 401
+    assert client.post("/api/auth/logout", headers=origin).status_code == 401
+
+
+def test_docs_and_openapi_are_disabled_and_data_routes_need_auth(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_API_TOKEN", "fixture-token")
+    client, app = setup_client(tmp_path)
+    client.headers.pop("Authorization")
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code in {404, 401}
+        assert "openapi" not in client.get(path).text.lower()
+    public = {"/login", "/auth/login"}
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if path and not path.startswith("/api/") and path != "/" and path not in public:
+            raise AssertionError(f"unexpected unauthenticated route {path}")
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if path.startswith("/api/") and "{" not in path and "GET" in getattr(route, "methods", ()):
+            assert client.get(path).status_code == 401, path
+
+
+def test_cli_client_token_sources(tmp_path, monkeypatch):
+    from horizon.cli import Client
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    token_file = state / "api-token"
+    token_file.write_text("file-token\n")
+    token_file.chmod(0o600)
+    monkeypatch.setattr("horizon.api.state_root", lambda: state)
+    monkeypatch.setenv("HORIZON_API_TOKEN", "env-token")
+    assert Client("http://127.0.0.1:8787").http.headers["Authorization"] == "Bearer env-token"
+    monkeypatch.delenv("HORIZON_API_TOKEN")
+    assert Client("http://127.0.0.1:8787").http.headers["Authorization"] == "Bearer file-token"
+    token_file.unlink()
+    assert "Authorization" not in Client("http://127.0.0.1:8787").http.headers
+
+
+def test_cli_reports_missing_token_on_401(tmp_path, monkeypatch, capsys):
+    import httpx
+    from horizon.cli import main
+
+    monkeypatch.delenv("HORIZON_API_TOKEN", raising=False)
+    monkeypatch.setattr("horizon.api.state_root", lambda: tmp_path / "empty")
+    real = httpx.Client
+
+    def fake(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(lambda r: httpx.Response(401, json={"detail": "Authentication required"}))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", fake)
+    code = main(["send", "hello"])
+    assert code == 2
+    assert "no API token found" in capsys.readouterr().err

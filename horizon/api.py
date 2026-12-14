@@ -81,6 +81,15 @@ def _api_token(data: Path) -> str:
         os.close(directory_fd)
 
 
+def read_api_token() -> str | None:
+    """Token a client should use: the environment value, else the server's existing token file."""
+    configured = os.environ.get("HORIZON_API_TOKEN")
+    if configured:
+        return configured
+    data = state_root()
+    return _api_token(data) if (data / "api-token").exists() else None
+
+
 def _is_loopback(host: str | None) -> bool:
     if not host:
         return False
@@ -252,7 +261,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if codex:
             await codex.close()
 
-    app = FastAPI(title="Horizon", lifespan=lifespan)
+    app = FastAPI(title="Horizon", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.toolbox = store, toolbox
     app.state.registry, app.state.runtime = registry, runtime
     app.state.ledger, app.state.workspaces = ledger, workspaces
@@ -322,6 +331,15 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         browser_sessions[hashlib.sha256(session.encode()).digest()] = expiry.timestamp()
         response.set_cookie("horizon_session", session, httponly=True, samesite="strict", path="/api",
                             secure=request.url.scheme == "https")
+        return _security_headers(response)
+
+    @app.post("/api/auth/logout", status_code=204)
+    async def browser_logout(request: Request):
+        _write_guard(request)
+        browser_sessions.pop(hashlib.sha256(request.cookies.get("horizon_session", "").encode()).digest(), None)
+        response = Response(status_code=204)
+        response.delete_cookie("horizon_session", httponly=True, samesite="strict", path="/api",
+                               secure=request.url.scheme == "https")
         return _security_headers(response)
 
     @app.get("/api/config")

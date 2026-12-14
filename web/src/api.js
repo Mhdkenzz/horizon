@@ -25,6 +25,7 @@ function normalizeConversation(body) {
   };
 }
 export const api = {
+  async logout() { await request("/auth/logout", { method: "POST" }).catch(() => {}); location.replace("/login"); },
   async config(refresh = false) {
     const raw = await request(refresh ? "/config?refresh=true" : "/config", { cache: "no-store" });
     return { providers: listFrom(raw, "providers").map(p => ({
