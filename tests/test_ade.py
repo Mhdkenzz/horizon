@@ -594,3 +594,17 @@ def test_builtin_skill_is_discovered_then_loaded_in_pages(tmp_path):
         detail = finish(client, start(client, content="Use the Horizon CLI to explain thread selection."))
         assert detail["run"]["status"] == "completed"
         assert [step["name"] for step in detail["steps"] if step["kind"] == "tool"] == ["load_skill", "load_skill"]
+
+
+def test_continuation_blocked_by_unknown_mutation(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "test-model", "chat", "do task", {})["id"]
+    ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+    assert ledger.recover() == 1
+    with pytest.raises(ValueError, match="unknown outcome"):
+        ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+    step = ledger.steps(run)[0]["id"]
+    ledger.resolve_step(run, step, "not_applied")
+    assert ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
