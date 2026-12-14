@@ -591,7 +591,8 @@ class Runtime:
                 "After each action compare its receipt to the checklist. Fix failures and verify again. "
                 "Never report success without evidence. The check_criterion tool links a criterion to a "
                 "step_id returned by a successful tool. For repository work use run_verification with "
-                "the criterion ids, then use its receipt with check_criterion. "
+                "the criterion ids; a passing run verifies criteria that carry their own check, and "
+                "check_criterion with its step_id is for the others. "
                 "For patches use standard git diff format with file headers and newline terminated hunks."
                 " Use replace_text with a unique before/after excerpt for a simple edit."
                 + (self._skill_directory(skills) if skills else "")
@@ -721,6 +722,10 @@ class Runtime:
                 schemas.append(schema("check_criterion", "Link observed evidence to an acceptance criterion",
                                       {key: {"type": "string"} for key in ("criterion_id", "step_id", "note")},
                                       ["criterion_id", "step_id", "note"]))
+        allow = getattr(profile, "tools_allow", None)
+        if allow is not None and isinstance(toolbox, CodingTools):
+            # Calls to anything outside the list are refused as not exposed, via the definitions below.
+            schemas = [item for item in schemas if item["function"]["name"] in allow]
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         calls_used = 0
         nudges = 0
@@ -1136,7 +1141,7 @@ class Runtime:
                         latest = old
             if latest is not None and latest["status"] == "succeeded":
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
-        verification_command, verification_error = None, None
+        verification_command, verification_error, named = None, None, []
         if name == "run_verification" and isinstance(toolbox, CodingTools):
             saved = {item["id"]: item for item in self.ledger.criteria(run_id)}
             named = [saved[item] for item in args.get("criteria", []) if item in saved]
@@ -1226,6 +1231,15 @@ class Runtime:
                     checked_at=checked.isoformat(timespec="microseconds").replace("+00:00", "Z"),
                     expires_at=expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
                     receipt_step_id=step, passed=passed)
+            if passed:
+                # One-step verify: the passing run is the real evidence for criteria bound to this check.
+                verified = []
+                for item in named:
+                    if item.get("check") and "error" not in self.ledger.check(
+                            run_id, item["id"], step, "Bound check passed (exit 0)"):
+                        verified.append(item["id"])
+                if verified:
+                    result = {**result, "verified_criteria": verified}
             return {**result, "step_id": step}
         if len(encode(result)) > 1800:
             receipt = {key: value for key, value in result.items() if key in {

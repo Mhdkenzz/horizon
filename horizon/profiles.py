@@ -17,11 +17,16 @@ from typing import Any, Mapping
 SMALL_MODEL_GUIDANCE = (
     "Work in small steps and make exactly one tool call per reply through the tool-calling interface. "
     "For repository tasks: read the files the task names, change them with replace_text, run "
-    "run_verification with every criterion id, then call check_criterion once per criterion with the "
-    "step_id from the successful run_verification result. Finish with a one-line summary and no tool call.")
+    "run_verification with every criterion id. A passing run_verification of a criterion's own check "
+    "verifies that criterion by itself; call check_criterion with the step_id from the successful result "
+    "only for criteria it reports as not verified. Finish with a one-line summary and no tool call.")
+
+# The few coding tools a small model needs; every extra schema costs it context and turns.
+SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "run_verification",
+                     "check_criterion")
 
 FIELDS = {"timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions", "stop_nudges", "idle_timeout", "keep_alive"}
+          "instructions", "stop_nudges", "idle_timeout", "keep_alive", "tools_allow"}
 MODES = {"chat", "coding"}
 
 
@@ -38,6 +43,7 @@ class ModelProfile:
     budgets: dict[str, dict[str, int]] = field(default_factory=dict)  # Defaults per mode, under user overrides.
     instructions: str = ""  # Extra system-prompt guidance.
     stop_nudges: int = 2  # Times a coding run may be sent back to work when it stops with criteria unverified.
+    tools_allow: tuple[str, ...] | None = None  # Coding runs expose and accept only these tools; None keeps all.
 
     def budgets_for(self, mode: str) -> dict[str, int]:
         return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))
@@ -47,7 +53,8 @@ class ModelProfile:
                 "keep_alive": self.keep_alive, "context_tokens": self.context_tokens,
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
-                "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges}
+                "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges,
+                "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
 
 # Parameter counts in Ollama tags, such as qwen3:4b-instruct, llama3.2:3b or phi4-mini:3.8b.
@@ -66,7 +73,8 @@ def _builtin(provider: str, model: str) -> ModelProfile:
         local = dict(timeout=300, idle_timeout=120, keep_alive="30m", context_tokens=16384, output_tokens=2048, text_tool_calls=True,
                      budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
         if size is not None and size <= SMALL_MODEL_BILLIONS:
-            return ModelProfile("ollama-small", **local, temperature=0.2, instructions=SMALL_MODEL_GUIDANCE)
+            return ModelProfile("ollama-small", **local, temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
+                                tools_allow=SMALL_MODEL_TOOLS)
         return ModelProfile("ollama", **local)
     if provider == "codex":
         # Reasoning models think before answering, and have large windows.
@@ -97,6 +105,9 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: stop_nudges must be a non-negative integer")
     if "instructions" in entry and not isinstance(entry["instructions"], str):
         raise ValueError(f"{where}: instructions must be text")
+    if "tools_allow" in entry and entry["tools_allow"] is not None and not (
+            isinstance(entry["tools_allow"], list) and all(isinstance(n, str) and n for n in entry["tools_allow"])):
+        raise ValueError(f"{where}: tools_allow must be null or a list of tool names")
     budgets = entry.get("budgets", {})
     if not isinstance(budgets, dict) or set(budgets) - MODES or not all(isinstance(v, dict) for v in budgets.values()):
         raise ValueError(f"{where}: budgets maps chat or coding to budget values")
@@ -125,6 +136,8 @@ def resolve_profile(provider: str, model: str, env: Mapping[str, str] | None = N
     for entry in load_overrides(env or {}):
         if entry["provider"] == provider and fnmatch.fnmatchcase(model or "", entry.get("model", "*")):
             settings = {key: entry[key] for key in FIELDS if key in entry}
+            if isinstance(settings.get("tools_allow"), list):
+                settings["tools_allow"] = tuple(settings["tools_allow"])
             if "budgets" in entry:  # Merged by mode and budget, so one override keeps the other defaults.
                 settings["budgets"] = {mode: {**profile.budgets.get(mode, {}), **entry["budgets"].get(mode, {})}
                                        for mode in {*profile.budgets, *entry["budgets"]}}

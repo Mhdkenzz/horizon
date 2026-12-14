@@ -222,3 +222,100 @@ def test_coding_conversation_accepts_checks_without_repeating_mode(tmp_path, rep
         response = client.post(f"/api/conversations/{thread}/runs", json={
             "content": "Fix it.", "task_id": task["id"], "criteria": [{"description": "Works", "check": ADD}]})
         assert response.status_code == 200, response.text
+
+
+def _verify_run(tmp_path, repo, sub_body, script, profile=None):
+    """Run a coding task with an unbound 'Adds numbers' criterion and a bound 'Subtracts numbers' one."""
+    import subprocess
+    from horizon.coding import ENV
+    (repo / "calc.py").write_text(f"def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return {sub_body}\n")
+    subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
+                           "commit", "-qam", "sub"], env=ENV)
+    seen = {"tools": [], "results": []}
+
+    def respond(turn, messages, tools):
+        if tools:
+            seen["tools"] = [item["function"]["name"] for item in tools]
+        system = messages[0]["content"]
+        criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
+        ids = {item["description"]: item["id"] for item in criteria}
+        last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
+        if last is not None:
+            seen["results"].append(last)
+        step = script(turn, ids, last)
+        return step if step is not None else text("done")
+
+    provider = ScriptedProvider(respond)
+    if profile is not None:
+        provider.profile = profile
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = client.post(f"/api/conversations/{thread}/runs", json={
+            "content": "Make add and sub work.", "mode": "coding", "task_id": task["id"], "verification": ADD,
+            "criteria": ["Adds numbers", {"description": "Subtracts numbers", "check": SUB}]}).json()["run"]["id"]
+        detail = finish(client, run)
+    status = {item["description"]: item["status"] for item in detail["coverage"]["criteria"]}
+    return seen, status, detail
+
+
+def test_passing_bound_check_verifies_its_criterion_in_one_step(tmp_path, repo, bubblewrap):  # noqa: F811
+    def script(turn, ids, last):
+        return use("run_verification", criteria=[ids["Subtracts numbers"]]) if turn == 1 else None
+
+    seen, status, detail = _verify_run(tmp_path, repo, "a - b", script)
+    assert seen["results"][0]["verified_criteria"]
+    assert status == {"Adds numbers": "pending", "Subtracts numbers": "verified"}
+
+
+def test_failing_bound_check_verifies_nothing(tmp_path, repo, bubblewrap):  # noqa: F811
+    def script(turn, ids, last):
+        return use("run_verification", criteria=[ids["Subtracts numbers"]]) if turn == 1 else None
+
+    seen, status, detail = _verify_run(tmp_path, repo, "a + b", script)
+    assert seen["results"][0]["returncode"] != 0 and "verified_criteria" not in seen["results"][0]
+    assert status["Subtracts numbers"] == "pending"
+
+
+def test_unbound_criterion_still_needs_check_criterion(tmp_path, repo, bubblewrap):  # noqa: F811
+    def script(turn, ids, last):
+        if turn == 1:
+            return use("run_verification", criteria=[ids["Adds numbers"]])
+        if turn == 2:
+            assert "verified_criteria" not in last
+            return use("check_criterion", criterion_id=ids["Adds numbers"], step_id=last["step_id"], note="exit 0")
+        return None
+
+    seen, status, detail = _verify_run(tmp_path, repo, "a - b", script)
+    assert status["Adds numbers"] == "verified"
+
+
+def test_tools_allow_filters_schemas_and_rejects_other_calls(tmp_path, repo, bubblewrap):  # noqa: F811
+    from horizon.profiles import ModelProfile
+
+    def script(turn, ids, last):
+        return use("apply_patch", patch="x") if turn == 1 else None
+
+    profile = ModelProfile("t", tools_allow=("read_file", "run_verification"))
+    seen, status, detail = _verify_run(tmp_path, repo, "a - b", script, profile)
+    assert set(seen["tools"]) == {"read_file", "run_verification"}
+    assert "not exposed" in seen["results"][0]["error"]
+
+
+def test_no_allowlist_exposes_every_tool(tmp_path, repo, bubblewrap):  # noqa: F811
+    seen, *_ = _verify_run(tmp_path, repo, "a - b", lambda *_: None)
+    assert {"apply_patch", "replace_text", "list_files", "check_criterion", "workspace_status"} <= set(seen["tools"])
+
+
+def test_small_profile_allowlist_and_validation(tmp_path):
+    from horizon.profiles import resolve_profile
+    assert "check_criterion" in resolve_profile("ollama", "qwen3:4b").tools_allow
+    assert resolve_profile("ollama", "qwen2.5-coder:32b").tools_allow is None
+    assert resolve_profile("codex", "gpt-5").tools_allow is None
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps([{"provider": "ollama", "tools_allow": ["read_file"]}]))
+    assert resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)}).tools_allow == ("read_file",)
+    path.write_text(json.dumps([{"provider": "ollama", "tools_allow": "read_file"}]))
+    with pytest.raises(ValueError, match="tools_allow"):
+        resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)})
