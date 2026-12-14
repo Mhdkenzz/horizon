@@ -239,16 +239,17 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(422, "Use letters, numbers, underscore or dash in agent names")
         data = await body(request)
         try:
-            config = profile_config(data)
+            config = dict(profile_config(data))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         def save(conn):
             previous = conn.execute("SELECT config FROM agent_profiles WHERE name=?", (name,)).fetchone()
             if previous:
                 saved = json.loads(previous["config"])
-                for key in ("sources", "scan_interval_minutes"):
-                    if key not in data and key in saved:
-                        config[key] = saved[key]
+                # An update is partial: omitted fields (including allow_writes) keep their stored value.
+                for key, value in saved.items():
+                    if key not in data:
+                        config[key] = value
                 validate_monitor_config(config)
             conn.execute("INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
                          (name, encode(config)))

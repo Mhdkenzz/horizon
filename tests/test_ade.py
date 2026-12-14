@@ -594,3 +594,38 @@ def test_builtin_skill_is_discovered_then_loaded_in_pages(tmp_path):
         detail = finish(client, start(client, content="Use the Horizon CLI to explain thread selection."))
         assert detail["run"]["status"] == "completed"
         assert [step["name"] for step in detail["steps"] if step["kind"] == "tool"] == ["load_skill", "load_skill"]
+
+
+def test_continuation_blocked_by_unknown_mutation(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "test-model", "chat", "do task", {})["id"]
+    ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+    assert ledger.recover() == 1
+    with pytest.raises(ValueError, match="unknown outcome"):
+        ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+    step = ledger.steps(run)[0]["id"]
+    ledger.resolve_step(run, step, "not_applied")
+    assert ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+
+
+def test_register_rejects_repository_containing_state(tmp_path, repo):
+    from horizon.coding import Workspaces
+
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    Workspaces(store, tmp_path / "isolated").register(repo)  # unrelated repo is fine
+    guarded = Workspaces(store, repo / "worktrees", database=repo / "state.sqlite")
+    with pytest.raises(ValueError, match="database or worktrees"):
+        guarded.register(repo)
+
+
+def test_agent_update_is_partial_and_keeps_read_only(tmp_path):
+    provider = ScriptedProvider(lambda *_: text())
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/reader", json={"allow_writes": False, "instructions": "Look only"}).status_code == 200
+        assert client.put("/api/agents/reader", json={"model": "other-model"}).status_code == 200
+        config = next(a["config"] for a in client.get("/api/agents").json()["agents"] if a["name"] == "reader")
+        assert config["allow_writes"] is False
+        assert config["instructions"] == "Look only" and config["model"] == "other-model"

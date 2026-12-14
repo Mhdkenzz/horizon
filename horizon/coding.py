@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .tools import Toolbox
+from .tools import Toolbox, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
@@ -181,9 +181,18 @@ def command_args(value):
 
 
 class Workspaces:
-    def __init__(self, store, root):
+    def __init__(self, store, root, database=None):
         self.store = store
         self.root = Path(root).resolve()
+        self.database = Path(database).resolve() if database is not None else None
+
+    def protected_paths(self):
+        """Horizon's database, its SQLite sidecars and the managed worktree root."""
+        paths = [self.root]
+        if self.database is not None:
+            paths += [self.database, *(self.database.with_name(self.database.name + suffix)
+                                       for suffix in ("-wal", "-shm", "-journal"))]
+        return paths
 
     @contextlib.contextmanager
     def _root_lock(self):
@@ -208,6 +217,8 @@ class Workspaces:
         root = Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve(strict=True)
         if root.is_relative_to(self.root):
             raise ValueError("Select a source repository outside Horizon worktrees")
+        if any(item.is_relative_to(root) for item in self.protected_paths()):
+            raise ValueError("Select a source repository that does not contain Horizon's database or worktrees")
         git(root, "rev-parse", "--verify", "HEAD")
         def register(conn):
             conn.execute("INSERT OR IGNORE INTO repositories VALUES (?,?)", (str(uuid.uuid4()), str(root)))
@@ -516,7 +527,7 @@ class CodingTools(Toolbox):
                     raise
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:
-                bubblewrap = shutil.which("bwrap")
+                bubblewrap = trusted_executable("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
                 # Validate the mounts again just before launch, so a path changed since the run was
@@ -573,10 +584,12 @@ class CodingTools(Toolbox):
             raise ValueError("Edit path must point to a regular file")
         if not before or before == after:
             raise ValueError("Provide a nonempty existing excerpt and different replacement")
-        with target.open("r", encoding="utf-8", newline="") as handle:
-            content = handle.read(1_000_001)
-        if len(content.encode("utf-8")) > 1_000_000:
-            raise ValueError("File exceeds the allowed size for targeted replacement")
+        try:
+            content = self._read_bytes(target).decode("utf-8")
+        except ValueError as exc:
+            if "byte limit" in str(exc):
+                raise ValueError("File exceeds the allowed size for targeted replacement") from None
+            raise
         if content.count(before) != 1:
             raise ValueError("Read the file again and supply an exact excerpt that occurs once")
         return self._write_file(path, content.replace(before, after, 1))
