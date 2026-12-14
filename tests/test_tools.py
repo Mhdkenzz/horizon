@@ -116,3 +116,49 @@ def test_browser_proxy_rejects_private_connect_targets():
             assert response == b"HTTP/1.1 403 Forbidden\r\n"
 
     asyncio.run(check())
+
+
+def test_file_tools_refuse_path_swapped_to_symlink_after_check(tmp_path):
+    import pytest
+    root = tmp_path / "ws"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "f.txt").write_text("inside", encoding="utf-8")
+    outside = tmp_path / "out"
+    outside.mkdir()
+    (outside / "f.txt").write_text("secret", encoding="utf-8")
+    box = Toolbox(root)
+    real_path = box._path
+
+    def swapping(raw, **kwargs):
+        resolved = real_path(raw, **kwargs)
+        (root / "sub").rename(tmp_path / "sub-moved")
+        (root / "sub").symlink_to(outside)
+        return resolved
+    box._path = swapping
+    assert "error" in call(box, "read_file", {"path": "sub/f.txt"})
+    assert "error" in call(box, "write_file", {"path": "sub/f.txt", "content": "pwn"})
+    assert (outside / "f.txt").read_text(encoding="utf-8") == "secret"
+    assert list(outside.iterdir()) == [outside / "f.txt"]
+
+
+def test_file_tools_refuse_protected_state_paths(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "dev-v1.sqlite3"
+    db.write_text("db", encoding="utf-8")
+    (state / "other.txt").write_text("ok", encoding="utf-8")
+    box = Toolbox(state, protected=[db, state / "dev-v1.sqlite3-wal"])
+    assert "error" in call(box, "read_file", {"path": "dev-v1.sqlite3"})
+    assert "error" in call(box, "write_file", {"path": "dev-v1.sqlite3", "content": "x"})
+    assert "error" in call(box, "write_file", {"path": "dev-v1.sqlite3-wal", "content": "x"})
+    assert db.read_text(encoding="utf-8") == "db"
+    assert call(box, "read_file", {"path": "other.txt"})["content"] == "ok"
+
+
+def test_workspace_overlapping_state_directory_is_rejected(tmp_path):
+    import pytest
+    from horizon.api import create_app
+    with pytest.raises(ValueError, match="must not contain"):
+        create_app(db_path=tmp_path / "state" / "dev-v1.sqlite3", workspace=tmp_path / "state")
+    with pytest.raises(ValueError, match="must not contain"):
+        create_app(db_path=tmp_path / "state" / "dev-v1.sqlite3", workspace=tmp_path)

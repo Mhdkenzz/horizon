@@ -608,3 +608,13 @@ def test_continuation_blocked_by_unknown_mutation(tmp_path):
     step = ledger.steps(run)[0]["id"]
     ledger.resolve_step(run, step, "not_applied")
     assert ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+
+
+def test_register_rejects_repository_containing_state(tmp_path, repo):
+    from horizon.coding import Workspaces
+
+    store = Store(tmp_path / "tasks.sqlite")
+    Workspaces(store, tmp_path / "isolated").register(repo)  # unrelated repo is fine
+    guarded = Workspaces(store, repo / "worktrees", database=repo / "state.sqlite")
+    with pytest.raises(ValueError, match="database or worktrees"):
+        guarded.register(repo)
