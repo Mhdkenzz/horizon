@@ -619,3 +619,13 @@ def test_register_rejects_repository_containing_state(tmp_path, repo):
     guarded = Workspaces(store, repo / "worktrees", database=repo / "state.sqlite")
     with pytest.raises(ValueError, match="database or worktrees"):
         guarded.register(repo)
+
+
+def test_agent_update_is_partial_and_keeps_read_only(tmp_path):
+    provider = ScriptedProvider(lambda *_: text())
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/reader", json={"allow_writes": False, "instructions": "Look only"}).status_code == 200
+        assert client.put("/api/agents/reader", json={"model": "other-model"}).status_code == 200
+        config = next(a["config"] for a in client.get("/api/agents").json()["agents"] if a["name"] == "reader")
+        assert config["allow_writes"] is False
+        assert config["instructions"] == "Look only" and config["model"] == "other-model"

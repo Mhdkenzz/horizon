@@ -533,6 +533,7 @@ class Toolbox:
         parts = path.relative_to(self.workspace).parts
         if not parts:
             raise ValueError("path is not a file")
+        self.workspace.mkdir(parents=True, exist_ok=True)
         directory = self._walk_dir(parts[:-1], make_dirs=True)
         pending = f".{parts[-1][:64]}.{uuid.uuid4().hex}.tmp"
         try:
