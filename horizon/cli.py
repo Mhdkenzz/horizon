@@ -92,6 +92,20 @@ def parser():
                                 help="Do not seed the memories tasks define, to measure what memory adds")
     actions["compare"].add_argument("baseline", help="Earlier JSON report")
     actions["compare"].add_argument("report", help="Later JSON report")
+    actions = subcommands(groups.add_parser("skills", help="Eval-gate learned skills (runs in this process)"),
+                          "list gate")
+    for action in actions.values():
+        action.add_argument("--db", help="Database file (default: HORIZON_DB or the standard location)")
+    actions["gate"].add_argument("skill", help="Skill id or exact name")
+    actions["gate"].add_argument("--target", required=True, metavar="PROVIDER:MODEL", help="Model to evaluate with")
+    actions["gate"].add_argument("--suite", help="Built-in suite name or suite JSON file (default core)")
+    actions["gate"].add_argument("--tags", nargs="+", default=["easy"], metavar="TAG", help="Only tasks with these tags")
+    actions["gate"].add_argument("--repeat", type=int, default=3)
+    actions["gate"].add_argument("--jobs", type=int, default=1)
+    actions["gate"].add_argument("--baseline", help="Cached without-skill report.json for this target; skips that run")
+    actions["gate"].add_argument("--min-gain", type=float, default=0.0, help="Pass-rate gain that must be exceeded")
+    actions["gate"].add_argument("--max-regressions", type=int, default=0, help="Tasks allowed to get worse")
+    actions["gate"].add_argument("--provider-timeout", type=int)
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
     actions["draft"].add_argument("message", help="Task text, or - to read stdin")
     actions["draft"].add_argument("--provider")
@@ -411,6 +425,36 @@ def run_eval(args):
     return 0
 
 
+def run_skills(args):
+    """List skills with their last gate result, or gate one against an eval suite. No server needed."""
+    import asyncio
+    import os
+
+    from .api import state_root
+    from .store import Store
+    store = Store(args.db or os.environ.get("HORIZON_DB") or state_root() / "dev-v1.sqlite3")
+    if args.action == "list":
+        for skill in store.list_skills():
+            gate = json.loads(skill["gate"]) if skill.get("gate") else None
+            note = f"  gate: {gate['decision']} ({gate['reason']})" if gate else ""
+            _print(f"{skill['id']}  {skill['status']:<8}  {skill['title']}{note}")
+        return 0
+    from .evaluation import load_suite
+    from .skillgate import gate_skill
+    try:
+        result = asyncio.run(gate_skill(store, args.skill, load_suite(args.suite), args.target, tags=args.tags,
+                                        repeat=args.repeat, jobs=args.jobs, baseline=args.baseline,
+                                        min_gain=args.min_gain, max_regressions=args.max_regressions,
+                                        provider_timeout=args.provider_timeout))
+    except (ValueError, OSError) as exc:
+        print(f"horizon: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    _print(f"{result['decision']}: {result['reason']}")
+    return 0 if result["decision"] == "activated" else 1
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # Plain messages may not fit a narrow console encoding.
         if hasattr(stream, "reconfigure"):
@@ -422,6 +466,8 @@ def main(argv=None):
         return 0
     if args.group == "eval":
         return run_eval(args)
+    if args.group == "skills":
+        return run_skills(args)
     try:
         client = Client(args.url)
         with client.http:

@@ -18,7 +18,7 @@ from .builtin import BLOCKER_RECOVERY_GUIDANCE, BLOCKER_RECOVERY_SKILL, BUILTIN_
 from .codex import RUN_ID
 from .coding import CodingTools, git, schema
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
-from .learning import propose_skill
+from .learning import improve_draft, propose_skill
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
 from .store import Store
 from .textcalls import parse_text_tool_calls
@@ -560,6 +560,21 @@ class Runtime:
             if draft and changed:
                 self._event(run_id, "skill_proposed", {"id": draft.get("id"), "title": draft.get("title")})
             return {"episode": episode, "skill": draft}
+
+    async def rewrite_draft(self, run_id: str, skill: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Ask the run's own model to rewrite a deterministic draft; keep the draft if that fails."""
+        if not skill:
+            return skill
+        try:
+            events = self.store.events(run_id, kind="run_started")
+            data = (events[0].get("data") or {}) if events else {}
+            provider = self._resolve_provider(data.get("provider"), data.get("model"))
+            improved = await improve_draft(self.store, skill, self.store.get_episode_for_run(run_id), provider)
+        except Exception:
+            return skill
+        if improved:
+            self._event(run_id, "skill_rewritten", {"id": improved.get("id"), "title": improved.get("title")})
+        return improved or skill
 
     def _skills_for_run(self, run_id: str) -> list[dict[str, str]]:
         events = (self.store.events(run_id, kind="skill_used") if isinstance(self.store, Store)
