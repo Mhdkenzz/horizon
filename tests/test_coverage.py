@@ -265,8 +265,10 @@ def test_passing_bound_check_verifies_its_criterion_in_one_step(tmp_path, repo, 
         return use("run_verification", criteria=[ids["Subtracts numbers"]]) if turn == 1 else None
 
     seen, status, detail = _verify_run(tmp_path, repo, "a - b", script)
-    assert seen["results"][0]["verified_criteria"]
-    assert status == {"Adds numbers": "pending", "Subtracts numbers": "verified"}
+    assert len(seen["results"][0]["verified_criteria"]) == 1
+    # The model's own run verified only its bound criterion; "Adds numbers" is verified afterwards by the
+    # harness's verify-on-stop check (shared verification command), not by this one-step path.
+    assert status == {"Adds numbers": "verified", "Subtracts numbers": "verified"}
 
 
 def test_failing_bound_check_verifies_nothing(tmp_path, repo, bubblewrap):  # noqa: F811
