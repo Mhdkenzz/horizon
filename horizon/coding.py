@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -295,7 +296,7 @@ class Workspaces:
         for task in tasks:
             path = Path(task["path"])
             present = path.exists() or path.is_symlink()
-            if task["status"] in ("accepted", "discarded", "creating", "failed") and present:
+            if task["status"] in ("creating", "failed") and present:
                 owned = self._owned_worktree(task)
                 if owned is None:
                     report["errors"].append({"task_id": task["id"],
@@ -320,6 +321,75 @@ class Workspaces:
             report["unrecorded"] = sorted(child.name for child in self.root.iterdir()
                                           if child.name not in recorded and child.name != ".horizon-lock")
         return report
+
+    def _stamp_decided(self, task, replace=False):
+        """Record when a task was decided, as a file in the worktree's Git admin directory."""
+        try:
+            admin = Path(git(task["path"], "rev-parse", "--path-format=absolute", "--git-dir").strip())
+            stamp = admin / "horizon-decided"
+            if replace or not stamp.exists():
+                stamp.write_text(str(int(time.time())), encoding="utf-8")
+            return float(stamp.read_text(encoding="utf-8"))
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+
+    def cleanup(self, max_age_days=7):
+        """Remove worktrees of accepted or discarded tasks decided more than max_age_days ago.
+
+        Never touches open, creating, failed or missing tasks, or a worktree with a running run. Removal
+        is non-forced. A worktree with ignored files or staged changes is skipped, since Git's own
+        snapshot cannot hold them. One with only unstaged or untracked edits has them saved as a patch under
+        ``<root>/archive/`` first. Tasks decided before this feature get their clock started on the first call.
+        """
+        if max_age_days < 0:
+            raise ValueError("Age must not be negative")
+        report = {"removed": [], "archived": [], "skipped": [], "errors": [], "pruned": False}
+        cutoff = time.time() - max_age_days * 86400
+        with self._root_lock():
+            for task in self.tasks():
+                if task["status"] not in ("accepted", "discarded") or not Path(task["path"]).exists():
+                    continue
+                try:
+                    self._cleanup_one(task, cutoff, report)
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    report["errors"].append({"task_id": task["id"], "error": str(exc)[:300]})
+            repositories = {task["repository"] for task in self.tasks()}
+            for repository in sorted(repositories):
+                try:
+                    git(repository, "worktree", "prune")
+                    report["pruned"] = True
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    report["errors"].append({"repository": repository, "error": str(exc)[:300]})
+        return report
+
+    def _cleanup_one(self, task, cutoff, report):
+        owned = self._owned_worktree(task)
+        if owned is None:
+            report["skipped"].append({"task_id": task["id"], "reason": "not this task's Horizon worktree"})
+            return
+        decided = self._stamp_decided(task)
+        if decided is None or decided > cutoff:
+            return
+        with self.store._connection() as conn:
+            if conn.execute("SELECT 1 FROM runs r JOIN run_inputs i ON r.id=i.run_id "
+                            "WHERE i.task_id=? AND r.status='running'", (task["id"],)).fetchone():
+                report["skipped"].append({"task_id": task["id"], "reason": "a run is active"})
+                return
+        status = git(owned, "status", "--porcelain", "--untracked-files=all", "--ignored")
+        lines = [line for line in status.splitlines() if line]
+        if any(line.startswith("!!") or (line[0] not in " ?") for line in lines):
+            report["skipped"].append({"task_id": task["id"], "reason": "has ignored files or staged changes"})
+            return
+        force = False
+        if lines:
+            diff, _ = self._snapshot(task)
+            archive = self.root / "archive"
+            archive.mkdir(exist_ok=True)
+            (archive / f"{task['id']}.patch").write_text(diff, encoding="utf-8")
+            report["archived"].append(task["id"])
+            force = True
+        git(task["repository"], "worktree", "remove", *(["--force"] if force else []), str(owned))
+        report["removed"].append(task["id"])
 
     def _diff(self, task):
         if task["status"] == "discarded":
@@ -353,11 +423,19 @@ class Workspaces:
         return self.store._transaction(review)
 
     def _review(self, task):
-        diff = self._diff(task)
+        if task["status"] == "open":
+            diff, tree = self._snapshot(task)
+        else:
+            diff = self._diff(task)
+            tree = git(task["repository"], "rev-parse", f"{task['commit_id']}^{{tree}}").strip()
         raw = diff.encode("utf-8")
         if len(raw) > MAX_DIFF:
             raise ValueError("Diff is too large to review")
-        return {"task": task, "diff": diff, "digest": hashlib.sha256(raw).hexdigest()}
+        return {"task": task, "diff": diff, "digest": self._approval_digest(tree, raw)}
+
+    @staticmethod
+    def _approval_digest(tree, diff):
+        return hashlib.sha256(tree.encode("ascii") + b"\0" + diff).hexdigest()
 
     def decide(self, task_id, decision, digest=None):
         def decide(conn):
@@ -373,7 +451,7 @@ class Workspaces:
             if decision == "accepted":
                 diff, tree = self._snapshot(task)
                 raw = diff.encode("utf-8")
-                if not raw or len(raw) > MAX_DIFF or hashlib.sha256(raw).hexdigest() != digest:
+                if not raw or len(raw) > MAX_DIFF or self._approval_digest(tree, raw) != digest:
                     raise ValueError("The diff is empty or has changed; review it before accepting")
                 path = task["path"]
                 commit = git(path, "-c", "user.name=Horizon", "-c", "user.email=horizon@localhost",
@@ -388,21 +466,12 @@ class Workspaces:
                     commit = existing
                 else:
                     git(task["repository"], "update-ref", f"refs/heads/{task['branch']}", commit, "0" * len(commit))
-            elif (owned := self._owned_worktree(task)) is not None:
-                git(task["repository"], "worktree", "remove", "--force", str(owned))
             conn.execute("UPDATE coding_tasks SET status=?,commit_id=? WHERE id=?", (decision, commit, task_id))
+            self._stamp_decided(task)
             return {**task, "status": decision, "commit_id": commit}
-        # Hold the root lock across checking and removing a checkout, so a concurrent retry or startup
-        # cleanup cannot remove what another instance put at the same path in between.
+        # Serialize decisions with task creation and recovery under the shared worktree root.
         with self._root_lock():
-            result = self.store._transaction(decide)
-            owned = self._owned_worktree(result) if result and decision == "accepted" else None
-            if owned is not None:
-                try:
-                    git(result["repository"], "worktree", "remove", "--force", str(owned))
-                except (ValueError, OSError, subprocess.TimeoutExpired):
-                    return {**result, "cleanup_pending": True}
-            return result
+            return self.store._transaction(decide)
 
 
 def schema(name, description, properties, required):

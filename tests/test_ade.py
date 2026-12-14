@@ -344,7 +344,8 @@ def test_targeted_edits_require_unique_preimage_and_discard_preserves_source(tmp
     assert "+    return a + b" in workspaces.review(task["id"])["diff"]
     assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
     assert workspaces.decide(task["id"], "discarded")["status"] == "discarded"
-    assert not Path(task["path"]).exists()
+    assert Path(task["path"]).exists()
+    assert "return a + b" in (Path(task["path"]) / "calc.py").read_text()
     assert "a - b" in (repo / "calc.py").read_text()
 
 

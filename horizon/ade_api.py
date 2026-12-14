@@ -400,6 +400,15 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(404, "Coding workspace not found")
         return result
 
+    @app.post("/api/coding/cleanup")
+    async def cleanup(request: Request):
+        guard(request)
+        data = await body(request)
+        days = data.get("days", 7)
+        if isinstance(days, bool) or not isinstance(days, (int, float)) or days < 0:
+            raise HTTPException(422, "days must be a non-negative number")
+        return {"report": await git_action(workspaces.cleanup, days)}
+
     @app.post("/api/coding/tasks/{task_id}/decision")
     async def decision(task_id: str, request: Request):
         guard(request)
@@ -407,6 +416,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         value = data.get("decision")
         if value not in ("accepted", "discarded"):
             raise HTTPException(422, "Decision must be accepted or discarded")
+        if value == "discarded" and data.get("confirm") is not True:
+            raise HTTPException(400, "Discarding needs confirmation: send confirm=true")
         result = await git_action(workspaces.decide, valid_id(task_id), value, data.get("digest"))
         if result is None:
             raise HTTPException(404, "Coding workspace not found")
