@@ -751,7 +751,7 @@ class Runtime:
                     response_content = remaining
                     self._event(run_id, "text_tool_calls", {
                         "agent": agent, "tools": [call["function"]["name"] for call in tool_calls]})
-            clipped = len(response_content) > MAX_ASSISTANT_CHARS and not text_calls
+            clipped = len(response_content) > MAX_ASSISTANT_CHARS and not tool_calls
             assistant_message = {
                 "role": "assistant",
                 "content": response_content[:MAX_ASSISTANT_CHARS],

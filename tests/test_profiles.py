@@ -378,3 +378,63 @@ def test_room_agents_get_the_model_profile_instructions(tmp_path):
     run = asyncio.run(go())
     assert run["status"] == "completed", run
     assert len(systems) == 3 and all(SMALL_MODEL_GUIDANCE in system for system in systems)
+
+
+CALL = '<tool_call>{"name": "write_file", "arguments": {"path": "x", "content": "y"}}</tool_call>'
+TOOLS_W = TOOLS | {"write_file"}
+
+
+@pytest.mark.parametrize("content", [
+    f"I could run {CALL} if you like.",  # Mid-sentence.
+    f"Sure.\n~~~\n{CALL}\n~~~",  # Tilde fence.
+    f"As the docs say:\n> {CALL}",  # Blockquote.
+    f"For example:\n{CALL}",  # Lead-in.
+])
+def test_unanchored_tagged_calls_are_inert(content):
+    assert parse_text_tool_calls(content, TOOLS_W) == ([], content)
+
+
+def test_standalone_tagged_call_after_prose_line_still_runs():
+    calls, remaining = parse_text_tool_calls(f"Writing the file now.\n{CALL}", TOOLS_W)
+    assert [call["function"]["name"] for call in calls] == ["write_file"]
+    assert remaining == "Writing the file now."
+
+
+def test_structured_call_after_long_prose_is_kept(tmp_path):
+    from horizon.runtime import MAX_ASSISTANT_CHARS, Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    class Talker:
+        provider_id = "ollama"
+        model = "qwen3:4b-instruct"
+        profile = resolve_profile("ollama", "qwen3:4b-instruct")
+
+        def __init__(self):
+            self.turn = 0
+
+        async def complete(self, messages, tools=None):
+            if tools is None:
+                return text("[]")
+            self.turn += 1
+            if self.turn == 1:
+                args = json.dumps({"path": "s.txt", "content": "ok"})
+                return {"role": "assistant", "content": "p" * (MAX_ASSISTANT_CHARS + 500), "finish_reason": "stop",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "write_file", "arguments": args}}]}
+            return text("Done.")
+
+    class OneRegistry(ProviderRegistry):
+        def __init__(self):
+            pass
+
+        def resolve(self, provider_id=None, model=None):
+            return Talker()
+
+    async def go():
+        runtime = Runtime(Store(tmp_path / "db.sqlite3"), Toolbox(tmp_path / "chat"), OneRegistry())
+        conversation = runtime.store.create_conversation(title="x")["id"]
+        run = runtime.start(conversation, "write it", config={"budgets": {}})
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+    asyncio.run(go())
+    assert (tmp_path / "chat" / "s.txt").read_text() == "ok"
