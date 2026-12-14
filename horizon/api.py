@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import ade_api
 from .coding import Workspaces, git
+from .embeddings import default_embedder
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
@@ -166,7 +167,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
     terminal = os.environ.get("HORIZON_ALLOW_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
-    store = Store(database)
+    store = Store(database, embedder=default_embedder())
     ledger = Ledger(store)
     monitor = AgentMonitor(store)
     workspaces = Workspaces(store, database.resolve().parent / "worktrees")
