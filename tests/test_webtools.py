@@ -1,5 +1,7 @@
 import asyncio
+import socket
 
+import httpcore
 import httpx
 import pytest
 
@@ -175,7 +177,9 @@ def test_web_fetch_follows_public_redirect_and_loop_limit(mock_net, tmp_path):
 def test_schemas_exposed_in_read_only_runs(tmp_path, monkeypatch):
     box = Toolbox(tmp_path)
     read_only = {item["function"]["name"] for item in _tool_schemas(box, writable=False)}
-    assert read_only == {"list_files", "read_file", "web_search", "web_fetch"}
+    assert read_only == {"list_files", "read_file"}  # web is opt-in (allow_web) for read-only agents
+    opted_in = {item["function"]["name"] for item in _tool_schemas(box, writable=False, allow_web=True)}
+    assert opted_in == {"list_files", "read_file", "web_search", "web_fetch"}
     writable = {item["function"]["name"] for item in _tool_schemas(box, writable=True)}
     assert {"web_search", "web_fetch", "browser_open"} <= writable
 
@@ -201,3 +205,114 @@ def test_web_search_uses_curl_when_python_client_is_challenged(mock_net, tmp_pat
 def test_html_to_text_drops_empty_list_and_heading_markers():
     _title, text = webtools.html_to_text("<ul><li><a href='/'></a></li><li>real</li></ul><h3></h3><p>body</p>")
     assert text == "- real\n\nbody"
+
+
+# ---- DNS pinning ----
+
+def _fake_getaddrinfo(answers):
+    """answers: list of IP-lists; each resolution pops the next list (simulates DNS rebinding)."""
+    async def getaddrinfo(self, host, port, **kw):
+        ips = answers.pop(0) if len(answers) > 1 else answers[0]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ips]
+    return getaddrinfo
+
+
+@pytest.fixture
+def pin(monkeypatch):
+    connected = []
+
+    async def fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        connected.append((host, port))
+        raise httpcore.ConnectError("stop")
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", fake_connect)
+    return connected
+
+
+def _resolve_with(monkeypatch, answers):
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", _fake_getaddrinfo(answers))
+
+
+def test_pinned_backend_connects_to_validated_ip(monkeypatch, pin):
+    _resolve_with(monkeypatch, [["93.184.216.34"]])
+    with pytest.raises(httpcore.ConnectError):
+        run(webtools._PinnedBackend().connect_tcp("example.com", 443))
+    assert pin == [("93.184.216.34", 443)]
+
+
+def test_pinned_backend_blocks_private_and_mixed_answers(monkeypatch, pin):
+    _resolve_with(monkeypatch, [["127.0.0.1"]])
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("rebind.example", 443))
+    _resolve_with(monkeypatch, [["93.184.216.34", "10.0.0.5"]])
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("mixed.example", 443))
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("127.0.0.1", 11434))
+    assert pin == []
+
+
+def test_rebinding_second_resolution_cannot_reach_loopback(monkeypatch, pin):
+    # First lookup (validation) is public, second (connect) is loopback: the connect-time check refuses.
+    _resolve_with(monkeypatch, [["93.184.216.34"], ["127.0.0.1"]])
+    run(tools_module._validate_public_url("https://rebind.example/"))
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("rebind.example", 443))
+    assert pin == []
+
+
+def test_every_redirect_hop_is_pinned(monkeypatch, pin):
+    _resolve_with(monkeypatch, [["93.184.216.34"], ["1.1.1.1"]])
+    # Skip the pre-check so only the connect-time pin is exercised across hops.
+    async def ok(url):
+        return None
+    monkeypatch.setattr(tools_module, "_validate_public_url", ok)
+
+    async def go():
+        async with webtools._client() as client:
+            for url in ("https://a.example/", "https://b.example/"):
+                with pytest.raises(httpx.ConnectError):
+                    await client.get(url)
+    run(go())
+    assert pin == [("93.184.216.34", 443), ("1.1.1.1", 443)]
+
+
+def test_client_ignores_proxy_env(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+    client = webtools._client()
+    assert client._trust_env is False and isinstance(client._transport._pool._network_backend, webtools._PinnedBackend)
+    run(client.aclose())
+
+
+# ---- allow_web ----
+
+def _names(schemas):
+    return {s["function"]["name"] for s in schemas}
+
+
+def test_allow_web_defaults_in_schemas(tmp_path):
+    box = Toolbox(tmp_path)
+    assert {"web_search", "web_fetch"} <= _names(_tool_schemas(box, writable=True))
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(box, writable=False))
+    assert {"web_search", "web_fetch", "read_file"} <= _names(_tool_schemas(box, writable=False, allow_web=True))
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(box, writable=True, allow_web=False))
+
+
+def test_allow_web_kill_switch_still_wins(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_WEB_TOOLS", "0")
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(Toolbox(tmp_path), writable=True, allow_web=True))
+
+
+def test_allow_web_profile_validation_and_merge():
+    from horizon import ade_api
+    assert ade_api.profile_config({"allow_web": False}) == {"allow_web": False}
+    with pytest.raises(ValueError):
+        ade_api.profile_config({"allow_web": "yes"})
+    store = type("S", (), {})()
+    ade_api.load_agent = lambda s, n: {"allow_web": False} if n == "p" else {"allow_writes": False}
+    try:
+        assert ade_api.run_config({"agent": "p", "allow_web": True}, store)["allow_web"] is False
+        assert "allow_web" not in ade_api.run_config({"agent": "q"}, store)
+        assert ade_api.run_config({"agent": "q", "allow_web": True}, store)["allow_web"] is True
+    finally:
+        import importlib
+        importlib.reload(ade_api)

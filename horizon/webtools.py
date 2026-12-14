@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from . import tools as _tools
@@ -38,8 +41,43 @@ def web_tools_enabled() -> bool:
     return os.environ.get("HORIZON_WEB_TOOLS", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+class _PinnedBackend(httpcore.AnyIOBackend):
+    """Network backend that resolves, validates and connects to the exact checked address.
+
+    httpcore connects to whatever host it is given, then sets TLS SNI / certificate checks and the Host
+    header from the request origin, so pinning the TCP address here leaves hostname verification intact
+    and closes the DNS-rebinding gap between validation and connect. Applies to every redirect hop.
+    """
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        try:
+            addresses = [ipaddress.ip_address(host.strip("[]"))]
+        except ValueError:
+            loop = asyncio.get_running_loop()
+            records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
+            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+        if not addresses or any(not address.is_global for address in addresses):
+            raise ValueError("Host resolves to a private or reserved IP address")
+        error: Exception | None = None
+        for address in addresses:
+            try:
+                return await super().connect_tcp(str(address), port, timeout=timeout,
+                                                 local_address=local_address, socket_options=socket_options)
+            except (OSError, httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                error = exc
+        raise error or OSError("Could not connect to the validated public address")
+
+
+def _pinned_transport() -> httpx.AsyncHTTPTransport:
+    # trust_env=False: an HTTP(S)_PROXY would make the proxy do the DNS lookup and defeat pinning.
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool._network_backend = _PinnedBackend()
+    return transport
+
+
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False,
+    return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False,
+                             transport=_pinned_transport(),
                              headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8"})
 
 
