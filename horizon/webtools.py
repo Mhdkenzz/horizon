@@ -6,10 +6,12 @@ Content is always flagged as untrusted reference material.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import os
 import re
+import shutil
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -130,6 +132,30 @@ def _decode_ddg(href: str) -> str:
     return href
 
 
+async def _curl_ddg(query: str) -> str | None:
+    """Fetch DuckDuckGo results with the system curl.
+
+    DuckDuckGo answers Python HTTP clients with an HTTP 202 bot challenge but serves curl normally,
+    so this is the fallback when httpx gets no results. The URL is fixed and redirects are not followed.
+    """
+    curl = shutil.which("curl")
+    if not curl:
+        return None
+    proc = await asyncio.create_subprocess_exec(
+        curl, "-sS", "--proto", "=https", "--max-time", "12", "--max-filesize", str(MAX_DOWNLOAD_BYTES),
+        "-A", USER_AGENT, "-H", "Accept: text/html", "--data-urlencode", f"q={query}",
+        "--data-urlencode", "kl=wt-wt", "-w", "\n%{http_code}", DDG_URL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None
+    body, _, status = out[:MAX_DOWNLOAD_BYTES + 8].decode("utf-8", "replace").rpartition("\n")
+    return body if proc.returncode == 0 and status.strip() == "200" else None
+
+
 def parse_search_results(markup: str, limit: int) -> list[dict[str, str]]:
     parser = _SearchParser()
     parser.feed(markup)
@@ -193,6 +219,8 @@ def html_to_text(markup: str) -> tuple[str, str]:
     lines = [re.sub(r"[ \t\r\f\v\xa0]+", " ", line).strip() for line in text.split("\n")]
     out, blank = [], 0
     for line in lines:
+        if re.fullmatch(r"(?:#+|-)", line):
+            line = ""
         if not line:
             blank += 1
             if blank == 1 and out:
@@ -227,6 +255,13 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
                 failure = f"search endpoint returned HTTP {response.status_code}"
     except (httpx.HTTPError, OSError, ValueError) as exc:
         failure = str(exc).strip() or type(exc).__name__
+    if not results:
+        try:
+            markup = await _curl_ddg(query)
+        except OSError:
+            markup = None
+        if markup:
+            results = parse_search_results(markup, max_results)
     if results:
         return {"query": query, "results": results, "untrusted_web_content": True, "notice": NOTICE}
     if toolbox is not None:

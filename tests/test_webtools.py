@@ -42,6 +42,10 @@ def mock_net(monkeypatch):
         if not tools_module._is_public_url_shape(url):
             raise ValueError("Local, private, and non-public hosts are not allowed")
     monkeypatch.setattr(tools_module, "_validate_public_url", ok)
+
+    async def no_curl(query):
+        return None
+    monkeypatch.setattr(webtools, "_curl_ddg", no_curl)
     state["install"] = install
     return state
 
@@ -181,3 +185,19 @@ def test_web_tools_can_be_disabled(tmp_path, monkeypatch):
     box = Toolbox(tmp_path)
     assert not {"web_search", "web_fetch"} & {item["function"]["name"] for item in box.schemas()}
     assert "disabled" in run(box.execute("web_fetch", {"url": "https://example.com/"}))["error"]
+
+
+def test_web_search_uses_curl_when_python_client_is_challenged(mock_net, tmp_path, monkeypatch):
+    mock_net["install"](lambda request: httpx.Response(202, text=""))
+
+    async def curl(query):
+        assert query == "python asyncio"
+        return DDG_HTML
+    monkeypatch.setattr(webtools, "_curl_ddg", curl)
+    result = run(Toolbox(tmp_path).execute("web_search", {"query": "python asyncio"}))
+    assert result["results"][0]["url"] == "https://docs.python.org/3/library/asyncio.html"
+
+
+def test_html_to_text_drops_empty_list_and_heading_markers():
+    _title, text = webtools.html_to_text("<ul><li><a href='/'></a></li><li>real</li></ul><h3></h3><p>body</p>")
+    assert text == "- real\n\nbody"
