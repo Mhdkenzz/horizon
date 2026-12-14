@@ -1160,8 +1160,9 @@ class Runtime:
             return {**result, "step_id": step}
         if len(encode(result)) > 1800:
             receipt = {key: value for key, value in result.items() if key in {
-                "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error"}}
-            preview = result.get("content") or result.get("stdout") or result.get("stderr") or encode(result)
+                "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
+                "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
+            preview = result.get("content") or result.get("text") or result.get("stdout") or result.get("stderr") or encode(result)
             receipt.update(preview=preview[:1250], artifact=True)
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
         else:
@@ -1378,7 +1379,7 @@ def _tool_schemas(toolbox: Any, writable: bool) -> list[dict[str, Any]]:
     for schema in schemas:
         function = schema.get("function", {}) if isinstance(schema, dict) else {}
         name = function.get("name")
-        if (writable and name == "remember_memory") or (writable or name in ("list_files", "read_file")):
+        if (writable and name == "remember_memory") or (writable or name in ("list_files", "read_file", "web_search", "web_fetch")):
             output.append(schema)
     if writable:
         output.append({"type": "function", "function": {

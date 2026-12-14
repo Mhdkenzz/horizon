@@ -151,3 +151,23 @@ export function conversationButton(conversation, active, onClick) {
   const name = conversation.title || conversation.name || "New conversation";
   return el("button", { class: `conversation-item ${active ? "is-active" : ""}`, type: "button", "aria-current": active ? "page" : null, onclick: onClick }, icon("chat", 16), el("span", { class: "conversation-title", title: name }, name));
 }
+
+/** An always-visible choice between a few options, in place of a dropdown. Behaves like a form control: `.value` and "change". */
+export function segmented(label, options, value, { disabled = false } = {}) {
+  const group = el("div", { class: "segmented", role: "radiogroup", "aria-label": label });
+  let current = value;
+  const buttons = options.map(([optionValue, text]) => {
+    const button = el("button", { class: "segmented-option", type: "button", role: "radio", disabled }, text);
+    button.addEventListener("click", () => {
+      if (current === optionValue) return;
+      current = optionValue; sync(); group.dispatchEvent(new Event("change"));
+    });
+    return [optionValue, button];
+  });
+  const sync = () => buttons.forEach(([optionValue, button]) => {
+    button.setAttribute("aria-checked", String(optionValue === current)); button.classList.toggle("is-on", optionValue === current);
+  });
+  Object.defineProperty(group, "value", { get: () => current, set: next => { current = next; sync(); } });
+  group.append(...buttons.map(([, button]) => button)); sync();
+  return group;
+}

@@ -1,5 +1,19 @@
 import { api } from "./api.js";
-import { el } from "./components.js";
+import { el, segmented } from "./components.js";
+
+const TONES = { verified: "ok", completed: "ok", succeeded: "ok", accepted: "ok", open: "warn", running: "live", working: "live",
+  failed: "bad", interrupted: "bad", cancelled: "bad", incomplete: "warn", discarded: "bad" };
+/** A small status pill; tone follows the status word. */
+function pill(text, status = text) {
+  return el("span", { class: `ws-pill tone-${TONES[String(status).toLowerCase()] ?? "idle"}` }, text);
+}
+/** A titled card for one part of the workspace panel. */
+function card(title, { count = null, status = null } = {}, ...children) {
+  const head = el("header", { class: "ws-card-head" }, el("h3", {}, title));
+  if (count !== null) head.append(el("span", { class: "ws-count" }, String(count)));
+  if (status) head.append(pill(status));
+  return el("section", { class: "ws-card" }, head, ...children);
+}
 
 function button(text, action, disabled = false) {
   const node = el("button", { class: "small-primary", type: "button", disabled }, text);
@@ -14,12 +28,12 @@ function pretty(value) {
 export function createTaskPanel({ changed, notice, resume, getConversationId = () => null,
   getDraftKey = getConversationId, canConfigureRun = () => true }) {
   let id = null, detail = null, checklist = null, review = null, task = null, pending = false, confirmingDiscard = false, discardTimer = null;
-  let sequence = 0, repositories = [], agents = [], configurationPromise = null, configurationLoadedAt = 0, lastRunLoadAt = 0;
+  let sequence = 0, agents = [], configurationPromise = null, configurationLoadedAt = 0, lastRunLoadAt = 0;
   let commitmentConversationId = null, commitments = [], commitmentsLoaded = false, commitmentLoading = false;
   let commitmentRequest = 0, commitmentError = "";
   let history = [], historyTotal = 0, historyConversationId = null, historyRequest = 0;
   let uncertain = [], uncertainRun = null, uncertainKnown = false;
-  const draft = { repository: "", directory: "", verification: "", agent: "" };
+  const draft = { agent: "" };
   const commitmentDrafts = new Map();
   const overrideDrafts = new Map();
 
@@ -132,10 +146,10 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     const list = el("ol", { class: "run-history" });
     for (const run of history) {
       const when = new Date(run.created_at);
-      const label = `${run.status} · ${run.provider ? `${run.provider}:` : ""}${run.model}`;
+      const label = `${run.provider ? `${run.provider}:` : ""}${run.model}`;
       const open = el("button", { class: `run-history-item${run.id === id ? " is-current" : ""}`, type: "button",
         "aria-current": run.id === id ? "true" : "false" },
-        el("span", {}, label),
+        el("span", { class: "run-history-top" }, pill(run.status), el("span", { class: "run-history-model" }, label)),
         el("small", {}, `${Number.isNaN(when.valueOf()) ? "" : when.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`
           + (run.criteria ? ` · ${run.criteria_verified}/${run.criteria} verified` : "")
           + (run.parent_id ? " · resumed" : "")));
@@ -144,9 +158,8 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       exportButton.addEventListener("click", () => downloadExport(run.id));
       list.append(el("li", {}, open, exportButton));
     }
-    container.append(el("details", { class: "run-history-panel", open: history.length > 1 },
-      el("summary", {}, `Run history (${historyTotal || history.length})`), list,
-      historyTotal > history.length ? el("p", { class: "context-intro" },
+    container.append(card("Run history", { count: historyTotal || history.length }, list,
+      historyTotal > history.length ? el("p", { class: "ws-note" },
         `Showing the newest ${history.length}. Use horizon run export or the CLI for older runs.`) : null));
   }
 
@@ -154,12 +167,10 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     if (!force && configurationPromise) return configurationPromise;
     if (!force && configurationLoadedAt && Date.now() - configurationLoadedAt < 15000) return;
     if (force) configurationLoadedAt = 0;
-    const request = Promise.all([api.repositories(), api.agents()]).then(([repos, profiles]) => {
+    const request = api.agents().then(profiles => {
       if (configurationPromise !== request) return;
-      repositories = repos.repositories;
       agents = profiles.agents;
       if (!agents.some(item => item.name === draft.agent)) draft.agent = "";
-      if (!repositories.some(item => item.id === draft.repository)) draft.repository = "";
       configurationLoadedAt = Date.now();
       changed();
     }).finally(() => {
@@ -169,21 +180,9 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     return request;
   }
 
-  async function prepare(mode) {
-    const payload = draft.agent ? { agent: draft.agent } : {};
-    if (!draft.repository || mode === "room") return payload;
-    if (draft.verification.trim()) {
-      let argv;
-      try { argv = JSON.parse(draft.verification); }
-      catch { throw new Error("Enter the verification command as a JSON array of arguments."); }
-      if (!Array.isArray(argv) || !argv.length || argv.some(value => typeof value !== "string" || !value.trim())) {
-        throw new Error("Enter a non-empty verification command as a JSON array of strings.");
-      }
-      payload.verification = argv;
-    }
-    payload.mode = "coding";
-    payload.task_id = (await api.createTask(draft.repository)).task.id;
-    return payload;
+  // Runs always use the chat workspace; there is no repository to choose.
+  async function prepare() {
+    return draft.agent ? { agent: draft.agent } : {};
   }
 
   function trackCommitments(conversationId) {
@@ -219,34 +218,35 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
   }
 
   function renderCommitments(container, conversationId, busy) {
-    container.append(el("section", { class: "commitment-section" }, el("h3", {}, "Commitments")));
     trackCommitments(conversationId);
+    const section = card("Commitments", { count: commitmentsLoaded ? commitments.filter(item => (item.status || "open") === "open").length : null });
+    container.append(section);
     if (!conversationId) {
-      container.append(el("p", { class: "context-intro" }, "Start a conversation to track open commitments."));
+      section.append(el("p", { class: "ws-note" }, "Start a conversation to track open commitments."));
       return;
     }
     if (!commitmentsLoaded && !commitmentLoading && !commitmentError) {
       void loadCommitments(conversationId);
     }
     if (commitmentError) {
-      container.append(el("p", { class: "context-error" }, commitmentError),
+      section.append(el("p", { class: "context-error" }, commitmentError),
         button("Retry", () => loadCommitments(conversationId), pending));
     } else if (!commitmentsLoaded) {
-      container.append(el("p", { class: "context-intro" }, "Loading commitments…"));
+      section.append(el("p", { class: "ws-note" }, "Loading commitments…"));
     } else {
       const open = commitments.filter(item => (item.status || "open") === "open");
       const resolved = commitments.filter(item => item.status !== "open");
-      if (!open.length) container.append(el("p", { class: "context-intro" }, "No open commitments."));
+      if (!open.length) section.append(el("p", { class: "ws-note" }, "No open commitments."));
       for (const item of [...open, ...resolved]) {
         const row = el("article", { class: `commitment-card${item.status !== "open" ? " is-resolved" : ""}` },
           el("p", {}, item.text || item.content || ""),
-          el("div", { class: "memory-meta" }, el("span", {}, item.status === "completed" ? "Resolved" : item.status || "open"), item.created_at ? el("time", {}, item.created_at) : null));
+          el("div", { class: "memory-meta" }, pill(item.status === "completed" ? "Resolved" : item.status || "open", item.status || "open"), item.created_at ? el("time", {}, item.created_at) : null));
         if ((item.status || "open") === "open") row.append(button("Resolve", () => call(async () => {
           if (getConversationId() !== conversationId) return;
           await api.updateCommitment(conversationId, item.id, { status: "completed" });
           await loadCommitments(conversationId);
         }), busy || pending));
-        container.append(row);
+        section.append(row);
       }
     }
     const form = el("form", { class: "commitment-form" });
@@ -263,12 +263,11 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
         await loadCommitments(conversationId);
       });
     });
-    container.append(form);
+    section.append(form);
   }
 
   function render(container, busy) {
     const conversationId = getConversationId();
-    renderCommitments(container, conversationId, busy);
     renderHistory(container);
     const criteria = checklist ?? detail?.criteria ?? [];
     if (id || criteria.length) {
@@ -293,10 +292,10 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       renderUncertain(container, busy);
       const steps = (detail?.steps ?? []).filter(item => item.kind === "tool");
       if (steps.length) {
-        container.append(el("h3", { class: "task-subheading" }, "Tool results"));
+        const results = card("Tool results", { count: steps.length });
         for (const step of steps) {
-          const result = el("details", { class: "task-result", id: `step-${step.id}` },
-            el("summary", {}, `${step.name} · ${step.status}`),
+          const result = el("article", { class: "ws-tool", id: `step-${step.id}` },
+            el("header", {}, el("strong", {}, step.name), pill(step.status)),
             el("pre", { class: "tool-output" }, pretty(step.result ?? step.input)));
           if (step.result?.artifact) {
             result.append(button("Load full output", async event => {
@@ -307,20 +306,21 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
               finally { control.disabled = false; }
             }));
           }
-          container.append(result);
+          results.append(result);
         }
+        container.append(results);
       }
       if (review) {
-        container.append(el("h3", { class: "task-subheading" }, "Review changes"));
-        if (review.diff) container.append(el("pre", { class: "tool-output task-diff" }, review.diff));
-        else container.append(el("p", { class: "context-intro" }, "There are no file changes."));
+        const section = card("Review changes", { status: task?.status });
+        if (review.diff) section.append(el("pre", { class: "tool-output task-diff" }, review.diff));
+        else section.append(el("p", { class: "ws-note" }, "There are no file changes."));
         if (task.status === "open") {
           const change = decision => call(async () => {
             const value = await api.decideTask(task.id, decision, review.digest);
             task = value.task;
             if (decision === "discarded") review = null;
           });
-          container.append(el("div", { class: "skill-actions" },
+          section.append(el("div", { class: "skill-actions" },
             button("Accept reviewed diff", () => change("accepted"), busy || pending || !review.diff),
             button(confirmingDiscard ? "Confirm discard" : "Discard changes", () => {
               if (confirmingDiscard) { confirmingDiscard = false; clearTimeout(discardTimer); change("discarded"); return; }
@@ -329,6 +329,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
               changed();
             }, busy || pending)));
         }
+        container.append(section);
       }
       if (task && task.status !== "open") {
         container.append(el("p", { class: "context-intro" },
@@ -343,44 +344,18 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       }
     }
 
-    const setup = el("section", { class: "task-setup" }, el("h3", {}, "Next run"));
-    if (canConfigureRun()) {
-      const select = el("select", { "aria-label": "Repository", disabled: busy },
-        el("option", { value: "" }, "Chat workspace"),
-        ...repositories.map(repo => el("option", { value: repo.id }, repo.path)));
-      select.value = draft.repository;
-      select.addEventListener("change", () => { draft.repository = select.value; changed(); });
-      setup.append(el("label", {}, "Repository", select));
-      const path = el("input", { "aria-label": "Repository path", placeholder: "/path/to/repo", value: draft.directory, disabled: busy });
-      path.addEventListener("input", () => { draft.directory = path.value; });
-      setup.append(el("div", { class: "task-repo-add" }, path,
-        button("Add", () => call(async () => {
-          const value = await api.registerRepo(draft.directory.trim());
-          draft.repository = value.repository.id;
-          draft.directory = "";
-          repositories = [...repositories.filter(repo => repo.id !== value.repository.id), value.repository];
-          changed();
-          await configuration(true);
-        }), busy || pending)));
-      if (draft.repository) {
-        const verify = el("input", { "aria-label": "Verification command", placeholder: '["python3", "-m", "unittest"]',
-          value: draft.verification, disabled: busy });
-        verify.addEventListener("input", () => { draft.verification = verify.value; });
-        setup.append(el("label", {}, "Verification command (JSON arguments)", verify));
-      }
-      if (agents.length) {
-        const profile = el("select", { "aria-label": "Agent profile", disabled: busy },
-          el("option", { value: "" }, "Default agent"),
-          ...agents.map(agent => el("option", { value: agent.name }, agent.name)));
-        profile.value = draft.agent;
-        profile.addEventListener("change", () => { draft.agent = profile.value; });
-        setup.append(el("label", {}, "Agent profile", profile));
-      }
+    renderCommitments(container, conversationId, busy);
+    const setup = card("Next run");
+    setup.classList.add("task-setup");
+    if (canConfigureRun() && agents.length) {
+      const profile = segmented("Agent profile", [["", "Default"], ...agents.map(agent => [agent.name, agent.name])], draft.agent, { disabled: busy });
+      profile.addEventListener("change", () => { draft.agent = profile.value; });
+      setup.append(el("div", { class: "ws-field" }, el("span", { class: "ws-label" }, "Agent profile"), profile));
     }
     const key = getDraftKey();
     const overrides = el("input", { type: "text", value: overrideDrafts.get(key) ?? "", placeholder: "e.g. preferred_editor, deploy_target", "aria-label": "Memory keys to override for the next run", disabled: busy });
     overrides.addEventListener("input", () => overrideDrafts.set(key, overrides.value));
-    setup.append(el("label", {}, "Ignore memory keys for next run (comma separated)", overrides),
+    setup.append(el("label", { class: "ws-field" }, el("span", { class: "ws-label" }, "Ignore memory keys (comma separated)"), overrides),
       el("p", { class: "task-memory-override-help" }, "Use canonical memory keys. To resolve a conflict, replace the entry in Memory or list its key here and state the intended value in your message."));
     container.append(setup);
   }

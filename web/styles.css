@@ -477,14 +477,28 @@ kbd { font-family: inherit; color: #77746d; font-size: 10px; border: 1px solid #
 
 /* The orb: Arc's avatar, a glowing core with an orbiting comet and two blinking eyes. */
 .orb { --orb: 22px; position: relative; display: inline-grid; place-items: center; width: var(--orb); height: var(--orb); flex: none; }
-.orb-core { position: relative; width: 64%; height: 64%; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #f6c08f, #e58a52 55%, #b85c30); box-shadow: 0 0 12px #e58a5266; display: flex; align-items: center; justify-content: center; gap: 18%; animation: orb-breathe 3.6s ease-in-out infinite; }
-.orb-core i { width: 12%; height: 26%; border-radius: 9px; background: #2a160c; animation: orb-blink 5.2s infinite; transform-origin: 50% 60%; }
-.orb-arc { position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(from 0deg, transparent 0 62%, #e58a5222 70%, #f3ad7a 96%, transparent 97%); -webkit-mask: radial-gradient(circle, transparent 59%, #000 61%, #000 72%, transparent 74%); mask: radial-gradient(circle, transparent 59%, #000 61%, #000 72%, transparent 74%); animation: spin 3.2s linear infinite; }
+.orb-core { position: relative; width: 64%; height: 64%; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #f6c08f, #e58a52 55%, #b85c30); box-shadow: 0 0 6px #e58a5233; display: flex; align-items: center; justify-content: center; gap: 18%; }
+.orb-core i { width: 12%; height: 26%; border-radius: 9px; background: #2a160c; transform-origin: 50% 60%; }
+.orb-arc { position: absolute; inset: 0; border-radius: 50%; opacity: 0; background: conic-gradient(from 0deg, transparent 0 62%, #e58a5222 70%, #f3ad7a 96%, transparent 97%); -webkit-mask: radial-gradient(circle, transparent 59%, #000 61%, #000 72%, transparent 74%); mask: radial-gradient(circle, transparent 59%, #000 61%, #000 72%, transparent 74%); }
 .orb-large { --orb: 46px; }
-.is-thinking .orb-arc, .thinking-row .orb-arc { animation-duration: .9s; }
-.is-thinking .thinking-row .orb-core { animation: orb-think 1.1s ease-in-out infinite; }
+
+/* Orb states. Finished messages are a plain, still avatar. */
+.message-avatar .orb-core { filter: saturate(.85); }
+/* Thinking: the core breathes and a soft ring ripples outward. No orbiting. */
+.thinking-row .orb::after { content: ""; position: absolute; inset: 14%; border-radius: 50%; border: 1px solid #f0a06b; opacity: 0; animation: orb-ripple 1.8s ease-out infinite; }
+.thinking-row .orb-core { animation: orb-think 1.8s ease-in-out infinite; }
+.thinking-row .orb-core i { animation: orb-blink 4.2s infinite; }
+/* Working (a tool is running): a bright comet orbits a calm core. */
+.thinking-row.is-working .orb::after { animation: none; opacity: 0; }
+.thinking-row.is-working .orb-core { animation: none; transform: scale(.92); box-shadow: 0 0 10px #e58a5266; }
+.thinking-row.is-working .orb-arc { opacity: 1; animation: spin .85s linear infinite; }
+.thinking-row.is-working .orb-core i { animation: none; }
+/* Latest output: a gentle glow on the newest reply while it lands. */
+.assistant-message.is-latest .orb-core { filter: none; animation: orb-glow 2.8s ease-in-out infinite; }
+@keyframes orb-think { 0%, 100% { transform: scale(.94); box-shadow: 0 0 8px #e58a5244; } 50% { transform: scale(1.1); box-shadow: 0 0 16px #e58a5299; } }
+@keyframes orb-ripple { 0% { transform: scale(.9); opacity: .65; } 100% { transform: scale(1.7); opacity: 0; } }
+@keyframes orb-glow { 0%, 100% { box-shadow: 0 0 8px #e58a5255, 0 0 0 0 #e58a5200; } 50% { box-shadow: 0 0 18px #f3ad7a88, 0 0 0 3px #e58a5219; } }
 @keyframes orb-breathe { 50% { transform: scale(1.06); box-shadow: 0 0 18px #e58a5288; } }
-@keyframes orb-think { 50% { transform: scale(1.12); } }
 @keyframes orb-blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(.1); } }
 
 /* The brand sunrise keeps a slow comet orbiting it. */
@@ -570,6 +584,91 @@ dialog[open]::backdrop { animation: fade-in .25s ease-out; }
 
 /* Everything goes still when the system asks for less motion. */
 @media (prefers-reduced-motion: reduce) {
-  .orb-arc, .orb-core, .orb-core i, .brand::before, .thinking-dots i, .thinking-label, .jump-latest svg, .sunrise-core, .live-dot { animation: none !important; }
+  .orb-arc, .orb-core, .orb-core i, .orb::after, .brand::before, .thinking-dots i, .thinking-label, .jump-latest svg, .sunrise-core, .live-dot { animation: none !important; }
   .thinking-label { color: #c9b4a2; background: none; }
 }
+
+
+/* ───────────────────────── Scroll bars ─────────────────────────
+   Slim, themed and quiet; the workspace panel hides them entirely but still scrolls. */
+* { scrollbar-width: thin; scrollbar-color: #3a3833 transparent; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track, *::-webkit-scrollbar-corner { background: transparent; }
+*::-webkit-scrollbar-thumb { background: #34322e; border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+*::-webkit-scrollbar-thumb:hover { background: #4a4741; background-clip: content-box; border: 2px solid transparent; }
+.chat-scroll, .conversation-list, .sidebar { overscroll-behavior: contain; }
+.chat-scroll { scrollbar-gutter: stable both-edges; }
+.sidebar { overflow: hidden; }
+.conversation-list { min-height: 0; flex: 1 1 auto; padding-right: 2px; }
+.context-body, .context-body *, .context-panel * { scrollbar-width: none; -ms-overflow-style: none; }
+.context-body::-webkit-scrollbar, .context-panel *::-webkit-scrollbar { display: none; width: 0; height: 0; }
+html, body, #app { overflow-x: hidden; }
+
+/* ───────────────────────── Workspace panel ───────────────────────── */
+.context-panel { background: linear-gradient(180deg, #171716, #141413); }
+.context-header { padding: 20px 18px 14px; }
+.context-header h2 { font-size: 15px; font-weight: 560; }
+.context-tabs { margin: 0 12px; padding: 3px; gap: 2px; border: 1px solid var(--line); border-radius: 9px; background: #121211; border-bottom-color: var(--line); }
+.context-tabs .context-tab { padding: 6px 4px; border-radius: 6px; font-size: 11px; }
+.context-tabs .context-tab.is-selected { background: #25221f; color: #f0b186; box-shadow: inset 0 0 0 1px #3a2f27; }
+.tab-ink { display: none; }
+.context-body { padding: 14px 12px 24px; display: flex; flex-direction: column; gap: 12px; }
+.context-body > * { flex: none; }
+.context-intro { padding: 0 2px; margin: 0; }
+
+.ws-card { border: 1px solid var(--line); border-radius: 11px; background: var(--panel); padding: 12px; display: flex; flex-direction: column; gap: 9px; box-shadow: inset 0 1px 0 #ffffff05; }
+.ws-card-head { display: flex; align-items: center; gap: 8px; }
+.ws-card-head h3 { margin: 0; flex: 1; min-width: 0; font-size: 11px; font-weight: 650; letter-spacing: .09em; text-transform: uppercase; color: #b8b3a9; }
+.ws-count { min-width: 20px; padding: 1px 7px; border-radius: 99px; background: #23211f; border: 1px solid #33302c; color: #b9b3a8; font-size: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+.ws-note { margin: 0; color: #86827a; font-size: 11px; line-height: 1.55; }
+.ws-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 99px; border: 1px solid #38342f; background: #211f1c; color: #aaa59b; font-size: 10px; line-height: 1.5; text-transform: capitalize; white-space: nowrap; }
+.ws-pill::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .85; }
+.ws-pill.tone-ok { color: #8fbd9a; border-color: #2f4234; background: #1a221c; }
+.ws-pill.tone-warn { color: #dcb069; border-color: #473a24; background: #231e16; }
+.ws-pill.tone-bad { color: #d98a7f; border-color: #4a2e2a; background: #241816; }
+.ws-pill.tone-live { color: #f0a06b; border-color: #54392a; background: #261b14; }
+.ws-pill.tone-live::before { animation: orb-breathe 1.4s ease-in-out infinite; }
+.ws-field { display: grid; gap: 6px; font-size: 11px; }
+.ws-label { color: #8a867e; font-size: 10px; letter-spacing: .04em; }
+.ws-tool { border: 1px solid #2a2927; border-radius: 8px; background: #131312; padding: 8px 9px; display: grid; gap: 7px; }
+.ws-tool > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ws-tool strong { font-size: 11px; font-weight: 560; color: #d3cec5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-tool .tool-output { grid-column: auto; max-height: 120px; background: #0f0f0e; }
+.skill-instructions { max-height: 160px; margin-top: 8px; }
+
+/* Keep the acceptance criteria exactly as they were, with the new layout's spacing. */
+.task-heading { padding: 2px 2px 0; }
+.task-checklist { margin: 0; }
+.task-subheading { margin: 0; }
+.task-setup { border-top: 1px solid var(--line); margin-top: 0; padding-top: 12px; }
+.task-setup input { width: 100%; min-width: 0; background: #141413; color: var(--text); border: 1px solid #34322e; border-radius: 7px; padding: 7px 9px; font: inherit; font-size: 11px; }
+.task-setup input:focus-visible, .commitment-form input:focus-visible { outline: 1px solid var(--orange); outline-offset: 0; }
+.task-memory-override-help { margin: 0; }
+.commitment-card { margin: 0; background: #141413; border-color: #292825; }
+.commitment-card .small-primary { margin-top: 8px; }
+.commitment-form { margin: 0; }
+.commitment-form input { border-radius: 7px; padding: 7px 9px; font-size: 11px; background: #141413; }
+.run-history { margin: 0; gap: 5px; }
+.run-history-item { border-radius: 8px; border-color: #2e2c29; background: #141413; padding: 8px 10px; font-size: 11px; transition: background-color .15s, border-color .15s; }
+.run-history-item:hover { background: #1d1b19; border-color: #433b34; }
+.run-history-item.is-current { border-color: #6a4a35; background: #1e1814; }
+.run-history-item small { font-size: 10px; }
+.run-history-export { border-radius: 8px; border-color: #2e2c29; color: #aaa59b; }
+.run-history-export:hover { border-color: #4a3f36; color: var(--text); }
+.memory-form { border-radius: 10px; background: #141413; border-color: #2e2c29; padding: 10px; }
+.memory-form-fields { grid-template-columns: 1fr; }
+.memory-card, .skill-card, .episode-card { border-radius: 10px; }
+.file-preview { border-radius: 10px; }
+
+/* Segmented controls replace dropdowns in the panel. */
+.segmented { display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; border: 1px solid #2e2c29; border-radius: 9px; background: #121211; }
+.segmented-option { flex: 1 1 auto; min-width: 0; padding: 5px 9px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: #8f8b82; font-size: 11px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.segmented-option:hover:not(:disabled) { color: #d8d3ca; }
+.segmented-option.is-on { color: #f0b186; background: #26211d; border-color: #43342a; }
+.memory-form-fields .segmented { grid-column: 1 / -1; }
+
+@media (prefers-reduced-motion: reduce) { .ws-pill::before { animation: none !important; } }
+.run-history-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.run-history-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c9c4bb; }
+.context-body > .small-primary { align-self: flex-start; }
+.run-history-export { align-self: stretch; }
