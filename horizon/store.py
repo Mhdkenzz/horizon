@@ -17,11 +17,13 @@ SKILLS_DEFINITION = """(
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL,
     evidence_episode_id TEXT UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
-    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused', 'rejected')),
     success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
     failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
-    last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    provenance TEXT, gate TEXT
 )"""
+SKILL_STATUSES = ("draft", "active", "paused", "rejected")
 MEMORY_STOP_WORDS = set("a an and are can could did do does for from how i in is it me of on or please should that the to was what when where which who will with would you your".split())
 
 
@@ -149,13 +151,18 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS verification_provenance_command ON verification_provenance(command_id);
             """)
-            if any(row["name"] == "evidence_episode_id" and row["notnull"]
-                   for row in conn.execute("PRAGMA table_info(skills)")):
+            skill_columns = list(conn.execute("PRAGMA table_info(skills)"))
+            skill_sql = (conn.execute("SELECT sql FROM sqlite_master WHERE name = 'skills'").fetchone() or [""])[0] or ""
+            if (any(row["name"] == "evidence_episode_id" and row["notnull"] for row in skill_columns)
+                    or "'rejected'" not in skill_sql or "provenance" not in skill_sql):
+                # Rebuild once: older tables lack the 'rejected' status and the provenance/gate columns.
+                shared = ", ".join(row["name"] for row in skill_columns
+                                   if row["name"] not in ("provenance", "gate"))
                 conn.executescript(f"""
                     BEGIN IMMEDIATE;
                     DROP TABLE IF EXISTS skills_fts;
                     CREATE TABLE skills_next {SKILLS_DEFINITION};
-                    INSERT INTO skills_next SELECT * FROM skills;
+                    INSERT INTO skills_next({shared}) SELECT {shared} FROM skills;
                     DROP TABLE skills;
                     ALTER TABLE skills_next RENAME TO skills;
                     CREATE INDEX skills_status_idx ON skills(status, created_at DESC, id);
@@ -862,7 +869,7 @@ class Store:
         return self._transaction(update)
 
     def create_skill(self, title: str, description: str, instructions: str,
-                     evidence_episode_id: str | None = None) -> dict[str, Any] | None:
+                     evidence_episode_id: str | None = None, provenance: str | None = None) -> dict[str, Any] | None:
         now, ident = _now(), str(uuid.uuid4())
 
         def create(conn):
@@ -873,9 +880,10 @@ class Store:
                 return None
             conn.execute(
                 "INSERT INTO skills(id, title, description, instructions, evidence_episode_id, status, "
-                "success_count, failure_count, last_used_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'draft', 0, 0, NULL, ?, ?)",
-                (ident, str(title), str(description), str(instructions), evidence_episode_id, now, now),
+                "success_count, failure_count, last_used_at, created_at, updated_at, provenance) "
+                "VALUES (?, ?, ?, ?, ?, 'draft', 0, 0, NULL, ?, ?, ?)",
+                (ident, str(title), str(description), str(instructions), evidence_episode_id, now, now,
+                 None if provenance is None else str(provenance)),
             )
             return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (ident,)).fetchone())
 
@@ -886,8 +894,8 @@ class Store:
             return self._dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
 
     def list_skills(self, status: str | None = None) -> list[dict[str, Any]]:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         with self._connection() as conn:
             if status is None:
                 rows = conn.execute("SELECT * FROM skills ORDER BY created_at DESC, id")
@@ -897,8 +905,8 @@ class Store:
 
     def update_skill(self, id: str, title: str | None = None, description: str | None = None,
                      instructions: str | None = None, status: str | None = None) -> dict[str, Any] | None:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         now = _now()
         fields = {"title": title, "description": description, "instructions": instructions, "status": status}
 
@@ -918,9 +926,37 @@ class Store:
 
         return self._transaction(update)
 
+    def set_skill_gate(self, id: str, status: str, gate: dict[str, Any], provenance: str | None = None) -> dict[str, Any] | None:
+        """Persist an eval-gate decision (JSON) together with the status it produced."""
+        if status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
+        now = _now()
+
+        def update(conn):
+            if not conn.execute("SELECT 1 FROM skills WHERE id = ?", (id,)).fetchone():
+                return None
+            conn.execute("UPDATE skills SET status = ?, gate = ?, updated_at = ?"
+                         + (", provenance = ?" if provenance is not None else "") + " WHERE id = ?",
+                         [status, json.dumps(gate), now] + ([provenance] if provenance is not None else []) + [id])
+            return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+
+        return self._transaction(update)
+
+    def set_skill_draft(self, id: str, title: str, description: str, instructions: str, provenance: str) -> dict[str, Any] | None:
+        """Replace a still-draft skill's text (a model rewrite); other statuses are left alone."""
+        now = _now()
+
+        def update(conn):
+            cur = conn.execute("UPDATE skills SET title = ?, description = ?, instructions = ?, provenance = ?, "
+                               "updated_at = ? WHERE id = ? AND status = 'draft'",
+                               (title, description, instructions, provenance, now, id))
+            return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()) if cur.rowcount else None
+
+        return self._transaction(update)
+
     def search_skills(self, query: str, status: str | None = "active", limit: int = 3) -> list[dict[str, Any]]:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         limit = max(0, min(int(limit), 100))
         terms = re.findall(r"[\w]+", query, flags=re.UNICODE)
         if not terms or limit == 0:

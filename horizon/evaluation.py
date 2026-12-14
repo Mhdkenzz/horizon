@@ -3,18 +3,38 @@
 Each attempt gets a fresh Git repository, database and worktree, so attempts cannot see each other.
 A run's own verdict is reported next to an independent grading check that the model never sees.
 The grade command only reports values, as JSON on its last line of output; Horizon compares them with
-the task's expected values outside the sandbox, so code under test cannot see or forge what passes.
+the task's expected values outside the sandbox. The grade runs under a small bootstrap (``_BOOTSTRAP``)
+that swallows everything the grader and the code under test print, and reports only the grader's final
+line, tagged with a per-attempt random nonce that is handed over through a pipe and never appears in the
+environment, argv or on disk. Output without the nonce, including fake JSON printed by candidate code,
+is ignored. Forging a grade therefore takes deliberate introspection of the bootstrap's memory, not a print.
 
 Tasks carry tags (category, difficulty, family) for per-category scores, an optional reference
 solution that ``check_suite`` uses to prove each task is solvable and not already solved, and optional
 memories seeded into the attempt's store so memory use can be measured. ``compare`` diffs two reports,
 so a harness change can be scored against the same models before and after.
+
+Tasks may also carry ``skills`` (objects with name, description and instructions, ``body`` accepted for
+instructions) that are seeded as active skills, and ``evaluate(extra_skills=...)`` seeds a candidate skill
+list into every attempt, so a skill can be A/B tested with ``skills=False`` versus the same suite with it.
+
+Fast gate recipe for a small local model (memory and skill experiments)::
+
+    horizon eval run --target ollama:qwen3:4b --tags easy --repeat 3 --jobs 3 --output new.json \\
+        --baseline old.json
+    horizon eval run --target ollama:qwen3:4b --tags easy --repeat 3 --jobs 3 --no-skills --output off.json
+    horizon eval run --target ollama:qwen3:4b --tags easy --repeat 3 --jobs 3 --skills-file cand.json
+
+``--jobs N`` runs N attempts at once (every attempt has its own store and directory); reports keep a
+deterministic order. ``--tags`` and ``--tag`` are the same option.
 """
 from __future__ import annotations
 
 import asyncio
 import datetime
 import json
+import os
+import secrets
 import statistics
 import tempfile
 import time
@@ -42,11 +62,88 @@ def load_suite(path=None) -> dict[str, Any]:
     return validate_suite(json.loads(Path(path or BUILTIN_SUITE).read_text(encoding="utf-8")))
 
 
+# Runs inside the grade sandbox. Stage 1 receives the nonce as an argument, passes it to a fresh process
+# through a pipe it then closes, so the running grader finds it in neither argv, environment nor /proc.
+# Stage 2 hides the real stdout, captures everything printed, runs the grader, and reports only its last
+# line with the nonce. Any early exit (including sys.exit(0) during an import) reports nothing.
+_BOOTSTRAP = r"""
+import io, os, sys
+def _stage1(argv):
+    read, write = os.pipe()
+    os.write(write, argv[1].encode()); os.close(write); os.set_inheritable(read, True)
+    os.execv(sys.executable, [sys.executable, "-c", sys.orig_argv[2], "--stage2", str(read), *argv[2:]])
+def _stage2(argv):
+    nonce = os.read(int(argv[2]), 4096).decode(); os.close(int(argv[2]))
+    real = os.dup(1); os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    command = argv[3:]
+    capture = sys.stdout = io.StringIO()
+    namespace = {"__name__": "__main__"}
+    try:
+        if command[0] == "-c":
+            sys.argv = ["-c", *command[2:]]
+            exec(compile(command[1], "<string>", "exec"), namespace)
+        else:
+            import runpy
+            sys.argv = list(command)
+            runpy.run_path(command[0], run_name="__main__")
+    except BaseException:
+        os._exit(1)
+    lines = capture.getvalue().strip().splitlines()
+    os.write(real, ("\n" + nonce + " " + (lines[-1] if lines else "") + "\n").encode())
+    os._exit(0)
+_stage2(sys.argv) if sys.argv[1:2] == ["--stage2"] else _stage1(sys.argv)
+"""
+
+
+def _bootstrap_command(command, nonce):
+    """Wrap a Python grade command so its verdict arrives only on the nonce-tagged line."""
+    if command[0] not in ("python", "python3") or len(command) < 2:
+        raise ValueError("grade must be a python3 command")
+    return ["python3", "-c", _BOOTSTRAP, nonce, *command[1:]]
+
+
+def _verdict(grading, nonce):
+    """The JSON value on the nonce-tagged line of a grade's output; (value, found)."""
+    output = grading.get("stdout_tail") if grading.get("truncated") and "stdout_tail" in grading else grading.get("stdout")
+    for line in reversed((output or "").splitlines()):
+        if line.startswith(nonce + " "):
+            try:
+                return json.loads(line[len(nonce) + 1:]), True
+            except ValueError:
+                return None, False
+    return None, False
+
+
+async def _run_grader(task, directory):
+    """Grade the files in ``directory``; return (grading result, reported value, found)."""
+    nonce = secrets.token_hex(16)
+    grading = await CodingTools(directory, _bootstrap_command(task["grade"], nonce), 120,
+                                sandbox=sandbox_profile(task.get("sandbox"))).execute(
+        "run_verification", {"criteria": []})
+    value, found = _verdict(grading, nonce)
+    return grading, value, found
+
+
 def _valid_files(files) -> bool:
     return isinstance(files, dict) and all(
         isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts
         and not any(part.startswith(".git") for part in Path(path).parts) and isinstance(text, str)
         for path, text in files.items())
+
+
+def _skills(skills, where="skills") -> list[dict[str, str]]:
+    """Normalize seeded skills to the store's schema (title, description, instructions)."""
+    if not isinstance(skills, list):
+        raise ValueError(f"{where}: skills is a list of objects with name, description and instructions")
+    result = []
+    for item in skills:
+        if not isinstance(item, dict) or not set(item) <= {"name", "title", "description", "instructions", "body"}:
+            raise ValueError(f"{where}: skills are objects with name, description and instructions")
+        title, body = item.get("name", item.get("title")), item.get("instructions", item.get("body"))
+        if not all(isinstance(value, str) and value.strip() for value in (title, item.get("description"), body)):
+            raise ValueError(f"{where}: each skill needs a name, description and instructions")
+        result.append({"title": title, "description": item["description"], "instructions": body})
+    return result
 
 
 def validate_suite(suite) -> dict[str, Any]:
@@ -71,6 +168,7 @@ def validate_suite(suite) -> dict[str, Any]:
                 for item in memories):
             raise ValueError(f"{task['name']}: memories are objects with kind (preference or decision), key "
                              "and content")
+        _skills(task.get("skills", []), task["name"])
         if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
             raise ValueError(f"{task['name']}: prompt is required")
         for key in ("verification", "grade", "expect"):
@@ -81,7 +179,7 @@ def validate_suite(suite) -> dict[str, Any]:
         except (TypeError, ValueError):
             raise ValueError(f"{task['name']}: expect must be plain JSON, without NaN or infinity") from None
         command_args(task["verification"])
-        command_args(task["grade"])
+        _bootstrap_command(command_args(task["grade"]), "x")
         sandbox_profile(task.get("sandbox"))
         budgets_for("coding", task.get("budgets", {}))
     return suite
@@ -116,7 +214,8 @@ def _repository(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
-async def _attempt(task, provider_id, model, registry, root: Path, memories=True) -> dict[str, Any]:
+async def _attempt(task, provider_id, model, registry, root: Path, memories=True, skills=True,
+                   extra_skills=()) -> dict[str, Any]:
     started = time.monotonic()
     profile = _profile(registry, provider_id, model)
     store = Store(root / "eval.sqlite3")
@@ -130,6 +229,9 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         # Saved as if the user had stored them for this repository, so normal retrieval applies.
         seeded.append(store.add_memory(item["content"], scope="project", source="user",
                                        repository_id=repository["id"], kind=item["kind"], key=item["key"])["id"])
+    for item in _skills(task.get("skills", []) + list(extra_skills)) if skills else []:
+        store.update_skill(store.create_skill(item["title"], item["description"], item["instructions"])["id"],
+                           status="active")
     conversation = store.create_conversation(title=task["name"], mode="coding")["id"]
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
               **({"criteria": task["criteria"]} if task.get("criteria") else {}),
@@ -145,18 +247,9 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
                 "grade_error": "The run could not start"}
     await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
     detail = ledger.detail(run["id"])
-    grading = await CodingTools(workspace["path"], task["grade"], 120,
-                                sandbox=sandbox_profile(task.get("sandbox"))).execute(
-        "run_verification", {"criteria": []})
+    grading, reported, parsed = await _run_grader(task, workspace["path"])
     # A grade that ran out of time ran: the patch under test hung it, which is a failure, not a harness error.
     grade_ran = grading.get("command_completed") is True or bool(grading.get("timed_out"))
-    output = grading.get("stdout_tail") if grading.get("truncated") and "stdout_tail" in grading else grading.get("stdout")
-    lines = (output or "").strip().splitlines()
-    try:
-        reported = json.loads(lines[-1]) if lines else None
-        parsed = bool(lines)
-    except ValueError:
-        reported, parsed = None, False
     events = store.events(run["id"])
     usage = [event["data"].get("usage") for event in events if event["kind"] == "model_step"]
     tokens = sum(int(item.get("total_tokens") or 0) for item in usage if isinstance(item, dict))
@@ -262,10 +355,13 @@ def _row(mine) -> dict[str, Any]:
 
 
 async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, provider_timeout=None,
-                   memories=True) -> dict[str, Any]:
+                   memories=True, skills=True, extra_skills=(), jobs=1) -> dict[str, Any]:
     """Run every task against every target ``repeat`` times and summarize the results.
 
     ``memories=False`` skips the memories a task seeds, to measure what saved memory contributes.
+    ``skills=False`` skips every seeded skill (a task's own and ``extra_skills``); ``extra_skills`` seeds
+    a candidate skill list into every attempt. ``jobs`` attempts run at once; the report's order does not
+    depend on which finishes first.
     """
     owns_registry = registry is None
     if registry is None:
@@ -273,25 +369,33 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
         registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
     if not 1 <= repeat <= 20:
         raise ValueError("repeat must be between 1 and 20")
+    if not 1 <= jobs <= 64:
+        raise ValueError("jobs must be between 1 and 64")
+    extra_skills = _skills(list(extra_skills), "extra skills")
     suite = validate_suite(suite)
     targets = [parse_target(item) if isinstance(item, str) else tuple(item) for item in targets]
     attempts = []
     owner = tempfile.TemporaryDirectory(prefix="horizon-eval-") if workdir is None else None
     base = Path(owner.name if owner else workdir)
     try:
-        number = 0
-        for provider_id, model in targets:
-            for task in suite["tasks"]:
-                for _ in range(repeat):
-                    number += 1
-                    record = {"task": task["name"], "provider": provider_id, "model": model,
-                              "tags": list(task.get("tags", []))}
-                    try:
-                        attempts.append(await _attempt(task, provider_id, model, registry,
-                                                       base / f"attempt-{number}", memories=memories))
-                    except Exception as exc:  # One broken attempt must not lose the rest of the comparison.
-                        attempts.append({**record, "status": "harness_error", "error": f"{type(exc).__name__}: "
-                                         f"{str(exc)[:300]}", "graded": False, "grade_error": "Attempt failed"})
+        gate = asyncio.Semaphore(jobs)
+
+        async def one(number, task, provider_id, model):
+            record = {"task": task["name"], "provider": provider_id, "model": model,
+                      "tags": list(task.get("tags", []))}
+            async with gate:
+                try:
+                    return await _attempt(task, provider_id, model, registry, base / f"attempt-{number}",
+                                          memories=memories, skills=skills, extra_skills=extra_skills)
+                except Exception as exc:  # One broken attempt must not lose the rest of the comparison.
+                    return {**record, "status": "harness_error", "error": f"{type(exc).__name__}: "
+                            f"{str(exc)[:300]}", "graded": False, "grade_error": "Attempt failed"}
+
+        # gather returns results in argument order, so the report is deterministic whatever finishes first.
+        jobs_list = [(provider_id, model, task) for provider_id, model in targets
+                     for task in suite["tasks"] for _ in range(repeat)]
+        attempts = list(await asyncio.gather(*(one(number, task, provider_id, model)
+                                               for number, (provider_id, model, task) in enumerate(jobs_list, 1))))
     finally:
         if owner:
             owner.cleanup()
@@ -311,6 +415,7 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
     return {"suite": suite.get("name", "custom"),
             "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "horizon_revision": _revision(), "repeat": repeat, "memories": memories,
+            "skills": skills, "extra_skills": [item["title"] for item in extra_skills], "jobs": jobs,
             "tasks": [task["name"] for task in suite["tasks"]],
             "summary": summary, "attempts": attempts}
 
@@ -415,17 +520,12 @@ async def _grade(task, files, root: Path):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
     sandbox = sandbox_profile(task.get("sandbox"))
-    grading = await CodingTools(directory, task["grade"], 120, sandbox=sandbox).execute(
-        "run_verification", {"criteria": []})
+    grading, value, found = await _run_grader(task, directory)
     if grading.get("error"):
         raise RuntimeError(grading["error"])
     verifying = await CodingTools(directory, task["verification"], 120, sandbox=sandbox).execute(
         "run_verification", {"criteria": []})
-    output = grading.get("stdout_tail") if grading.get("truncated") and "stdout_tail" in grading else grading.get("stdout")
-    lines = (output or "").strip().splitlines()
-    try:
-        value = json.loads(lines[-1]) if lines and grading.get("returncode") == 0 else None
-    except ValueError:
+    if grading.get("returncode") != 0:
         value = None
     return value, verifying.get("returncode") == 0
 

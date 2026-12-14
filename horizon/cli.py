@@ -78,8 +78,13 @@ def parser():
         actions[action].add_argument("--suite", help="Built-in suite name (core, repair) or a suite JSON file. "
                                                      "Defaults to core.")
         actions[action].add_argument("--task", action="append", help="Only this task. Repeat for more.")
-        actions[action].add_argument("--tag", action="append", help="Only tasks with this tag. Repeat for more.")
+        actions[action].add_argument("--tag", "--tags", dest="tag", action="append", nargs="+", metavar="TAG",
+                                     help="Only tasks with this tag, e.g. --tags easy. Repeat or list several.")
     actions["run"].add_argument("--repeat", type=int, default=1, help="Attempts per task and model")
+    actions["run"].add_argument("--jobs", type=int, default=1, help="Attempts to run at once (default 1)")
+    actions["run"].add_argument("--no-skills", action="store_true", help="Do not seed any skills")
+    actions["run"].add_argument("--skills-file", help="JSON list of skills (name, description, instructions) "
+                                                      "seeded as active skills into every attempt")
     actions["run"].add_argument("--output", help="Write the full JSON report here")
     actions["run"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
     actions["run"].add_argument("--baseline", help="An earlier JSON report to score this run against")
@@ -87,6 +92,20 @@ def parser():
                                 help="Do not seed the memories tasks define, to measure what memory adds")
     actions["compare"].add_argument("baseline", help="Earlier JSON report")
     actions["compare"].add_argument("report", help="Later JSON report")
+    actions = subcommands(groups.add_parser("skills", help="Eval-gate learned skills (runs in this process)"),
+                          "list gate")
+    for action in actions.values():
+        action.add_argument("--db", help="Database file (default: HORIZON_DB or the standard location)")
+    actions["gate"].add_argument("skill", help="Skill id or exact name")
+    actions["gate"].add_argument("--target", required=True, metavar="PROVIDER:MODEL", help="Model to evaluate with")
+    actions["gate"].add_argument("--suite", help="Built-in suite name or suite JSON file (default core)")
+    actions["gate"].add_argument("--tags", nargs="+", default=["easy"], metavar="TAG", help="Only tasks with these tags")
+    actions["gate"].add_argument("--repeat", type=int, default=3)
+    actions["gate"].add_argument("--jobs", type=int, default=1)
+    actions["gate"].add_argument("--baseline", help="Cached without-skill report.json for this target; skips that run")
+    actions["gate"].add_argument("--min-gain", type=float, default=0.0, help="Pass-rate gain that must be exceeded")
+    actions["gate"].add_argument("--max-regressions", type=int, default=0, help="Tasks allowed to get worse")
+    actions["gate"].add_argument("--provider-timeout", type=int)
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
     actions["draft"].add_argument("message", help="Task text, or - to read stdin")
     actions["draft"].add_argument("--provider")
@@ -382,7 +401,8 @@ def run_eval(args):
             _print(comparison_markdown(compare(*(json.loads(Path(path).read_text(encoding="utf-8"))
                                                  for path in (args.baseline, args.report)))))
             return 0
-        suite = select_tasks(load_suite(args.suite), args.task, args.tag)
+        suite = select_tasks(load_suite(args.suite), args.task,
+                              [tag for group in args.tag or () for tag in group])
         if args.action == "check":
             results = asyncio.run(check_suite(suite))
             for item in results:
@@ -390,8 +410,10 @@ def run_eval(args):
                        "".join("\n      " + problem for problem in item["problems"]))
             return 0 if all(item["ok"] for item in results) else 1
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
+        extra_skills = json.loads(Path(args.skills_file).read_text(encoding="utf-8")) if args.skills_file else []
         report = asyncio.run(evaluate(suite, args.target, repeat=args.repeat,
-                                      provider_timeout=args.provider_timeout, memories=not args.no_memories))
+                                      provider_timeout=args.provider_timeout, memories=not args.no_memories, skills=not args.no_skills,
+                                      extra_skills=extra_skills, jobs=args.jobs))
         if args.output:
             Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
     except (ValueError, OSError) as exc:
@@ -407,6 +429,36 @@ def run_eval(args):
     return 0
 
 
+def run_skills(args):
+    """List skills with their last gate result, or gate one against an eval suite. No server needed."""
+    import asyncio
+    import os
+
+    from .api import state_root
+    from .store import Store
+    store = Store(args.db or os.environ.get("HORIZON_DB") or state_root() / "dev-v1.sqlite3")
+    if args.action == "list":
+        for skill in store.list_skills():
+            gate = json.loads(skill["gate"]) if skill.get("gate") else None
+            note = f"  gate: {gate['decision']} ({gate['reason']})" if gate else ""
+            _print(f"{skill['id']}  {skill['status']:<8}  {skill['title']}{note}")
+        return 0
+    from .evaluation import load_suite
+    from .skillgate import gate_skill
+    try:
+        result = asyncio.run(gate_skill(store, args.skill, load_suite(args.suite), args.target, tags=args.tags,
+                                        repeat=args.repeat, jobs=args.jobs, baseline=args.baseline,
+                                        min_gain=args.min_gain, max_regressions=args.max_regressions,
+                                        provider_timeout=args.provider_timeout))
+    except (ValueError, OSError) as exc:
+        print(f"horizon: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    _print(f"{result['decision']}: {result['reason']}")
+    return 0 if result["decision"] == "activated" else 1
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # Plain messages may not fit a narrow console encoding.
         if hasattr(stream, "reconfigure"):
@@ -418,6 +470,8 @@ def main(argv=None):
         return 0
     if args.group == "eval":
         return run_eval(args)
+    if args.group == "skills":
+        return run_skills(args)
     try:
         client = Client(args.url)
         with client.http:

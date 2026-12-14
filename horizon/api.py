@@ -31,7 +31,7 @@ MAX_JSON_BYTES = 1_000_000
 MAX_TEXT_CHARS = 100_000
 VALID_MODES = {"chat", "agent_room", "coding"}
 EPISODE_OUTCOMES = {"succeeded", "failed"}
-SKILL_STATUSES = {"draft", "active", "paused"}
+SKILL_STATUSES = {"draft", "active", "paused", "rejected"}
 SKILL_FIELDS = {"title": 200, "description": 2000, "instructions": 20_000}
 SOURCE_WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -669,7 +669,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     raise HTTPException(503, "Could not record run outcome") from None
                 if not isinstance(result, dict) or "episode" not in result or "skill" not in result:
                     raise HTTPException(503, "Runtime did not return an outcome result")
-                return {"episode": result["episode"], "skill": result["skill"]}
+                skill = result["skill"]
+                rewrite = getattr(runtime, "rewrite_draft", None)
+                if skill and callable(rewrite) and (skill.get("provenance") or "").startswith("deterministic"):
+                    skill = await rewrite(run_id, skill)
+                return {"episode": result["episode"], "skill": skill}
 
             try:
                 atomic_update = getattr(store, "set_episode_outcome_and_record_skill_uses", None)
@@ -741,7 +745,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if existing is None:
             raise HTTPException(404, "Skill not found")
         if "status" in body:
-            allowed = {"draft": {"draft", "active"}, "active": {"active", "paused"}, "paused": {"paused", "active"}}
+            allowed = {"draft": {"draft", "active"}, "active": {"active", "paused"}, "paused": {"paused", "active"},
+                       "rejected": {"rejected", "active"}}
             if body["status"] not in allowed.get(existing.get("status"), set()):
                 raise HTTPException(422, "Invalid skill status transition")
         updated = store.update_skill(skill_id, **body)
