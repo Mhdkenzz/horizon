@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { el, icon, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
+import { el, icon, segmented, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
 import { createTaskPanel } from "./tasks.js";
 import { createModelPicker, createProviderSettings } from "./models.js";
 import * as motion from "./motion.js";
@@ -9,7 +9,7 @@ motion.installSprings();
 const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
 const GOAL_SESSION_KEY = "horizon:goal-workflow";
-const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyPaged: false, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, runRefreshPending: new Set(), feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], memoriesLoaded: false, skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, lastTerminalRun: null, sharedSync: false, goalWorkflow: null, goalPostPending: false, slashOpen: false };
+const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyPaged: false, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, runRefreshPending: new Set(), feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], memoriesLoaded: false, skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, lastTerminalRun: null, sharedSync: false, goalWorkflow: null, goalPostPending: false, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
 // Motion bookkeeping: which messages, run steps and tabs were already on screen.
@@ -447,7 +447,24 @@ function renderMessages({ scrollToBottom = false } = {}) {
   else if (state.messages.length && (!sameThread || (entering.length > 4 && atTail))) motion.swapIn(state.messageListNode, messageMotion.direction);
   messageMotion.direction = 0;
   messageMotion.ready = true;
+  syncLatestMessage();
   syncJumpButton();
+}
+// The newest assistant message wears a gentle glow while it streams and for a few seconds after it lands.
+const latestMark = { key: "", at: 0, timer: 0 };
+function syncLatestMessage() {
+  const rows = state.messageListNode?.querySelectorAll(".assistant-message:not(:has(.tool-history))");
+  const last = state.messages[state.messages.length - 1];
+  const lastRow = rows?.length ? rows[rows.length - 1] : null;
+  const isLastAssistant = last && last.role !== "user" && last.role !== "tool_activity" && lastRow === state.messageListNode.lastElementChild;
+  const key = isLastAssistant ? `${last.id}:${String(last.content ?? "").length}` : "";
+  if (key && key !== latestMark.key) latestMark.at = Date.now();
+  latestMark.key = key;
+  const fresh = Boolean(key) && (state.running || Date.now() - latestMark.at < 6000);
+  state.messageListNode?.querySelectorAll(".assistant-message.is-latest").forEach(row => { if (row !== lastRow || !fresh) row.classList.remove("is-latest"); });
+  if (fresh && lastRow) lastRow.classList.add("is-latest");
+  clearTimeout(latestMark.timer);
+  if (fresh && !state.running) latestMark.timer = setTimeout(syncLatestMessage, 6100 - (Date.now() - latestMark.at));
 }
 function syncJumpButton() {
   const far = state.messages.length > 0 && ui.scroll.scrollHeight - ui.scroll.scrollTop - ui.scroll.clientHeight > 240;
@@ -632,6 +649,9 @@ function renderActivity() {
   ui.thinkingLabel.textContent = thinking ? String(working?.title || "Thinking").replace(/ · in progress$/, "").replace(/…$/, "") : "Thinking";
   motion.presence(ui.thinking, thinking, { from: "translateY(12px) scale(.9)" });
   document.body.classList.toggle("is-thinking", thinking);
+  // Thinking and working are different orb states: working means a tool is running right now.
+  ui.thinking.classList.toggle("is-working", thinking && state.activityHistory.some(item => item.status === "working" && String(item.id).startsWith("tool:")));
+  syncLatestMessage();
   motion.presence(ui.stopButton, state.running, { from: "translateY(8px) scale(.8)" });
   ui.sendButton.disabled = state.running || state.busy;
   // Keep the composer available during a run so users can draft their next message.
@@ -735,17 +755,16 @@ function renderMemories() {
   const addForm = el("form", { class: "memory-form", id: "memory-form" });
   const input = el("textarea", { rows: "2", placeholder: "Add something worth remembering…", "aria-label": "Memory content", required: true });
   input.value = memoryDraft.content;
-  const kind = el("select", { "aria-label": "Memory type" }, ...["note", "preference", "decision", "fact"].map(value => el("option", { value }, value[0].toUpperCase() + value.slice(1))));
+  const kind = segmented("Memory type", ["note", "preference", "decision", "fact"].map(value => [value, value[0].toUpperCase() + value.slice(1)]), memoryDraft.kind);
   kind.value = memoryDraft.kind;
-  const scope = el("select", { "aria-label": "Memory scope" }, el("option", { value: "project" }, "Project"), el("option", { value: "user" }, "Personal"));
+  const scope = segmented("Memory scope", [["project", "Project"], ["user", "Personal"]], memoryDraft.scope);
   scope.value = memoryDraft.scope;
-  const repository = el("select", { "aria-label": "Repository dependency" }, el("option", { value: "" }, "Workspace"), ...(memoryRepositories ?? []).map(repo => el("option", { value: repo.id }, repo.path)));
-  repository.value = memoryDraft.repositoryId;
+  const repository = { value: "", disabled: false };  // The repository picker is gone; memories use the workspace default.
   const key = el("input", { type: "text", maxlength: "160", placeholder: "Stable key (required for structured types)", "aria-label": "Stable memory key" });
   key.value = memoryDraft.key;
   const expires = el("input", { type: "datetime-local", "aria-label": "Fact expiry (optional)" });
   expires.value = memoryDraft.expires;
-  const metadata = el("div", { class: "memory-form-fields" }, kind, scope, repository, key, expires);
+  const metadata = el("div", { class: "memory-form-fields" }, kind, scope, key, expires);
   const syncFields = () => {
     const structured = kind.value !== "note";
     key.hidden = !structured;
@@ -758,7 +777,6 @@ function renderMemories() {
   input.addEventListener("input", () => { memoryDraft.content = input.value; });
   kind.addEventListener("change", () => { memoryDraft.kind = kind.value; });
   scope.addEventListener("change", () => { memoryDraft.scope = scope.value; });
-  repository.addEventListener("change", () => { memoryDraft.repositoryId = repository.value; });
   key.addEventListener("input", () => { memoryDraft.key = key.value; });
   expires.addEventListener("input", () => { memoryDraft.expires = expires.value; });
   const save = el("button", { class: "small-primary", type: "submit" }, icon("plus", 14), "Save memory");
@@ -905,7 +923,7 @@ function renderSkills() {
       const card = el("article", { class: "skill-card" });
       if (skill.builtin) {
         card.append(el("strong", {}, skill.title), el("p", {}, skill.description),
-          el("details", {}, el("summary", {}, "Read built-in skill"), el("pre", { class: "tool-output" }, skill.instructions)));
+          el("pre", { class: "tool-output skill-instructions" }, skill.instructions));
         ui.contextBody.append(card);
         continue;
       }
@@ -1012,7 +1030,7 @@ async function createConversation() {
     }
     if (navigationToken !== state.navigationToken) return;
     state.conversations = [conversation, ...state.conversations.filter(item => item.id !== conversation.id)];
-    state.currentId = conversation.id; state.currentAgents = conversationAgents(conversation).length ? conversationAgents(conversation) : agentNames; state.currentByView[state.view] = conversation.id; state.sharedUpdated = conversation.updated_at; state.messages = []; state.messageNodeCache.clear(); state.messageWindowStart = 0; state.historyHasMore = false; state.historyBefore = null; state.historyPaged = false; state.loadedOlderPages = 0; if (!state.sending) state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = conversation.id; state.runEventCursor = 0; state.roomAgents = []; state.mode = normalizeRunMode(conversation.mode ?? conversationMode);
+    state.currentId = conversation.id; state.currentAgents = conversationAgents(conversation).length ? conversationAgents(conversation) : agentNames; state.currentByView[state.view] = conversation.id; state.sharedUpdated = conversation.updated_at; state.messages = state.optimistic ? [state.optimistic] : []; state.messageNodeCache.clear(); state.messageWindowStart = 0; state.historyHasMore = false; state.historyBefore = null; state.historyPaged = false; state.loadedOlderPages = 0; if (!state.sending) state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = conversation.id; state.runEventCursor = 0; state.roomAgents = []; state.mode = normalizeRunMode(conversation.mode ?? conversationMode);
     if (!starterDraft) restoreDraft();
     else { state.drafts.set(draftKey(), starterDraft); ui.textarea.value = starterDraft; autoSize(); }
     if (starterDraftKey) tasks.moveMemoryOverrides(starterDraftKey, draftKey());
@@ -1244,7 +1262,10 @@ function handleRunEvent(event) {
       const content = message.content ?? message.text ?? "";
       if (content || message.role === "assistant_tool_call" || Array.isArray(message.tool_calls) || message.role === "tool") {
         const id = message.id ?? (event.id == null ? null : `live-${state.runId}-${event.id}`);
-        if (id && !state.messages.some(m => String(m.id) === String(id))) state.messages.push({ ...message, id, role: message.role || "assistant", content, agent: message.agent ?? d.agent });
+        const pendingLocal = id && message.role === "user" && !state.messages.some(m => String(m.id) === String(id))
+          ? state.messages.findIndex(m => String(m.id).startsWith("local-") && m.role === "user" && m.content === content) : -1;
+        if (pendingLocal >= 0) state.messages[pendingLocal] = { ...message, id, role: "user", content };
+        else if (id && !state.messages.some(m => String(m.id) === String(id))) state.messages.push({ ...message, id, role: message.role || "assistant", content, agent: message.agent ?? d.agent });
         const agent = state.roomAgents.find(a => a.name === (message.agent ?? d.agent)); if (agent) { agent.content = content; agent.state = "Shared a perspective"; }
         if (id) renderMessages({ scrollToBottom: nearMessageBottom() });
       }
@@ -1463,23 +1484,44 @@ async function submitMessage(event) {
   if (!activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
     showNotice("Select a configured provider and model, or a saved agent profile."); return;
   }
+  // Optimistic send: clear the composer and show the message plus the thinking indicator right away.
+  const optimisticId = `local-${crypto.randomUUID()}`;
+  const optimistic = { id: optimisticId, role: "user", content: text };
+  const sentDraftKey = draftKey();
+  const restoreComposer = () => {
+    state.messages = state.messages.filter(item => item.id !== optimisticId);
+    if (state.optimistic?.id === optimisticId) state.optimistic = null;
+    if (!ui.textarea.value.trim()) { ui.textarea.value = rawText; autoSize(); }
+    state.drafts.set(draftKey(), ui.textarea.value);
+    renderMessages();
+  };
   state.activityHistory = [];
   state.activityRunId = null;
   state.activityConversationId = state.currentId;
   state.activity = { title: "Working…", detail: "Preparing your request", status: "working" };
-  renderActivity();
-  ui.scroll.scrollTop = ui.scroll.scrollHeight;
   state.completedRun = null;
   state.runGeneration += 1;
+  state.optimistic = optimistic;
+  state.sending = true;
+  ui.textarea.value = ""; autoSize();
+  state.drafts.delete(sentDraftKey);
+  if (state.currentId) state.messages.push(optimistic);
+  renderMessages({ scrollToBottom: true });
+  renderActivity();
+  ui.scroll.scrollTop = ui.scroll.scrollHeight;
+  motion.kick(ui.sendButton.querySelector("svg"), 9, -9);
   let conversationId = state.currentId;
   if (!conversationId) {
-    state.sending = true;
     await createConversation(); conversationId = state.currentId;
-    if (!conversationId) { state.sending = false; state.activity = null; renderActivity(); return; }
+    if (!conversationId) {
+      state.sending = false; state.activity = null; restoreComposer(); renderActivity();
+      return;
+    }
+    if (!state.messages.some(item => item.id === optimisticId)) state.messages.push(optimistic);
+    renderMessages({ scrollToBottom: true });
   }
   const overrideDraftKey = draftKey();
   const memoryOverrides = tasks.memoryOverrides(overrideDraftKey);
-  const optimisticId = `local-${crypto.randomUUID()}`;
   state.busy = true; state.sending = true; state.roomAgents = []; renderActivity();
   try {
     const setup = activeAgents.length ? {} : await tasks.prepare(state.mode);
@@ -1499,15 +1541,11 @@ async function submitMessage(event) {
         phase: "implement", iterations: 0, lastReview: "" };
       saveGoalWorkflow();
     }
-    ui.textarea.value = ""; autoSize();
-    motion.kick(ui.sendButton.querySelector("svg"), 9, -9);
     state.drafts.delete(draftKey());
-    const stickToBottom = nearMessageBottom();
-    state.messages.push({ id: optimisticId, role: "user", content: text });
-    renderMessages({ scrollToBottom: stickToBottom });
+    if (state.optimistic?.id === optimisticId) state.optimistic = null;
     reconnectRun(run);
   } catch (error) {
-    ui.textarea.value = text; autoSize(); state.drafts.set(draftKey(), text);
+    restoreComposer();
     state.running = false; state.activity = { title: "Could not start run", detail: error.message, status: "failed" }; showNotice(`Could not send message: ${error.message}`); renderActivity();
   } finally {
     state.busy = false; state.sending = false; renderActivity();
@@ -1620,7 +1658,7 @@ async function refreshCurrentConversation(item) {
   const runGeneration = state.runGeneration;
   try {
     const data = await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE });
-    if (navigation !== state.navigationToken || runGeneration !== state.runGeneration || state.currentId !== id || state.running || state.busy) return;
+    if (navigation !== state.navigationToken || runGeneration !== state.runGeneration || state.currentId !== id || state.running || state.busy || state.sending) return;
     const stickToBottom = nearMessageBottom();
     mergePersistedMessages(data.messages);
     if (state.loadedOlderPages === 0) {

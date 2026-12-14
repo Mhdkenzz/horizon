@@ -1,0 +1,183 @@
+import asyncio
+
+import httpx
+import pytest
+
+from horizon import tools as tools_module
+from horizon import webtools
+from horizon.runtime import _tool_schemas
+from horizon.tools import Toolbox
+
+DDG_HTML = """
+<html><body>
+<div class="result"><h2 class="result__title"><a rel="nofollow" class="result__a"
+ href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F3%2Flibrary%2Fasyncio.html&amp;rut=abc">asyncio &mdash; Async I/O</a></h2>
+<a class="result__snippet" href="//duckduckgo.com/l/?uddg=x">Hello <b>asyncio</b> is a library.</a></div>
+<div class="result"><a class="result__a" href="https://example.org/two">Two</a>
+<a class="result__snippet">Second snippet</a></div>
+<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=http%3A%2F%2F127.0.0.1%2Fadmin">Local</a></div>
+<div class="result"><a class="result__a" href="https://duckduckgo.com/y.js?ad=1">Ad</a></div>
+</body></html>
+"""
+
+PAGE = """<html><head><title> My  Page </title><style>x{}</style></head><body>
+<nav>MENU</nav><script>evil()</script><h1>Heading</h1><p>Hello   <b>world</b>.</p>
+<ul><li>one</li><li>two</li></ul><noscript>nojs</noscript></body></html>"""
+
+
+@pytest.fixture
+def mock_net(monkeypatch):
+    state = {"requests": []}
+
+    def install(handler):
+        def client():
+            def wrapped(request):
+                state["requests"].append(request)
+                return handler(request)
+            return httpx.AsyncClient(transport=httpx.MockTransport(wrapped), follow_redirects=False,
+                                     headers={"User-Agent": "t"})
+        monkeypatch.setattr(webtools, "_client", client)
+
+    async def ok(url):
+        if not tools_module._is_public_url_shape(url):
+            raise ValueError("Local, private, and non-public hosts are not allowed")
+    monkeypatch.setattr(tools_module, "_validate_public_url", ok)
+    state["install"] = install
+    return state
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_parse_search_results_decodes_uddg_and_filters():
+    results = webtools.parse_search_results(DDG_HTML, 5)
+    assert [r["url"] for r in results] == ["https://docs.python.org/3/library/asyncio.html", "https://example.org/two"]
+    assert results[0]["title"] == "asyncio — Async I/O"
+    assert results[0]["snippet"] == "Hello asyncio is a library."
+    assert len(webtools.parse_search_results(DDG_HTML, 1)) == 1
+
+
+def test_web_search_posts_query(mock_net, tmp_path):
+    mock_net["install"](lambda request: httpx.Response(200, text=DDG_HTML, headers={"content-type": "text/html"}))
+    result = run(Toolbox(tmp_path).execute("web_search", {"query": "python asyncio", "max_results": 2}))
+    assert result["untrusted_web_content"] is True and len(result["results"]) == 2
+    request = mock_net["requests"][0]
+    assert request.method == "POST" and b"q=python+asyncio" in request.content
+
+
+def test_web_search_empty_reports_error_without_playwright(mock_net, tmp_path, monkeypatch):
+    mock_net["install"](lambda request: httpx.Response(200, text="<html>captcha</html>"))
+    box = Toolbox(tmp_path)
+
+    async def boom(*a, **k):
+        raise ImportError("no playwright")
+    monkeypatch.setattr(box, "_browser_search", boom)
+    result = run(box.execute("web_search", {"query": "x"}))
+    assert result["results"] == [] and "no results" in result["error"]
+
+
+def test_web_search_falls_back_to_browser(mock_net, tmp_path, monkeypatch):
+    mock_net["install"](lambda request: httpx.Response(202, text=""))
+    box = Toolbox(tmp_path)
+
+    async def fake(query, n):
+        return {"query": query, "results": [{"title": "t", "url": "https://a.example/", "snippet": ""}]}
+    monkeypatch.setattr(box, "_browser_search", fake)
+    assert run(box.execute("web_search", {"query": "x"}))["results"][0]["url"] == "https://a.example/"
+
+
+def test_web_search_validates_arguments(tmp_path):
+    box = Toolbox(tmp_path)
+    assert "error" in run(box.execute("web_search", {"query": ""}))
+    assert "error" in run(box.execute("web_search", {"query": "a", "max_results": 99}))
+
+
+def test_web_fetch_html_to_text(mock_net, tmp_path):
+    mock_net["install"](lambda request: httpx.Response(200, text=PAGE, headers={"content-type": "text/html; charset=utf-8"}))
+    result = run(Toolbox(tmp_path).execute("web_fetch", {"url": "https://example.com/a"}))
+    assert result["title"] == "My Page"
+    assert result["text"] == "# Heading\n\nHello world.\n\n- one\n- two"
+    assert result["truncated"] is False and result["untrusted_web_content"] is True
+    assert "evil" not in result["text"] and "MENU" not in result["text"]
+
+
+def test_web_fetch_paging_and_caps(mock_net, tmp_path):
+    mock_net["install"](lambda request: httpx.Response(200, text="a" * 100, headers={"content-type": "text/plain"}))
+    box = Toolbox(tmp_path)
+    first = run(box.execute("web_fetch", {"url": "https://example.com/", "max_chars": 40}))
+    assert len(first["text"]) == 40 and first["truncated"] and first["next_start"] == 40
+    last = run(box.execute("web_fetch", {"url": "https://example.com/", "max_chars": 40, "start": 80}))
+    assert len(last["text"]) == 20 and not last["truncated"] and "next_start" not in last
+    assert "error" in run(box.execute("web_fetch", {"url": "https://example.com/", "max_chars": 10**6}))
+
+
+def test_web_fetch_download_cap(mock_net, tmp_path, monkeypatch):
+    monkeypatch.setattr(webtools, "MAX_DOWNLOAD_BYTES", 1000)
+    mock_net["install"](lambda request: httpx.Response(200, text="b" * 5000, headers={"content-type": "text/plain"}))
+    result = run(Toolbox(tmp_path).execute("web_fetch", {"url": "https://example.com/", "max_chars": 20000}))
+    assert len(result["text"]) == 1000 and result["truncated"] and result["download_capped"]
+
+
+def test_web_fetch_json_and_binary(mock_net, tmp_path):
+    box = Toolbox(tmp_path)
+    mock_net["install"](lambda r: httpx.Response(200, json={"a": 1}))
+    assert '"a": 1' in run(box.execute("web_fetch", {"url": "https://example.com/x.json"}))["text"]
+    mock_net["install"](lambda r: httpx.Response(200, content=b"\x89PNG", headers={"content-type": "image/png"}))
+    assert "Unsupported content type" in run(box.execute("web_fetch", {"url": "https://example.com/x.png"}))["error"]
+    mock_net["install"](lambda r: httpx.Response(200, content=b"ab\x00cd", headers={"content-type": "text/plain"}))
+    assert "Binary" in run(box.execute("web_fetch", {"url": "https://example.com/x"}))["error"]
+
+
+def test_web_fetch_http_error(mock_net, tmp_path):
+    mock_net["install"](lambda r: httpx.Response(404, text="no"))
+    assert "HTTP 404" in run(Toolbox(tmp_path).execute("web_fetch", {"url": "https://example.com/"}))["error"]
+
+
+@pytest.mark.parametrize("url", [
+    "http://localhost/", "http://127.0.0.1/", "http://10.0.0.5/", "http://169.254.169.254/latest/meta-data/",
+    "https://user:pw@example.com/", "https://example.com:8443/", "ftp://example.com/", "http://[::1]/",
+    "http://printer.local/", "file:///etc/passwd"])
+def test_web_fetch_rejects_non_public_urls(mock_net, tmp_path, url):
+    mock_net["install"](lambda r: pytest.fail("network must not be touched"))
+    assert "error" in run(Toolbox(tmp_path).execute("web_fetch", {"url": url}))
+    assert not mock_net["requests"]
+
+
+@pytest.mark.parametrize("location", ["http://169.254.169.254/", "http://localhost:8787/", "https://u:p@example.org/",
+                                      "http://192.168.1.1/admin"])
+def test_web_fetch_redirect_to_private_rejected(mock_net, tmp_path, location):
+    def handler(request):
+        if request.url.host == "example.com":
+            return httpx.Response(302, headers={"location": location})
+        pytest.fail("followed redirect")
+    mock_net["install"](handler)
+    result = run(Toolbox(tmp_path).execute("web_fetch", {"url": "https://example.com/"}))
+    assert "error" in result and len(mock_net["requests"]) == 1
+
+
+def test_web_fetch_follows_public_redirect_and_loop_limit(mock_net, tmp_path):
+    def handler(request):
+        if request.url.path == "/old":
+            return httpx.Response(301, headers={"location": "/new"})
+        return httpx.Response(200, text="done", headers={"content-type": "text/plain"})
+    mock_net["install"](handler)
+    result = run(Toolbox(tmp_path).execute("web_fetch", {"url": "https://example.com/old"}))
+    assert result["url"] == "https://example.com/new" and result["text"] == "done"
+    mock_net["install"](lambda r: httpx.Response(302, headers={"location": "/again"}))
+    assert "redirects" in run(Toolbox(tmp_path).execute("web_fetch", {"url": "https://example.com/"}))["error"]
+
+
+def test_schemas_exposed_in_read_only_runs(tmp_path, monkeypatch):
+    box = Toolbox(tmp_path)
+    read_only = {item["function"]["name"] for item in _tool_schemas(box, writable=False)}
+    assert read_only == {"list_files", "read_file", "web_search", "web_fetch"}
+    writable = {item["function"]["name"] for item in _tool_schemas(box, writable=True)}
+    assert {"web_search", "web_fetch", "browser_open"} <= writable
+
+
+def test_web_tools_can_be_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_WEB_TOOLS", "0")
+    box = Toolbox(tmp_path)
+    assert not {"web_search", "web_fetch"} & {item["function"]["name"] for item in box.schemas()}
+    assert "disabled" in run(box.execute("web_fetch", {"url": "https://example.com/"}))["error"]
