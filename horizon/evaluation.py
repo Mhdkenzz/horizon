@@ -118,6 +118,7 @@ def _repository(directory: Path, files: dict[str, str]) -> Path:
 
 async def _attempt(task, provider_id, model, registry, root: Path, memories=True) -> dict[str, Any]:
     started = time.monotonic()
+    profile = _profile(registry, provider_id, model)
     store = Store(root / "eval.sqlite3")
     ledger = Ledger(store)
     workspaces = Workspaces(store, root / "worktrees")
@@ -133,7 +134,8 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
               **({"criteria": task["criteria"]} if task.get("criteria") else {}),
               **({"sandbox": sandbox_profile(task["sandbox"])} if task.get("sandbox") else {})}
-    record = {"task": task["name"], "provider": provider_id, "model": model, "tags": list(task.get("tags", []))}
+    record = {"task": task["name"], "provider": provider_id, "model": model, "tags": list(task.get("tags", [])),
+              "profile": profile}
     try:
         run = runtime.start(conversation, task["prompt"], model=model, mode="coding", provider_id=provider_id,
                             config=config, task_id=workspace["id"])
@@ -179,6 +181,9 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "model_turns": sum(step["kind"] == "model" for step in steps),
         "tool_calls": len(calls),
         "failed_tool_calls": sum(step["status"] != "succeeded" for step in calls),
+        # Calls the model wrote as text that the harness recovered (see horizon.textcalls).
+        "text_tool_calls": sum(len(event["data"].get("tools", [])) for event in events
+                               if event["kind"] == "text_tool_calls"),
         "tokens": tokens or None,
         # Seeded memories the run actually put in front of the model; None when the task seeds none.
         "memories_retrieved": sum(ident in retrieved for ident in seeded) if seeded else None,
@@ -212,6 +217,21 @@ def _revision() -> str | None:
         return None
 
 
+def _profile(registry, provider_id, model):
+    """The settings the target runs with, taken when an attempt starts, so a report shows what produced it."""
+    try:
+        provider = registry.resolve(provider_id, model)
+    except Exception:  # A target that cannot be configured is reported by its attempt.
+        return None
+    profile = getattr(provider, "profile", None)
+    if profile is None:
+        return None
+    # The provider's effective limits, which a caller's timeout can override, not just the profile's.
+    effective = {key: getattr(provider, key) for key in ("timeout", "context_tokens", "output_tokens")
+                 if isinstance(getattr(provider, key, None), int)}
+    return {**profile.describe(), **effective}
+
+
 def _median(values):
     return statistics.median(values) if values else None
 
@@ -233,6 +253,7 @@ def _row(mine) -> dict[str, Any]:
         # Runs that never made a tool call: often a model writing calls as plain text.
         "no_tool_runs": sum(item.get("tool_calls") == 0 for item in mine if not item.get("grade_error")),
         "failed_tool_calls": sum(item.get("failed_tool_calls") or 0 for item in mine),
+        "text_tool_calls": sum(item.get("text_tool_calls") or 0 for item in mine),
         "median_seconds": _median([item["seconds"] for item in mine if "seconds" in item]),
         "median_tokens": _median([item["tokens"] for item in mine if item.get("tokens")]),
         "median_model_turns": _median([item["model_turns"] for item in mine if "model_turns" in item]),
@@ -276,7 +297,8 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
     for provider_id, model in targets:
         mine = [item for item in attempts if (item["provider"], item["model"]) == (provider_id, model)]
         summary.append({
-            "provider": provider_id, "model": model, **_row(mine),
+            "provider": provider_id, "model": model, "profile": next((item["profile"] for item in mine if item.get("profile")), None),
+            **_row(mine),
             "by_tag": {tag: _row([item for item in mine if tag in item.get("tags", [])]) for tag in tags},
             "by_task": {task["name"]: _row([item for item in mine if item["task"] == task["name"]])
                         for task in suite["tasks"]},
@@ -295,12 +317,12 @@ def _cell(row) -> str:
 def markdown(report) -> str:
     lines = [f"Suite: {report['suite']}", "",
              "| Model | Graded pass | Run completed | False completions | Not graded | No tool calls | "
-             "Median s | Median tokens |",
-             "|---|---|---|---|---|---|---|---|"]
+             "Text calls recovered | Median s | Median tokens |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for row in report["summary"]:
         lines.append(f"| {row['provider']}:{row['model']} | {row['graded_pass']}/{row['graded_attempts']} | "
                      f"{row['completed']}/{row['attempts']} | {row['false_completions']} | {row['grading_errors']} | "
-                     f"{row.get('no_tool_runs', '-')} | "
+                     f"{row.get('no_tool_runs', '-')} | {row.get('text_tool_calls', '-')} | "
                      f"{row['median_seconds'] if row['median_seconds'] is not None else '-'} | "
                      f"{row['median_tokens'] if row['median_tokens'] is not None else '-'} |")
     rows = [row for row in report["summary"] if row.get("by_task")]

@@ -1,0 +1,440 @@
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from horizon.evaluation import evaluate, load_suite, select_tasks
+from horizon.profiles import SMALL_MODEL_GUIDANCE, model_billions, resolve_profile
+from horizon.providers import Provider, ProviderRegistry
+from horizon.textcalls import parse_text_tool_calls
+from test_ade import bubblewrap, text  # noqa: F401  (fixture)
+
+TOOLS = {"read_file", "replace_text", "run_verification", "check_criterion"}
+
+
+@pytest.mark.parametrize("model,size", [("qwen3:4b-instruct", 4), ("llama3.2:3b", 3), ("phi4-mini:3.8b", 3.8),
+                                        ("qwen2.5-coder:32b-instruct-q4_K_M", 32), ("mistral:latest", None),
+                                        ("gemma3:1b-it-qat", 1)])
+def test_model_sizes_are_read_from_ollama_tags(model, size):
+    assert model_billions(model) == size
+
+
+def test_builtin_profiles_fit_the_kind_of_model():
+    small = resolve_profile("ollama", "qwen3:4b-instruct")
+    assert small.name == "ollama-small" and small.text_tool_calls and small.instructions == SMALL_MODEL_GUIDANCE
+    assert small.timeout == 300 and small.context_tokens == 16384
+    assert resolve_profile("ollama", "qwen2.5-coder:32b").name == "ollama"
+    assert not resolve_profile("ollama", "qwen2.5-coder:32b").instructions
+    codex = resolve_profile("codex", "gpt-5")
+    assert codex.name == "codex" and codex.timeout == 600 and not codex.text_tool_calls and codex.budgets_for("coding")["context_tokens"]
+    assert resolve_profile("openai", "anything").describe()["name"] == "default"
+    assert small.budgets_for("chat") == {}
+
+
+def test_profile_file_overrides_builtin_settings(tmp_path):
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "ollama", "model": "qwen3:*", "name": "qwen", "timeout": 600,
+                                 "budgets": {"chat": {"tool_calls": 8}}}]))
+    env = {"HORIZON_MODEL_PROFILES": str(path)}
+    profile = resolve_profile("ollama", "qwen3:4b-instruct", env)
+    # Fields the entry leaves out keep their built-in values.
+    assert (profile.name, profile.timeout, profile.context_tokens, profile.text_tool_calls) == ("qwen", 600, 16384, True)
+    assert profile.budgets_for("chat") == {"tool_calls": 8}
+    assert resolve_profile("ollama", "llama3.2:3b", env).name == "ollama-small"
+    provider = Provider("ollama", model="qwen3:4b-instruct", env=env)
+    assert provider.timeout == 600
+    assert Provider("ollama", model="qwen3:4b-instruct", env=env, timeout=45).timeout == 45
+
+
+@pytest.mark.parametrize("entry,message", [
+    ({"model": "*"}, "provider"), ({"provider": "ollama", "speed": 1}, "unknown"),
+    ({"provider": "ollama", "timeout": 0}, "timeout"), ({"provider": "ollama", "temperature": 3}, "temperature"),
+    ({"provider": "ollama", "budgets": {"chat": {"tool_calls": 999}}}, "tool_calls"),
+    ({"provider": "ollama", "budgets": {"room": {}}}, "budgets"),
+])
+def test_bad_profile_files_are_rejected(tmp_path, entry, message):
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([entry]))
+    with pytest.raises(ValueError, match=message):
+        resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)})
+
+
+def test_ollama_requests_use_the_profile_window():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "hi"}})
+
+    provider = Provider("ollama", model="mistral-large:123b", env={}, transport=httpx.MockTransport(handler))
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert bodies[0]["options"] == {"num_ctx": 16384, "num_predict": 2048}
+    assert provider.prompt_tokens == 16384 - 2048 and provider.get_profile()["model_profile"]["name"] == "ollama"
+
+
+def test_openai_requests_use_the_profile_limits(tmp_path):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
+
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "openai", "model": "m", "context_tokens": 4096, "output_tokens": 128}]))
+    env = {"OPENAI_MODEL": "m", "OPENAI_API_KEY": "k", "HORIZON_MODEL_PROFILES": str(path)}
+    provider = Provider("openai", env=env, transport=httpx.MockTransport(handler))
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert bodies[0]["max_tokens"] == 128 and provider.prompt_tokens == 4096 - 128
+
+
+def test_a_model_override_uses_that_models_settings():
+    bodies, timeouts = [], []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "hi"}})
+
+    transport = httpx.MockTransport(handler)
+    provider = Provider("ollama", model="mistral-large:123b", env={}, transport=transport)
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}], model="qwen3:4b-instruct"))
+    assert bodies[0]["options"]["temperature"] == 0.2 and timeouts[0] == 300
+    fixed = Provider("ollama", model="mistral-large:123b", env={}, timeout=45, transport=transport)
+    asyncio.run(fixed.complete([{"role": "user", "content": "x"}], model="qwen3:4b-instruct"))
+    assert timeouts[1] == 45 and bodies[1]["options"]["temperature"] == 0.2
+
+
+@pytest.mark.parametrize("content,expected,rest", [
+    ('<tool_call>\n{"name": "read_file", "arguments": {"path": "a.py"}}\n</tool_call>', [("read_file", {"path": "a.py"})], ""),
+    ('Let me look.\n<tool_call>{"name": "read_file", "arguments": "{\\"path\\": \\"b\\"}"}</tool_call>',
+     [("read_file", {"path": "b"})], "Let me look."),
+    ('```json\n{"name": "replace_text", "parameters": {"path": "c", "before": "a", "after": "b"}}\n```',
+     [("replace_text", {"path": "c", "before": "a", "after": "b"})], ""),
+    ('{"function": {"name": "read_file", "arguments": {"path": "d"}}}', [("read_file", {"path": "d"})], ""),
+    ('[{"name": "read_file", "arguments": {"path": "e"}}, {"name": "read_file", "arguments": {"path": "f"}}]',
+     [("read_file", {"path": "e"}), ("read_file", {"path": "f"})], ""),
+    # An unclosed tag at the end of a reply is still a call.
+    ('<tool_call>{"name": "read_file", "arguments": {"path": "g"}}', [("read_file", {"path": "g"})], ""),
+])
+def test_text_tool_calls_are_recovered(content, expected, rest):
+    calls, remaining = parse_text_tool_calls(content, TOOLS)
+    assert [(call["function"]["name"], json.loads(call["function"]["arguments"])) for call in calls] == expected
+    assert remaining == rest and all(call["type"] == "function" and call["id"] for call in calls)
+
+
+@pytest.mark.parametrize("content", [
+    "Done. The fix is in calc.py.",
+    'The config looks like {"name": "read_file", "arguments": {"path": "x"}} in the docs.',  # JSON inside prose.
+    '{"name": "shell", "arguments": {"cmd": "rm -rf /"}}',  # Untagged, and not an exposed tool.
+    '```json\n{"ok": true, "data": [1, 2]}\n```',  # An answer that happens to be JSON.
+    '<tool_call>not json</tool_call>',
+    # Example calls shown in a final answer are not run.
+    'Fixed. To check it yourself, call:\n```json\n{"name": "read_file", "arguments": {"path": "calc.py"}}\n```',
+    '```python\nwrite_file = {"name": "write_file", "arguments": {"path": "x", "content": ""}}\n```',
+    'Example: <tool_call>{"name": "read_file", "arguments": {"path": "x"}}</tool_call>',
+    'Quoted: "<tool_call>{"name": "read_file", "arguments": {"path": "x"}}</tool_call>"',
+    '```json\n{"name": "read_file", "arguments": {"path": "a"}}\n```\nThen ```json\n{"name": "read_file"}\n```',
+])
+def test_ordinary_answers_are_not_mistaken_for_calls(content):
+    assert parse_text_tool_calls(content, TOOLS) == ([], content)
+
+
+def test_quoted_tagged_examples_are_neither_run_nor_removed():
+    example = 'Use it like ```\n<tool_call>{"name": "write_file", "arguments": {"path": "x"}}</tool_call>\n```'
+    inline = 'or `<tool_call>{"name": "write_file", "arguments": {}}</tool_call>`.'
+    assert parse_text_tool_calls(example, TOOLS) == ([], example)
+    assert parse_text_tool_calls(inline, TOOLS) == ([], inline)
+    labeled = 'Example: <tool_call>{"name": "read_file", "arguments": {"path": "x"}}</tool_call>'
+    assert parse_text_tool_calls(labeled, TOOLS) == ([], labeled)
+    broken = '<tool_call>not json</tool_call>'
+    real = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>'
+    calls, remaining = parse_text_tool_calls(f"{example}\n{broken}\n{real}\nDone.", TOOLS)
+    assert [call["function"]["name"] for call in calls] == ["read_file"]
+    # Only the block that became a call is removed; the example and the unparsable block stay.
+    assert remaining == f"{example}\n{broken}\n\nDone."
+
+
+def test_tagged_envelope_rejects_trailing_json_and_prose():
+    content = '<tool_call>{"name":"read_file","arguments":{"path":"a"}} then {"name":"read_file","arguments":{"path":"b"}}</tool_call>'
+    assert parse_text_tool_calls(content, TOOLS) == ([], content)
+
+
+def test_tagged_array_envelope_recovers_only_call_objects():
+    content = '<tool_call>[{"name":"read_file","arguments":{"path":"a"}},{"name":"read_file","arguments":{"path":"b"}}]</tool_call>'
+    calls, remaining = parse_text_tool_calls(content, TOOLS)
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == [{"path": "a"}, {"path": "b"}]
+    assert remaining == ""
+
+
+def test_tagged_unexposed_tool_call_is_inert():
+    content = '<tool_call>{"name":"shell","arguments":{"cmd":"ls"}}</tool_call>'
+    assert parse_text_tool_calls(content, TOOLS) == ([], content)
+
+
+class TextAgent:
+    """Repairs calc.py but writes every tool call as Hermes-style text, as small local models do."""
+
+    provider_id = "ollama"
+
+    def __init__(self, model, text_calls):
+        self.model = model
+        self.profile = resolve_profile("ollama", "qwen3:4b-instruct")
+        if not text_calls:
+            from dataclasses import replace
+            self.profile = replace(self.profile, text_tool_calls=False)
+        self.turn = 0
+        self.systems = []
+
+    async def complete(self, messages, tools=None):
+        if tools is None:
+            return text("[]")
+        self.turn += 1
+        system = messages[0]["content"]
+        self.systems.append(system)
+        criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
+        last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
+        if self.turn == 1:
+            call = ("replace_text", {"path": "calc.py", "before": "a - b", "after": "a + b"})
+        elif self.turn == 2:
+            call = ("run_verification", {"criteria": [item["id"] for item in criteria]})
+        elif self.turn < 3 + len(criteria):
+            if self.turn == 3:
+                self.proof = last["step_id"]
+            call = ("check_criterion", {"criterion_id": criteria[self.turn - 3]["id"], "step_id": self.proof,
+                                        "note": "ok"})
+        else:
+            return text("Fixed and verified.")
+        return text(f"<tool_call>\n{json.dumps({'name': call[0], 'arguments': call[1]})}\n</tool_call>")
+
+
+class TextRegistry(ProviderRegistry):
+    def __init__(self):
+        self.agents = []
+
+    def resolve(self, provider_id=None, model=None):
+        agent = TextAgent(model, text_calls=model == "texter")
+        self.agents.append(agent)
+        return agent
+
+
+def test_text_tool_calls_complete_a_coding_run(tmp_path, bubblewrap):  # noqa: F811
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    registry = TextRegistry()
+    report = asyncio.run(evaluate(suite, ["ollama:texter", "ollama:strict"], registry=registry, workdir=tmp_path))
+    rows = {row["model"]: row for row in report["summary"]}
+    assert rows["texter"]["graded_pass"] == 1 and rows["texter"]["completed"] == 1, report["attempts"]
+    assert rows["texter"]["text_tool_calls"] == 4 and rows["texter"]["no_tool_runs"] == 0
+    # Without the fallback the first text reply is taken as the final answer and nothing changes.
+    assert rows["strict"]["graded_pass"] == 0 and rows["strict"]["no_tool_runs"] == 1
+    assert rows["texter"]["profile"]["name"] == "ollama-small"
+    # The small-model guidance reaches the system prompt.
+    assert SMALL_MODEL_GUIDANCE in registry.agents[1].systems[0]  # agents[0] is the settings snapshot.
+
+
+def test_eval_reports_the_settings_each_attempt_used(tmp_path, bubblewrap):  # noqa: F811
+    class Timed(TextRegistry):
+        def resolve(self, provider_id=None, model=None):
+            agent = super().resolve(provider_id, model)
+            agent.timeout = 45 if len(self.agents) <= 2 else 999  # Settings change after the attempt.
+            return agent
+
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    report = asyncio.run(evaluate(suite, ["ollama:texter"], registry=Timed(), workdir=tmp_path))
+    assert report["attempts"][0]["profile"]["timeout"] == 45
+    assert report["summary"][0]["profile"]["timeout"] == 45
+
+
+def test_profile_budgets_apply_under_user_budgets(tmp_path):
+    from horizon.runtime import Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    class Idle:
+        provider_id = "ollama"
+        model = "qwen3:4b-instruct"
+        profile = resolve_profile("ollama", "qwen3:4b-instruct")
+
+        async def complete(self, messages, tools=None):
+            return text("[]" if tools is None else "hello")
+
+    class OneRegistry(ProviderRegistry):
+        def __init__(self):
+            pass
+
+        def resolve(self, provider_id=None, model=None):
+            return Idle()
+
+    async def go():
+        store = Store(tmp_path / "db.sqlite3")
+        runtime = Runtime(store, Toolbox(tmp_path / "chat"), OneRegistry())
+        budgets = []
+        for overrides in ({}, {"seconds": 30}, {"context_chars": 8000}):
+            conversation = store.create_conversation(title="x", mode="coding")["id"]
+            run = runtime.start(conversation, "hi", mode="coding", config={"budgets": overrides})
+            await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+            budgets.append(runtime.ledger.inputs(run["id"])["config"]["budgets"])
+        return budgets
+    profiled, overridden, capped = asyncio.run(go())
+    assert profiled["seconds"] == 900 and profiled["context_tokens"] == 14000 and profiled["model_turns"] == 40
+    assert overridden["seconds"] == 30 and overridden["context_tokens"] == 14000
+    # A character cap the user set is not overridden by the profile's token window.
+    assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 900
+
+
+def test_context_token_budget_is_also_capped_by_context_chars():
+    from horizon.runtime import Runtime
+
+    runtime = object.__new__(Runtime)
+    runtime._chars_per_token = {"run": 3.0}
+    config = {"budgets": {"context_chars": 8000, "context_tokens": 14000}}
+    assert runtime._context_budget("run", config) == 8000
+
+
+def test_long_text_tool_call_is_run_not_clipped(tmp_path):
+    from horizon.runtime import MAX_ASSISTANT_CHARS, Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    body = "x" * (MAX_ASSISTANT_CHARS + 4000)
+
+    class Writer:
+        provider_id = "ollama"
+        model = "qwen3:4b-instruct"
+        profile = resolve_profile("ollama", "qwen3:4b-instruct")
+
+        def __init__(self):
+            self.turn = 0
+
+        async def complete(self, messages, tools=None):
+            if tools is None:
+                return text("[]")
+            self.turn += 1
+            if self.turn == 1:
+                call = {"name": "write_file", "arguments": {"path": "long.txt", "content": body}}
+                return text(f"<tool_call>{json.dumps(call)}</tool_call>")
+            return text("Written.")
+
+    class OneRegistry(ProviderRegistry):
+        def __init__(self):
+            pass
+
+        def resolve(self, provider_id=None, model=None):
+            return Writer()
+
+    async def go():
+        store = Store(tmp_path / "db.sqlite3")
+        runtime = Runtime(store, Toolbox(tmp_path / "chat"), OneRegistry())
+        conversation = store.create_conversation(title="x")["id"]
+        run = runtime.start(conversation, "write it", config={"budgets": {}})
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+        return runtime.ledger.detail(run["id"])["run"]
+    run = asyncio.run(go())
+    assert run["status"] == "completed", run
+    assert (tmp_path / "chat" / "long.txt").read_text() == body
+
+
+def test_a_partial_budget_override_keeps_the_other_defaults(tmp_path):
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "ollama", "budgets": {"coding": {"seconds": 60},
+                                                                   "chat": {"model_turns": 5}}}]))
+    profile = resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)})
+    assert profile.budgets == {"coding": {"context_tokens": 14000, "seconds": 60, "model_turns": 40},
+                               "chat": {"model_turns": 5}}
+
+
+def test_room_agents_get_the_model_profile_instructions(tmp_path):
+    from horizon.runtime import Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    systems = []
+
+    class Small:
+        provider_id = "ollama"
+        model = "qwen3:4b-instruct"
+        profile = resolve_profile("ollama", "qwen3:4b-instruct")
+
+        async def complete(self, messages, tools=None):
+            if tools is None:
+                return text("[]")
+            systems.append(messages[0]["content"])
+            return text("ok")
+
+    class OneRegistry(ProviderRegistry):
+        def __init__(self):
+            pass
+
+        def resolve(self, provider_id=None, model=None):
+            return Small()
+
+    async def go():
+        store = Store(tmp_path / "db.sqlite3")
+        runtime = Runtime(store, Toolbox(tmp_path / "chat"), OneRegistry())
+        conversation = store.create_conversation(title="x", mode="agent_room")["id"]
+        run = runtime.start(conversation, "discuss", mode="room", config={"budgets": {}})
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+        return runtime.ledger.detail(run["id"])["run"]
+    run = asyncio.run(go())
+    assert run["status"] == "completed", run
+    assert len(systems) == 3 and all(SMALL_MODEL_GUIDANCE in system for system in systems)
+
+
+CALL = '<tool_call>{"name": "write_file", "arguments": {"path": "x", "content": "y"}}</tool_call>'
+TOOLS_W = TOOLS | {"write_file"}
+
+
+@pytest.mark.parametrize("content", [
+    f"I could run {CALL} if you like.",  # Mid-sentence.
+    f"Sure.\n~~~\n{CALL}\n~~~",  # Tilde fence.
+    f"As the docs say:\n> {CALL}",  # Blockquote.
+    f"For example:\n{CALL}",  # Lead-in.
+])
+def test_unanchored_tagged_calls_are_inert(content):
+    assert parse_text_tool_calls(content, TOOLS_W) == ([], content)
+
+
+def test_standalone_tagged_call_after_prose_line_still_runs():
+    calls, remaining = parse_text_tool_calls(f"Writing the file now.\n{CALL}", TOOLS_W)
+    assert [call["function"]["name"] for call in calls] == ["write_file"]
+    assert remaining == "Writing the file now."
+
+
+def test_structured_call_after_long_prose_is_kept(tmp_path):
+    from horizon.runtime import MAX_ASSISTANT_CHARS, Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    class Talker:
+        provider_id = "ollama"
+        model = "qwen3:4b-instruct"
+        profile = resolve_profile("ollama", "qwen3:4b-instruct")
+
+        def __init__(self):
+            self.turn = 0
+
+        async def complete(self, messages, tools=None):
+            if tools is None:
+                return text("[]")
+            self.turn += 1
+            if self.turn == 1:
+                args = json.dumps({"path": "s.txt", "content": "ok"})
+                return {"role": "assistant", "content": "p" * (MAX_ASSISTANT_CHARS + 500), "finish_reason": "stop",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "write_file", "arguments": args}}]}
+            return text("Done.")
+
+    class OneRegistry(ProviderRegistry):
+        def __init__(self):
+            pass
+
+        def resolve(self, provider_id=None, model=None):
+            return Talker()
+
+    async def go():
+        runtime = Runtime(Store(tmp_path / "db.sqlite3"), Toolbox(tmp_path / "chat"), OneRegistry())
+        conversation = runtime.store.create_conversation(title="x")["id"]
+        run = runtime.start(conversation, "write it", config={"budgets": {}})
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+    asyncio.run(go())
+    assert (tmp_path / "chat" / "s.txt").read_text() == "ok"

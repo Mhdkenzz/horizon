@@ -1,0 +1,123 @@
+"""Per-model settings: request limits, run budgets and prompt guidance that suit each kind of model.
+
+Horizon used one timeout, context size and budget for every model. A small local model needs a longer
+timeout, more context than Ollama's default and tighter guidance; a hosted model needs none of that.
+Profiles are matched by provider and a glob on the model name, first match wins. Entries from the JSON
+file named by HORIZON_MODEL_PROFILES are tried before the built-in ones, so any of them can be replaced.
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import re
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Mapping
+
+SMALL_MODEL_GUIDANCE = (
+    "Work in small steps and make exactly one tool call per reply through the tool-calling interface. "
+    "For repository tasks: read the files the task names, change them with replace_text, run "
+    "run_verification with every criterion id, then call check_criterion once per criterion with the "
+    "step_id from the successful run_verification result. Finish with a one-line summary and no tool call.")
+
+FIELDS = {"timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
+          "instructions"}
+MODES = {"chat", "coding"}
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    name: str
+    timeout: int | None = None  # Seconds to wait for one model reply.
+    context_tokens: int | None = None  # Ollama num_ctx: the whole window, prompt plus output.
+    output_tokens: int | None = None  # Ollama num_predict.
+    temperature: float | None = None
+    text_tool_calls: bool = False  # Accept tool calls the model wrote as text instead of structured calls.
+    budgets: dict[str, dict[str, int]] = field(default_factory=dict)  # Defaults per mode, under user overrides.
+    instructions: str = ""  # Extra system-prompt guidance.
+
+    def budgets_for(self, mode: str) -> dict[str, int]:
+        return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))
+
+    def describe(self) -> dict[str, Any]:
+        return {"name": self.name, "timeout": self.timeout, "context_tokens": self.context_tokens,
+                "output_tokens": self.output_tokens, "temperature": self.temperature,
+                "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
+                "instructions": bool(self.instructions)}
+
+
+# Parameter counts in Ollama tags, such as qwen3:4b-instruct, llama3.2:3b or phi4-mini:3.8b.
+_SIZE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)b(?![a-z])", re.IGNORECASE)
+SMALL_MODEL_BILLIONS = 9
+
+
+def model_billions(model: str) -> float | None:
+    sizes = [float(match) for match in _SIZE.findall(model or "")]
+    return max(sizes) if sizes else None
+
+
+def _builtin(provider: str, model: str) -> ModelProfile:
+    if provider == "ollama":
+        size = model_billions(model)
+        local = dict(timeout=300, context_tokens=16384, output_tokens=2048, text_tool_calls=True,
+                     budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
+        if size is not None and size <= SMALL_MODEL_BILLIONS:
+            return ModelProfile("ollama-small", **local, temperature=0.2, instructions=SMALL_MODEL_GUIDANCE)
+        return ModelProfile("ollama", **local)
+    if provider == "codex":
+        # Reasoning models think before answering, and have large windows.
+        return ModelProfile("codex", timeout=600,
+                            budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
+    return ModelProfile("default")
+
+
+def _validate(entry: Any, number: int) -> dict[str, Any]:
+    where = f"Model profile {number}"
+    if not isinstance(entry, dict) or not isinstance(entry.get("provider"), str) or not isinstance(
+            entry.get("model", "*"), str):
+        raise ValueError(f"{where} needs a provider and an optional model pattern")
+    unknown = set(entry) - FIELDS - {"provider", "model", "name"}
+    if unknown:
+        raise ValueError(f"{where} has unknown settings: {', '.join(sorted(unknown))}")
+    for key in ("timeout", "context_tokens", "output_tokens"):
+        if key in entry and (type(entry[key]) is not int or entry[key] < 1):
+            raise ValueError(f"{where}: {key} must be a positive integer")
+    if "temperature" in entry and (type(entry["temperature"]) not in (int, float) or not 0 <= entry["temperature"] <= 2):
+        raise ValueError(f"{where}: temperature must be between 0 and 2")
+    if "text_tool_calls" in entry and type(entry["text_tool_calls"]) is not bool:
+        raise ValueError(f"{where}: text_tool_calls must be true or false")
+    if "instructions" in entry and not isinstance(entry["instructions"], str):
+        raise ValueError(f"{where}: instructions must be text")
+    budgets = entry.get("budgets", {})
+    if not isinstance(budgets, dict) or set(budgets) - MODES or not all(isinstance(v, dict) for v in budgets.values()):
+        raise ValueError(f"{where}: budgets maps chat or coding to budget values")
+    from .ledger import budgets_for
+    for mode, values in budgets.items():
+        budgets_for(mode, values)  # Same names and limits as a run's own budgets.
+    return entry
+
+
+def load_overrides(env: Mapping[str, str]) -> list[dict[str, Any]]:
+    path = env.get("HORIZON_MODEL_PROFILES", "").strip()
+    if not path:
+        return []
+    try:
+        entries = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Could not read HORIZON_MODEL_PROFILES: {exc}") from None
+    if not isinstance(entries, list):
+        raise ValueError("HORIZON_MODEL_PROFILES must contain a JSON list")
+    return [_validate(entry, number) for number, entry in enumerate(entries, 1)]
+
+
+def resolve_profile(provider: str, model: str, env: Mapping[str, str] | None = None) -> ModelProfile:
+    """The built-in profile for this model, with the first matching user entry applied over it."""
+    profile = _builtin(provider, model or "")
+    for entry in load_overrides(env or {}):
+        if entry["provider"] == provider and fnmatch.fnmatchcase(model or "", entry.get("model", "*")):
+            settings = {key: entry[key] for key in FIELDS if key in entry}
+            if "budgets" in entry:  # Merged by mode and budget, so one override keeps the other defaults.
+                settings["budgets"] = {mode: {**profile.budgets.get(mode, {}), **entry["budgets"].get(mode, {})}
+                                       for mode in {*profile.budgets, *entry["budgets"]}}
+            return replace(profile, name=entry.get("name", f"custom:{provider}:{entry.get('model', '*')}"), **settings)
+    return profile

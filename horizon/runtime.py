@@ -20,6 +20,7 @@ from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
 from .learning import propose_skill
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
 from .store import Store
+from .textcalls import parse_text_tool_calls
 
 
 MAX_TOOL_CALLS = 4
@@ -79,7 +80,15 @@ class Runtime:
                 raise ValueError("memory_overrides must be a list of memory keys")
             config["memory_overrides"] = list(dict.fromkeys(key.strip() for key in overrides))
         budget_overrides = config.get("budgets", {})
-        config["budgets"] = budgets_for(mode, budget_overrides)
+        if not isinstance(budget_overrides, dict):
+            raise ValueError("Unknown execution budget")
+        # The model's profile sets defaults; budgets the user gave win.
+        profile = getattr(selected, "profile", None)
+        defaults = profile.budgets_for(mode) if profile is not None else {}
+        if "context_chars" in budget_overrides and "context_tokens" not in budget_overrides:
+            # A character cap the user set would lose to the profile's token window, which is checked first.
+            defaults.pop("context_tokens", None)
+        config["budgets"] = budgets_for(mode, {**defaults, **budget_overrides})
         if config.get("agent_profiles") and "tool_calls" not in budget_overrides:
             config["budgets"]["tool_calls"] = max(config["budgets"]["tool_calls"], len(config["agent_profiles"]))
         if config.get("agent_profiles") and "model_turns" not in budget_overrides:
@@ -154,9 +163,10 @@ class Runtime:
         budgets = config["budgets"]
         ratio = self._chars_per_token.get(run_id, 3.0)
         window = getattr(provider, "prompt_tokens", None) if provider is not None else None
+        char_limit = budgets["context_chars"]
         if budgets.get("context_tokens"):
             tokens = min(budgets["context_tokens"], window) if window else budgets["context_tokens"]
-            budget = min(int(tokens * ratio) - reserved, 1_200_000)
+            budget = min(char_limit, int(tokens * ratio) - reserved, 1_200_000)
         elif window:
             budget = min(budgets["context_chars"], int(window * ratio) - reserved)
         else:
@@ -208,7 +218,7 @@ class Runtime:
             raise ValueError(f"Runtime is configured for provider {self.provider.provider_id}")
         if model and model != self.provider.model:
             return Provider(self.provider.provider_id, model=model,
-                            env=self.provider._env, timeout=self.provider.timeout)
+                            env=self.provider._env, timeout=getattr(self.provider, "_timeout_override", None))
         return self.provider
 
     def _is_running(self, run_id: str) -> bool:
@@ -681,6 +691,10 @@ class Runtime:
     async def _agent_loop(self, run_id: str, conversation_id: str, provider: Provider,
                           messages: list[dict[str, Any]], agent: str | None,
                           writable: bool, max_calls: int, config, toolbox) -> str:
+        profile = getattr(provider, "profile", None)
+        if profile is not None and profile.instructions and messages and messages[0].get("role") == "system":
+            # Every acting path (chat, room and group agents) gets the model's own guidance.
+            messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + profile.instructions}
         schemas = _tool_schemas(toolbox, writable=writable)
         schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
                               {"requested": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
@@ -720,15 +734,30 @@ class Runtime:
                 response_content = ""
             if not isinstance(response_content, str):
                 raise RuntimeError("Provider returned invalid assistant content")
-            clipped = len(response_content) > MAX_ASSISTANT_CHARS
+            stopped = response.get("finish_reason") in {"length", "max_tokens", "content_filter"}
+            refused = response.get("refused")
+            tool_calls = [] if stopped or refused else response.get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                tool_calls = []
+            text_calls = False
+            profile = getattr(provider, "profile", None)
+            if not tool_calls and not stopped and not refused and profile is not None and profile.text_tool_calls:
+                # A call written as text would otherwise end the run as if it were the final answer. It is
+                # parsed from the whole reply, since its arguments may be long; each call's arguments are
+                # checked on their own below, and only the text left over is clipped for display.
+                tool_calls, remaining = parse_text_tool_calls(response_content, definitions)
+                if tool_calls:
+                    text_calls = True
+                    response_content = remaining
+                    self._event(run_id, "text_tool_calls", {
+                        "agent": agent, "tools": [call["function"]["name"] for call in tool_calls]})
+            clipped = len(response_content) > MAX_ASSISTANT_CHARS and not tool_calls
             assistant_message = {
                 "role": "assistant",
                 "content": response_content[:MAX_ASSISTANT_CHARS],
             }
-            truncated = response.get("finish_reason") in {"length", "max_tokens", "content_filter"} or clipped
-            refused = response.get("refused")
-            tool_calls = [] if truncated or refused else response.get("tool_calls") or []
-            if not isinstance(tool_calls, list):
+            truncated = stopped or clipped
+            if clipped:
                 tool_calls = []
             tool_calls = [_normalize_tool_call(call, index, run_id, calls_used)
                           for index, call in enumerate(tool_calls[:MAX_CALLS_PER_RESPONSE])]

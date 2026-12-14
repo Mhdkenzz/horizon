@@ -155,6 +155,19 @@ horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
 
 `workspace` is `read_only` (default) or `scratch`, a disposable writable copy for build output. `mounts` are at most eight host directories bound read-only, never under home's private folders, temporary or runtime directories, or anything named like credentials. `memory_mb`, `cpu_seconds`, `file_mb` and `open_files` apply to each process of the check, not to the check as a whole.
 
+### Model profiles
+
+Each model gets settings that suit it, matched by provider and model name. Small Ollama models (9B or fewer, read from the tag such as `qwen3:4b-instruct`) get a 300 second reply timeout, a 16k window, temperature 0.2, extra step-by-step guidance and longer coding budgets. Other Ollama models get the same timeout and window without the guidance. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
+
+To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry matching the provider and `model` glob is applied over the built-in profile:
+
+```json
+[{"provider": "ollama", "model": "qwen3:*", "timeout": 600, "context_tokens": 32768,
+  "budgets": {"coding": {"seconds": 1200}, "chat": {"tool_calls": 8}}}]
+```
+
+Settings are `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run) and `instructions`. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
+
 ### Comparing models
 
 `horizon eval run` runs a suite of repository tasks headlessly. It needs no server and touches no Horizon data:
@@ -172,7 +185,7 @@ To score a change, save a report before it and pass it as `--baseline` after it,
 
 **Tasks** lists every run in the thread with its model, status and verified criteria. Open any of them, or export one with its predecessors as JSON. From the CLI: `horizon run list` and `horizon run export RUN_ID --output attempt.json`.
 
-Set `--budgets '{"tool_calls":24,"model_turns":30,"seconds":360,"context_chars":24000,"verification_seconds":60}'` to override limits. Add `"context_tokens"` to budget in tokens instead: Horizon converts with each run's measured characters per token and never exceeds the provider's known window (8192 for Ollama, or `OPENAI_CONTEXT_TOKENS`). Store a default profile with `horizon agent set NAME` or a workspace model default with `horizon model select PROVIDER MODEL`. Pass `--read-only` for an inspection run. The browser distinguishes a completed response from a user-confirmed task outcome. Coding runs require linked passing evidence for every criterion to complete.
+Set `--budgets '{"tool_calls":24,"model_turns":30,"seconds":360,"context_chars":24000,"verification_seconds":60}'` to override limits. Add `"context_tokens"` to budget in tokens instead: Horizon converts with each run's measured characters per token and respects both the configured `context_chars` ceiling and the provider's known window (the Ollama window from the model's profile, or `OPENAI_CONTEXT_TOKENS`). Store a default profile with `horizon agent set NAME` or a workspace model default with `horizon model select PROVIDER MODEL`. Pass `--read-only` for an inspection run. The browser distinguishes a completed response from a user-confirmed task outcome. Coding runs require linked passing evidence for every criterion to complete.
 
 See [the ADE development board](docs/ADE_BOARD.md) for verification results and remaining work.
 
