@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from typing import Any, Mapping
@@ -13,6 +14,8 @@ from .profiles import resolve_profile
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 DEFAULT_TIMEOUT = 90
+DEFAULT_IDLE_TIMEOUT = 120
+DEFAULT_KEEP_ALIVE = "30m"
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_CONTENT_CHARS = 100_000
 OLLAMA_CONTEXT = 8192
@@ -60,6 +63,71 @@ async def _json_request(url: str, *, method: str = "GET", body: dict | None = No
         raise ProviderError("Could not connect to provider") from None
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         raise ProviderError("Provider returned invalid JSON") from None
+
+
+async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overall: int, idle: int,
+                         transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
+    """POST a streaming /api/chat request and fold the NDJSON chunks into one reply object.
+
+    Gives up after `idle` seconds without a byte (the model stalled or died) or `overall` seconds in
+    total, but a reply that keeps making progress is not cut short by the idle timer."""
+    idle = max(1, min(idle, overall))
+
+    async def run() -> dict[str, Any]:
+        content: list[str] = []
+        calls: list[Any] = []
+        refusal = None
+        final: dict[str, Any] = {}
+        size = 0
+        async with httpx.AsyncClient(timeout=overall, follow_redirects=False, transport=transport) as client:
+            async with client.stream("POST", url, json=body, headers=headers) as response:
+                if response.status_code >= 400:
+                    raise ProviderError(f"Provider returned HTTP {response.status_code}")
+                lines = response.aiter_lines().__aiter__()
+                while True:
+                    try:
+                        line = await asyncio.wait_for(lines.__anext__(), idle)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        raise ProviderError(f"Provider sent nothing for {idle} seconds") from None
+                    size += len(line)
+                    if size > MAX_RESPONSE_BYTES:
+                        raise ProviderError("Provider response exceeded the configured size limit")
+                    if not line.strip():
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except ValueError:
+                        raise ProviderError("Provider returned invalid JSON") from None
+                    if not isinstance(chunk, dict):
+                        raise ProviderError("Provider returned invalid JSON")
+                    if chunk.get("error"):
+                        raise ProviderError(f"Provider error: {str(chunk['error'])[:200]}")
+                    message = chunk.get("message")
+                    if isinstance(message, dict):
+                        if isinstance(message.get("content"), str):
+                            content.append(message["content"])
+                        if isinstance(message.get("refusal"), str):
+                            refusal = (refusal or "") + message["refusal"]
+                        if isinstance(message.get("tool_calls"), list):
+                            calls.extend(message["tool_calls"])
+                    final = {**final, **{k: v for k, v in chunk.items() if k != "message"}}
+                    if chunk.get("done"):
+                        break
+        message = {"role": "assistant", "content": "".join(content), "tool_calls": calls}
+        if refusal is not None:
+            message["refusal"] = refusal
+        return {**final, "message": message}
+
+    try:
+        return await asyncio.wait_for(run(), overall)
+    except asyncio.TimeoutError:
+        raise ProviderError("Provider request timed out") from None
+    except httpx.TimeoutException:
+        raise ProviderError("Provider request timed out") from None
+    except httpx.HTTPError:
+        raise ProviderError("Could not connect to provider") from None
 
 
 class Provider:
@@ -190,8 +258,11 @@ class Provider:
                                      if profile.temperature is not None else {})}
             request["messages"] = _ollama_messages(messages)
             url = f"{self.endpoint}/api/chat"
-            native = await _json_request(url, method="POST", body=request,
-                                         headers=headers, timeout=timeout, transport=self._transport)
+            request["stream"] = True
+            request["keep_alive"] = profile.keep_alive or DEFAULT_KEEP_ALIVE
+            native = await _ollama_stream(url, body=request, headers=headers, overall=timeout,
+                                          idle=profile.idle_timeout or DEFAULT_IDLE_TIMEOUT,
+                                          transport=self._transport)
             return _normalize_ollama(native)
         request["messages"] = [{key: value for key, value in item.items() if key != "name"}
                                if item.get("role") == "tool" else item for item in messages]

@@ -1,12 +1,13 @@
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
 
 from horizon.evaluation import evaluate, load_suite, select_tasks
 from horizon.profiles import SMALL_MODEL_GUIDANCE, model_billions, resolve_profile
-from horizon.providers import Provider, ProviderRegistry
+from horizon.providers import Provider, ProviderError, ProviderRegistry
 from horizon.textcalls import parse_text_tool_calls
 from test_ade import bubblewrap, text  # noqa: F401  (fixture)
 
@@ -446,3 +447,103 @@ def test_structured_call_after_long_prose_is_kept(tmp_path):
         await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
     asyncio.run(go())
     assert (tmp_path / "chat" / "s.txt").read_text() == "ok"
+
+
+# --- Ollama streaming ---
+
+def _ndjson(*chunks):
+    return "".join(json.dumps(c) + "\n" for c in chunks).encode()
+
+
+class _SlowStream(httpx.AsyncByteStream):
+    def __init__(self, parts):
+        self.parts = parts  # (delay seconds, bytes)
+
+    async def __aiter__(self):
+        for delay, data in self.parts:
+            await asyncio.sleep(delay)
+            yield data
+
+
+def _streaming_provider(parts, env=None, bodies=None, **kw):
+    def handler(request):
+        if bodies is not None:
+            bodies.append(json.loads(request.content))
+        return httpx.Response(200, stream=_SlowStream(parts))
+    return Provider("ollama", model="m:123b", env=env or {}, transport=httpx.MockTransport(handler), **kw)
+
+
+def _profile_env(tmp_path, **settings):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps([{"provider": "ollama", **settings}]))
+    return {"HORIZON_MODEL_PROFILES": str(path)}
+
+
+def test_ollama_stream_chunks_assemble_into_one_reply():
+    call = {"function": {"name": "read_file", "arguments": {"path": "a"}}}
+    parts = [(0, _ndjson({"message": {"role": "assistant", "content": "Hel"}, "done": False},
+                         {"message": {"role": "assistant", "content": "lo"}, "done": False},
+                         {"message": {"role": "assistant", "content": "", "tool_calls": [call]}, "done": False})),
+             (0, _ndjson({"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop",
+                          "prompt_eval_count": 7, "eval_count": 3}))]
+    bodies = []
+    result = asyncio.run(_streaming_provider(parts, bodies=bodies).complete([{"role": "user", "content": "x"}]))
+    assert bodies[0]["stream"] is True and bodies[0]["keep_alive"] == "30m"
+    assert result == {"role": "assistant", "content": "Hello", "finish_reason": "stop", "refused": False,
+                      "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10},
+                      "tool_calls": [{"id": "ollama-call-0", "type": "function",
+                                      "function": {"name": "read_file", "arguments": '{"path": "a"}'}}]}
+
+
+def test_keep_alive_and_idle_timeout_are_profile_settings(tmp_path):
+    bodies = []
+    env = _profile_env(tmp_path, keep_alive="2h", idle_timeout=5)
+    ok = _ndjson({"message": {"content": "hi"}, "done": True})
+    provider = _streaming_provider([(0, ok)], env=env, bodies=bodies)
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert bodies[0]["keep_alive"] == "2h" and provider.profile.idle_timeout == 5
+
+
+@pytest.mark.parametrize("entry", [{"keep_alive": ""}, {"keep_alive": 1.5}, {"idle_timeout": 0}])
+def test_bad_streaming_settings_are_rejected(tmp_path, entry):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps([{"provider": "ollama", **entry}]))
+    with pytest.raises(ValueError):
+        resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)})
+
+
+def test_stalled_stream_hits_the_idle_timeout(tmp_path):
+    env = _profile_env(tmp_path, idle_timeout=1, timeout=30)
+    first = _ndjson({"message": {"content": "part"}, "done": False})
+    provider = _streaming_provider([(0, first), (5, b"")], env=env)
+    started = time.monotonic()
+    with pytest.raises(ProviderError, match="nothing for 1 seconds"):
+        asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert time.monotonic() - started < 4
+
+
+def test_progressing_stream_outlives_the_idle_timeout(tmp_path):
+    env = _profile_env(tmp_path, idle_timeout=1, timeout=30)
+    parts = [(0.6, _ndjson({"message": {"content": str(i)}, "done": False})) for i in range(4)]
+    parts.append((0.6, _ndjson({"message": {"content": ""}, "done": True, "done_reason": "stop"})))
+    result = asyncio.run(_streaming_provider(parts, env=env).complete([{"role": "user", "content": "x"}]))
+    assert result["content"] == "0123"  # Over 3s in total, never 1s of silence.
+
+
+def test_overall_cap_still_applies_to_a_progressing_stream():
+    parts = [(0.4, _ndjson({"message": {"content": "x"}, "done": False})) for _ in range(20)]
+    provider = _streaming_provider(parts, timeout=1)
+    with pytest.raises(ProviderError, match="timed out"):
+        asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+
+
+def test_stream_error_chunk_and_http_error_are_provider_errors():
+    parts = [(0, _ndjson({"message": {"content": "a"}, "done": False}, {"error": "model crashed"}))]
+    with pytest.raises(ProviderError, match="model crashed"):
+        asyncio.run(_streaming_provider(parts).complete([]))
+    http = Provider("ollama", env={}, transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    with pytest.raises(ProviderError, match="HTTP 500"):
+        asyncio.run(http.complete([]))
+    empty = _streaming_provider([(0, _ndjson({"message": {"content": ""}, "done": True, "done_reason": "stop"}))])
+    with pytest.raises(ProviderError, match="empty"):
+        asyncio.run(empty.complete([]))
