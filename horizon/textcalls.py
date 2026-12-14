@@ -16,7 +16,9 @@ _TAGGED = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL | re
 # in an answer (a code sample, a suggested call), not a call, so it is left alone.
 _FENCED = re.compile(r"\A\s*```(?:json)?[ \t]*\n(.*?)```\s*\Z", re.DOTALL | re.IGNORECASE)
 # Quoted code: a fence (closed or running to the end) or an inline code span. A tag inside one is an example.
-_QUOTED = re.compile(r"```.*?(?:```|\Z)|`[^`\n]+`", re.DOTALL)
+_QUOTED = re.compile(r"(```|~~~).*?(?:\1|\Z)|`[^`\n]+`", re.DOTALL)
+# A line that introduces an example; a tag right after it is being shown, not made.
+_LEAD_IN = re.compile(r"(?i)\b(for example|for instance|e\.g\.?|example|examples|such as|like this|looks like)\b[^\n]*:\s*$")
 _DOUBLE_QUOTED = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
 MAX_TEXT_CALLS = 8
 
@@ -68,6 +70,17 @@ def _calls(values: Iterable[Any]) -> list[tuple[str, dict[str, Any]]]:
     return calls
 
 
+def _standalone(content: str, start: int) -> bool:
+    """A tag counts only at the start of a line (so not mid-sentence or in a blockquote) and not right
+    after a line that introduces an example."""
+    before = content[:start]
+    line_start = before.rfind("\n") + 1
+    if before[line_start:].strip():
+        return False
+    lines = [line for line in before[:line_start].splitlines() if line.strip()]
+    return not (lines and _LEAD_IN.search(lines[-1]))
+
+
 def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict[str, Any]], str]:
     """Return (OpenAI-style tool calls, the remaining text). No calls means the content stands as written."""
     if not isinstance(content, str) or not content.strip():
@@ -78,7 +91,7 @@ def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict
     for match in _TAGGED.finditer(content):
         if any(start <= match.start() < end for start, end in quoted):
             continue
-        if re.match(r"(?is)^\s*example\s*:\s*$", content[:match.start()]):
+        if not _standalone(content, match.start()):
             continue
         tagged.append(match)
     if tagged:
