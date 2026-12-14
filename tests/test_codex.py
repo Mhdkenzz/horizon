@@ -514,3 +514,93 @@ async def test_token_usage_counts_every_update_once():
         session.queue.put_nowait(message)
     reply = await asyncio.wait_for(Codex({})._collect(session), 5)
     assert reply["usage"]["total_tokens"] == 60  # Only what this reply spent.
+
+
+async def test_identical_runs_never_share_a_codex_thread():
+    import asyncio
+
+    from horizon.codex import Codex, RUN_ID
+
+    class Server:
+        closed = False
+
+        def __init__(self):
+            self.count, self.responses = 0, []
+
+        def subscribe(self, thread_id):
+            return asyncio.Queue()
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def respond(self, ident, result):
+            self.responses.append((ident, result["contentItems"][0]["text"]))
+
+        async def request(self, method, params=None):
+            if method == "thread/start":
+                self.count += 1
+                return {"thread": {"id": f"thread-{self.count}"}}
+            return {"turn": {"id": "turn-1"}}
+
+    provider, server = Codex({}), Server()
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    prompt = [{"role": "system", "content": "S"}, {"role": "user", "content": "same prompt"}]
+
+    async def first_step(run_id):
+        RUN_ID.set(run_id)
+        task = asyncio.ensure_future(provider._native_turn(server, prompt, tools, "m"))
+        while not provider._sessions or provider._sessions[-1].run_id != run_id:
+            await asyncio.sleep(0)
+        session = provider._sessions[-1]
+        await asyncio.sleep(0)
+        session.queue.put_nowait({"id": 10 + len(provider._sessions), "method": "item/tool/call", "params": {
+            "turnId": "turn-1", "callId": "c", "tool": "read_file", "arguments": "{}"}})
+        return await asyncio.wait_for(task, 5)
+
+    a, b = await asyncio.gather(asyncio.create_task(first_step("a")), asyncio.create_task(first_step("b")))
+    assert {s.thread_id for s in provider._sessions} == {"thread-1", "thread-2"}
+    assert {s.run_id for s in provider._sessions} == {"a", "b"}
+    # Run b's follow-up carries the same transcript shape as a's; it may only match b's own thread.
+    for run_id, reply in (("b", b), ("a", a)):
+        RUN_ID.set(run_id)
+        history = [prompt[1], {"role": "assistant", "content": "", "tool_calls": reply["tool_calls"]},
+                   {"role": "tool", "tool_call_id": reply["tool_calls"][0]["id"], "content": "x"}]
+        session, _, _ = provider._resume(history, tools, "m")
+        assert session.run_id == run_id
+        session.busy = False
+    RUN_ID.set("c")
+    assert provider._resume(history, tools, "m") == (None, None, None)
+
+
+async def test_late_tool_call_is_refused_instead_of_leaking_into_the_next_step():
+    from horizon.codex import Codex
+
+    class Server:
+        def __init__(self):
+            self.responses = []
+
+        async def respond(self, ident, result):
+            self.responses.append((ident, result["success"]))
+
+    late = {"id": 9, "method": "item/tool/call", "params": {"turnId": "turn-1", "callId": "late"}}
+    other = {"method": "item/completed", "params": {"turnId": "turn-1", "item": {"type": "agentMessage", "text": "x"}}}
+    session = _queued_session([late, other])
+    server = Server()
+    await Codex._refuse_late_calls(server, session)
+    assert server.responses == [(9, False)]
+    assert session.queue.qsize() == 1 and session.queue.get_nowait() is other
+
+
+def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_threads_may_not():
+    from horizon.codex import RUN_ID, Codex, _Session, _history_key
+
+    history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Done"},
+               {"role": "user", "content": "more"}]
+    provider = Codex({})
+    session = _Session("t1", "m", "[]", None, "", anchor=("text", "Done"), user_key=_history_key(history[:1]),
+                       run_id="a")
+    provider._sessions.append(session)
+    RUN_ID.set("b")
+    assert provider._resume(history, [], "m")[0] is session and session.run_id == "b"
+    session.busy, session.run_id, session.anchor, session.pending = False, "a", ("calls", []), [{"id": 1}]
+    assert provider._resume(history, [], "m")[0] is None

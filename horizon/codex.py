@@ -6,11 +6,13 @@ import asyncio
 import difflib
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -188,6 +190,11 @@ class AppServer:
             pass
 
 
+log = logging.getLogger(__name__)
+# The Horizon run whose model call is in flight; set by the runtime so threads can be bound to their run.
+RUN_ID: ContextVar[str | None] = ContextVar("horizon_codex_run_id", default=None)
+
+
 @dataclass
 class _Session:
     """A Codex thread that follows one Horizon run, so each model turn sends only what is new."""
@@ -203,6 +210,7 @@ class _Session:
     anchor: tuple | None = None
     user_key: str = ""
     digest: str = ""  # The exact history the thread has seen, to notice withdrawn or rewritten messages.
+    run_id: str | None = None  # The run that created the thread; no other run may reuse it.
     owner: str | None = None  # The run and agent prefix of the Horizon call ids this thread answers.
     seen: dict = field(default_factory=dict)  # Codex's running token totals for this thread.
     reported: dict = field(default_factory=dict)  # Those totals as of the last reply.
@@ -509,7 +517,7 @@ class Codex:
             self._native = True
             thread_id = thread["thread"]["id"]
             session = _Session(thread_id, model, _tools_key(tools), server.subscribe(thread_id), system,
-                               busy=True, server=server)
+                               busy=True, server=server, run_id=RUN_ID.get())
             self._sessions.append(session)
             new, anchor = history, None
         try:
@@ -533,13 +541,17 @@ class Codex:
         if index is None:
             return None, None, None
         anchor, new, key = history[index], history[index + 1:], _tools_key(tools)
+        run_id = RUN_ID.get()
         for session in sorted(self._sessions, key=lambda item: item.used_at, reverse=True):
-            if (session.busy or session.model != model or session.tools_key != key
+            # A thread mid-run (calls awaiting results) belongs to its run alone; only one that ended on a
+            # final answer may carry the conversation into a later run.
+            if (session.busy or (session.run_id != run_id and (session.pending or session.anchor is None
+                                                               or session.anchor[0] != "text")) or session.model != model or session.tools_key != key
                     or session.user_key != _history_key(history[:index]) or not _matches(session.anchor, anchor)):
                 continue
             if not session.pending and not any(item["role"] == "user" for item in new):
                 continue
-            session.busy = True
+            session.busy, session.run_id = True, run_id
             return session, new, anchor
         return None, None, None
 
@@ -580,6 +592,7 @@ class Codex:
         note = "\n\n".join(part for part in (
             update, extra and "New Horizon messages: " + json.dumps(extra, ensure_ascii=False)) if part)
         pending, session.pending = session.pending, []
+        await self._refuse_late_calls(server, session)
         for index, request in enumerate(pending):
             result = results.get(ids[index]) if index < len(ids) else None
             if result is None:
@@ -590,6 +603,23 @@ class Codex:
             if note and index == len(pending) - 1:
                 items.append({"type": "inputText", "text": note})
             await server.respond(request["id"], {"contentItems": items, "success": success})
+
+    @staticmethod
+    async def _refuse_late_calls(server, session):
+        """Answer tool calls that reached the queue after the finished step, so they cannot leak into the next."""
+        kept = []
+        while not session.queue.empty():
+            message = session.queue.get_nowait()
+            if (isinstance(message, dict) and message.get("method") == "item/tool/call" and "id" in message
+                    and (message.get("params") or {}).get("turnId", session.turn_id) == session.turn_id):
+                log.warning("Dropping late Codex tool call %s for a step that already completed",
+                            (message.get("params") or {}).get("callId"))
+                await server.respond(message["id"], {"contentItems": [
+                    {"type": "inputText", "text": "Horizon did not run this tool call."}], "success": False})
+            else:
+                kept.append(message)
+        for message in kept:
+            session.queue.put_nowait(message)
 
     async def _collect(self, session, continuing=False, clip=True):
         answer, commentary, prompt = "", "", None
