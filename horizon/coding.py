@@ -561,7 +561,8 @@ class CodingTools(Toolbox):
                     result["sandbox"] = self.sandbox
                 return result
             return await super().execute(name, arguments) if name in {
-                "list_files", "read_file", "search_code", "browser_search", "browser_open"} else {
+                "list_files", "read_file", "search_code", "web_search", "web_fetch",
+                "browser_search", "browser_open"} else {
                 "error": "Tool is disabled in the coding workspace"}
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}

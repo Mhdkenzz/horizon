@@ -1378,7 +1378,7 @@ def _tool_schemas(toolbox: Any, writable: bool) -> list[dict[str, Any]]:
     for schema in schemas:
         function = schema.get("function", {}) if isinstance(schema, dict) else {}
         name = function.get("name")
-        if (writable and name == "remember_memory") or (writable or name in ("list_files", "read_file")):
+        if (writable and name == "remember_memory") or (writable or name in ("list_files", "read_file", "web_search", "web_fetch")):
             output.append(schema)
     if writable:
         output.append({"type": "function", "function": {

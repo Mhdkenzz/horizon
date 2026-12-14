@@ -24,7 +24,7 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 - Pre-existing `.horizon/horizon.sqlite3`, credentials, skills, and memories are preserved.
 - File tools reject paths outside the workspace and private paths such as `.env`, `.git`, and `.horizon`.
 - Terminal tools are disabled by default. `HORIZON_ALLOW_TERMINAL=1` enables trusted command execution on this machine. It is not an operating-system sandbox.
-- `browser_search` and `browser_open` use a local headless Chromium browser. They only access public HTTP(S) addresses and treat page content as untrusted reference material. Search results come from Brave Search; normal website rate limits still apply.
+- `web_search` and `web_fetch` are read-only web tools available in chat and coding modes (including read-only runs). They work with plain HTTP and no browser: search uses the DuckDuckGo HTML endpoint, and fetch converts pages to readable text with timeouts, a 2 MB download cap, http/https only, and SSRF protection (every resolved IP, including on redirects, must be public). `web_search` prefers a local headless Chromium (Brave Search) when Playwright's Chromium is installed (`python -m playwright install chromium`) and falls back to HTTP otherwise. Results are untrusted reference material; normal website rate limits still apply.
 - Keep this single-user development server on loopback. Public/cloud hosting needs authentication, per-user storage, and sandboxed workers first.
 
 ## Models

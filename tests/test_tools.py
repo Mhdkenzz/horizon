@@ -96,7 +96,7 @@ def test_coding_browser_tools_are_executable(tmp_path, monkeypatch):
         return {"url": url}
     monkeypatch.setattr(toolbox, "_browser_open", fake_open)
     names = {item["function"]["name"] for item in toolbox.schemas()}
-    assert "browser_open" in names
+    assert {"web_search", "web_fetch"} <= names and "browser_open" not in names
     result = asyncio.run(toolbox.execute("browser_open", {"url": "https://example.com"}))
     assert result == {"url": "https://example.com"}
 
