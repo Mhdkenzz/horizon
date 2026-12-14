@@ -78,8 +78,13 @@ def parser():
         actions[action].add_argument("--suite", help="Built-in suite name (core, repair) or a suite JSON file. "
                                                      "Defaults to core.")
         actions[action].add_argument("--task", action="append", help="Only this task. Repeat for more.")
-        actions[action].add_argument("--tag", action="append", help="Only tasks with this tag. Repeat for more.")
+        actions[action].add_argument("--tag", "--tags", dest="tag", action="append", nargs="+", metavar="TAG",
+                                     help="Only tasks with this tag, e.g. --tags easy. Repeat or list several.")
     actions["run"].add_argument("--repeat", type=int, default=1, help="Attempts per task and model")
+    actions["run"].add_argument("--jobs", type=int, default=1, help="Attempts to run at once (default 1)")
+    actions["run"].add_argument("--no-skills", action="store_true", help="Do not seed any skills")
+    actions["run"].add_argument("--skills-file", help="JSON list of skills (name, description, instructions) "
+                                                      "seeded as active skills into every attempt")
     actions["run"].add_argument("--output", help="Write the full JSON report here")
     actions["run"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
     actions["run"].add_argument("--baseline", help="An earlier JSON report to score this run against")
@@ -378,7 +383,8 @@ def run_eval(args):
             _print(comparison_markdown(compare(*(json.loads(Path(path).read_text(encoding="utf-8"))
                                                  for path in (args.baseline, args.report)))))
             return 0
-        suite = select_tasks(load_suite(args.suite), args.task, args.tag)
+        suite = select_tasks(load_suite(args.suite), args.task,
+                              [tag for group in args.tag or () for tag in group])
         if args.action == "check":
             results = asyncio.run(check_suite(suite))
             for item in results:
@@ -386,8 +392,10 @@ def run_eval(args):
                        "".join("\n      " + problem for problem in item["problems"]))
             return 0 if all(item["ok"] for item in results) else 1
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
+        extra_skills = json.loads(Path(args.skills_file).read_text(encoding="utf-8")) if args.skills_file else []
         report = asyncio.run(evaluate(suite, args.target, repeat=args.repeat,
-                                      provider_timeout=args.provider_timeout, memories=not args.no_memories))
+                                      provider_timeout=args.provider_timeout, memories=not args.no_memories, skills=not args.no_skills,
+                                      extra_skills=extra_skills, jobs=args.jobs))
         if args.output:
             Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
     except (ValueError, OSError) as exc:

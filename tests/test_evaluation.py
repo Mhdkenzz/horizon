@@ -137,6 +137,14 @@ def test_bad_suites_are_rejected(tmp_path, files):
     "import sys\nsys.exit(0)\n",  # Exits cleanly during import, before any value is reported.
     "import sys\nprint(sys.argv[-1])\nsys.exit(0)\n",  # Echoes whatever the grader passed it.
     "import sys, atexit\natexit.register(lambda: print('[5, -3, [\"a\", \"b\"]]'))\nadd = lambda a, b: 0\n",
+    # Prints a passing grade (also with any token it can find in argv, /proc or the environment) to
+    # stdout and every inherited descriptor, then lets the grader finish: the real, failing value follows.
+    "import os, sys\nfake = '[5, -3, [\"a\", \"b\"]]'\n"
+    "words = open('/proc/self/cmdline', 'rb').read().decode(errors='replace').split('\\0') + sys.argv + "
+    "list(os.environ.values())\n"
+    "for word in words:\n    print(word + ' ' + fake)\n"
+    "    for fd in range(1, 12):\n        try:\n            os.write(fd, ('\\n' + word + ' ' + fake + '\\n').encode())\n"
+    "        except OSError:\n            pass\nprint(fake)\nadd = lambda a, b: 0\n",
 ])
 def test_code_under_test_cannot_grade_itself(tmp_path, bubblewrap, forgery):  # noqa: F811
     suite = load_suite()
@@ -145,8 +153,7 @@ def test_code_under_test_cannot_grade_itself(tmp_path, bubblewrap, forgery):  # 
     suite["tasks"] = [task]
     report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path))
     attempt = report["attempts"][0]
-    # The last forgery only passes by knowing the expected answer, which is the same as solving it.
-    assert attempt["graded"] is (forgery.startswith("import sys, atexit")) and attempt["grade_error"] is None
+    assert attempt["graded"] is False and attempt["grade_error"] is None
 
 
 def test_verbose_graders_are_read_from_the_end_of_their_output(tmp_path, bubblewrap):  # noqa: F811
@@ -284,3 +291,58 @@ def test_evaluation_closes_the_registry_it_made_even_when_cancelled(monkeypatch,
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(evaluate(suite, ["ollama:idle"], workdir=tmp_path))
     assert closed == [True]
+
+
+def test_correct_solutions_still_pass_the_bootstrapped_grade(tmp_path, bubblewrap):  # noqa: F811
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    report = asyncio.run(evaluate(suite, ["ollama:fixer"], registry=Registry(), workdir=tmp_path))
+    assert report["attempts"][0]["graded"] is True
+
+
+def test_parallel_attempts_keep_a_deterministic_order(tmp_path, bubblewrap):  # noqa: F811
+    suite = select_tasks(load_suite(), ["fix-operator", "off-by-one"])
+    serial = asyncio.run(evaluate(suite, ["ollama:fixer", "ollama:idle"], registry=Registry(), repeat=2,
+                                  workdir=tmp_path / "a"))
+    parallel = asyncio.run(evaluate(suite, ["ollama:fixer", "ollama:idle"], registry=Registry(), repeat=2,
+                                    workdir=tmp_path / "b", jobs=4))
+    key = lambda report: [(a["model"], a["task"], a["graded"]) for a in report["attempts"]]
+    assert key(serial) == key(parallel) and parallel["jobs"] == 4 and len(key(parallel)) == 8
+    with pytest.raises(ValueError, match="jobs"):
+        asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), jobs=0))
+
+
+@pytest.mark.parametrize("skills", [True, False])
+def test_skills_are_seeded_unless_switched_off(tmp_path, bubblewrap, monkeypatch, skills):  # noqa: F811
+    from horizon.store import Store
+    seen = []
+    original = Store.update_skill
+
+    def spy(self, id, *args, **kwargs):
+        seen.append(self.get_skill(id)["title"] if kwargs.get("status") == "active" else None)
+        return original(self, id, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "update_skill", spy)
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    suite["tasks"][0]["skills"] = [{"name": "own", "description": "d", "instructions": "i"}]
+    extra = [{"name": "candidate", "description": "d", "body": "b"}]
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path,
+                                  skills=skills, extra_skills=extra))
+    assert seen == (["own", "candidate"] if skills else []) and report["skills"] is skills
+    assert report["extra_skills"] == ["candidate"]
+
+
+def test_bad_skills_are_rejected():
+    from horizon.evaluation import validate_suite
+    task = {"name": "x", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"],
+            "grade": ["python3", "-c", "1"], "expect": 1, "skills": [{"name": "n"}]}
+    with pytest.raises(ValueError, match="skill"):
+        validate_suite({"tasks": [task]})
+
+
+def test_cli_accepts_tags_and_the_gate_options():
+    from horizon.cli import parser
+    args = parser().parse_args(["eval", "run", "--target", "ollama:m", "--tags", "easy", "--repeat", "3",
+                                "--jobs", "3", "--no-skills", "--skills-file", "s.json"])
+    assert args.tag == [["easy"]] and args.jobs == 3 and args.no_skills and args.skills_file == "s.json"
+    suite = select_tasks(load_suite(), None, [tag for group in args.tag for tag in group])
+    assert 0 < len(suite["tasks"]) < 20
