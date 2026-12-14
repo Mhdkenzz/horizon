@@ -614,6 +614,7 @@ def test_register_rejects_repository_containing_state(tmp_path, repo):
     from horizon.coding import Workspaces
 
     store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
     Workspaces(store, tmp_path / "isolated").register(repo)  # unrelated repo is fine
     guarded = Workspaces(store, repo / "worktrees", database=repo / "state.sqlite")
     with pytest.raises(ValueError, match="database or worktrees"):
