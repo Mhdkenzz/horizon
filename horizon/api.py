@@ -7,8 +7,6 @@ import hashlib
 import ipaddress
 import json
 import os
-import secrets
-import stat
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -18,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ade_api
@@ -43,51 +41,6 @@ def state_root():
         return SOURCE_WEB.parent / ".horizon"
     path = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
     return Path(path) / "horizon"
-
-
-def _api_token(data: Path) -> str:
-    configured = os.environ.get("HORIZON_API_TOKEN")
-    if configured:
-        return configured
-    data.mkdir(parents=True, exist_ok=True, mode=0o700)
-    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    directory_fd = os.open(data, directory_flags)
-    try:
-        directory_stat = os.fstat(directory_fd)
-        if not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.geteuid():
-            raise RuntimeError("Horizon state path must be a directory")
-        os.fchmod(directory_fd, 0o700)
-        try:
-            descriptor = os.open("api-token", os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                                 0o600, dir_fd=directory_fd)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(secrets.token_urlsafe(32) + "\n")
-        except FileExistsError:
-            pass
-        descriptor = os.open("api-token", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-                             dir_fd=directory_fd)
-        try:
-            metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                raise RuntimeError("Horizon token path must be a regular non-symlink file")
-            if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
-                raise RuntimeError("Horizon token file ownership or permissions are unsafe")
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "r", encoding="utf-8", closefd=False) as handle:
-                return handle.read().strip()
-        finally:
-            os.close(descriptor)
-    finally:
-        os.close(directory_fd)
-
-
-def read_api_token() -> str | None:
-    """Token a client should use: the environment value, else the server's existing token file."""
-    configured = os.environ.get("HORIZON_API_TOKEN")
-    if configured:
-        return configured
-    data = state_root()
-    return _api_token(data) if (data / "api-token").exists() else None
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -210,9 +163,6 @@ async def _stream_run_events(store: Store, request: Request, run_id: str, cursor
 def create_app(db_path: str | Path | None = None, workspace: str | Path | None = None,
                registry: Any = None, runtime: Any = None) -> FastAPI:
     data = state_root()
-    api_token = _api_token(data)
-    token_digest = hashlib.sha256(api_token.encode()).digest()
-    browser_sessions: dict[bytes, float] = {}
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
     terminal = os.environ.get("HORIZON_ALLOW_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
@@ -267,7 +217,6 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     app.state.ledger, app.state.workspaces = ledger, workspaces
     app.state.workspace = workdir.resolve()
     app.state.terminal_enabled = terminal
-    app.state.api_token_digest = token_digest
     outcome_locks: dict[str, asyncio.Lock] = {}
 
     @app.middleware("http")
@@ -279,20 +228,6 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             hostname = host_value.rsplit(":", 1)[0] if host_value.count(":") == 1 else host_value
         if not _is_loopback(hostname):
             return _security_headers(JSONResponse({"detail": "Host must be loopback"}, status_code=400))
-        if request.url.path.startswith("/api/"):
-            supplied = request.headers.get("authorization", "")
-            bearer = supplied[7:] if supplied.startswith("Bearer ") else ""
-            bearer_valid = secrets.compare_digest(hashlib.sha256(bearer.encode()).digest(), token_digest)
-            session = request.cookies.get("horizon_session", "")
-            session_digest = hashlib.sha256(session.encode()).digest()
-            expiry = browser_sessions.get(session_digest, 0)
-            session_valid = expiry > datetime.now(timezone.utc).timestamp()
-            if not session_valid:
-                browser_sessions.pop(session_digest, None)
-            if not (bearer_valid or session_valid):
-                response = JSONResponse({"detail": "Authentication required"}, status_code=401)
-                response.headers["WWW-Authenticate"] = "Bearer"
-                return _security_headers(response)
         response = await call_next(request)
         return _security_headers(response)
 
@@ -300,47 +235,6 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
         return response
-
-    @app.get("/login", response_class=HTMLResponse)
-    async def login_page():
-        return '''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Horizon login</title>
-        <form id="login"><label>Local API token <input name="token" type="password" required autocomplete="current-password"></label>
-        <button>Sign in</button><p id="error" role="alert"></p></form><script>
-        document.querySelector('#login').addEventListener('submit', async event => { event.preventDefault();
-        const response = await fetch('/auth/login', {method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({token:event.target.token.value})}); if(response.ok) location.replace('/');
-        else document.querySelector('#error').textContent='Sign-in failed'; });</script>'''
-
-    @app.post("/auth/login", status_code=204)
-    async def browser_login(request: Request):
-        origin = request.headers.get("origin")
-        if not origin:
-            raise HTTPException(403, "Browser login requires a same-origin request")
-        _write_guard(request)
-        try:
-            payload = await request.json()
-        except (ValueError, json.JSONDecodeError):
-            raise HTTPException(400, "Invalid login request") from None
-        candidate = payload.get("token", "") if isinstance(payload, dict) else ""
-        digest = hashlib.sha256(candidate.encode()).digest() if isinstance(candidate, str) else b""
-        if not secrets.compare_digest(digest, token_digest):
-            raise HTTPException(401, "Invalid token")
-        response = Response(status_code=204)
-        session = secrets.token_urlsafe(32)
-        expiry = datetime.now(timezone.utc) + timedelta(hours=8)
-        browser_sessions[hashlib.sha256(session.encode()).digest()] = expiry.timestamp()
-        response.set_cookie("horizon_session", session, httponly=True, samesite="strict", path="/api",
-                            secure=request.url.scheme == "https")
-        return _security_headers(response)
-
-    @app.post("/api/auth/logout", status_code=204)
-    async def browser_logout(request: Request):
-        _write_guard(request)
-        browser_sessions.pop(hashlib.sha256(request.cookies.get("horizon_session", "").encode()).digest(), None)
-        response = Response(status_code=204)
-        response.delete_cookie("horizon_session", httponly=True, samesite="strict", path="/api",
-                               secure=request.url.scheme == "https")
-        return _security_headers(response)
 
     @app.get("/api/config")
     async def config(refresh: bool = False):

@@ -7,7 +7,6 @@ async function request(path, options = {}) {
   });
   const body = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
-    if (response.status === 401 && !location.pathname.startsWith("/login")) location.replace("/login");
     const error = new Error(body?.detail || body?.error || `Request failed (${response.status})`);
     error.status = response.status;
     throw error;
@@ -25,7 +24,6 @@ function normalizeConversation(body) {
   };
 }
 export const api = {
-  async logout() { await request("/auth/logout", { method: "POST" }).catch(() => {}); location.replace("/login"); },
   async config(refresh = false) {
     const raw = await request(refresh ? "/config?refresh=true" : "/config", { cache: "no-store" });
     return { providers: listFrom(raw, "providers").map(p => ({
@@ -62,7 +60,7 @@ export const api = {
   events(id, after = 0) {
     const cursor = Number(after);
     const suffix = Number.isInteger(cursor) && cursor > 0 ? `?after=${cursor}` : "";
-    return new EventSource(`${API}/runs/${encodeURIComponent(id)}/events${suffix}`, { withCredentials: true });
+    return new EventSource(`${API}/runs/${encodeURIComponent(id)}/events${suffix}`);
   },
   async cancelRun(id) { return request(`/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }); },
   run(id) { return request(`/runs/${encodeURIComponent(id)}`); },

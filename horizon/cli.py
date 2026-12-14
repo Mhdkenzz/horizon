@@ -44,7 +44,6 @@ def parser():
     root = argparse.ArgumentParser(prog="horizon", description="Operate your local Horizon workspace.")
     root.add_argument("--url", default=os.getenv("HORIZON_URL", "http://127.0.0.1:8787"), help="Local Horizon API base URL")
     groups = root.add_subparsers(dest="group", required=True)
-    groups.add_parser("auth-token", help="Print the local owner API token")
     serve = groups.add_parser("serve", help="Start the local server")
     serve.add_argument("--port", type=int, default=8787)
     message_options(groups.add_parser("send", help="Send a chat message"))
@@ -136,24 +135,13 @@ def parser():
 
 
 class Client:
-    def __init__(self, url, token=None):
+    def __init__(self, url):
         address = urlsplit(url)
         host = address.hostname
         if (address.scheme not in {"http", "https"} or not host or address.username or address.password
                 or address.path not in {"", "/"} or address.query or address.fragment or not self.loopback(host)):
             raise ValueError("Horizon URL must be a loopback HTTP origin")
         self.http = httpx.Client(base_url=url.rstrip("/") + "/api/", timeout=45, trust_env=False)
-        credential = token or self.stored_token()
-        if credential:
-            self.http.headers["Authorization"] = f"Bearer {credential}"
-
-    @staticmethod
-    def stored_token():
-        from .api import read_api_token
-        try:
-            return read_api_token()
-        except (OSError, RuntimeError):
-            return None
 
     @staticmethod
     def loopback(host):
@@ -171,9 +159,6 @@ class Client:
                 detail = response.json().get("detail")
             except ValueError:
                 detail = None
-            if response.status_code == 401 and "Authorization" not in response.request.headers:
-                detail = ("Authentication required: no API token found. Set HORIZON_API_TOKEN or start "
-                          "the server so it creates its token file (see `horizon auth-token`)")
             raise ValueError(detail or f"HTTP {response.status_code}")
 
     def call(self, method, path, body=None, **params):
@@ -421,24 +406,6 @@ def main(argv=None):
         return 0
     if args.group == "eval":
         return run_eval(args)
-    if args.group == "auth-token":
-        configured = os.getenv("HORIZON_API_TOKEN")
-        if configured:
-            try:
-                print(configured)
-            except BrokenPipeError:
-                return 0
-            return 0
-        try:
-            from .api import _api_token, state_root
-            token = _api_token(state_root())
-            if not token:
-                raise ValueError("Local API token is empty")
-            print(token)
-            return 0
-        except (OSError, ValueError, RuntimeError) as exc:
-            print(f"horizon: {exc}", file=sys.stderr)
-            return 2
     try:
         client = Client(args.url)
         with client.http:

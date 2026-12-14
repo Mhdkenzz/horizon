@@ -1,11 +1,10 @@
-# Local API authentication
+# Local access
 
-Horizon remains a single-user development server bound to loopback (`127.0.0.1`). API authentication does not make remote or public hosting supported. Keep the existing loopback Host and write Origin protections in place. Public hosting still requires per-user storage and sandboxed workers, in addition to a deployment-grade identity and transport design.
+Horizon is a single-user personal server with no login. Anyone who can reach the server can use it, so it only accepts local connections:
 
-On first startup, Horizon creates a random API token in its owner-only state directory (`.horizon/api-token` in a source checkout; otherwise `$XDG_DATA_HOME/horizon/api-token` or `~/.local/share/horizon/api-token`). The directory is mode `0700` and token file mode `0600` where supported. Protect the OS account and its state directory. Retrieve the token deliberately with `horizon auth-token`; this prints the token to the invoking local terminal. Do not paste it into prompts, logs, or shared output.
+- It binds to loopback (`127.0.0.1`) and rejects requests whose `Host` is not a loopback name, which blocks DNS-rebinding attacks from web pages.
+- Write requests must come from a loopback `Origin`, so other websites cannot post to it.
+- Responses deny framing (`X-Frame-Options: DENY`, CSP `frame-ancestors 'none'`).
+- The interactive API docs and `openapi.json` are disabled.
 
-Clients authenticate API requests with `Authorization: Bearer TOKEN`. The Horizon CLI reads `HORIZON_API_TOKEN` when set; otherwise it reads the same token file the server uses. Other separately configured clients can use the same environment variable. The API token is never returned by an API response. To use an externally provisioned token, set `HORIZON_API_TOKEN` in the server environment before startup; the environment value takes precedence over the generated token file. `horizon auth-token` deliberately prints the configured environment token when that variable is set; its output is sensitive.
-
-For browser use, open `http://127.0.0.1:8787/login` and enter the local token. Horizon exchanges it for a separate random, in-memory browser session. The session is held in an HttpOnly, SameSite=Strict, session-only cookie scoped to `/api`; the server expires it after eight hours. Same-origin API requests and `EventSource` work without exposing credentials to JavaScript. Browser sessions are invalidated when the server restarts. Use the UI's Sign out button (`POST /api/auth/logout`) to invalidate the session and clear the cookie. The interactive API docs and `openapi.json` are disabled. The UI and API responses deny framing with `X-Frame-Options: DENY` and CSP `frame-ancestors 'none'`.
-
-Remote/cloud deployment is unsupported. Do not bind the development server to a public interface or use a reverse proxy to expose it. Authentication here protects local API access; it is not a multi-user or internet-facing authentication system.
+Do not bind it to a public interface or expose it through a reverse proxy. To use it from another device, tunnel over SSH, e.g. `ssh -L 8787:127.0.0.1:8787 you@laptop`.
