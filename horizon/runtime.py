@@ -723,6 +723,8 @@ class Runtime:
                                       ["criterion_id", "step_id", "note"]))
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         calls_used = 0
+        nudges = 0
+        auto_checked = False
         while True:
             response = await self._complete(run_id, provider,
                                             self._context(run_id, messages, config, provider, schemas),
@@ -785,6 +787,29 @@ class Runtime:
             if truncated or refused:
                 raise IncompleteRun("Provider refused the request" if refused else "Provider response was truncated")
             if not tool_calls:
+                unverified = self._unverified_criteria(run_id, toolbox, writable)
+                if unverified:
+                    # Give the model a second chance before the run is failed for unverified criteria.
+                    if not auto_checked:
+                        auto_checked = True
+                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
+                        unverified = self._unverified_criteria(run_id, toolbox, writable)
+                    else:
+                        note = ""
+                    limit = getattr(getattr(provider, "profile", None), "stop_nudges", 2)
+                    if unverified and nudges < limit:
+                        nudges += 1
+                        listing = "; ".join(f"{item['id']}: {item['description'][:160]}" for item in unverified[:8])
+                        nudge = {"role": "user", "content": (
+                            (note + " " if note else "") +
+                            "You stopped, but these acceptance criteria are not verified yet: " + listing +
+                            ". Do not finish yet. Finish the fix if needed, call run_verification with these "
+                            "criterion ids, then call check_criterion for each with the step_id of the "
+                            "successful run_verification result.")}
+                        messages.append(nudge)
+                        self._event(run_id, "stop_nudge", {"agent": agent, "attempt": nudges,
+                                                           "criteria": [item["id"] for item in unverified]})
+                        continue
                 return assistant_message["content"]
             for call in tool_calls:
                 activity_id = f"tool-{uuid4().hex}"
@@ -879,6 +904,50 @@ class Runtime:
                 if self.ledger:
                     raise IncompleteRun("Tool call budget exhausted")
                 return final_message["content"]
+
+    def _unverified_criteria(self, run_id, toolbox, writable):
+        """Criteria still unverified in a coding-task run; empty for chat runs and read-only agents."""
+        if not self.ledger or not writable or not isinstance(toolbox, CodingTools):
+            return []
+        if not (self.ledger.inputs(run_id) or {}).get("task_id"):
+            return []
+        return [item for item in self.ledger.criteria(run_id) if item["status"] != "verified"]
+
+    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:
+        """Run the approved check once for the unverified criteria and record it through the ledger.
+
+        Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in unverified:
+            command = self.ledger.criterion_command(run_id, item)
+            if command:
+                groups.setdefault(encode(command), []).append(item)
+        if not groups:
+            return ""
+        used = self._tool_uses.get(run_id, 0)
+        if used >= config["budgets"]["tool_calls"]:
+            return ""
+        group = max(groups.values(), key=len)
+        ids = [item["id"] for item in group]
+        self._tool_uses[run_id] = used + 1
+        self._event(run_id, "tool_started", {"activity_id": f"tool-{uuid4().hex}", "agent": agent,
+                                             "tool": "run_verification", "arguments": {"criteria": ids,
+                                                                                       "harness": True}})
+        result = await self._tool(run_id, "run_verification", {"criteria": ids, "harness": True},
+                                  conversation_id, agent, toolbox)
+        passed = (isinstance(result, dict) and result.get("command_completed") is True
+                  and result.get("returncode") == 0 and not result.get("timed_out") and not result.get("error")
+                  and result.get("step_id"))
+        if not passed:
+            detail = ""
+            if isinstance(result, dict):
+                detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
+            return ("The harness ran the verification check for " + ", ".join(ids) +
+                    " and it failed" + (": " + detail if detail else "") + ".")
+        verified = [item["id"] for item in group if "verified" in self.ledger.check(
+            run_id, item["id"], result["step_id"], "Harness ran the bound verification check; it passed")]
+        return ("The harness ran the verification check and it passed for " + ", ".join(verified) + "."
+                if verified else "")
 
     def _context(self, run_id, messages, config, provider=None, tools=None):
         if not self.ledger:
