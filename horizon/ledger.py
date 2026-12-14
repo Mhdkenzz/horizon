@@ -92,7 +92,7 @@ DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_
                    "verification_seconds": 60}
 CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
-                 "context_chars": (8000, 24000), "verification_seconds": (1, 600),
+                 "context_chars": (8000, 1_200_000), "verification_seconds": (1, 600),
                  "context_tokens": (2000, 400_000)}
 LEASE_SECONDS = 30
 
@@ -106,6 +106,9 @@ def budgets_for(mode, overrides):
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"{name} must be between {low} and {high}")
         budget[name] = value
+    if "context_tokens" in overrides and "context_chars" not in overrides:
+        # A token budget alone sets the size; the default character cap must not clamp it.
+        budget["context_chars"] = BUDGET_LIMITS["context_chars"][1]
     return budget
 
 

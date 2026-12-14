@@ -59,7 +59,7 @@ def test_context_budget_follows_provider_window_and_measured_ratio(tmp_path):
     assert runtime._context_budget("r", plain, Window(4000)) == 12000
     assert runtime._context_budget("r", plain, Window(4000), reserved=3000) == 9000
     explicit = {"budgets": budgets_for("chat", {"context_tokens": 100_000})}
-    assert runtime._context_budget("r", explicit) == 24000
+    assert runtime._context_budget("r", explicit) == 300_000
     assert runtime._context_budget("r", explicit, Window(7168)) == 21504
     # Substantial reported prompts move the ratio halfway toward the measurement, within 2.5 to 6.
     messages = [{"role": "user", "content": "x" * 8000}]
@@ -242,3 +242,20 @@ def test_exchange_and_user_turn_share_the_budget():
     long = _bound_protocol_messages([{"role": "system", "content": "s"},
                                      {"role": "user", "content": "z" * 20000 + " Keep the public API unchanged."}], 8000)
     assert long[1]["content"].endswith("Keep the public API unchanged.") and "[...]" in long[1]["content"]
+
+
+def test_context_tokens_alone_raise_the_character_budget():
+    from horizon.profiles import resolve_profile
+
+    runtime = object.__new__(Runtime)
+    runtime._chars_per_token = {"r": 3.0}
+    # The Codex coding profile asks for 64k tokens and sets no character cap.
+    defaults = resolve_profile("codex", "gpt-5").budgets_for("coding")
+    assert defaults["context_tokens"] == 64000 and "context_chars" not in defaults
+    config = {"budgets": budgets_for("coding", defaults)}
+    assert runtime._context_budget("r", config) == 192_000
+    # An explicit context_chars wins over the token window.
+    capped = {"budgets": budgets_for("coding", {**defaults, "context_chars": 10_000})}
+    assert runtime._context_budget("r", capped) == 10_000
+    # Neither given keeps the default.
+    assert runtime._context_budget("r", {"budgets": budgets_for("chat", {})}) == 24000
