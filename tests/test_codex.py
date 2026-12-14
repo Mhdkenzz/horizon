@@ -94,7 +94,7 @@ for line in sys.stdin:
         if native and "tool probe" in text:
             waiting[1000 + turns] = event
             emit({"id": 1000 + turns, "method": "item/tool/call", "params": {
-                **event, "callId": "call-1", "namespace": None, "tool": "read_file",
+                **event, "callId": "call-1", "namespace": None, "tool": "horizon_read_file",
                 "arguments": {"path": "example.txt"}}})
             continue
         answer = "Ready"
@@ -163,7 +163,9 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
     # both runs of the conversation: each turn sends only what is new instead of replaying it.
     assert len({item["pid"] for item in starts}) == 1
     assert len(native) == 1 and native[0]["params"]["developerInstructions"].startswith("You are Horizon")
-    assert "read_file" in [tool["name"] for tool in native[0]["params"]["dynamicTools"]]
+    names = [tool["name"] for tool in native[0]["params"]["dynamicTools"]]
+    # Prefixed so Codex's built-in apply_patch cannot swallow Horizon's apply_patch calls.
+    assert "horizon_read_file" in names and all(name.startswith("horizon_") for name in names)
     assert [turn["params"]["input"][-1]["text"] for turn in turns] == ["tool probe", "thanks"]
     assert "outputSchema" not in turns[0]["params"]
     answer = next(item for item in log if "result" in item and "contentItems" in item["result"])
