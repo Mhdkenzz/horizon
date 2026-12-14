@@ -632,6 +632,13 @@ function renderActivity() {
   ui.thinkingLabel.textContent = thinking ? String(working?.title || "Thinking").replace(/ · in progress$/, "").replace(/…$/, "") : "Thinking";
   motion.presence(ui.thinking, thinking, { from: "translateY(12px) scale(.9)" });
   document.body.classList.toggle("is-thinking", thinking);
+  const lastMessage = state.messages[state.messages.length - 1];
+  const toolRunning = Boolean(state.activityHistory.some?.(item => item.status === "working")) || (state.activity?.status === "working" && !/^(thinking|preparing|planning|reconnecting|working…?$)/i.test(String(state.activity.title ?? "")));
+  const phase = !thinking ? "" : toolRunning ? "working" : lastMessage?.role === "assistant" && state.running ? "streaming" : "thinking";
+  ui.thinking.dataset.phase = phase;
+  ui.thinking.querySelector(".message-avatar")?.setAttribute("data-phase", phase);
+  ui.thread.querySelectorAll(".assistant-message.is-live").forEach(node => node.classList.remove("is-live"));
+  if (phase === "streaming") ui.thread.querySelector(".message-list")?.querySelector(".assistant-message:last-child")?.classList.add("is-live");
   motion.presence(ui.stopButton, state.running, { from: "translateY(8px) scale(.8)" });
   ui.sendButton.disabled = state.running || state.busy;
   // Keep the composer available during a run so users can draft their next message.
@@ -1463,24 +1470,36 @@ async function submitMessage(event) {
   if (!activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
     showNotice("Select a configured provider and model, or a saved agent profile."); return;
   }
+  // Optimistic send: clear the composer and show the message at once, before any network round-trip.
+  const restoreDraft = () => { ui.textarea.value = rawText; autoSize(); state.drafts.set(draftKey(), rawText); };
+  const optimisticId = `local-${crypto.randomUUID()}`;
+  const dropOptimistic = () => {
+    const at = state.messages.findIndex(item => item.id === optimisticId);
+    if (at >= 0) { state.messages.splice(at, 1); state.messageNodeCache.delete(optimisticId); renderMessages(); }
+  };
+  const clearComposer = () => { state.drafts.delete(draftKey()); ui.textarea.value = ""; autoSize(); motion.kick(ui.sendButton.querySelector("svg"), 9, -9); };
+  // A brand-new chat is created first (it reads the composer as its starter draft), so clear after that.
+  if (state.currentId) clearComposer();
+  state.sending = true; state.roomAgents = [];
   state.activityHistory = [];
   state.activityRunId = null;
-  state.activityConversationId = state.currentId;
-  state.activity = { title: "Working…", detail: "Preparing your request", status: "working" };
-  renderActivity();
-  ui.scroll.scrollTop = ui.scroll.scrollHeight;
+  state.activity = { title: "Thinking…", detail: "Preparing your request", status: "working" };
   state.completedRun = null;
   state.runGeneration += 1;
   let conversationId = state.currentId;
   if (!conversationId) {
-    state.sending = true;
     await createConversation(); conversationId = state.currentId;
-    if (!conversationId) { state.sending = false; state.activity = null; renderActivity(); return; }
+    if (!conversationId) { state.sending = false; state.activity = null; restoreDraft(); renderActivity(); return; }
+    clearComposer();
   }
+  state.busy = true;
+  state.activityConversationId = conversationId;
+  state.messages.push({ id: optimisticId, role: "user", content: text });
+  renderMessages({ scrollToBottom: true });
+  renderActivity();
+  ui.scroll.scrollTop = ui.scroll.scrollHeight;
   const overrideDraftKey = draftKey();
   const memoryOverrides = tasks.memoryOverrides(overrideDraftKey);
-  const optimisticId = `local-${crypto.randomUUID()}`;
-  state.busy = true; state.sending = true; state.roomAgents = []; renderActivity();
   try {
     const setup = activeAgents.length ? {} : await tasks.prepare(state.mode);
     if (activeAgents.length === 1) setup.agent = activeAgents[0];
@@ -1499,15 +1518,9 @@ async function submitMessage(event) {
         phase: "implement", iterations: 0, lastReview: "" };
       saveGoalWorkflow();
     }
-    ui.textarea.value = ""; autoSize();
-    motion.kick(ui.sendButton.querySelector("svg"), 9, -9);
-    state.drafts.delete(draftKey());
-    const stickToBottom = nearMessageBottom();
-    state.messages.push({ id: optimisticId, role: "user", content: text });
-    renderMessages({ scrollToBottom: stickToBottom });
     reconnectRun(run);
   } catch (error) {
-    ui.textarea.value = text; autoSize(); state.drafts.set(draftKey(), text);
+    dropOptimistic(); restoreDraft();
     state.running = false; state.activity = { title: "Could not start run", detail: error.message, status: "failed" }; showNotice(`Could not send message: ${error.message}`); renderActivity();
   } finally {
     state.busy = false; state.sending = false; renderActivity();
