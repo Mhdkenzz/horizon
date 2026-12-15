@@ -63,7 +63,7 @@ def model_billions(model: str) -> float | None:
 def _builtin(provider: str, model: str) -> ModelProfile:
     if provider == "ollama":
         size = model_billions(model)
-        local = dict(timeout=300, idle_timeout=120, keep_alive="30m", context_tokens=16384, output_tokens=2048, text_tool_calls=True,
+        local = dict(timeout=300, keep_alive="30m", context_tokens=16384, output_tokens=2048, text_tool_calls=True,
                      budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
         if size is not None and size <= SMALL_MODEL_BILLIONS:
             return ModelProfile("ollama-small", **local, temperature=0.2, instructions=SMALL_MODEL_GUIDANCE)
@@ -73,6 +73,15 @@ def _builtin(provider: str, model: str) -> ModelProfile:
         return ModelProfile("codex", timeout=600,
                             budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
     return ModelProfile("default")
+
+
+_DURATION = re.compile(r"(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+|\d+")
+
+
+def _duration(value: Any) -> bool:
+    if type(value) is int:
+        return value >= 0
+    return isinstance(value, str) and bool(_DURATION.fullmatch(value.strip()))
 
 
 def _validate(entry: Any, number: int) -> dict[str, Any]:
@@ -88,9 +97,10 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
             raise ValueError(f"{where}: {key} must be a positive integer")
     if "temperature" in entry and (type(entry["temperature"]) not in (int, float) or not 0 <= entry["temperature"] <= 2):
         raise ValueError(f"{where}: temperature must be between 0 and 2")
-    if "keep_alive" in entry and not (isinstance(entry["keep_alive"], str) and entry["keep_alive"].strip()
-                                      or type(entry["keep_alive"]) is int):
-        raise ValueError(f"{where}: keep_alive must be a duration such as \"30m\" or a number of seconds")
+    if "keep_alive" in entry and not _duration(entry["keep_alive"]):
+        raise ValueError(f"{where}: keep_alive must be a duration such as \"30m\" or a non-negative number of seconds")
+    if "idle_timeout" in entry and "timeout" in entry and entry["idle_timeout"] > entry["timeout"]:
+        raise ValueError(f"{where}: idle_timeout must not be longer than timeout")
     if "text_tool_calls" in entry and type(entry["text_tool_calls"]) is not bool:
         raise ValueError(f"{where}: text_tool_calls must be true or false")
     if "stop_nudges" in entry and (type(entry["stop_nudges"]) is not int or entry["stop_nudges"] < 0):
@@ -128,5 +138,8 @@ def resolve_profile(provider: str, model: str, env: Mapping[str, str] | None = N
             if "budgets" in entry:  # Merged by mode and budget, so one override keeps the other defaults.
                 settings["budgets"] = {mode: {**profile.budgets.get(mode, {}), **entry["budgets"].get(mode, {})}
                                        for mode in {*profile.budgets, *entry["budgets"]}}
-            return replace(profile, name=entry.get("name", f"custom:{provider}:{entry.get('model', '*')}"), **settings)
+            merged = replace(profile, name=entry.get("name", f"custom:{provider}:{entry.get('model', '*')}"), **settings)
+            if merged.idle_timeout and merged.timeout and merged.idle_timeout > merged.timeout:
+                raise ValueError("Model profile: idle_timeout must not be longer than timeout")
+            return merged
     return profile
