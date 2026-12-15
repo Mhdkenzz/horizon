@@ -31,3 +31,29 @@ def test_cli_coding_start_rejects_bound_conversation_before_task_creation():
         send(client, args, "coding")
 
     assert client.calls == [("GET", "conversations/conversation-id", None)]
+
+
+class RecordingClient:
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, path, payload=None, **query):
+        self.calls.append((method, path, payload))
+        return {}
+
+
+def _agent_set(*argv):
+    from horizon.cli import dispatch, parser
+    client = RecordingClient()
+    dispatch(client, parser().parse_args(["agent", "set", "reviewer", *argv]))
+    return client.calls[0][2]
+
+
+def test_agent_set_can_make_an_agent_writable_again_and_clear_fields():
+    assert _agent_set("--no-allow-writes") == {"allow_writes": False}
+    assert _agent_set("--read-only") == {"allow_writes": False}
+    assert _agent_set("--allow-writes") == {"allow_writes": True}
+    assert _agent_set("--model", "m") == {"model": "m"}  # Omitted: the API keeps the stored value.
+    assert _agent_set("--clear", "instructions", "--clear", "sources") == {"instructions": None, "sources": None}
+    with pytest.raises(ValueError):
+        _agent_set("--read-only", "--allow-writes")
