@@ -589,3 +589,9 @@ def test_valid_keep_alive_values_are_accepted(tmp_path, value):
     path = tmp_path / "p.json"
     path.write_text(json.dumps([{"provider": "ollama", "keep_alive": value}]))
     assert resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)}).keep_alive == value
+
+
+def test_idle_timeout_longer_than_the_effective_timeout_fails_at_provider_setup(tmp_path):
+    env = _profile_env(tmp_path, idle_timeout=100)
+    with pytest.raises(ValueError, match="idle_timeout"):
+        _streaming_provider([], env=env, timeout=30)  # An explicit timeout shorter than the idle timeout.
