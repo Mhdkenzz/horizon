@@ -641,3 +641,52 @@ def test_resume_member_checks_use_stricter_permissions():
     probe.resume("r", member_profiles={"a": {"allow_web": False}, "b": {"allow_writes": False}})
     members = {m["name"]: m["config"] for m in seen["config"]["agent_profiles"]}
     assert members["a"]["allow_web"] is False and members["b"]["allow_writes"] is False
+
+
+def test_continuation_blocked_by_unknown_mutation(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "test-model", "chat", "do task", {})["id"]
+    ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+    assert ledger.recover() == 1
+    with pytest.raises(ValueError, match="unknown outcome"):
+        ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+    step = ledger.steps(run)[0]["id"]
+    ledger.resolve_step(run, step, "not_applied")
+    assert ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+
+
+def test_register_rejects_repository_containing_state(tmp_path, repo):
+    from horizon.coding import Workspaces
+
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    Workspaces(store, tmp_path / "isolated").register(repo)  # unrelated repo is fine
+    guarded = Workspaces(store, repo / "worktrees", database=repo / "state.sqlite")
+    with pytest.raises(ValueError, match="database or worktrees"):
+        guarded.register(repo)
+
+
+def test_agent_update_is_partial_and_keeps_read_only(tmp_path):
+    provider = ScriptedProvider(lambda *_: text())
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/reader", json={"allow_writes": False, "instructions": "Look only"}).status_code == 200
+        assert client.put("/api/agents/reader", json={"model": "other-model"}).status_code == 200
+        config = next(a["config"] for a in client.get("/api/agents").json()["agents"] if a["name"] == "reader")
+        assert config["allow_writes"] is False
+        assert config["instructions"] == "Look only" and config["model"] == "other-model"
+
+
+def test_agent_update_merges_budgets_and_null_clears_optional_fields(tmp_path):
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/a", json={"allow_writes": False, "instructions": "Look only",
+                                                  "sources": ["github"], "scan_interval_minutes": 30,
+                                                  "budgets": {"tool_calls": 3, "model_turns": 5}}).status_code == 200
+        config = client.put("/api/agents/a", json={"budgets": {"tool_calls": 4}}).json()["config"]
+        assert config["budgets"] == {"tool_calls": 4, "model_turns": 5} and config["allow_writes"] is False
+        config = client.put("/api/agents/a", json={"allow_writes": True, "instructions": None}).json()["config"]
+        assert config["allow_writes"] is True and "instructions" not in config and config["sources"] == ["github"]
+        assert client.put("/api/agents/a", json={"sources": None}).status_code == 422  # Scanning still needs sources.
+        config = client.put("/api/agents/a", json={"sources": None, "scan_interval_minutes": None}).json()["config"]
+        assert "sources" not in config and "scan_interval_minutes" not in config
