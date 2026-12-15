@@ -291,4 +291,5 @@ async def improve_draft(store: Any, skill: dict[str, Any] | None, episode: dict[
     written = await write_skill_with_model(store, episode, provider)
     if written is None:
         return None
-    return store.set_skill_draft(skill["id"], *written, MODEL_PROVENANCE)
+    from .store import skill_hash
+    return store.set_skill_draft(skill["id"], *written, MODEL_PROVENANCE, expect_hash=skill_hash(skill))

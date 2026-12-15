@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import sys
 import uuid
@@ -24,7 +25,7 @@ from .coding import Workspaces, git
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
-from .store import Store
+from .store import Store, skill_hash
 from .tools import Toolbox
 
 MAX_JSON_BYTES = 1_000_000
@@ -33,6 +34,7 @@ VALID_MODES = {"chat", "agent_room", "coding"}
 EPISODE_OUTCOMES = {"succeeded", "failed"}
 SKILL_STATUSES = {"draft", "active", "paused", "rejected"}
 SKILL_FIELDS = {"title": 200, "description": 2000, "instructions": 20_000}
+REWRITE_SECONDS = 120
 SOURCE_WEB = Path(__file__).resolve().parent.parent / "web"
 
 
@@ -183,6 +185,22 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     codex = getattr(registry, "codex", None)
     provider_ids = PROVIDER_LABELS.keys() if codex is not None else ("ollama", "openai")
 
+    background: set[asyncio.Task] = set()
+
+    def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
+        """Rewrite a draft skill with the run's model in the background; failures are logged, never raised."""
+        async def job():
+            try:
+                await asyncio.wait_for(rewrite(run_id, skill), timeout=REWRITE_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                logging.getLogger("horizon.api").warning("Skill draft rewrite failed for run %s: %s", run_id,
+                                                         type(exc).__name__)
+        task = asyncio.create_task(job())
+        background.add(task)
+        task.add_done_callback(background.discard)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ledger.recover()
@@ -195,6 +213,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                       if runtime is not None and hasattr(runtime, "watch_leases") and getattr(runtime, "ledger", None)
                       else None)
         yield
+        for task in list(background):
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         monitor_task.cancel()
         if lease_task:
             lease_task.cancel()
@@ -672,7 +693,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 skill = result["skill"]
                 rewrite = getattr(runtime, "rewrite_draft", None)
                 if skill and callable(rewrite) and (skill.get("provenance") or "").startswith("deterministic"):
-                    skill = await rewrite(run_id, skill)
+                    schedule_rewrite(rewrite, run_id, skill)  # the model call must not hold this request
                 return {"episode": result["episode"], "skill": skill}
 
             try:
@@ -734,7 +755,12 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         _write_guard(request)
         skill_id = _valid_id(skill_id)
         body = await _body(request)
-        if not body or set(body) - (set(SKILL_FIELDS) | {"status"}):
+        if not body or set(body) - (set(SKILL_FIELDS) | {"status", "force"}):
+            raise HTTPException(422, "Provide skill fields to update")
+        force = body.pop("force", False)
+        if type(force) is not bool or (force and body.get("status") != "active"):
+            raise HTTPException(422, "force must be true and only goes with status active")
+        if not body:
             raise HTTPException(422, "Provide skill fields to update")
         for field, maximum in SKILL_FIELDS.items():
             if field in body and (not isinstance(body[field], str) or not body[field].strip() or len(body[field]) > maximum):
@@ -749,6 +775,25 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                        "rejected": {"rejected", "active"}}
             if body["status"] not in allowed.get(existing.get("status"), set()):
                 raise HTTPException(422, "Invalid skill status transition")
+        if body.get("status") == "active" and existing.get("status") in {"draft", "rejected"}:
+            # A skill reaches the model only after it has passed the eval gate for exactly this text,
+            # unless the user deliberately forces it (recorded on the skill).
+            merged = {**existing, **{key: body[key] for key in SKILL_FIELDS if key in body}}
+            try:
+                gate = json.loads(existing.get("gate") or "null")
+            except ValueError:
+                gate = None
+            passed = isinstance(gate, dict) and gate.get("decision") == "activated" \
+                and gate.get("skill_hash") == skill_hash(merged)
+            if force:
+                updated = store.force_activate_skill(skill_id, {key: body[key] for key in SKILL_FIELDS if key in body})
+                if updated is None:
+                    raise HTTPException(404, "Skill not found")
+                return {"skill": updated}
+            if not passed:
+                raise HTTPException(409, "This skill has not passed the eval gate for its current text. Run "
+                                         "`horizon skills gate`, or activate it deliberately with force=true "
+                                         "(`horizon skill activate ID --force`).")
         updated = store.update_skill(skill_id, **body)
         if updated is None:
             raise HTTPException(404, "Skill not found")
