@@ -559,3 +559,29 @@ def test_bad_arguments_do_not_create_a_provider_registry(monkeypatch):
     with pytest.raises(ValueError):
         asyncio.run(evaluate(suite, ["nocolon"]))
     assert made == []
+
+
+def test_hidden_grade_program_is_in_no_process_cmdline(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    # Candidate code scans /proc/*/cmdline (itself, its parent and the supervisor) for the grade program.
+    secret = "HIDDEN_TEST_INPUT_7731"
+    files = {"cand.py": "import glob\nSEEN = []\n"
+                        "for path in glob.glob('/proc/[0-9]*/cmdline'):\n"
+                        "    try:\n        data = open(path, 'rb').read()\n    except OSError:\n        continue\n"
+                        "    if b'" + secret + "' in data:\n        SEEN.append(path)\n"}
+    grade = ["python3", "-c", "import json, cand\nhidden = '" + secret + "'\nprint(json.dumps(cand.SEEN))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, files, grade)
+    assert found and value == [], (value, grading)
+
+
+def test_grader_capture_keeps_only_a_bounded_tail(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    import horizon.evaluation as evaluation
+    ns = {}
+    exec(evaluation._RUNNER.split("def run(")[0], ns)
+    tail = ns["Tail"]()
+    for _ in range(50):
+        tail.write("x" * 100000)
+    tail.write("\nlast")
+    assert len(tail.text) <= tail.CAP and tail.text.endswith("\nlast")
+    grade = ["python3", "-c", "import json\nfor _ in range(100):\n    print('y' * 100000)\nprint(json.dumps('end'))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, {"a.py": ""}, grade)
+    assert found and value == "end"

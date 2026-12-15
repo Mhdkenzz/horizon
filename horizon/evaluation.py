@@ -46,6 +46,7 @@ import os
 import secrets
 import statistics
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -77,10 +78,12 @@ def load_suite(path=None) -> dict[str, Any]:
 # imports) is the only holder of the nonce:
 #   1. it marks itself non-dumpable (prctl PR_SET_DUMPABLE=0), so other processes of the same user cannot read
 #      its memory, environment or descriptors through /proc/<pid>/{mem,environ,fd} or ptrace it;
-#   2. it reads the nonce from an inherited pipe (argv holds only the descriptor number), drains and closes it;
+#   2. it reads the nonce and the grade command from an inherited pipe (argv holds only the descriptor number,
+#      so the hidden test program is not in /proc/*/cmdline), drains and closes it;
 #   3. it starts the grader as a brand-new interpreter process (subprocess, close_fds, stdin from /dev/null,
 #      stdout and stderr on pipes only it reads), so code under test shares no memory, frames or descriptors
 #      with it, and the nonce is in no child argv, environment, file or pipe;
+#      and hands the program to it over a second pipe the runner drains and closes before running it;
 #   4. it keeps only the tail of the grader's output (bounded memory) and, when the grader exits 0, writes
 #      the grader's last stdout line tagged with the nonce to its own stdout. Any other outcome reports nothing.
 # The runner (``_RUNNER``) is the grader process's entry point: it captures what the grader prints, runs the
@@ -88,9 +91,19 @@ def load_suite(path=None) -> dict[str, Any]:
 # early sys.exit calls in the code under test cannot print after, or instead of, the grader's final line.
 # The runner holds no secret and no descriptor beyond stdio; stdout is a pipe to the supervisor alone.
 _RUNNER = r"""
-import io, os, sys, traceback
+import io, json, os, sys, traceback
+class Tail(io.TextIOBase):
+    # Keeps only the last CAP characters of what the grader prints, so a flood cannot exhaust memory.
+    CAP = 262144
+    def __init__(self):
+        self.text = ""
+    def writable(self):
+        return True
+    def write(self, data):
+        self.text = (self.text + data)[-self.CAP:]
+        return len(data)
 def run(kind, rest):
-    capture = sys.stdout = io.StringIO()
+    capture = sys.stdout = Tail()
     namespace = {"__name__": "__main__"}
     try:
         import runpy
@@ -108,14 +121,27 @@ def run(kind, rest):
         sys.stdout = sys.__stderr__
         traceback.print_exc()
         os._exit(1)
-    lines = capture.getvalue().strip().splitlines()
+    lines = capture.text.strip().splitlines()
     os.write(1, ("\n" + (lines[-1] if lines else "") + "\n").encode())
     os._exit(0)
-run(sys.argv[1], sys.argv[2:])
+def main():
+    # The program to grade arrives on an inherited pipe (argv holds only the descriptor number), so it is
+    # in no argv, environment or file that code under test could read through /proc.
+    fd = int(sys.argv[1])
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(fd)
+    plan = json.loads(b"".join(chunks).decode())
+    run(plan["kind"], plan["rest"])
+main()
 """
 
 _SUPERVISOR = r"""
-import ctypes, os, selectors, subprocess, sys
+import ctypes, json, os, selectors, subprocess, sys
 OUT_CAP, ERR_CAP, LINE_CAP = 262144, 16384, 65536
 def split(args):
     index = 0
@@ -134,11 +160,27 @@ def main():
     if libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_GET_DUMPABLE: refuse to hold the nonce if this did not stick
         os._exit(1)
     fd = int(sys.argv[1])
-    nonce = os.read(fd, 4096).decode()
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
     os.close(fd)
-    flags, kind, rest = split(sys.argv[2:])
-    proc = subprocess.Popen([sys.executable, *flags, "-c", RUNNER, kind, *rest], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+    plan = json.loads(b"".join(chunks).decode())
+    nonce = plan["nonce"]
+    flags, kind, rest = split(plan["args"])
+    plan_read, plan_write = os.pipe()
+    proc = subprocess.Popen([sys.executable, *flags, "-c", RUNNER, str(plan_read)], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, pass_fds=(plan_read,))
+    os.close(plan_read)
+    try:
+        data = json.dumps({"kind": kind, "rest": rest}).encode()
+        while data:
+            data = data[os.write(plan_write, data):]
+    except OSError:
+        pass
+    os.close(plan_write)
     tails = {proc.stdout: b"", proc.stderr: b""}
     caps = {proc.stdout: OUT_CAP, proc.stderr: ERR_CAP}
     selector = selectors.DefaultSelector()
@@ -198,11 +240,16 @@ def _grade_command_problem(command):
 
 
 def _bootstrap_command(command, nonce_fd):
-    """Wrap a Python grade command in the supervisor; the nonce reaches it through descriptor ``nonce_fd``."""
+    """Wrap a Python grade command in the supervisor. Its argv holds only the descriptor ``nonce_fd``, which
+    carries the nonce and the command (see ``_plan``), so the grade program is never in argv or environment."""
     problem = _grade_command_problem(command)
     if problem:
         raise ValueError(problem)
-    return ["python3", "-I", "-c", _BOOTSTRAP, str(nonce_fd), *command[1:]]
+    return ["python3", "-I", "-c", _BOOTSTRAP, str(nonce_fd)]
+
+
+def _plan(command, nonce) -> bytes:
+    return json.dumps({"nonce": nonce, "args": list(command[1:])}).encode()
 
 
 def _verdict(grading, nonce):
@@ -221,18 +268,29 @@ async def _run_grader(task, directory):
     """Grade the files in ``directory``; return (grading result, reported value, found)."""
     nonce = secrets.token_hex(16)
     read, write = os.pipe()
+
+    def feed():  # off the event loop: the plan may exceed the pipe buffer
+        try:
+            data = _plan(task["grade"], nonce)
+            while data:
+                data = data[os.write(write, data):]
+        except OSError:
+            pass
+        finally:
+            os.close(write)
+
+    feeder = threading.Thread(target=feed, daemon=True)
     try:
-        os.write(write, nonce.encode())
-        os.close(write)
-        write = None
         tools = CodingTools(directory, _bootstrap_command(task["grade"], read), 120,
                             sandbox=sandbox_profile(task.get("sandbox")))
         tools.extra_fds = (read,)
+        feeder.start()
         grading = await tools.execute("run_verification", {"criteria": []})
     finally:
-        os.close(read)
-        if write is not None:
-            os.close(write)
+        if not feeder.is_alive() and not feeder.ident:
+            os.close(write)  # never started
+        os.close(read)  # a feeder still writing gets EPIPE and stops
+        feeder.join(5)
     value, found = _verdict(grading, nonce)
     return grading, value, found
 
