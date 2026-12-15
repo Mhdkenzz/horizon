@@ -74,7 +74,7 @@ def test_ollama_requests_use_the_profile_window():
 
     def handler(request):
         bodies.append(json.loads(request.content))
-        return httpx.Response(200, json={"message": {"role": "assistant", "content": "hi"}})
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "hi"}, "done": True})
 
     provider = Provider("ollama", model="mistral-large:123b", env={}, transport=httpx.MockTransport(handler))
     asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
@@ -103,7 +103,7 @@ def test_a_model_override_uses_that_models_settings():
     def handler(request):
         bodies.append(json.loads(request.content))
         timeouts.append(request.extensions["timeout"]["read"])
-        return httpx.Response(200, json={"message": {"role": "assistant", "content": "hi"}})
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "hi"}, "done": True})
 
     transport = httpx.MockTransport(handler)
     provider = Provider("ollama", model="mistral-large:123b", env={}, transport=transport)
@@ -547,3 +547,45 @@ def test_stream_error_chunk_and_http_error_are_provider_errors():
     empty = _streaming_provider([(0, _ndjson({"message": {"content": ""}, "done": True, "done_reason": "stop"}))])
     with pytest.raises(ProviderError, match="empty"):
         asyncio.run(empty.complete([]))
+
+
+def test_stream_that_ends_without_done_is_an_error():
+    parts = [(0, _ndjson({"message": {"content": "partial"}, "done": False}))]
+    with pytest.raises(ProviderError, match="ended before done"):
+        asyncio.run(_streaming_provider(parts).complete([{"role": "user", "content": "x"}]))
+    with pytest.raises(ProviderError, match="ended before done"):
+        asyncio.run(_streaming_provider([]).complete([{"role": "user", "content": "x"}]))
+
+
+def test_unterminated_oversized_line_is_refused_while_buffering():
+    parts = [(0, b'{"message": {"content": "' + b"x" * 4000)] + [(0, b"y" * 4000)] * 300
+    with pytest.raises(ProviderError, match="size limit"):
+        asyncio.run(_streaming_provider(parts).complete([{"role": "user", "content": "x"}]))
+    multibyte = [(0, "é".encode() * 4000)] * 300  # Bytes, not characters, are counted.
+    with pytest.raises(ProviderError, match="size limit"):
+        asyncio.run(_streaming_provider(multibyte).complete([{"role": "user", "content": "x"}]))
+
+
+def test_keep_alive_zero_is_sent_as_zero(tmp_path):
+    bodies = []
+    ok = _ndjson({"message": {"content": "hi"}, "done": True})
+    asyncio.run(_streaming_provider([(0, ok)], env=_profile_env(tmp_path, keep_alive=0), bodies=bodies)
+                .complete([{"role": "user", "content": "x"}]))
+    assert bodies[0]["keep_alive"] == 0
+
+
+@pytest.mark.parametrize("entry", [{"keep_alive": -1}, {"keep_alive": "-1"}, {"keep_alive": "soon"},
+                                   {"keep_alive": "10 minutes"}, {"idle_timeout": 60, "timeout": 30},
+                                   {"idle_timeout": 400}])
+def test_negative_malformed_and_inverted_settings_are_rejected(tmp_path, entry):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps([{"provider": "ollama", **entry}]))
+    with pytest.raises(ValueError):
+        resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)})
+
+
+@pytest.mark.parametrize("value", ["30m", "1h30m", "90s", "0", 0, 300])
+def test_valid_keep_alive_values_are_accepted(tmp_path, value):
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps([{"provider": "ollama", "keep_alive": value}]))
+    assert resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)}).keep_alive == value

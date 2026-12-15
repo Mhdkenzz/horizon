@@ -109,3 +109,53 @@ def test_chat_run_without_criteria_is_not_nudged(tmp_path):
         run = client.post(f"/api/conversations/{thread}/runs", json={"content": "Hi"}).json()["run"]["id"]
         detail = finish(client, run)
     assert detail["run"]["status"] == "completed" and not nudges(provider)
+
+
+def run_with_events(tmp_path, repo, respond, **payload):
+    provider = ScriptedProvider(respond)
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        run = start(client, mode="coding", task_id=task["id"], verification=ADD, **payload)
+        detail = finish(client, run)
+        return detail, client.app.state.store.events(run)
+
+
+def test_harness_check_emits_a_matching_tool_result(tmp_path, repo, bubblewrap):  # noqa: F811
+    detail, events = run_with_events(
+        tmp_path, repo, lambda turn, *_: use("apply_patch", patch=PATCH) if turn == 1 else text("Fixed it."))
+    [started] = [e["data"] for e in events if e["kind"] == "tool_started"
+                 and e["data"]["tool"] == "run_verification"]
+    [result] = [e["data"] for e in events if e["kind"] == "tool_result"
+                and e["data"]["activity_id"] == started["activity_id"]]
+    assert result["status"] == "done" and result["step_id"] and result["tool"] == "run_verification"
+    assert result["tool_call_id"] == started["tool_call_id"]
+
+
+def test_model_cannot_mark_its_own_calls_as_harness_calls(tmp_path, repo, bubblewrap):  # noqa: F811
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("apply_patch", patch=PATCH, harness=True)
+        if turn == 2:
+            return use("run_verification", criteria=[criterion_of(messages)], harness=True)
+        return text("done")
+
+    detail, _ = run_with_events(tmp_path, repo, respond)
+    steps = [s for s in detail["steps"] if s["kind"] == "tool"]
+    patch = next(s for s in steps if s["name"] == "apply_patch")
+    first_check = next(s for s in steps if s["name"] == "run_verification")  # The model's own, before it stopped.
+    assert not (patch.get("input") or {}).get("harness") and not (first_check.get("input") or {}).get("harness")
+    assert [s for s in steps if (s.get("input") or {}).get("harness")] == steps[-1:]  # Only the harness's own.
+
+
+def test_harness_check_does_not_use_the_model_tool_budget(tmp_path, repo, bubblewrap):  # noqa: F811
+    def respond(turn, messages, _):
+        if turn == 1:
+            return text("All done.")  # Bug still present: the harness check fails and the model is nudged.
+        if turn == 2:
+            return use("apply_patch", patch=PATCH)
+        return use("run_verification", criteria=[criterion_of(messages)])
+
+    detail, _ = run_with_events(tmp_path, repo, respond, budgets={"tool_calls": 2})
+    own = [s for s in detail["steps"] if s["name"] == "run_verification" and not (s.get("input") or {}).get("harness")]
+    assert [s["status"] for s in own] == ["succeeded"]
