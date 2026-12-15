@@ -21,14 +21,16 @@ SMALL_MODEL_GUIDANCE = (
     "step_id from the successful run_verification result. Finish with a one-line summary and no tool call.")
 
 FIELDS = {"timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions", "stop_nudges"}
+          "instructions", "stop_nudges", "idle_timeout", "keep_alive"}
 MODES = {"chat", "coding"}
 
 
 @dataclass(frozen=True)
 class ModelProfile:
     name: str
-    timeout: int | None = None  # Seconds to wait for one model reply.
+    timeout: int | None = None  # Seconds to wait for one model reply: the overall cap.
+    idle_timeout: int | None = None  # Ollama streaming: seconds without any bytes before giving up.
+    keep_alive: str | int | None = None  # Ollama keep_alive: how long the model stays loaded, such as "30m".
     context_tokens: int | None = None  # Ollama num_ctx: the whole window, prompt plus output.
     output_tokens: int | None = None  # Ollama num_predict.
     temperature: float | None = None
@@ -41,7 +43,8 @@ class ModelProfile:
         return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))
 
     def describe(self) -> dict[str, Any]:
-        return {"name": self.name, "timeout": self.timeout, "context_tokens": self.context_tokens,
+        return {"name": self.name, "timeout": self.timeout, "idle_timeout": self.idle_timeout,
+                "keep_alive": self.keep_alive, "context_tokens": self.context_tokens,
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
                 "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges}
@@ -60,7 +63,7 @@ def model_billions(model: str) -> float | None:
 def _builtin(provider: str, model: str) -> ModelProfile:
     if provider == "ollama":
         size = model_billions(model)
-        local = dict(timeout=300, context_tokens=16384, output_tokens=2048, text_tool_calls=True,
+        local = dict(timeout=300, keep_alive="30m", context_tokens=16384, output_tokens=2048, text_tool_calls=True,
                      budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
         if size is not None and size <= SMALL_MODEL_BILLIONS:
             return ModelProfile("ollama-small", **local, temperature=0.2, instructions=SMALL_MODEL_GUIDANCE)
@@ -72,6 +75,15 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     return ModelProfile("default")
 
 
+_DURATION = re.compile(r"(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+|\d+")
+
+
+def _duration(value: Any) -> bool:
+    if type(value) is int:
+        return value >= 0
+    return isinstance(value, str) and bool(_DURATION.fullmatch(value.strip()))
+
+
 def _validate(entry: Any, number: int) -> dict[str, Any]:
     where = f"Model profile {number}"
     if not isinstance(entry, dict) or not isinstance(entry.get("provider"), str) or not isinstance(
@@ -80,11 +92,15 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
     unknown = set(entry) - FIELDS - {"provider", "model", "name"}
     if unknown:
         raise ValueError(f"{where} has unknown settings: {', '.join(sorted(unknown))}")
-    for key in ("timeout", "context_tokens", "output_tokens"):
+    for key in ("timeout", "idle_timeout", "context_tokens", "output_tokens"):
         if key in entry and (type(entry[key]) is not int or entry[key] < 1):
             raise ValueError(f"{where}: {key} must be a positive integer")
     if "temperature" in entry and (type(entry["temperature"]) not in (int, float) or not 0 <= entry["temperature"] <= 2):
         raise ValueError(f"{where}: temperature must be between 0 and 2")
+    if "keep_alive" in entry and not _duration(entry["keep_alive"]):
+        raise ValueError(f"{where}: keep_alive must be a duration such as \"30m\" or a non-negative number of seconds")
+    if "idle_timeout" in entry and "timeout" in entry and entry["idle_timeout"] > entry["timeout"]:
+        raise ValueError(f"{where}: idle_timeout must not be longer than timeout")
     if "text_tool_calls" in entry and type(entry["text_tool_calls"]) is not bool:
         raise ValueError(f"{where}: text_tool_calls must be true or false")
     if "stop_nudges" in entry and (type(entry["stop_nudges"]) is not int or entry["stop_nudges"] < 0):
@@ -122,5 +138,8 @@ def resolve_profile(provider: str, model: str, env: Mapping[str, str] | None = N
             if "budgets" in entry:  # Merged by mode and budget, so one override keeps the other defaults.
                 settings["budgets"] = {mode: {**profile.budgets.get(mode, {}), **entry["budgets"].get(mode, {})}
                                        for mode in {*profile.budgets, *entry["budgets"]}}
-            return replace(profile, name=entry.get("name", f"custom:{provider}:{entry.get('model', '*')}"), **settings)
+            merged = replace(profile, name=entry.get("name", f"custom:{provider}:{entry.get('model', '*')}"), **settings)
+            if merged.idle_timeout and merged.timeout and merged.idle_timeout > merged.timeout:
+                raise ValueError("Model profile: idle_timeout must not be longer than timeout")
+            return merged
     return profile
