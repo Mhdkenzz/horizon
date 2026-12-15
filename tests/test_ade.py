@@ -311,7 +311,8 @@ def test_cli_and_frontend_share_threads_selection_profiles_and_skills(tmp_path, 
         assert config["default_provider"] == "ollama" and config["providers"][0]["default_model"] == "selected-model"
         skill = command("skill", "create", "--title", "Small changes", "--description", "Keep patches small",
                         "--instructions", "Read the file first")["skill"]
-        command("skill", "activate", skill["id"])
+        assert cli.main(["skill", "activate", skill["id"]]) == 2  # a draft must pass the eval gate or be forced
+        command("skill", "activate", skill["id"], "--force")
         assert api.get("/api/skills?status=active").json()["skills"][1]["id"] == skill["id"]
         assert "horizon code review" in command("skill", "show", "horizon-cli")["skill"]["instructions"]
 
