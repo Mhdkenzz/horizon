@@ -20,7 +20,7 @@ from .codex import RUN_ID
 from .coding import CodingTools, git, schema
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
 from .learning import propose_skill
-from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, auto_memory_enabled, parse_memory_items, profile_section,
+from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, looks_unsafe, auto_memory_enabled, parse_memory_items, profile_section,
                      store_auto_memories)
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
 from .store import Store
@@ -73,6 +73,7 @@ class Runtime:
         self.owner = f"worker-{uuid4().hex}"
         self._heartbeat: asyncio.Task | None = None
         self._chars_per_token: dict[str, float] = {}
+        self._untrusted_runs: set[str] = set()  # Runs that dispatched a tool returning outside text.
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
               mode: str = "chat", provider_id: str | None = None, *,
@@ -307,6 +308,7 @@ class Runtime:
         finally:
             self._run_commitments.pop(run_id, None)
             self._chars_per_token.pop(run_id, None)
+            self._untrusted_runs.discard(run_id)
             if self._active_conversations.get(conversation_id) == run_id:
                 self._active_conversations.pop(conversation_id, None)
 
@@ -317,16 +319,20 @@ class Runtime:
             return
         if len(self._memory_tasks) >= MAX_PENDING_MEMORY_TASKS:
             return  # Extraction is best effort; a backlog is dropped rather than queued without bound.
-        if self._used_untrusted_tools(run_id):
+        if run_id in self._untrusted_runs:
             return  # Fetched web text could carry instructions; such a run saves nothing automatically.
-        task = asyncio.create_task(self._auto_memory(provider, content, result, repository_id))
+        task = asyncio.create_task(self._auto_memory(provider, content, result, repository_id, run_id=run_id))
         self._memory_tasks.add(task)
         task.add_done_callback(self._memory_tasks.discard)
 
     def _used_untrusted_tools(self, run_id) -> bool:
+        """Blocking fallback for runs whose in-memory flag is unknown (e.g. recovered); call off the loop."""
         try:
-            return any(event["kind"] in ("tool_started", "tool_result") and event["data"].get("tool") in UNTRUSTED_TOOLS
-                       for event in self.store.events(run_id))
+            try:
+                events = self.store.events(run_id, kind="tool_started")
+            except TypeError:
+                events = [e for e in self.store.events(run_id) if e["kind"] == "tool_started"]
+            return any(event["data"].get("tool") in UNTRUSTED_TOOLS for event in events)
         except Exception:
             return True  # When the run's tools cannot be checked, save nothing.
 
@@ -335,12 +341,14 @@ class Runtime:
         while self._memory_tasks:
             await asyncio.gather(*list(self._memory_tasks), return_exceptions=True)
 
-    async def _auto_memory(self, provider, content, result, repository_id) -> list[dict[str, Any]]:
+    async def _auto_memory(self, provider, content, result, repository_id, run_id=None) -> list[dict[str, Any]]:
         """One extra model call after a successful run. Never raises; failures are only logged.
 
         Only the user's own message is shown to the extractor and each saved item must be supported by it:
         the assistant's reply may carry text from tools and web pages."""
         try:
+            if run_id is not None and await asyncio.to_thread(self._used_untrusted_tools, run_id):
+                return []
             async with self._memory_slots:
                 user_text = _sanitize_text(str(content))[:3_000]
                 reply = await asyncio.wait_for(provider.complete(
@@ -909,6 +917,8 @@ class Runtime:
                         else:
                             data = args
                         started = True
+                        if name in UNTRUSTED_TOOLS:
+                            self._untrusted_runs.add(run_id)
                         self._event(run_id, "tool_started", {
                             "activity_id": activity_id, "agent": agent, "tool_call_id": call_id,
                             "tool": name, "arguments": data,
@@ -1322,6 +1332,11 @@ class Runtime:
             content = args.get("content")
             if not isinstance(content, str) or not content.strip():
                 return {"error": "content must be a non-empty string"}
+            if run_id is not None and run_id in self._untrusted_runs:
+                return {"error": "remember_memory is disabled in a run that used web or browser tools, because "
+                                 "their text is untrusted; ask the user to save it directly"}
+            if (_sanitize_text(content) != content or "[redacted" in content or looks_unsafe(content)):
+                return {"error": "content looks like a credential, link, or command and was not saved"}
             scope = args.get("scope", "project")
             if scope not in ("user", "project"):
                 return {"error": "scope must be user or project"}

@@ -14,6 +14,7 @@ MAX_MEMORY_CHARS = 300
 PROFILE_CHARS = 600
 DUPLICATE_SIMILARITY = 0.9
 
+# Keep in sync with runtime.WEB_TOOLS (defined on PR #13); the two literals are to be unified after merge.
 # Tools whose output is text from outside the conversation; a run that used one saves no automatic memory.
 UNTRUSTED_TOOLS = frozenset({"web_search", "web_fetch", "browser_search", "browser_open"})
 
@@ -100,13 +101,31 @@ def _secret_like(token: str) -> bool:
     letters = any(char.isalpha() for char in token)
     mixed_case = any(char.islower() for char in token) and any(char.isupper() for char in token)
     symbols = any(not char.isalnum() and char not in "-_." for char in token)
-    return (digits and letters) or mixed_case or symbols or (len(token) >= 12 and _entropy(token) >= 3.2)
+    # Ordinary words such as "C++" or "Python3" are short; a symbol only marks a secret in a longer token.
+    symbol_secret = symbols and len(token) >= 8 and digits and letters
+    return (digits and letters and len(token) >= 8) or (mixed_case and len(token) >= 8) or symbol_secret or (
+        len(token) >= 12 and _entropy(token) >= 3.2)
+
+
+_PII = re.compile(r"\b\d{3}-\d{2}-\d{4}\b|\bpin(?:\s+code)?\s+(?:is|=|:)?\s*\d{4,8}\b|\d{12,}", re.I)
+
+
+def _card_number(text: str) -> bool:
+    """True for a Luhn-valid 13-19 digit run, allowing spaces or dashes between digit groups."""
+    for match in re.finditer(r"\d(?:[ -]?\d){12,18}", text):
+        digits = [int(c) for c in match.group() if c.isdigit()]
+        total = sum(d if i % 2 == 0 else (d * 2 - 9 if d > 4 else d * 2) for i, d in enumerate(reversed(digits)))
+        if total % 10 == 0:
+            return True
+    return False
 
 
 def looks_unsafe(text: str) -> bool:
     """True for text an automatic memory must never store: credentials stated in plain sentences,
     links, and shell pipelines. Complements the pattern-based redaction in the runtime."""
     if _URL.search(text) or _SHELL.search(text):
+        return True
+    if _PII.search(text) or _card_number(text):
         return True
     tokens = _tokens(text)
     # A long alphanumeric run is a key whatever the sentence around it says.
@@ -209,7 +228,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
         kind = item["kind"] if item["kind"] in {"preference", "decision"} else "note"
         scope = item["scope"]
         if scope == "project" and not repository_id:
-            scope = "user"  # A project memory with no project would leak into every repository.
+            continue  # A project memory with no project would leak into every repository; drop it.
         kwargs = {"embedding": vector} if vector is not None else {}
         saved.append(store.add_memory(
             text, scope=scope, source="auto", kind=kind, key=memory_key(text) if kind != "note" else None,
@@ -227,6 +246,8 @@ def profile_section(store: Any, cap: int = PROFILE_CHARS) -> str:
         line = "- " + " ".join(str(memory.get("content", "")).split())[:200]
         if memory.get("source") == "auto":
             line += " (auto-saved, unverified)"
+        elif memory.get("source") not in ("user", "manual"):
+            line += " (unverified)"
         if used + len(line) + 1 > cap:
             break
         lines.append(line)

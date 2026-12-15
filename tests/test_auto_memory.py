@@ -113,7 +113,7 @@ def test_extraction_stores_dedupes_and_redacts():
     reply = assistant('[{"text":"Prefers tabs over spaces","kind":"preference"},'
                       '{"text":"Prefers  TABS over spaces!"},'
                       '{"text":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"},'
-                      '{"text":"Project deploys to Fly.io","kind":"decision","scope":"project"}]')
+                      '{"text":"Project deploys to Fly.io","kind":"decision","scope":"user"}]')
     provider, runtime, run = run_chat(store, [assistant("ok"), reply],
                                       content="I always use tabs. My password is hunter2. The project deploys to Fly.io")
     assert store.runs_by_id[run["id"]]["status"] == "completed"

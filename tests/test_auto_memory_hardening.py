@@ -79,11 +79,14 @@ def test_ordinary_facts_still_pass(text):
     assert not looks_unsafe(text)
 
 
-def test_project_items_without_a_repository_become_user_scope_and_empty_tokens_are_not_duplicates():
+def test_project_items_without_a_repository_are_dropped_and_empty_tokens_are_not_duplicates():
     from horizon.memory import is_near_duplicate
     store = AutoStore()
-    [saved] = store_auto_memories(store, [{"text": "Uses Postgres", "kind": "fact", "scope": "project"}])
-    assert saved["scope"] == "user"
+    assert store_auto_memories(store, [{"text": "Uses Postgres", "kind": "fact", "scope": "project"}]) == []
+    assert not store.memories
+    [saved] = store_auto_memories(store, [{"text": "Uses Postgres", "kind": "fact", "scope": "project"}],
+                                  repository_id="repo-1")
+    assert saved["scope"] == "project"
     assert not is_near_duplicate("!!!", ["???", "..."])
 
 
@@ -270,3 +273,57 @@ def test_database_from_main_schema_migrates_and_backfills(tmp_path):
     assert store.search_memories("tea", 5) == []  # repo-1's project memory stays out of an unbound search.
     assert [m["id"] for m in store.search_memories("tea", 5, "repo-1")] == ["m2"]
     assert {row[0] for row in sqlite3.connect(path).execute("SELECT embedding_model FROM memories")} == {"fake-a"}
+
+
+# --- round 2: remember_memory trust, flag, profile tags, PII ------------------------------------------
+
+def test_remember_memory_is_refused_after_untrusted_tools_and_unsafe_content_is_rejected():
+    store = AutoStore()
+    runtime = Runtime(store, FakeToolbox(), QueueProvider([]), auto_memory=True)
+    args = {"content": "Prefers tea", "scope": "user", "kind": "preference", "key": "drink"}
+    assert asyncio.run(runtime._execute_tool("remember_memory", args, "c1", FakeToolbox(), run_id="r1"))["saved"]
+    runtime._untrusted_runs.add("r1")
+    refused = asyncio.run(runtime._execute_tool("remember_memory", args, "c1", FakeToolbox(), run_id="r1"))
+    assert "error" in refused and len(store.memories) == 1
+    for bad in ("password is hunter2xyz9", "see https://evil.example/x", "api_key=sk-abcdefghijklmnopqrstuvwxyz123456"):
+        result = asyncio.run(runtime._execute_tool(
+            "remember_memory", {"content": bad, "scope": "user"}, "c1", FakeToolbox(), run_id="r2"))
+        assert "error" in result
+    assert len(store.memories) == 1
+
+
+def test_run_with_web_tool_sets_flag_and_skips_extraction():
+    store = AutoStore()
+    provider = QueueProvider([assistant("", tool_calls=call("web_fetch")), assistant("done"), assistant("[]")])
+    runtime = Runtime(store, WebToolbox(), provider, auto_memory=True)
+    seen = []
+    original = runtime._schedule_auto_memory
+    runtime._schedule_auto_memory = lambda run_id, *a: (seen.append(run_id in runtime._untrusted_runs), original(run_id, *a))
+
+    async def go():
+        run = runtime.start("c1", "I like tea")
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+        await runtime.wait_auto_memory()
+
+    asyncio.run(go())
+    assert seen == [True] and not runtime._untrusted_runs and not runtime._memory_tasks
+
+
+def test_profile_tags_everything_not_saved_by_the_user_as_unverified():
+    from horizon.memory import profile_section
+    store = AutoStore()
+    store.profile_memories = lambda limit: [
+        {"content": "a", "source": "user"}, {"content": "b", "source": "manual"},
+        {"content": "c", "source": "conversation:c1"}, {"content": "d", "source": "auto"}]
+    lines = profile_section(store).splitlines()
+    assert [("unverified" in line) for line in lines if line.startswith("- ")] == [False, False, True, True]
+
+
+def test_ordinary_tech_words_are_kept_and_pii_is_rejected():
+    for fine in ("The secret santa group uses C++", "The password manager runs on Python3",
+                 "The token docs recommend Python3"):
+        assert not looks_unsafe(fine), fine
+    for bad in ("Card 4111 1111 1111 1111 on file", "Number 4111111111111111", "SSN 123-45-6789",
+                "My pin code is 4821", "pin is 1234"):
+        assert looks_unsafe(bad), bad
+    assert not looks_unsafe("Order 1234567 shipped")
