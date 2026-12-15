@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import sqlite3
@@ -19,11 +20,39 @@ SKILLS_DEFINITION = """(
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL,
     evidence_episode_id TEXT UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
-    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused', 'rejected')),
     success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
     failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
-    last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    provenance TEXT, gate TEXT
 )"""
+SKILL_STATUSES = ("draft", "active", "paused", "rejected")
+
+
+def skill_hash(skill: dict[str, Any]) -> str:
+    """Fingerprint of what a skill tells the model: a gate decision is only valid for this exact text."""
+    text = json.dumps([skill.get("title"), skill.get("description"), skill.get("instructions")], ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def skill_gate_valid(skill: dict[str, Any]) -> bool:
+    """Whether a skill's recorded gate allows it to reach the model in its current text.
+
+    A gate record must be an "activated", "forced" or "legacy" decision for exactly this text (skill_hash).
+    "legacy" is written by the migration for skills that were active or paused before the eval gate existed.
+    A skill with no gate record, or a malformed or stale one, is never valid.
+    """
+    raw = skill.get("gate")
+    if raw is None or raw == "":
+        return False
+    try:
+        gate = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return False
+    return isinstance(gate, dict) and gate.get("decision") in ("activated", "forced", "legacy") \
+        and gate.get("skill_hash") == skill_hash(skill)
+
+
 MEMORY_STOP_WORDS = set("a an and are can could did do does for from how i in is it me of on or please should that the to was what when where which who will with would you your".split())
 
 
@@ -155,18 +184,30 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS verification_provenance_command ON verification_provenance(command_id);
             """)
-            if any(row["name"] == "evidence_episode_id" and row["notnull"]
-                   for row in conn.execute("PRAGMA table_info(skills)")):
+            skill_columns = list(conn.execute("PRAGMA table_info(skills)"))
+            skill_sql = (conn.execute("SELECT sql FROM sqlite_master WHERE name = 'skills'").fetchone() or [""])[0] or ""
+            if (any(row["name"] == "evidence_episode_id" and row["notnull"] for row in skill_columns)
+                    or "'rejected'" not in skill_sql or "provenance" not in skill_sql):
+                # Rebuild once: older tables lack the 'rejected' status and the provenance/gate columns.
+                shared = ", ".join(row["name"] for row in skill_columns)  # every existing column, incl. provenance, gate
                 conn.executescript(f"""
                     BEGIN IMMEDIATE;
                     DROP TABLE IF EXISTS skills_fts;
                     CREATE TABLE skills_next {SKILLS_DEFINITION};
-                    INSERT INTO skills_next SELECT * FROM skills;
+                    INSERT INTO skills_next({shared}) SELECT {shared} FROM skills;
                     DROP TABLE skills;
                     ALTER TABLE skills_next RENAME TO skills;
                     CREATE INDEX skills_status_idx ON skills(status, created_at DESC, id);
                     COMMIT;
                 """)
+            # Skills that were active or paused before the eval gate existed get an explicit "legacy" gate record
+            # for their current text; from here on a missing gate record is invalid for runtime use.
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute("SELECT * FROM skills WHERE gate IS NULL AND status IN ('active','paused')").fetchall():
+                conn.execute("UPDATE skills SET gate = ? WHERE id = ? AND gate IS NULL",
+                             (json.dumps({"decision": "legacy", "skill_hash": skill_hash(dict(row)),
+                                          "reason": "active or paused before the eval gate existed"}), row["id"]))
+            conn.execute("COMMIT")
             try:
                 conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, content='memories', content_rowid='rowid')")
                 conn.executescript("""
@@ -983,7 +1024,7 @@ class Store:
         return self._transaction(update)
 
     def create_skill(self, title: str, description: str, instructions: str,
-                     evidence_episode_id: str | None = None) -> dict[str, Any] | None:
+                     evidence_episode_id: str | None = None, provenance: str | None = None) -> dict[str, Any] | None:
         now, ident = _now(), str(uuid.uuid4())
 
         def create(conn):
@@ -994,9 +1035,10 @@ class Store:
                 return None
             conn.execute(
                 "INSERT INTO skills(id, title, description, instructions, evidence_episode_id, status, "
-                "success_count, failure_count, last_used_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'draft', 0, 0, NULL, ?, ?)",
-                (ident, str(title), str(description), str(instructions), evidence_episode_id, now, now),
+                "success_count, failure_count, last_used_at, created_at, updated_at, provenance) "
+                "VALUES (?, ?, ?, ?, ?, 'draft', 0, 0, NULL, ?, ?, ?)",
+                (ident, str(title), str(description), str(instructions), evidence_episode_id, now, now,
+                 None if provenance is None else str(provenance)),
             )
             return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (ident,)).fetchone())
 
@@ -1007,8 +1049,8 @@ class Store:
             return self._dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
 
     def list_skills(self, status: str | None = None) -> list[dict[str, Any]]:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         with self._connection() as conn:
             if status is None:
                 rows = conn.execute("SELECT * FROM skills ORDER BY created_at DESC, id")
@@ -1017,31 +1059,114 @@ class Store:
             return [dict(row) for row in rows]
 
     def update_skill(self, id: str, title: str | None = None, description: str | None = None,
-                     instructions: str | None = None, status: str | None = None) -> dict[str, Any] | None:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+                     instructions: str | None = None, status: str | None = None, *,
+                     require_gate: bool = False) -> dict[str, Any] | None:
+        """Update a skill. With ``require_gate`` a write that leaves the skill active is refused (ValueError)
+        unless its gate record is valid for the resulting text, checked in the same transaction as the write."""
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         now = _now()
         fields = {"title": title, "description": description, "instructions": instructions, "status": status}
 
         def update(conn):
-            if not conn.execute("SELECT 1 FROM skills WHERE id = ?", (id,)).fetchone():
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row:
                 return None
             assignments, values = [], []
             for key, value in fields.items():
                 if value is not None:
                     assignments.append(f"{key} = ?")
                     values.append(str(value) if key != "status" else value)
+            # A text change to a skill that is not a draft invalidates whatever tested it: it goes back to
+            # draft with its gate cleared (an explicit status in the same call is the caller's decision).
+            if status is None and row["status"] != "draft" and any(
+                    value is not None and str(value) != row[key]
+                    for key, value in fields.items() if key != "status"):
+                assignments.extend(("status = ?", "gate = ?"))
+                values.extend(("draft", None))
             if assignments:
                 assignments.append("updated_at = ?")
                 values.extend((now, id))
                 conn.execute(f"UPDATE skills SET {', '.join(assignments)} WHERE id = ?", values)
+            result = dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+            if require_gate and status == "active" and not skill_gate_valid(result):
+                raise ValueError("This skill has not passed the eval gate for its current text.")  # rolls back
+            return result
+
+        return self._transaction(update)
+
+    def set_skill_gate(self, id: str, status: str, gate: dict[str, Any], provenance: str | None = None, *,
+                       expect_hash: str | None = None, expect_status: str | None = None) -> dict[str, Any] | None:
+        """Persist an eval-gate decision (JSON) together with the status it produced.
+
+        With ``expect_hash`` / ``expect_status`` this is a compare-and-set: if the skill's text or status
+        changed since the gate started, nothing is written and ValueError is raised.
+        """
+        if status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
+        now = _now()
+
+        def update(conn):
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row:
+                return None
+            if (expect_hash is not None and skill_hash(dict(row)) != expect_hash) or (
+                    expect_status is not None and row["status"] != expect_status):
+                raise ValueError("The skill was edited or its status changed while the gate ran; "
+                                 "nothing was recorded. Run the gate again.")
+            conn.execute("UPDATE skills SET status = ?, gate = ?, updated_at = ?"
+                         + (", provenance = ?" if provenance is not None else "") + " WHERE id = ?",
+                         [status, json.dumps(gate), now] + ([provenance] if provenance is not None else []) + [id])
             return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
 
         return self._transaction(update)
 
+    def force_activate_skill(self, id: str, changes: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Activate a skill that has not passed the gate, as a deliberate user override.
+
+        The override is recorded in the skill's gate field (decision "forced", the text hash, and the
+        gate record it replaced), so it can be audited and is never mistaken for a passed gate.
+        """
+        now = _now()
+
+        def update(conn):
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row:
+                return None
+            merged = {**dict(row), **{key: value for key, value in (changes or {}).items()
+                                       if key in ("title", "description", "instructions")}}
+            previous = json.loads(row["gate"]) if row["gate"] else None
+            gate = {"decision": "forced", "forced_at": now, "skill_hash": skill_hash(merged),
+                    "previous_status": row["status"], "previous_gate": previous,
+                    "reason": "activated by the user without a passing eval gate"}
+            conn.execute("UPDATE skills SET title = ?, description = ?, instructions = ?, status = 'active', "
+                         "gate = ?, updated_at = ? WHERE id = ?",
+                         (merged["title"], merged["description"], merged["instructions"], json.dumps(gate), now, id))
+            return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+
+        return self._transaction(update)
+
+    def set_skill_draft(self, id: str, title: str, description: str, instructions: str, provenance: str, *,
+                        expect_hash: str | None = None) -> dict[str, Any] | None:
+        """Replace a still-draft skill's text (a model rewrite); other statuses are left alone.
+
+        With ``expect_hash`` the rewrite is dropped if the user edited the draft in the meantime."""
+        now = _now()
+
+        def update(conn):
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row or (expect_hash is not None and skill_hash(dict(row)) != expect_hash):
+                return None
+            cur = conn.execute("UPDATE skills SET title = ?, description = ?, instructions = ?, provenance = ?, "
+                               "updated_at = ? WHERE id = ? AND status = 'draft'",
+                               (title, description, instructions, provenance, now, id))
+            return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()) if cur.rowcount else None
+
+        return self._transaction(update)
+
     def search_skills(self, query: str, status: str | None = "active", limit: int = 3) -> list[dict[str, Any]]:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         limit = max(0, min(int(limit), 100))
         terms = re.findall(r"[\w]+", query, flags=re.UNICODE)
         if not terms or limit == 0:

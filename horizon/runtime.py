@@ -19,12 +19,12 @@ from .builtin import BLOCKER_RECOVERY_GUIDANCE, BLOCKER_RECOVERY_SKILL, BUILTIN_
 from .codex import RUN_ID
 from .coding import CodingTools, git, schema
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
-from .learning import propose_skill
+from .learning import improve_draft, propose_skill
 from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, looks_unsafe, auto_memory_enabled, parse_memory_items, profile_section,
                      store_auto_memories)
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
 from . import webtools
-from .store import Store
+from .store import Store, skill_gate_valid
 from .textcalls import parse_text_tool_calls
 
 
@@ -631,8 +631,8 @@ class Runtime:
         skills = search(content, limit=3) or []
         selected = []
         for skill in skills[:3]:
-            if skill.get("status") != "active":
-                continue
+            if skill.get("status") != "active" or not skill_gate_valid(skill):
+                continue  # an active skill whose gate record is for other text never reaches the model
             item = {key: str(skill.get(key, ""))[:limit] for key, limit in
                     (("id", 100), ("title", 200), ("description", 2_000), ("instructions", 20_000))}
             if item["id"]:
@@ -672,6 +672,21 @@ class Runtime:
             if draft and changed:
                 self._event(run_id, "skill_proposed", {"id": draft.get("id"), "title": draft.get("title")})
             return {"episode": episode, "skill": draft}
+
+    async def rewrite_draft(self, run_id: str, skill: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Ask the run's own model to rewrite a deterministic draft; keep the draft if that fails."""
+        if not skill:
+            return skill
+        try:
+            events = self.store.events(run_id, kind="run_started")
+            data = (events[0].get("data") or {}) if events else {}
+            provider = self._resolve_provider(data.get("provider"), data.get("model"))
+            improved = await improve_draft(self.store, skill, self.store.get_episode_for_run(run_id), provider)
+        except Exception:
+            return skill
+        if improved:
+            self._event(run_id, "skill_rewritten", {"id": improved.get("id"), "title": improved.get("title")})
+        return improved or skill
 
     def _skills_for_run(self, run_id: str) -> list[dict[str, str]]:
         events = (self.store.events(run_id, kind="skill_used") if isinstance(self.store, Store)
