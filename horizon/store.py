@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -34,13 +35,34 @@ class Store:
 
     def __init__(self, path: str | Path):
         self.path = str(Path(path).expanduser()) if str(path) != ":memory:" else ":memory:"
-        if self.path != ":memory:":
-            Path(self.path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        if self.path != ":memory:" and not self.path.startswith("file:"):
+            self._secure_storage()
         self._fts = False
         self._skills_fts = False
         self._run_waiters_lock = threading.Lock()
         self._run_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
         self._initialize()
+        if self.path != ":memory:" and not self.path.startswith("file:"):
+            self._secure_storage()  # -wal/-shm now exist
+
+    def _secure_storage(self) -> None:
+        """Keep the state private: a directory Horizon creates (or a `.horizon` state directory) is 0700 and
+        the database with its -wal/-shm files is 0600; looser existing modes are tightened."""
+        database = Path(self.path)
+        directory = database.parent
+        created = not directory.exists()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            if created or directory.name == ".horizon":
+                os.chmod(directory, 0o700)
+            if not database.exists():
+                os.close(os.open(database, os.O_CREAT | os.O_RDWR, 0o600))
+            for suffix in ("", "-wal", "-shm"):
+                path = Path(str(database) + suffix)
+                if path.exists() and (path.stat().st_mode & 0o077):
+                    os.chmod(path, 0o600)
+        except OSError:
+            pass  # Best effort on filesystems without POSIX modes.
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, uri=self._uri)

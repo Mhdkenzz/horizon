@@ -231,3 +231,20 @@ def test_prompt_scope_is_applied_before_bounded_search_cutoff(tmp_path):
 
     result = store.prompt_memories("needle", repository_id=repo)
     assert [item["id"] for item in result["memories"]] == [target["id"]]
+
+
+def test_state_directory_and_database_are_private(tmp_path):
+    import os
+    import stat
+
+    path = tmp_path / "state" / "h.sqlite3"
+    Store(path)
+    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    os.chmod(path, 0o644)
+    store = Store(path)
+    store.create_conversation("x")
+    for suffix in ("", "-wal", "-shm"):
+        candidate = type(path)(str(path) + suffix)
+        if candidate.exists():
+            assert stat.S_IMODE(os.stat(candidate).st_mode) & 0o077 == 0
