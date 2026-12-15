@@ -114,25 +114,31 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
                     raise ProviderError(f"Provider returned HTTP {response.status_code}")
                 # Raw bytes, so the caps apply before a line is buffered: aiter_lines would hold a whole
                 # unterminated line in memory first, and would count characters rather than bytes.
-                chunks = response.aiter_bytes().__aiter__()
-                while not done:
-                    try:
-                        data = await asyncio.wait_for(chunks.__anext__(), idle)
-                    except StopAsyncIteration:
-                        break
-                    except asyncio.TimeoutError:
-                        raise ProviderError(f"Provider sent nothing for {idle} seconds") from None
-                    size += len(data)
-                    if size > MAX_RESPONSE_BYTES:
-                        raise ProviderError("Provider response exceeded the configured size limit")
-                    pending += data
-                    *lines, pending = pending.split(b"\n")
-                    if len(pending) > MAX_LINE_BYTES or any(len(line) > MAX_LINE_BYTES for line in lines):
-                        raise ProviderError("Provider response exceeded the configured size limit")
-                    for line in lines:
-                        absorb(line)
-                        if done:
+                byte_stream = response.aiter_bytes()
+                chunks = byte_stream.__aiter__()
+                try:
+                    while not done:
+                        try:
+                            data = await asyncio.wait_for(chunks.__anext__(), idle)
+                        except StopAsyncIteration:
                             break
+                        except asyncio.TimeoutError:
+                            raise ProviderError(f"Provider sent nothing for {idle} seconds") from None
+                        size += len(data)
+                        if size > MAX_RESPONSE_BYTES:
+                            raise ProviderError("Provider response exceeded the configured size limit")
+                        pending += data
+                        *lines, pending = pending.split(b"\n")
+                        if len(pending) > MAX_LINE_BYTES or any(len(line) > MAX_LINE_BYTES for line in lines):
+                            raise ProviderError("Provider response exceeded the configured size limit")
+                        for line in lines:
+                            absorb(line)
+                            if done:
+                                break
+                finally:
+                    aclose = getattr(byte_stream, "aclose", None)
+                    if aclose is not None:
+                        await aclose()  # release the connection on an early break or error
                 if not done and pending.strip():
                     absorb(pending)
         if not done:
@@ -285,7 +291,7 @@ class Provider:
             request["messages"] = _ollama_messages(messages)
             url = f"{self.endpoint}/api/chat"
             request["stream"] = True
-            request["keep_alive"] = DEFAULT_KEEP_ALIVE if profile.keep_alive is None else profile.keep_alive
+            request["keep_alive"] = DEFAULT_KEEP_ALIVE if profile.keep_alive in (None, "") else profile.keep_alive
             idle = min(DEFAULT_IDLE_TIMEOUT, timeout) if profile.idle_timeout is None else profile.idle_timeout
             native = await _ollama_stream(url, body=request, headers=headers, overall=timeout, idle=idle,
                                           transport=self._transport)
