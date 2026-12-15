@@ -498,7 +498,8 @@ class CodingTools(Toolbox):
                             {"patch": {"type": "string"}}, ["patch"]))
         if self.verification or self.bound_checks:
             tools.append(schema("run_verification", "Run the user-approved check bound to the named acceptance criteria. "
-                                "Criteria with different checks must be verified in separate calls.",
+                                "Criteria with different checks must be verified in separate calls. A passing run "
+                                "verifies the criteria that carry their own check; no check_criterion call is needed for those.",
                                 {"criteria": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
                                 ["criteria"]))
         return tools
