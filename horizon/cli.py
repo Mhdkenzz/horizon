@@ -100,7 +100,11 @@ def parser():
     for flag in ("provider", "model", "instructions"):
         actions["set"].add_argument(f"--{flag}")
     actions["set"].add_argument("--budgets", type=json.loads)
-    actions["set"].add_argument("--read-only", action="store_true")
+    actions["set"].add_argument("--read-only", action="store_true", help="Same as --no-allow-writes")
+    actions["set"].add_argument("--allow-writes", action=argparse.BooleanOptionalAction, default=None,
+                                help="Let the agent write (--allow-writes) or not (--no-allow-writes)")
+    actions["set"].add_argument("--clear", action="append", choices=("instructions", "sources", "scan_interval_minutes"),
+                                default=[], help="Remove a saved optional field")
     actions = subcommands(groups.add_parser("memory"), "list add update delete")
     actions["list"].add_argument("--query", help="Search all saved notes, including memory history")
     options(actions["add"], "content")
@@ -314,8 +318,14 @@ def dispatch(client, args):
         if action == "delete":
             return client.call("DELETE", path)
         profile = fields(args, "provider model instructions budgets")
-        if args.read_only:
+        if args.read_only and args.allow_writes:
+            raise ValueError("--read-only conflicts with --allow-writes")
+        if args.allow_writes is not None:
+            profile["allow_writes"] = args.allow_writes
+        elif args.read_only:
             profile["allow_writes"] = False
+        for name in args.clear:
+            profile[name] = None
         return client.call("PUT", path, profile)
     if group == "memory":
         if action == "list":

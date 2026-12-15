@@ -283,6 +283,44 @@ class Toolbox:
             os.close(current)
             raise
 
+    def _protected_inodes(self) -> set[tuple[int, int]]:
+        found = set()
+        for item in self.protected:
+            try:
+                info = os.lstat(item)
+            except OSError:
+                continue
+            found.add((info.st_dev, info.st_ino))
+        return found
+
+    def _refuse_aliased(self, info) -> None:
+        """A path check cannot see that a workspace file is a hard link to Horizon's own state."""
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ValueError("access to files with multiple hard links is not allowed")
+        if (info.st_dev, info.st_ino) in self._protected_inodes():
+            raise ValueError("access to private paths is not allowed")
+
+    def _check_chain(self, relative: str, *, allow_missing: bool = True) -> None:
+        """lstat a target and every parent beneath the workspace: no symlinks, hard links or protected inodes."""
+        parts = Path(relative).parts
+        current = self.workspace
+        for number, part in enumerate(parts):
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                if allow_missing:
+                    return
+                raise ValueError("path does not exist") from None
+            last = number == len(parts) - 1
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError("symbolic links are not allowed")
+            if not last and not stat.S_ISDIR(info.st_mode):
+                raise ValueError("path must point to a regular file")
+            if last and not stat.S_ISREG(info.st_mode):
+                raise ValueError("path must point to a regular file")
+            self._refuse_aliased(info)
+
     def _read_bytes(self, path: Path, limit: int = MAX_FILE_BYTES) -> bytes:
         """Read a regular file beneath the workspace through descriptors; fail if it exceeds the limit."""
         parts = path.relative_to(self.workspace).parts
@@ -297,6 +335,7 @@ class Toolbox:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError("path is not a file")
+            self._refuse_aliased(info)
             if info.st_size > limit:
                 raise ValueError(f"file exceeds {limit} byte limit")
             data = handle.read(limit + 1)

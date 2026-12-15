@@ -2,6 +2,7 @@ import asyncio
 import sys
 
 from horizon.tools import MAX_OUTPUT_BYTES, Toolbox
+from test_recovery import repo  # noqa: F401  (fixture)
 
 
 def call(toolbox, name, args):
@@ -177,3 +178,50 @@ def test_launchers_resolve_from_trusted_dirs_not_path(tmp_path, monkeypatch):
     assert trusted_executable("bwrap") == str(fake)
     monkeypatch.setenv("HORIZON_BWRAP_PATH", "bwrap")
     assert trusted_executable("bwrap") is None
+
+
+def test_hard_link_to_protected_state_is_not_readable(tmp_path):
+    import os
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "dev-v1.sqlite3"
+    db.write_text("db secret", encoding="utf-8")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    os.link(db, workspace / "innocent.txt")
+    (workspace / "plain.txt").write_text("ok", encoding="utf-8")
+    box = Toolbox(workspace, protected=[db])
+    assert "error" in call(box, "read_file", {"path": "innocent.txt"})
+    assert "error" in call(box, "search_code", {"query": "secret", "path": "."}) or \
+        not call(box, "search_code", {"query": "secret", "path": "."})["matches"]
+    assert call(box, "read_file", {"path": "plain.txt"})["content"] == "ok"
+    # Even with no protected list passed, a multiply linked file is refused.
+    assert "error" in call(Toolbox(workspace), "read_file", {"path": "innocent.txt"})
+
+
+def test_apply_patch_refuses_hard_links_symlinks_and_protected_inodes(tmp_path, repo):
+    import os
+    import subprocess
+    from horizon.coding import CodingTools
+    from test_ade import PATCH
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("def add(a, b):\n    return a - b\n")
+    box = CodingTools(repo, [])
+    (repo / "calc.py").unlink()
+    os.link(outside, repo / "calc.py")
+    result = asyncio.run(box.execute("apply_patch", {"patch": PATCH}))
+    assert "error" in result and outside.read_text() == "def add(a, b):\n    return a - b\n"
+
+    (repo / "calc.py").unlink()
+    (repo / "calc.py").symlink_to(outside)
+    result = asyncio.run(box.execute("apply_patch", {"patch": PATCH}))
+    assert "error" in result and outside.read_text() == "def add(a, b):\n    return a - b\n"
+
+    (repo / "calc.py").unlink()
+    subprocess.check_call(["git", "-C", str(repo), "checkout", "-q", "calc.py"])
+    guarded = CodingTools(repo, [])
+    guarded.protected = (repo / "calc.py",)
+    assert "error" in asyncio.run(guarded.execute("apply_patch", {"patch": PATCH}))
+    assert "return a - b" in (repo / "calc.py").read_text()
+    assert "applied" in asyncio.run(box.execute("apply_patch", {"patch": PATCH}))

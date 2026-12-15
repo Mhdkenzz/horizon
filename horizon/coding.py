@@ -611,9 +611,14 @@ class CodingTools(Toolbox):
                 raise ValueError("Patch paths must point to regular files")
             if git(self.workspace, "check-ignore", "--", path, allowed=(0, 1)).strip():
                 raise ValueError("Patch cannot target ignored paths")
+            self._check_chain(path)
             paths.append(path)
         if not paths:
             raise ValueError("No patch changes")
         git(self.workspace, "apply", "--check", "-", text=patch)
+        for path in paths:  # git apply works from paths: look again right before it runs, and after.
+            self._check_chain(path)
         git(self.workspace, "apply", "-", text=patch)
+        for path in paths:
+            self._check_chain(path)
         return {"applied": True, "paths": paths}

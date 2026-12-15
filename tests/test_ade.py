@@ -629,3 +629,17 @@ def test_agent_update_is_partial_and_keeps_read_only(tmp_path):
         config = next(a["config"] for a in client.get("/api/agents").json()["agents"] if a["name"] == "reader")
         assert config["allow_writes"] is False
         assert config["instructions"] == "Look only" and config["model"] == "other-model"
+
+
+def test_agent_update_merges_budgets_and_null_clears_optional_fields(tmp_path):
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/a", json={"allow_writes": False, "instructions": "Look only",
+                                                  "sources": ["github"], "scan_interval_minutes": 30,
+                                                  "budgets": {"tool_calls": 3, "model_turns": 5}}).status_code == 200
+        config = client.put("/api/agents/a", json={"budgets": {"tool_calls": 4}}).json()["config"]
+        assert config["budgets"] == {"tool_calls": 4, "model_turns": 5} and config["allow_writes"] is False
+        config = client.put("/api/agents/a", json={"allow_writes": True, "instructions": None}).json()["config"]
+        assert config["allow_writes"] is True and "instructions" not in config and config["sources"] == ["github"]
+        assert client.put("/api/agents/a", json={"sources": None}).status_code == 422  # Scanning still needs sources.
+        config = client.put("/api/agents/a", json={"sources": None, "scan_interval_minutes": None}).json()["config"]
+        assert "sources" not in config and "scan_interval_minutes" not in config
