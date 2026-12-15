@@ -2,6 +2,7 @@ import asyncio
 import sys
 
 from horizon.tools import MAX_OUTPUT_BYTES, Toolbox
+from test_recovery import repo  # noqa: F401  (fixture)
 
 
 def call(toolbox, name, args):
@@ -116,3 +117,111 @@ def test_browser_proxy_rejects_private_connect_targets():
             assert response == b"HTTP/1.1 403 Forbidden\r\n"
 
     asyncio.run(check())
+
+
+def test_file_tools_refuse_path_swapped_to_symlink_after_check(tmp_path):
+    import pytest
+    root = tmp_path / "ws"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "f.txt").write_text("inside", encoding="utf-8")
+    outside = tmp_path / "out"
+    outside.mkdir()
+    (outside / "f.txt").write_text("secret", encoding="utf-8")
+    box = Toolbox(root)
+    real_path = box._path
+
+    def swapping(raw, **kwargs):
+        resolved = real_path(raw, **kwargs)
+        (root / "sub").rename(tmp_path / "sub-moved")
+        (root / "sub").symlink_to(outside)
+        return resolved
+    box._path = swapping
+    assert "error" in call(box, "read_file", {"path": "sub/f.txt"})
+    assert "error" in call(box, "write_file", {"path": "sub/f.txt", "content": "pwn"})
+    assert (outside / "f.txt").read_text(encoding="utf-8") == "secret"
+    assert list(outside.iterdir()) == [outside / "f.txt"]
+
+
+def test_file_tools_refuse_protected_state_paths(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "dev-v1.sqlite3"
+    db.write_text("db", encoding="utf-8")
+    (state / "other.txt").write_text("ok", encoding="utf-8")
+    box = Toolbox(state, protected=[db, state / "dev-v1.sqlite3-wal"])
+    assert "error" in call(box, "read_file", {"path": "dev-v1.sqlite3"})
+    assert "error" in call(box, "write_file", {"path": "dev-v1.sqlite3", "content": "x"})
+    assert "error" in call(box, "write_file", {"path": "dev-v1.sqlite3-wal", "content": "x"})
+    assert db.read_text(encoding="utf-8") == "db"
+    assert call(box, "read_file", {"path": "other.txt"})["content"] == "ok"
+
+
+def test_workspace_overlapping_state_directory_is_rejected(tmp_path):
+    import pytest
+    from horizon.api import create_app
+    with pytest.raises(ValueError, match="must not contain"):
+        create_app(db_path=tmp_path / "state" / "dev-v1.sqlite3", workspace=tmp_path / "state")
+    with pytest.raises(ValueError, match="must not contain"):
+        create_app(db_path=tmp_path / "state" / "dev-v1.sqlite3", workspace=tmp_path)
+
+
+def test_launchers_resolve_from_trusted_dirs_not_path(tmp_path, monkeypatch):
+    import os
+    from horizon.tools import trusted_executable
+    fake = tmp_path / "bwrap"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    found = trusted_executable("bwrap")
+    assert found is None or (os.path.isabs(found) and not found.startswith(str(tmp_path)))
+    monkeypatch.setenv("HORIZON_BWRAP_PATH", str(fake))
+    assert trusted_executable("bwrap") == str(fake)
+    monkeypatch.setenv("HORIZON_BWRAP_PATH", "bwrap")
+    assert trusted_executable("bwrap") is None
+
+
+def test_hard_link_to_protected_state_is_not_readable(tmp_path):
+    import os
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "dev-v1.sqlite3"
+    db.write_text("db secret", encoding="utf-8")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    os.link(db, workspace / "innocent.txt")
+    (workspace / "plain.txt").write_text("ok", encoding="utf-8")
+    box = Toolbox(workspace, protected=[db])
+    assert "error" in call(box, "read_file", {"path": "innocent.txt"})
+    assert "error" in call(box, "search_code", {"query": "secret", "path": "."}) or \
+        not call(box, "search_code", {"query": "secret", "path": "."})["matches"]
+    assert call(box, "read_file", {"path": "plain.txt"})["content"] == "ok"
+    # Even with no protected list passed, a multiply linked file is refused.
+    assert "error" in call(Toolbox(workspace), "read_file", {"path": "innocent.txt"})
+
+
+def test_apply_patch_refuses_hard_links_symlinks_and_protected_inodes(tmp_path, repo):
+    import os
+    import subprocess
+    from horizon.coding import CodingTools
+    from test_ade import PATCH
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("def add(a, b):\n    return a - b\n")
+    box = CodingTools(repo, [])
+    (repo / "calc.py").unlink()
+    os.link(outside, repo / "calc.py")
+    result = asyncio.run(box.execute("apply_patch", {"patch": PATCH}))
+    assert "error" in result and outside.read_text() == "def add(a, b):\n    return a - b\n"
+
+    (repo / "calc.py").unlink()
+    (repo / "calc.py").symlink_to(outside)
+    result = asyncio.run(box.execute("apply_patch", {"patch": PATCH}))
+    assert "error" in result and outside.read_text() == "def add(a, b):\n    return a - b\n"
+
+    (repo / "calc.py").unlink()
+    subprocess.check_call(["git", "-C", str(repo), "checkout", "-q", "calc.py"])
+    guarded = CodingTools(repo, [])
+    guarded.protected = (repo / "calc.py",)
+    assert "error" in asyncio.run(guarded.execute("apply_patch", {"patch": PATCH}))
+    assert "return a - b" in (repo / "calc.py").read_text()
+    assert "applied" in asyncio.run(box.execute("apply_patch", {"patch": PATCH}))

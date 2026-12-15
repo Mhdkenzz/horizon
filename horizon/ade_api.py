@@ -15,7 +15,21 @@ from .runtime import _sanitize_json_value
 from .monitoring import validate_monitor_config
 
 
+CLEARABLE = ("instructions", "sources", "scan_interval_minutes", "allow_web")
+
+
+def _merge_budgets(saved, new):
+    """Per-mode, per-key merge, so naming one budget does not drop the others."""
+    merged = dict(saved)
+    for key, value in new.items():
+        merged[key] = _merge_budgets(merged[key], value) if isinstance(value, dict) and isinstance(
+            merged.get(key), dict) else value
+    return merged
+
+
 def profile_config(body):
+    # An explicit null clears an optional field; it is dropped before validation.
+    body = {key: value for key, value in body.items() if not (value is None and key in CLEARABLE)}
     if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes", "allow_web",
                       "sources", "scan_interval_minutes"}:
         raise ValueError("Unknown agent profile field")
@@ -238,17 +252,21 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         if not re.fullmatch("[a-zA-Z0-9_-]{1,60}", name):
             raise HTTPException(422, "Use letters, numbers, underscore or dash in agent names")
         data = await body(request)
+        cleared = {key for key in CLEARABLE if isinstance(data, dict) and key in data and data[key] is None}
         try:
-            config = profile_config(data)
+            config = dict(profile_config(data))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         def save(conn):
             previous = conn.execute("SELECT config FROM agent_profiles WHERE name=?", (name,)).fetchone()
             if previous:
                 saved = json.loads(previous["config"])
-                for key in ("sources", "scan_interval_minutes"):
-                    if key not in data and key in saved:
-                        config[key] = saved[key]
+                # An update is partial: omitted fields (including allow_writes) keep their stored value.
+                for key, value in saved.items():
+                    if key not in data and key not in cleared:
+                        config[key] = value
+                if isinstance(saved.get("budgets"), dict) and isinstance(config.get("budgets"), dict):
+                    config["budgets"] = _merge_budgets(saved["budgets"], config["budgets"])
                 validate_monitor_config(config)
             conn.execute("INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
                          (name, encode(config)))
