@@ -996,7 +996,15 @@ async function submitEpisodeOutcome(episode, outcome) {
 }
 async function changeSkillStatus(id, status) {
   try { await api.updateSkill(id, { status }); state.skillsLoaded = false; await loadSkills(true); }
-  catch (error) { showNotice(`Could not update skill status: ${error.message}`); }
+  catch (error) {
+    // A skill that has not passed the eval gate for its current text is refused with 409; activating it
+    // anyway needs a deliberate override.
+    if (status === "active" && error.status === 409 && window.confirm("This skill has not passed the eval gate. Activate it anyway? The override is recorded on the skill.")) {
+      try { await api.updateSkill(id, { status, force: true }); state.skillsLoaded = false; await loadSkills(true); return; }
+      catch (forced) { showNotice(`Could not update skill status: ${forced.message}`); return; }
+    }
+    showNotice(`Could not update skill status: ${error.message}`);
+  }
 }
 function formatDate(value) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "" : date.toLocaleDateString(undefined, { month: "short", day: "numeric" }); }
 function formatDateTime(value) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "" : date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
