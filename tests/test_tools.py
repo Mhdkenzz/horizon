@@ -116,3 +116,52 @@ def test_browser_proxy_rejects_private_connect_targets():
             assert response == b"HTTP/1.1 403 Forbidden\r\n"
 
     asyncio.run(check())
+
+
+def test_browser_proxy_forwards_plain_http_requests_and_responses(monkeypatch):
+    import horizon.tools as tools_module
+    from horizon.tools import _PublicBrowserProxy
+
+    async def check():
+        received = {}
+
+        async def upstream(reader, writer):
+            received["request"] = await reader.readline()
+            headers = []
+            while True:
+                line = await reader.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                headers.append(line)
+            received["headers"] = headers
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        upstream_server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        upstream_port = upstream_server.sockets[0].getsockname()[1]
+
+        async def open_public(_host, _port):
+            return await asyncio.open_connection("127.0.0.1", upstream_port)
+
+        monkeypatch.setattr(tools_module, "_open_public_connection", open_public)
+        async with _PublicBrowserProxy() as proxy:
+            host, port = proxy.url.removeprefix("http://").rsplit(":", 1)
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(b"GET http://example.com/path?q=1 HTTP/1.1\r\n"
+                         b"Host: example.com\r\nProxy-Connection: keep-alive\r\n"
+                         b"Connection: keep-alive\r\nX-Test: yes\r\n\r\n")
+            await writer.drain()
+            response = await reader.read()
+            writer.close()
+            await writer.wait_closed()
+        upstream_server.close()
+        await upstream_server.wait_closed()
+
+        assert received["request"] == b"GET /path?q=1 HTTP/1.1\r\n"
+        assert b"X-Test: yes\r\n" in received["headers"]
+        assert not any(line.lower().startswith(b"proxy-connection:") for line in received["headers"])
+        assert response.startswith(b"HTTP/1.1 200 OK\r\n") and response.endswith(b"ok")
+
+    asyncio.run(check())

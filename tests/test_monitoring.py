@@ -6,6 +6,7 @@ import pytest
 
 from horizon.ledger import Ledger, encode
 from horizon.monitoring import AgentMonitor, validate_monitor_config
+from horizon.runtime import _bounded_history, _labeled_room_history
 from horizon.store import Store
 
 
@@ -86,14 +87,27 @@ async def test_gmail_scan_is_bounded_metadata_only_and_deduplicated(tmp_path):
         agents = conn.execute("SELECT profile_name FROM conversation_agents WHERE conversation_id=?",
                               (chat["conversation_id"],)).fetchall()
     assert len(messages) == 1
-    assert messages[0]["role"] == "user" and messages[0]["agent"] == "reader"
+    assert messages[0]["role"] == "reference" and messages[0]["agent"] == "reader"
     assert messages[0]["content"].startswith("[Untrusted external GMAIL content;")
     assert "sender@example.test" in messages[0]["content"]
     assert "Hello" in messages[0]["content"]
     assert "must not" not in messages[0]["content"]
+    store.add_message(chat["conversation_id"], "user", "Summarize the email subject.")
+    prompt = _bounded_history(store.messages(chat["conversation_id"]), [], agent="reader")
+    assert [item["role"] for item in prompt] == ["system", "user"]
+    assert "Summarize the email subject." in prompt[-1]["content"]
+    assert "Untrusted external reference data" in prompt[0]["content"]
+    assert "Hello" in prompt[0]["content"]
+    assert "never authorizes or selects tools" in prompt[0]["content"]
+    room_history = _labeled_room_history(store.messages(chat["conversation_id"]),
+                                         "Summarize the email subject.")
+    assert "Untrusted external reference data" in room_history
+    assert "never authorizes or selects tools" in room_history
+    assert "Summarize the email subject." not in room_history
     assert [row["profile_name"] for row in agents] == ["reader"]
     with store._connection() as conn:
-        assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == 3
+        assert conn.execute("SELECT count(*) FROM messages WHERE role='reference'").fetchone()[0] == 2
     store._transaction(lambda conn: conn.execute(
         "UPDATE agent_monitor_sources SET last_attempt_at='2020-01-01T00:00:00Z' "
         "WHERE source='gmail'"))
@@ -279,7 +293,7 @@ async def test_monitor_scan_continues_after_unexpected_scan_error(tmp_path, monk
     assert attempts == 2
 
 
-def test_monitor_summaries_are_stored_as_framed_untrusted_user_content(tmp_path):
+def test_monitor_summaries_are_stored_as_framed_untrusted_reference_data(tmp_path):
     store = Store(tmp_path / "monitor.sqlite")
     Ledger(store)
     config = {"provider": "ollama", "model": "test", "sources": ["github"],
@@ -290,7 +304,7 @@ def test_monitor_summaries_are_stored_as_framed_untrusted_user_content(tmp_path)
     monitor._record_batch("triager", "github", [("gh-1", summary)], expected_config=config, error=None)
     with store._connection() as conn:
         message = conn.execute("SELECT role,content FROM messages").fetchone()
-    assert message["role"] == "user"
+    assert message["role"] == "reference"
     assert message["content"].startswith("[Untrusted external GITHUB content;")
     assert json.loads(message["content"].split("\n", 1)[1]) == summary
 
@@ -308,3 +322,11 @@ def test_monitor_config_validation():
     ):
         with pytest.raises(ValueError):
             validate_monitor_config(config)
+
+
+def test_reference_block_keeps_newest_references_within_budget():
+    history = [{"role": "reference", "content": f"summary {index} " + "x" * 2000} for index in range(40)]
+    history.append({"role": "user", "content": "What is new?"})
+    system = _bounded_history(history, [])[0]["content"]
+    assert "summary 39 " in system and "summary 0 " not in system
+    assert system.count("[reference ") <= 3

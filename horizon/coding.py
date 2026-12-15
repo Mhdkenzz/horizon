@@ -22,14 +22,18 @@ ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
 MAX_DIFF = 1_000_000
 
 
-def git(path, *args, text=None, allowed=(0,), index=None):
+def git(path, *args, text=None, allowed=(0,), index=None, binary=False):
+    options = {"input": text, "capture_output": True,
+               "env": {**ENV, **({"GIT_INDEX_FILE": str(index)} if index else {})}, "timeout": 20}
+    if not binary:
+        options.update(encoding="utf-8", errors="replace")
     reply = subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args],
-        input=text, capture_output=True, encoding="utf-8", errors="replace",
-        env={**ENV, **({"GIT_INDEX_FILE": str(index)} if index else {})}, timeout=20
+        **options,
     )
     if reply.returncode not in allowed:
-        raise ValueError(reply.stderr.strip()[:700] or "Git operation failed")
+        error = reply.stderr.decode("utf-8", "replace") if isinstance(reply.stderr, bytes) else reply.stderr
+        raise ValueError(error.strip()[:700] or "Git operation failed")
     return reply.stdout
 
 
@@ -382,10 +386,16 @@ class Workspaces:
             return
         force = False
         if lines:
-            diff, _ = self._snapshot(task)
+            diff, _ = self._snapshot(task, binary=True)
             archive = self.root / "archive"
             archive.mkdir(exist_ok=True)
-            (archive / f"{task['id']}.patch").write_text(diff, encoding="utf-8")
+            patch = archive / f"{task['id']}.patch"
+            patch.write_bytes(diff)
+            with tempfile.TemporaryDirectory(prefix="horizon-archive-index-") as directory:
+                index = Path(directory) / "index"
+                git(owned, "read-tree", task["base"], index=index)
+                git(owned, "apply", "--cached", "--check", "--binary",
+                    text=patch.read_bytes(), index=index, binary=True)
             report["archived"].append(task["id"])
             force = True
         git(task["repository"], "worktree", "remove", *(["--force"] if force else []), str(owned))
@@ -398,7 +408,7 @@ class Workspaces:
             return git(task["repository"], "diff", "--no-ext-diff", "--binary", task["base"], task["commit_id"], "--")
         return self._snapshot(task)[0]
 
-    def _snapshot(self, task):
+    def _snapshot(self, task, *, binary=False):
         path = task["path"]
         if git(path, "rev-parse", "--verify", "HEAD").strip() != task["base"]:
             raise ValueError("Workspace HEAD changed outside Horizon")
@@ -407,7 +417,8 @@ class Workspaces:
             git(path, "read-tree", task["base"], index=index)
             git(path, "add", "--all", "--", ".", index=index)
             tree = git(path, "write-tree", index=index).strip()
-        return git(path, "diff", "--no-ext-diff", "--binary", task["base"], tree, "--"), tree
+        return git(path, "diff", "--no-ext-diff", "--binary", task["base"], tree, "--",
+                   binary=binary), tree
 
     def _idle(self, conn, task_id):
         row = conn.execute("SELECT 1 FROM runs r JOIN run_inputs i ON r.id=i.run_id "

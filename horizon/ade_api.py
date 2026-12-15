@@ -261,9 +261,15 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
 
     @app.get("/api/runs/{run_id}")
     async def run_detail(run_id: str):
-        detail = ledger.detail(valid_id(run_id))
+        ident = valid_id(run_id)
+        detail = ledger.detail(ident)
         if detail is None:
             raise HTTPException(404, "Run not found")
+        final = next((event["data"] for event in reversed(store.events(ident, kind="message"))
+                      if event["data"].get("role") == "assistant"
+                      and isinstance(event["data"].get("content"), str)), None)
+        detail["final_result"] = ({"role": "assistant", "content": final["content"],
+                                   "has_tool_calls": bool(final.get("tool_calls"))} if final else None)
         return detail
 
     @app.get("/api/runs/{run_id}/artifacts/{step_id}")

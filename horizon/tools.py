@@ -162,13 +162,13 @@ class _PublicBrowserProxy:
                     path = parsed.path or "/"
                     if parsed.query:
                         path += "?" + parsed.query
-                    client_writer.write(f"{method} {path} {version}\r\n".encode("latin-1"))
+                    remote_writer.write(f"{method} {path} {version}\r\n".encode("latin-1"))
                     for line in headers:
-                        if line.split(b":", 1)[0].strip().casefold() in {b"proxy-connection", b"connection"}:
+                        if line.split(b":", 1)[0].strip().lower() in {b"proxy-connection", b"connection"}:
                             continue
-                        client_writer.write(line)
-                    client_writer.write(b"Connection: close\r\n\r\n")
-                    await client_writer.drain()
+                        remote_writer.write(line)
+                    remote_writer.write(b"Connection: close\r\n\r\n")
+                    await remote_writer.drain()
             await self._relay(client_reader, client_writer, remote_reader, remote_writer)
         except (OSError, ValueError, TypeError, asyncio.TimeoutError, UnicodeError):
             if not client_writer.is_closing():

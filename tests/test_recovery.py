@@ -534,6 +534,53 @@ def test_cleanup_removes_only_old_decided_worktrees_and_keeps_data(tmp_path, rep
         workspaces.cleanup(-1)
 
 
+def test_cleanup_archives_raw_diff_bytes_and_checks_against_base(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    task = workspaces.create(repository)
+    worktree = Path(task["path"])
+    (worktree / "calc.py").write_bytes(b"def add(a, b):\r\n    return a + b  # \xff\r\n")
+    (worktree / "untracked.bin").write_bytes(b"untracked\x00\r\n\xff")
+    workspaces.decide(task["id"], "discarded")
+    _age(task, 30)
+
+    report = workspaces.cleanup(7)
+    archive = (tmp_path / "isolated" / "archive" / f"{task['id']}.patch").read_bytes()
+    assert task["id"] in report["archived"] and task["id"] in report["removed"]
+    assert b"\xff" in archive and b"\r\n" in archive
+    assert b"diff --git a/untracked.bin b/untracked.bin" in archive
+    assert not worktree.exists()
+
+
+def test_cleanup_keeps_worktree_and_reports_archive_verification_failure(tmp_path, repo, monkeypatch):
+    import horizon.coding as coding_module
+
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    task = workspaces.create(repository)
+    worktree = Path(task["path"])
+    (worktree / "calc.py").write_text("changed\n", encoding="utf-8")
+    workspaces.decide(task["id"], "discarded")
+    _age(task, 30)
+    original_git = coding_module.git
+
+    def fail_verification(path, *args, **kwargs):
+        if args and args[0] == "apply":
+            raise ValueError("archive verification failed")
+        return original_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(coding_module, "git", fail_verification)
+    report = workspaces.cleanup(7)
+    assert task["id"] not in report["removed"]
+    assert any(item["task_id"] == task["id"] and "archive verification failed" in item["error"]
+               for item in report["errors"])
+    assert worktree.exists()
+
+
 def test_discard_requires_confirmation_over_api(tmp_path, repo):
     app = application(tmp_path, ScriptedProvider(lambda messages, turn: text("ok")))
     with TestClient(app, base_url="http://127.0.0.1") as client:

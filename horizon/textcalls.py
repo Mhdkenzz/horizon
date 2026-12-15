@@ -123,13 +123,44 @@ def _standalone(content: str, start: int) -> bool:
     return not (lines and _LEAD_IN.search(lines[-1]))
 
 
-def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict[str, Any]], str]:
+def _envelope_calls(body: str) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+    """Calls from a body that is only JSON, and whether it was one complete value.
+
+    Several back-to-back values separated only by whitespace, commas or list brackets (a trailing
+    comma, a truncated list) still count, but are not one complete envelope (so callers keep mutating tools out of them). Any other text yields nothing.
+    """
+    if body[:1] not in ("{", "[") or body[-1:] not in ("}", "]"):
+        return [], False
+    try:
+        envelope = json.loads(body)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        return _calls(envelope if isinstance(envelope, list) else [envelope]), True
+    decoder, values, index = json.JSONDecoder(), [], 0
+    while index < len(body):
+        if body[index].isspace() or body[index] in "[],":  # tolerate a stray list wrapper or trailing comma
+            index += 1
+            continue
+        try:
+            value, index = decoder.raw_decode(body, index)
+        except (ValueError, RecursionError):
+            return [], False
+        values.append(value)
+        if len(values) > MAX_TEXT_CALLS:
+            return [], False
+    return _calls(values), False
+
+
+def parse_text_tool_calls(content: str, tools: Iterable[str], *,
+                          mutating_tools: Iterable[str] = ()) -> tuple[list[dict[str, Any]], str]:
     """Return (OpenAI-style tool calls, the remaining text). No calls means the content stands as written."""
     if not isinstance(content, str) or not content.strip():
         return [], content
     if len(content) > MAX_TEXT_CALL_INPUT:
         return [], content
     exposed = set(tools)
+    mutating = set(mutating_tools)
     quoted = [match.span() for pattern in (_QUOTED, _DOUBLE_QUOTED) for match in pattern.finditer(content)]
     tagged = []
     for match in _TAGGED.finditer(content):
@@ -157,19 +188,20 @@ def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict
                 remaining.append(content[kept:match.start()])
                 kept = match.end()
         remaining = "".join(remaining) + content[kept:]
+        safe_mutation_envelope = len(tagged) == 1 and not remaining.strip()
     else:
         fenced = _FENCED.match(content)
         if fenced and "```" not in fenced.group(1):
-            block = fenced.group(1).strip()
-            # The block, like a bare reply, must be only the call.
-            calls = _calls(_objects(block)) if block[:1] in "{[" and block[-1:] in "}]" else []
-            remaining = ""
+            body = fenced.group(1).strip()
         else:
-            stripped = content.strip()
-            # Only a reply that is nothing but the call; JSON inside prose is an answer, not a call.
-            calls = _calls(_objects(stripped)) if stripped[:1] in "{[" and stripped[-1:] in "}]" else []
-            remaining = ""
+            body = content.strip()
+        # Only a reply that is nothing but JSON is a call; JSON mixed with prose is an answer.
+        calls, complete_envelope = _envelope_calls(body)
+        remaining = ""
+        safe_mutation_envelope = complete_envelope
         calls = [call for call in calls if call[0] in exposed]
+    if not safe_mutation_envelope:
+        calls = [call for call in calls if call[0] not in mutating]
     if not calls:
         return [], content
     return ([{"id": f"text-call-{index}", "type": "function",

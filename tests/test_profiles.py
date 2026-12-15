@@ -189,6 +189,18 @@ def test_tagged_array_envelope_recovers_only_call_objects():
     assert remaining == ""
 
 
+def test_text_mutations_require_one_clean_envelope():
+    tools = {"read_file", "write_file"}
+    mutating = {"write_file"}
+    clean = '<tool_call>{"name":"write_file","arguments":{"path":"x","content":"y"}}</tool_call>'
+    prose = 'I will create the file now.\n' + clean
+    salvaged = '[{"name":"write_file","arguments":{"path":"x","content":"y"}},]'
+    calls, _ = parse_text_tool_calls(clean, tools, mutating_tools=mutating)
+    assert [call["function"]["name"] for call in calls] == ["write_file"]
+    assert parse_text_tool_calls(prose, tools, mutating_tools=mutating) == ([], prose)
+    assert parse_text_tool_calls(salvaged, tools, mutating_tools=mutating) == ([], salvaged)
+
+
 def test_tagged_unexposed_tool_call_is_inert():
     content = '<tool_call>{"name":"shell","arguments":{"cmd":"ls"}}</tool_call>'
     assert parse_text_tool_calls(content, TOOLS) == ([], content)
@@ -460,3 +472,18 @@ def test_structured_call_after_long_prose_is_kept(tmp_path):
         await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
     asyncio.run(go())
     assert (tmp_path / "chat" / "s.txt").read_text() == "ok"
+
+
+def test_text_tool_calls_mixed_with_prose_never_dispatch_and_salvage_is_read_only():
+    read = '{"name": "read_file", "arguments": {"path": "a"}}'
+    write = '{"name": "write_file", "arguments": {"path": "a", "content": "x"}}'
+    tools = set(TOOLS) | {"write_file"}
+    # Prose between or after objects: an answer, not a call.
+    assert parse_text_tool_calls(read + " then I would run " + write, tools, mutating_tools={"write_file"})[0] == []
+    assert parse_text_tool_calls(read + " and that is all", tools, mutating_tools={"write_file"})[0] == []
+    # One complete envelope may mutate.
+    calls, _ = parse_text_tool_calls(write, tools, mutating_tools={"write_file"})
+    assert [call["function"]["name"] for call in calls] == ["write_file"]
+    # Salvaged (not one complete JSON value) keeps only read-only calls.
+    calls, _ = parse_text_tool_calls("[" + read + ", " + write + ",]", tools, mutating_tools={"write_file"})
+    assert [call["function"]["name"] for call in calls] == ["read_file"]

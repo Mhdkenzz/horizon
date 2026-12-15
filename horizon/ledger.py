@@ -9,6 +9,7 @@ import uuid
 from contextlib import nullcontext
 from pathlib import Path
 
+from .errors import RunBusyError
 from .store import Store, _now
 
 SCHEMA = """
@@ -179,7 +180,7 @@ class Ledger:
                 "AND (r.conversation_id=? OR i.task_id=?)", (conversation_id, task_id)
             ).fetchone()
             if occupied:
-                raise RuntimeError("A run is already active")
+                raise RunBusyError("A run is already active")
             if task_id:
                 task = conn.execute("SELECT status FROM coding_tasks WHERE id=?", (task_id,)).fetchone()
                 if not task or task["status"] != "open":

@@ -134,6 +134,52 @@ def test_run_and_sse_replay_with_last_event_id(tmp_path):
     assert detail["messages"][0]["content"] == "hello"
 
 
+def test_database_busy_run_is_reported_as_conflict(tmp_path):
+    class Registry(FakeRegistry):
+        provider_id = "ollama"
+        model = "fake-model"
+
+    app = create_app(tmp_path / "busy.sqlite", tmp_path / "workspace", registry=Registry())
+    conversation = app.state.store.create_conversation()["id"]
+    app.state.ledger.start(conversation, "ollama", "fake-model", "chat", "first", {})
+    with pytest.raises(RunBusyError):
+        app.state.ledger.start(conversation, "ollama", "fake-model", "chat", "second", {})
+    client = TestClient(app, base_url="http://127.0.0.1:8787")
+    response = client.post(f"/api/conversations/{conversation}/runs", json={
+        "content": "second", "provider": "ollama", "model": "fake-model"})
+    assert response.status_code == 409
+
+
+def test_deep_json_and_lone_surrogate_bodies_are_rejected(tmp_path):
+    client, app = setup_client(tmp_path)
+    conversation_url = "/api/conversations"
+    nested = b'{"nested":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}"
+    too_deep = client.post(conversation_url, content=nested,
+                           headers={"content-type": "application/json"})
+    surrogate = client.post(conversation_url, content=b'{"title":"' + b"\\ud800" + b'"}',
+                            headers={"content-type": "application/json"})
+    assert too_deep.status_code == 422
+    assert surrogate.status_code == 422
+    assert app.state.store.list_conversations() == []
+
+
+def test_run_detail_exposes_its_own_final_assistant_result(tmp_path):
+    client, app = setup_client(tmp_path)
+    store, ledger = app.state.store, app.state.ledger
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "fake-model", "chat", "review", {})
+    store.add_event(run["id"], "message", {
+        "role": "assistant", "content": "A finding remains; the text mentions GOAL_REVIEW_CLEAR."})
+    store.add_message(conversation, "assistant", "GOAL_REVIEW_CLEAR")
+
+    result = client.get(f"/api/runs/{run['id']}").json()
+    assert result["final_result"] == {
+        "role": "assistant",
+        "content": "A finding remains; the text mentions GOAL_REVIEW_CLEAR.",
+        "has_tool_calls": False,
+    }
+
+
 def test_conversation_history_pages_preserve_order_and_tool_calls(tmp_path):
     client, app = setup_client(tmp_path)
     store = app.state.store

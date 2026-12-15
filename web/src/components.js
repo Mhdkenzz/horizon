@@ -37,8 +37,9 @@ export function emptyState(onPrompt) {
 
 export function messageNode(message) {
   const user = message.role === "user";
+  const reference = message.role === "reference";
   const toolData = message.role === "tool_activity" ? message : null;
-  const row = el("article", { class: `message-row ${user ? "user-message" : "assistant-message"}` });
+  const row = el("article", { class: `message-row ${user ? "user-message" : "assistant-message"}${reference ? " reference-message" : ""}` });
   if (!user) row.append(el("div", { class: "message-avatar", "aria-hidden": "true" }, orb(el)));
   const body = el("div", { class: "message-body" });
   if (toolData) {
@@ -51,7 +52,7 @@ export function messageNode(message) {
     if (toolData.output != null) details.append(el("div", { class: "tool-history-section" }, el("span", { class: "tool-history-label" }, "Result"), el("pre", { class: "tool-history-output" }, pretty(toolData.output))));
     body.append(details);
   } else {
-    if (!user) body.append(el("div", { class: "message-meta" }, el("span", {}, message.agent || "Horizon"), message.agent ? el("span", { class: "agent-tag" }, "AGENT") : null));
+    if (!user) body.append(el("div", { class: "message-meta" }, el("span", {}, reference ? "External reference" : message.agent || "Horizon"), message.agent && !reference ? el("span", { class: "agent-tag" }, "AGENT") : null));
     body.append(el("div", { class: "message-content" }, message.content ?? ""));
     if (String(message.content ?? "").trim()) body.append(copyButton(() => String(message.content ?? "")));
   }
@@ -145,7 +146,7 @@ export function normalizeMessages(messages = []) {
   return visible;
 }
 
-export function normalizeRunMode(mode) { return mode === "room" || mode === "agent_room" ? "room" : "chat"; }
+export function normalizeRunMode(mode) { return mode === "coding" ? "coding" : mode === "room" || mode === "agent_room" ? "room" : "chat"; }
 
 export function conversationButton(conversation, active, onClick) {
   const name = conversation.title || conversation.name || "New conversation";

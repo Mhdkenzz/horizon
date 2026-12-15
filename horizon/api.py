@@ -25,7 +25,7 @@ from .coding import Workspaces, git
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
-from .runtime import RunBusyError
+from .errors import RunBusyError
 from .store import Store
 from .tools import Toolbox
 
@@ -106,10 +106,25 @@ async def _body(request: Request) -> dict[str, Any]:
 
     try:
         result = json.loads(data, parse_constant=reject_constant)
+    except RecursionError:
+        raise HTTPException(422, "JSON body is nested too deeply") from None
     except (ValueError, UnicodeDecodeError):
         raise HTTPException(400, "Invalid JSON") from None
     if not isinstance(result, dict):
         raise HTTPException(400, "JSON body must be an object")
+    pending = [result]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise HTTPException(422, "JSON strings must not contain lone surrogates") from None
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
     return result
 
 
