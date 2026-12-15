@@ -725,6 +725,7 @@ class Runtime:
         calls_used = 0
         nudges = 0
         auto_checked = False
+        limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
             response = await self._complete(run_id, provider,
                                             self._context(run_id, messages, config, provider, schemas),
@@ -822,6 +823,7 @@ class Runtime:
                 used = self._tool_uses.get(run_id, 0)
                 if calls_used > max_calls or self.ledger and used >= config["budgets"]["tool_calls"]:
                     result = {"error": "Tool call limit reached"}
+                    limit_refused = True
                 else:
                     if self.ledger:
                         self._tool_uses[run_id] = used + 1
@@ -899,8 +901,15 @@ class Runtime:
                 persisted = self._persist_message(conversation_id, final_message, agent)
                 self._event(run_id, "message", {"id": persisted.get("id") if isinstance(persisted, dict) else None,
                                                  "agent": agent, **final_message})
-                if self.ledger:
+                if self.ledger and limit_refused:
                     raise IncompleteRun("Tool call budget exhausted")
+                # Using exactly the last allowed call is not a failure: the final answer stands, and unmet
+                # acceptance criteria still make the run incomplete at the run level.
+                if self.ledger and not auto_checked:
+                    unverified = self._unverified_criteria(run_id, toolbox, writable)
+                    if unverified:
+                        auto_checked = True
+                        await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
                 return final_message["content"]
 
     def _tool_result_event(self, run_id, agent, activity_id, call_id, name, result, output, status, message_id=None):
@@ -1543,13 +1552,55 @@ def _validate_arguments(arguments, definition):
     return None
 
 
+_RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
+                             "error", "status", "recovered"})
+_STREAM_CAP = 1_200
+
+
+def _clip(value: str, cap: int) -> str:
+    if len(value) <= cap:
+        return value
+    keep = max(0, cap - 40)
+    return value[:keep // 2] + f"...[{len(value) - keep} chars truncated]..." + value[len(value) - keep // 2:]
+
+
 def _truncate_result(result: Any) -> Any:
+    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A dict loses text from its large fields (stdout and
+    stderr each separately), never from its receipt fields such as step_id or verified_criteria."""
     try:
         encoded = json.dumps(result, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         encoded = json.dumps({"result": str(result)}, ensure_ascii=False)
-    if len(encoded) > MAX_TOOL_OUTPUT_CHARS:
-        encoded = encoded[:MAX_TOOL_OUTPUT_CHARS - 32] + '...[truncated]'
+    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
+        return json.loads(encoded)
+    try:
+        value = json.loads(encoded)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        for name in ("stdout", "stderr"):
+            if isinstance(value.get(name), str):
+                value[name] = _clip(value[name], _STREAM_CAP)
+        for cap in (1_000, 600, 300, 120):
+            if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+                return value
+            for name, item in list(value.items()):
+                if name in _RECEIPT_FIELDS:
+                    continue
+                if isinstance(item, str):
+                    value[name] = _clip(item, cap)
+                elif isinstance(item, (list, dict)):
+                    text = json.dumps(item, ensure_ascii=False)
+                    if len(text) > cap:
+                        value[name] = _clip(text, cap)
+        if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+            return value
+        kept = {name: item for name, item in value.items() if name in _RECEIPT_FIELDS}
+        rest = json.dumps({name: item for name, item in value.items() if name not in _RECEIPT_FIELDS},
+                          ensure_ascii=False)
+        return {**kept, "truncated": True,
+                "text": rest[:max(0, MAX_TOOL_OUTPUT_CHARS - len(json.dumps(kept, ensure_ascii=False)) - 64)]}
+    encoded = encoded[:MAX_TOOL_OUTPUT_CHARS - 32] + '...[truncated]'
     try:
         return json.loads(encoded)
     except json.JSONDecodeError:
