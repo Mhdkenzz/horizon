@@ -289,8 +289,18 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             profile = load_agent(store, name) if name else None
             if name and profile is None:
                 raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
-            # A profile made read-only since the run started keeps its resumed runs read-only too.
-            return {"run": runtime.resume(run_id, read_only=bool(profile) and profile.get("allow_writes") is False)}
+            # Resume applies the stricter of the saved and current permissions: a profile made read-only or
+            # web-off since the run started keeps its resumed runs that way, for the group members too.
+            members = {}
+            for member in saved.get("agent_profiles") or []:
+                current = load_agent(store, member["name"])
+                if current is None:
+                    raise ValueError(f"Agent profile {member['name']} was deleted; start a new run instead")
+                members[member["name"]] = current
+            return {"run": runtime.resume(
+                run_id, read_only=bool(profile) and profile.get("allow_writes") is False,
+                web_off=bool(profile) and profile.get("allow_web") is False,
+                member_profiles=members)}
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
 

@@ -575,3 +575,20 @@ def test_trusted_executable_refuses_writable_files_including_the_env_override(tm
     monkeypatch.setenv("HORIZON_FAKECURL_PATH", "relative/curl")
     assert tools.trusted_executable("fakecurl") is None
     assert webtools.trusted_executable is tools.trusted_executable
+
+
+def test_compressed_body_refused_and_identity_requested():
+    response = httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"x"))
+    with pytest.raises(ValueError, match="Compressed"):
+        run(webtools._read_capped(response))
+    assert webtools._client().headers["accept-encoding"] == "identity"
+
+
+def test_total_deadline_stops_slow_fetch(mock_net, monkeypatch):
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(5)
+    monkeypatch.setattr(webtools, "_request", slow)
+    monkeypatch.setattr(webtools, "TOTAL_DEADLINE", 0.05)
+    mock_net["install"](lambda request: httpx.Response(200, text="x"))
+    result = run(webtools.web_fetch("https://example.org/"))
+    assert "total time limit" in result["error"]

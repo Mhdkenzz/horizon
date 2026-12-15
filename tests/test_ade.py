@@ -594,3 +594,27 @@ def test_builtin_skill_is_discovered_then_loaded_in_pages(tmp_path):
         detail = finish(client, start(client, content="Use the Horizon CLI to explain thread selection."))
         assert detail["run"]["status"] == "completed"
         assert [step["name"] for step in detail["steps"] if step["kind"] == "tool"] == ["load_skill", "load_skill"]
+
+
+def test_resume_member_checks_use_stricter_permissions():
+    from horizon.runtime import Runtime
+    seen = {}
+
+    class Probe(Runtime):
+        def __init__(self):
+            pass
+
+    import types
+    probe = Probe()
+    probe.store = types.SimpleNamespace(get_run=lambda _id: {"status": "failed", "conversation_id": "c", "model": "m", "mode": "chat", "id": "r"},
+                                        latest_run=lambda _c: {"id": "r"})
+    probe.ledger = types.SimpleNamespace(
+        inputs=lambda _id: {"goal": "g", "provider": None, "task_id": None, "config": {
+            "agent_profiles": [{"name": "a", "config": {"allow_web": True}}, {"name": "b", "config": {}}]}},
+        uncertain_steps=lambda _id: [])
+    probe.start = lambda *a, **k: seen.update(k) or "ok"
+    with pytest.raises(ValueError, match="no longer exists"):
+        probe.resume("r", member_profiles={"a": {}})
+    probe.resume("r", member_profiles={"a": {"allow_web": False}, "b": {"allow_writes": False}})
+    members = {m["name"]: m["config"] for m in seen["config"]["agent_profiles"]}
+    assert members["a"]["allow_web"] is False and members["b"]["allow_writes"] is False

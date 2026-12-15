@@ -189,7 +189,7 @@ class Runtime:
             previous = self._chars_per_token.get(run_id, 3.0)
             self._chars_per_token[run_id] = previous + (measured - previous) / 2
 
-    def resume(self, run_id, *, read_only=False):
+    def resume(self, run_id, *, read_only=False, web_off=False, member_profiles=None):
         run, inputs = self.store.get_run(run_id), self.ledger.inputs(run_id)
         if not run or not inputs or run["status"] not in {"interrupted", "incomplete", "failed", "cancelled"}:
             raise ValueError("Only a stopped run with saved inputs can resume")
@@ -201,7 +201,25 @@ class Runtime:
             names = ", ".join(f"{item['name']} ({item['step_id']})" for item in uncertain[:5])
             raise ValueError("A previous action has an unknown outcome; inspect the workspace and resolve "
                              f"each step as applied or not applied before resuming: {names}")
-        config = {**inputs["config"], "allow_writes": False} if read_only else inputs["config"]
+        config = dict(inputs["config"])
+        if read_only:
+            config["allow_writes"] = False
+        if web_off:
+            config["allow_web"] = False
+        if config.get("agent_profiles"):
+            current = member_profiles or {}
+            members = []
+            for member in config["agent_profiles"]:
+                live = current.get(member["name"])
+                if live is None:
+                    raise ValueError(f"Agent profile {member['name']} no longer exists; start a new run instead")
+                saved = member.get("config") or {}
+                merged = {**saved, "allow_writes": bool(saved.get("allow_writes", True)) and live.get("allow_writes", True) is not False}
+                web = [v for v in (saved.get("allow_web"), live.get("allow_web")) if v is not None]
+                if web:
+                    merged["allow_web"] = all(web)
+                members.append({**member, "config": merged})
+            config["agent_profiles"] = members
         return self.start(run["conversation_id"], inputs["goal"], model=run["model"], mode=run["mode"],
                           provider_id=inputs["provider"], config=config, task_id=inputs["task_id"],
                           parent_id=run_id)

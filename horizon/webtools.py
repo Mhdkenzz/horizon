@@ -28,6 +28,7 @@ MAX_FETCH_CHARS = 20_000
 MAX_DOWNLOAD_BYTES = 2_000_000
 MAX_REDIRECTS = 5
 TIMEOUT = httpx.Timeout(12.0, connect=6.0)
+TOTAL_DEADLINE = 25.0  # Wall-clock limit for one whole fetch/search, whatever the per-operation timeouts say.
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 DDG_URL = "https://html.duckduckgo.com/html/"
@@ -81,7 +82,8 @@ def _pinned_transport() -> httpx.AsyncHTTPTransport:
 def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False,
                              transport=_pinned_transport(),
-                             headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8"})
+                             headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8",
+                                      "Accept-Encoding": "identity"})
 
 
 async def _request(client: httpx.AsyncClient, method: str, url: str, *, data=None, accept: str = "*/*"):
@@ -105,8 +107,18 @@ async def _request(client: httpx.AsyncClient, method: str, url: str, *, data=Non
 
 
 async def _read_capped(response: httpx.Response) -> tuple[bytes, bool]:
+    """Read at most MAX_DOWNLOAD_BYTES of raw wire bytes; compressed bodies are refused (no bombs)."""
+    encoding = response.headers.get("content-encoding", "").strip().casefold()
+    if encoding and encoding != "identity":
+        raise ValueError(f"Compressed response ({encoding}) refused; identity encoding was requested")
     chunks, size, capped = [], 0, False
-    async for chunk in response.aiter_bytes():
+    try:  # Only a response that was already buffered (not a live wire stream) has readable content.
+        buffered = response.content
+    except httpx.ResponseNotRead:
+        buffered = None
+    if buffered is not None:
+        return buffered[:MAX_DOWNLOAD_BYTES], len(buffered) > MAX_DOWNLOAD_BYTES
+    async for chunk in response.aiter_raw():
         size += len(chunk)
         if size > MAX_DOWNLOAD_BYTES:
             chunks.append(chunk[:len(chunk) - (size - MAX_DOWNLOAD_BYTES)])
@@ -330,7 +342,7 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
     results: list[dict[str, str]] = []
     failure = ""
     try:
-        async with _client() as client:
+        async with asyncio.timeout(TOTAL_DEADLINE), _client() as client:
             response, _ = await _request(client, "POST", DDG_URL, data={"q": query, "kl": "wt-wt"},
                                          accept="text/html")
             try:
@@ -341,7 +353,7 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
                 results = parse_search_results(body.decode(response.encoding or "utf-8", "replace"), max_results)
             else:
                 failure = f"search endpoint returned HTTP {response.status_code}"
-    except (httpx.HTTPError, OSError, ValueError) as exc:
+    except (httpx.HTTPError, OSError, ValueError, TimeoutError) as exc:
         failure = str(exc).strip() or type(exc).__name__
     if not results:
         try:
@@ -365,6 +377,13 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
 
 
 async def web_fetch(url: Any, max_chars: Any = None, start: Any = None) -> dict[str, Any]:
+    try:
+        return await _web_fetch(url, max_chars, start)
+    except TimeoutError:
+        return {"error": f"Fetch exceeded the {TOTAL_DEADLINE:g}s total time limit", "url": str(url)[:300]}
+
+
+async def _web_fetch(url: Any, max_chars: Any, start: Any) -> dict[str, Any]:
     url = _tools._normalize_public_url(url)
     if max_chars is None:
         max_chars = DEFAULT_FETCH_CHARS
@@ -374,7 +393,7 @@ async def web_fetch(url: Any, max_chars: Any = None, start: Any = None) -> dict[
         start = 0
     if type(start) is not int or start < 0:
         raise ValueError("start must be a non-negative integer")
-    async with _client() as client:
+    async with asyncio.timeout(TOTAL_DEADLINE), _client() as client:
         response, final_url = await _request(client, "GET", url,
                                              accept="text/html,text/plain,application/json;q=0.9,*/*;q=0.1")
         try:
