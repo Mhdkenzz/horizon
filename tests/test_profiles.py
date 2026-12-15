@@ -595,3 +595,32 @@ def test_idle_timeout_longer_than_the_effective_timeout_fails_at_provider_setup(
     env = _profile_env(tmp_path, idle_timeout=100)
     with pytest.raises(ValueError, match="idle_timeout"):
         _streaming_provider([], env=env, timeout=30)  # An explicit timeout shorter than the idle timeout.
+
+
+def test_empty_keep_alive_falls_back_to_the_default(tmp_path):
+    from dataclasses import replace
+    bodies = []
+    ok = _ndjson({"message": {"content": "hi"}, "done": True})
+    provider = _streaming_provider([(0, ok)], env=_profile_env(tmp_path, keep_alive="5m"), bodies=bodies)
+    provider.profile = replace(provider.profile, keep_alive="")  # config rejects "", so set it directly
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert bodies[0]["keep_alive"] == "30m"
+
+
+def test_byte_stream_generator_is_closed_when_done_ends_reading_early():
+    closed = []
+
+    class Tracked(_SlowStream):
+        async def __aiter__(self):
+            try:
+                async for data in super().__aiter__():
+                    yield data
+            finally:
+                closed.append(True)
+
+    done = _ndjson({"message": {"content": "hi"}, "done": True})
+    parts = [(0, done + b'{"message": {"content": "late"}}\n'), (0, b"more")]
+    provider = Provider("ollama", model="m:123b", env={}, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=Tracked(parts))))
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert closed == [True]
