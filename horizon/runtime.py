@@ -20,7 +20,7 @@ from .coding import CodingTools, git, schema
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
 from .learning import improve_draft, propose_skill
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
-from .store import Store
+from .store import Store, skill_gate_valid
 from .textcalls import parse_text_tool_calls
 
 
@@ -519,8 +519,8 @@ class Runtime:
         skills = search(content, limit=3) or []
         selected = []
         for skill in skills[:3]:
-            if skill.get("status") != "active":
-                continue
+            if skill.get("status") != "active" or not skill_gate_valid(skill):
+                continue  # an active skill whose gate record is for other text never reaches the model
             item = {key: str(skill.get(key, ""))[:limit] for key, limit in
                     (("id", 100), ("title", 200), ("description", 2_000), ("instructions", 20_000))}
             if item["id"]:

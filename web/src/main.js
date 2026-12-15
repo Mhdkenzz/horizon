@@ -997,10 +997,11 @@ async function submitEpisodeOutcome(episode, outcome) {
 async function changeSkillStatus(id, status) {
   try { await api.updateSkill(id, { status }); state.skillsLoaded = false; await loadSkills(true); }
   catch (error) {
-    // A draft or rejected skill that has not passed the eval gate needs a deliberate override.
-    if (status === "active" && /eval gate/.test(error.message) && window.confirm("This skill has not passed the eval gate. Activate it anyway? The override is recorded on the skill.")) {
+    // A skill that has not passed the eval gate for its current text is refused with 409; activating it
+    // anyway needs a deliberate override.
+    if (status === "active" && error.status === 409 && window.confirm("This skill has not passed the eval gate. Activate it anyway? The override is recorded on the skill.")) {
       try { await api.updateSkill(id, { status, force: true }); state.skillsLoaded = false; await loadSkills(true); return; }
-      catch (forced) { error = forced; }
+      catch (forced) { showNotice(`Could not update skill status: ${forced.message}`); return; }
     }
     showNotice(`Could not update skill status: ${error.message}`);
   }

@@ -194,7 +194,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 await asyncio.wait_for(rewrite(run_id, skill), timeout=REWRITE_SECONDS)
             except asyncio.CancelledError:
                 raise
-            except BaseException as exc:
+            except Exception as exc:
                 logging.getLogger("horizon.api").warning("Skill draft rewrite failed for run %s: %s", run_id,
                                                          type(exc).__name__)
         task = asyncio.create_task(job())
@@ -775,15 +775,16 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                        "rejected": {"rejected", "active"}}
             if body["status"] not in allowed.get(existing.get("status"), set()):
                 raise HTTPException(422, "Invalid skill status transition")
-        if body.get("status") == "active" and existing.get("status") in {"draft", "rejected"}:
-            # A skill reaches the model only after it has passed the eval gate for exactly this text,
-            # unless the user deliberately forces it (recorded on the skill).
+        edited = any(key in body and body[key] != existing.get(key) for key in SKILL_FIELDS)
+        if body.get("status") == "active" and (existing.get("status") != "active" or edited):
+            # Every way into active (draft, rejected or paused, or an edit of an active skill) needs a gate
+            # record for exactly this text, unless the user deliberately forces it (recorded on the skill).
             merged = {**existing, **{key: body[key] for key in SKILL_FIELDS if key in body}}
             try:
                 gate = json.loads(existing.get("gate") or "null")
             except ValueError:
                 gate = None
-            passed = isinstance(gate, dict) and gate.get("decision") == "activated" \
+            passed = isinstance(gate, dict) and gate.get("decision") in ("activated", "forced") \
                 and gate.get("skill_hash") == skill_hash(merged)
             if force:
                 updated = store.force_activate_skill(skill_id, {key: body[key] for key in SKILL_FIELDS if key in body})

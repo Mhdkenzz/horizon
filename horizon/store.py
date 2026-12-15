@@ -31,6 +31,27 @@ def skill_hash(skill: dict[str, Any]) -> str:
     """Fingerprint of what a skill tells the model: a gate decision is only valid for this exact text."""
     text = json.dumps([skill.get("title"), skill.get("description"), skill.get("instructions")], ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def skill_gate_valid(skill: dict[str, Any]) -> bool:
+    """Whether a skill's recorded gate allows it to reach the model in its current text.
+
+    A gate record must be an "activated" or "forced" decision for exactly this text (skill_hash). A skill with
+    no gate record at all is grandfathered: it was activated before the eval gate existed (or seeded by the
+    harness), and its text cannot have changed unnoticed, because any later text edit drops it to draft and
+    clears the gate. A malformed or stale record is never valid.
+    """
+    raw = skill.get("gate")
+    if raw is None or raw == "":
+        return True
+    try:
+        gate = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return False
+    return isinstance(gate, dict) and gate.get("decision") in ("activated", "forced") \
+        and gate.get("skill_hash") == skill_hash(skill)
+
+
 MEMORY_STOP_WORDS = set("a an and are can could did do does for from how i in is it me of on or please should that the to was what when where which who will with would you your".split())
 
 
@@ -163,8 +184,7 @@ class Store:
             if (any(row["name"] == "evidence_episode_id" and row["notnull"] for row in skill_columns)
                     or "'rejected'" not in skill_sql or "provenance" not in skill_sql):
                 # Rebuild once: older tables lack the 'rejected' status and the provenance/gate columns.
-                shared = ", ".join(row["name"] for row in skill_columns
-                                   if row["name"] not in ("provenance", "gate"))
+                shared = ", ".join(row["name"] for row in skill_columns)  # every existing column, incl. provenance, gate
                 conn.executescript(f"""
                     BEGIN IMMEDIATE;
                     DROP TABLE IF EXISTS skills_fts;
@@ -918,13 +938,21 @@ class Store:
         fields = {"title": title, "description": description, "instructions": instructions, "status": status}
 
         def update(conn):
-            if not conn.execute("SELECT 1 FROM skills WHERE id = ?", (id,)).fetchone():
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row:
                 return None
             assignments, values = [], []
             for key, value in fields.items():
                 if value is not None:
                     assignments.append(f"{key} = ?")
                     values.append(str(value) if key != "status" else value)
+            # A text change to a skill that is not a draft invalidates whatever tested it: it goes back to
+            # draft with its gate cleared (an explicit status in the same call is the caller's decision).
+            if status is None and row["status"] != "draft" and any(
+                    value is not None and str(value) != row[key]
+                    for key, value in fields.items() if key != "status"):
+                assignments.extend(("status = ?", "gate = ?"))
+                values.extend(("draft", None))
             if assignments:
                 assignments.append("updated_at = ?")
                 values.extend((now, id))

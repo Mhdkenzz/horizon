@@ -205,35 +205,6 @@ def test_set_skill_gate_is_compare_and_set():
     assert store.set_skill_gate("s1", "active", {"decision": "activated"}, expect_status="draft")["status"] == "active"
 
 
-def test_gate_refuses_a_target_that_cannot_load_skills(monkeypatch):
-    store, _, _ = make_store()
-    seed_skill(store)
-
-    class Profile:
-        tools_allow = ("read_file", "apply_patch")
-
-    class Registry:
-        codex = None
-
-        def resolve(self, provider, model):
-            return type("P", (), {"profile": Profile()})()
-
-    async def fake(*args, **options):
-        raise AssertionError("must not run")
-
-    monkeypatch.setattr(skillgate, "evaluate", fake)
-    with pytest.raises(ValueError, match="load_skill"):
-        asyncio.run(skillgate.gate_skill(store, "s1", suite_for("a"), "p:m", registry=Registry()))
-    Profile.tools_allow = ("read_file", "load_skill")
-
-    async def ok(suite, targets, **options):
-        return report({"a": 1.0 if options.get("extra_skills") else 0.0}, repeat=options["repeat"])
-
-    monkeypatch.setattr(skillgate, "evaluate", ok)
-    assert asyncio.run(skillgate.gate_skill(store, "s1", suite_for("a"), "p:m", registry=Registry(),
-                                            repeat=3))["decision"] == "activated"
-
-
 class Writer:
     def __init__(self, text=None, error=False):
         self.text, self.error = text, error
@@ -428,3 +399,85 @@ def test_a_rewrite_never_overwrites_edits_made_meanwhile():
     store.update_skill(skill["id"], instructions="1. my own careful edit")
     assert asyncio.run(improve_draft(store, skill, episode, Writer(GOOD))) is None
     assert store.get_skill(skill["id"])["instructions"] == "1. my own careful edit"
+
+
+# ---- edits and resumes cannot bypass the gate ----
+
+def _gated_active(client, store):
+    sid = new_skill(store)
+    store.set_skill_gate(sid, "active", {"decision": "activated", "skill_hash": skill_hash(store.get_skill(sid))})
+    return sid, f"/api/skills/{sid}"
+
+
+def test_editing_an_active_or_paused_skill_returns_it_to_draft_and_clears_the_gate(tmp_path):
+    client, store, _ = api_client(tmp_path)
+    for status in ("active", "paused"):
+        sid, url = _gated_active(client, store)
+        store.update_skill(sid, status=status)
+        for field in ("title", "description", "instructions"):
+            sid2, url2 = _gated_active(client, store)
+            store.update_skill(sid2, status=status)
+            assert client.patch(url2, json={field: "something different"}).status_code == 200
+            skill = store.get_skill(sid2)
+            assert skill["status"] == "draft" and skill["gate"] is None, (status, field)
+            assert client.patch(url2, json={"status": "active"}).status_code == 409
+
+
+def test_paused_to_active_requires_a_gate_for_the_current_text(tmp_path):
+    client, store, _ = api_client(tmp_path)
+    sid = new_skill(store)
+    store.update_skill(sid, status="paused")  # no gate record at all
+    url = f"/api/skills/{sid}"
+    assert client.patch(url, json={"status": "active"}).status_code == 409
+    # A stale record (for other text) is refused too, and an edit in the same request does not slip through.
+    store.set_skill_gate(sid, "paused", {"decision": "activated", "skill_hash": "0" * 64})
+    assert client.patch(url, json={"status": "active"}).status_code == 409
+    store.set_skill_gate(sid, "paused", {"decision": "activated", "skill_hash": skill_hash(store.get_skill(sid))})
+    assert client.patch(url, json={"status": "active", "title": "other"}).status_code == 409
+    assert client.patch(url, json={"status": "active"}).status_code == 200
+
+
+def test_runtime_skips_active_skills_whose_gate_hash_is_stale_but_keeps_legacy_ones(tmp_path):
+    from horizon.store import skill_gate_valid
+    store, _, _ = make_store(tmp_path)
+    legacy = store.create_skill("Legacy", "d", "text")["id"]
+    store.update_skill(legacy, status="active")  # no gate record: grandfathered
+    assert skill_gate_valid(store.get_skill(legacy))
+    gated = store.create_skill("Gated", "d", "text")["id"]
+    store.set_skill_gate(gated, "active", {"decision": "activated", "skill_hash": skill_hash(store.get_skill(gated))})
+    assert skill_gate_valid(store.get_skill(gated))
+    stale = store.create_skill("Stale", "d", "text")["id"]
+    store.set_skill_gate(stale, "active", {"decision": "activated", "skill_hash": "f" * 64})
+    assert not skill_gate_valid(store.get_skill(stale))
+    # A direct text edit to an active skill drops it to draft, so it cannot stay active with a stale gate.
+    store.update_skill(gated, instructions="new text")
+    assert store.get_skill(gated)["status"] == "draft"
+
+    from horizon.runtime import Runtime
+    runtime = Runtime.__new__(Runtime)
+    runtime.store, runtime._run_skills, runtime._event = store, {}, lambda *a, **k: None
+    store.update_skill(stale, status="active")
+    selected = asyncio.run(runtime._retrieve_skills("r1", "text"))
+    assert {item["id"] for item in selected} == {legacy}
+
+
+def test_skills_table_rebuild_keeps_provenance_and_gate(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite3"
+    Store(path)
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        DROP TABLE IF EXISTS skills_fts;
+        DROP TABLE skills;
+        CREATE TABLE skills (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
+            instructions TEXT NOT NULL, evidence_episode_id TEXT,
+            status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused')),
+            success_count INTEGER NOT NULL DEFAULT 0, failure_count INTEGER NOT NULL DEFAULT 0,
+            last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, provenance TEXT, gate TEXT);
+        INSERT INTO skills(id,title,description,instructions,status,created_at,updated_at,provenance,gate)
+        VALUES ('s','t','d','i','active','c','u','deterministic','{"decision": "forced"}');
+    """)
+    conn.commit()
+    conn.close()
+    skill = Store(path).get_skill("s")
+    assert skill["provenance"] == "deterministic" and skill["gate"] == '{"decision": "forced"}'

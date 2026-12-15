@@ -78,16 +78,6 @@ def check_baseline(baseline: Any, name: str, task_names: list[str], repeat: int,
         raise ValueError("Baseline is not comparable: " + "; ".join(problems))
 
 
-async def _blocks_load_skill(registry: Any, provider: str, model: str) -> bool:
-    """True when the target's profile allowlists tools without load_skill, so a skill could never be read."""
-    try:
-        profile = getattr(registry.resolve(provider, model), "profile", None)
-    except Exception:  # An unconfigurable target is reported by its attempts.
-        return False
-    allowed = getattr(profile, "tools_allow", None)
-    return allowed is not None and "load_skill" not in allowed
-
-
 async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("easy",), repeat: int = DEFAULT_REPEAT,
                      jobs: int = 1, registry=None, baseline: str | Path | dict | None = None, min_gain: float = 0.0,
                      max_regressions: int = 0, min_extra_passes: int = MIN_EXTRA_PASSES,
@@ -122,9 +112,6 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
         from .providers import ProviderRegistry
         registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
     try:
-        if await _blocks_load_skill(registry, provider, model):
-            raise ValueError(f"{name}'s profile limits its tools (tools_allow) and does not include load_skill, "
-                             "so it could never read a skill; add load_skill to the profile before gating")
         options = {"registry": registry, "repeat": repeat, "jobs": jobs}
         if baseline is not None:
             check_baseline(baseline, name, task_names, repeat, {"skills": True, "memories": True})
