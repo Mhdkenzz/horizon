@@ -3,11 +3,20 @@
 Each attempt gets a fresh Git repository, database and worktree, so attempts cannot see each other.
 A run's own verdict is reported next to an independent grading check that the model never sees.
 The grade command only reports values, as JSON on its last line of output; Horizon compares them with
-the task's expected values outside the sandbox. The grade runs under a small bootstrap (``_BOOTSTRAP``)
-that swallows everything the grader and the code under test print, and reports only the grader's final
-line, tagged with a per-attempt random nonce that is handed over through a pipe and never appears in the
-environment, argv or on disk. Output without the nonce, including fake JSON printed by candidate code,
-is ignored. Forging a grade therefore takes deliberate introspection of the bootstrap's memory, not a print.
+the task's expected values outside the sandbox, and the expected values never enter the sandbox.
+The grade runs as a separate process under a supervisor (``_BOOTSTRAP``). The supervisor is non-dumpable,
+gets a per-attempt random nonce through a pipe that it drains and closes (the nonce is in no argv,
+environment, file or open descriptor of the grader), starts the grader as a fresh interpreter whose output
+goes only to pipes the supervisor holds, and reports the grader's final stdout line tagged with the nonce.
+Output without the nonce is ignored.
+
+What this guarantees: code under test, and the grader itself, cannot learn the nonce or reach the real
+output channel (no shared frames or memory, no /proc/<ppid> memory, environment or descriptors, no
+inherited descriptors), so it cannot print or write a fake verdict past the supervisor. What it does not:
+the grader process still decides what it prints, so code it imports can change its final line (for
+instance by printing a value and exiting 0). That only matters if the code knows the expected values,
+which are hidden from the model. A process of the same user can also kill the supervisor, which yields
+no verdict, never a pass.
 
 Tasks carry tags (category, difficulty, family) for per-category scores, an optional reference
 solution that ``check_suite`` uses to prove each task is solvable and not already solved, and optional
@@ -62,44 +71,138 @@ def load_suite(path=None) -> dict[str, Any]:
     return validate_suite(json.loads(Path(path or BUILTIN_SUITE).read_text(encoding="utf-8")))
 
 
-# Runs inside the grade sandbox. Stage 1 receives the nonce as an argument, passes it to a fresh process
-# through a pipe it then closes, so the running grader finds it in neither argv, environment nor /proc.
-# Stage 2 hides the real stdout, captures everything printed, runs the grader, and reports only its last
-# line with the nonce. Any early exit (including sys.exit(0) during an import) reports nothing.
-_BOOTSTRAP = r"""
-import io, os, sys
-def _stage1(argv):
-    read, write = os.pipe()
-    os.write(write, argv[1].encode()); os.close(write); os.set_inheritable(read, True)
-    os.execv(sys.executable, [sys.executable, "-c", sys.orig_argv[2], "--stage2", str(read), *argv[2:]])
-def _stage2(argv):
-    nonce = os.read(int(argv[2]), 4096).decode(); os.close(int(argv[2]))
-    real = os.dup(1); os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
-    command = argv[3:]
+# Two programs run inside the grade sandbox.
+#
+# The supervisor (``_SUPERVISOR``, started with ``python3 -I`` so nothing in the repository can shadow its
+# imports) is the only holder of the nonce:
+#   1. it marks itself non-dumpable (prctl PR_SET_DUMPABLE=0), so other processes of the same user cannot read
+#      its memory, environment or descriptors through /proc/<pid>/{mem,environ,fd} or ptrace it;
+#   2. it reads the nonce from an inherited pipe (argv holds only the descriptor number), drains and closes it;
+#   3. it starts the grader as a brand-new interpreter process (subprocess, close_fds, stdin from /dev/null,
+#      stdout and stderr on pipes only it reads), so code under test shares no memory, frames or descriptors
+#      with it, and the nonce is in no child argv, environment, file or pipe;
+#   4. it keeps only the tail of the grader's output (bounded memory) and, when the grader exits 0, writes
+#      the grader's last stdout line tagged with the nonce to its own stdout. Any other outcome reports nothing.
+# The runner (``_RUNNER``) is the grader process's entry point: it captures what the grader prints, runs the
+# command (-c code, -m module or script) and ends with os._exit after one final write, so atexit hooks and
+# early sys.exit calls in the code under test cannot print after, or instead of, the grader's final line.
+# The runner holds no secret and no descriptor beyond stdio; stdout is a pipe to the supervisor alone.
+_RUNNER = r"""
+import io, os, sys, traceback
+def run(kind, rest):
     capture = sys.stdout = io.StringIO()
     namespace = {"__name__": "__main__"}
     try:
-        if command[0] == "-c":
-            sys.argv = ["-c", *command[2:]]
-            exec(compile(command[1], "<string>", "exec"), namespace)
+        import runpy
+        if kind == "-c":
+            sys.argv = ["-c", *rest[1:]]
+            exec(compile(rest[0], "<string>", "exec"), namespace)
+        elif kind == "-m":
+            sys.argv = list(rest)
+            runpy.run_module(rest[0], run_name="__main__", alter_sys=True)
         else:
-            import runpy
-            sys.argv = list(command)
-            runpy.run_path(command[0], run_name="__main__")
+            sys.argv = list(rest)
+            sys.path.insert(0, os.path.dirname(os.path.abspath(rest[0])))
+            runpy.run_path(rest[0], run_name="__main__")
     except BaseException:
+        sys.stdout = sys.__stderr__
+        traceback.print_exc()
         os._exit(1)
     lines = capture.getvalue().strip().splitlines()
-    os.write(real, ("\n" + nonce + " " + (lines[-1] if lines else "") + "\n").encode())
+    os.write(1, ("\n" + (lines[-1] if lines else "") + "\n").encode())
     os._exit(0)
-_stage2(sys.argv) if sys.argv[1:2] == ["--stage2"] else _stage1(sys.argv)
+run(sys.argv[1], sys.argv[2:])
 """
 
+_SUPERVISOR = r"""
+import ctypes, os, selectors, subprocess, sys
+OUT_CAP, ERR_CAP, LINE_CAP = 262144, 16384, 65536
+def split(args):
+    index = 0
+    while index < len(args):
+        if args[index] in ("-c", "-m"):
+            return args[:index], args[index], args[index + 1:]
+        if args[index] in ("-W", "-X"):
+            index += 1
+        elif not args[index].startswith("-") or args[index] == "-":
+            return args[:index], "script", args[index:]
+        index += 1
+    os._exit(1)
+def main():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0
+    if libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_GET_DUMPABLE: refuse to hold the nonce if this did not stick
+        os._exit(1)
+    fd = int(sys.argv[1])
+    nonce = os.read(fd, 4096).decode()
+    os.close(fd)
+    flags, kind, rest = split(sys.argv[2:])
+    proc = subprocess.Popen([sys.executable, *flags, "-c", RUNNER, kind, *rest], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+    tails = {proc.stdout: b"", proc.stderr: b""}
+    caps = {proc.stdout: OUT_CAP, proc.stderr: ERR_CAP}
+    selector = selectors.DefaultSelector()
+    for stream in tails:
+        os.set_blocking(stream.fileno(), False)
+        selector.register(stream, selectors.EVENT_READ)
+    def pump(timeout):
+        for key, _ in selector.select(timeout):
+            try:
+                chunk = os.read(key.fd, 65536)
+            except BlockingIOError:
+                continue
+            if chunk:
+                tails[key.fileobj] = (tails[key.fileobj] + chunk)[-caps[key.fileobj]:]
+            else:
+                selector.unregister(key.fileobj)
+    while proc.poll() is None and selector.get_map():
+        pump(0.2)
+    code = proc.wait()
+    for _ in range(64):  # what the grader left in the pipes; stray grandchildren holding them open are ignored
+        if not selector.get_map():
+            break
+        pump(0)
+    if tails[proc.stderr]:
+        os.write(2, tails[proc.stderr])
+    if code != 0:
+        os._exit(1)
+    lines = tails[proc.stdout].decode("utf-8", "replace").strip().splitlines()
+    last = lines[-1] if lines and len(lines[-1]) <= LINE_CAP else ""
+    data = ("\n" + nonce + " " + last + "\n").encode()
+    while data:
+        data = data[os.write(1, data):]
+    os._exit(0)
+main()
+"""
+_BOOTSTRAP = f"RUNNER = {_RUNNER!r}\n" + _SUPERVISOR
 
-def _bootstrap_command(command, nonce):
-    """Wrap a Python grade command so its verdict arrives only on the nonce-tagged line."""
-    if command[0] not in ("python", "python3") or len(command) < 2:
-        raise ValueError("grade must be a python3 command")
-    return ["python3", "-c", _BOOTSTRAP, nonce, *command[1:]]
+
+def _grade_command_problem(command):
+    """Why a grade command cannot run under the supervisor, or None. Supports -c code, -m module, a
+    script path, and interpreter flags such as -u or -I."""
+    if not isinstance(command, list) or len(command) < 2 or command[0] not in ("python", "python3"):
+        return "grade must be a python3 command"
+    args, index = command[1:], 0
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-c", "-m"):
+            return None if index + 1 < len(args) and args[index + 1] else f"{arg} needs an argument"
+        if arg in ("-W", "-X"):
+            index += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            index += 1
+            continue
+        return None if arg != "-" else "grade cannot read its program from standard input"
+    return "grade needs -c code, -m module or a script path"
+
+
+def _bootstrap_command(command, nonce_fd):
+    """Wrap a Python grade command in the supervisor; the nonce reaches it through descriptor ``nonce_fd``."""
+    problem = _grade_command_problem(command)
+    if problem:
+        raise ValueError(problem)
+    return ["python3", "-I", "-c", _BOOTSTRAP, str(nonce_fd), *command[1:]]
 
 
 def _verdict(grading, nonce):
@@ -117,17 +220,31 @@ def _verdict(grading, nonce):
 async def _run_grader(task, directory):
     """Grade the files in ``directory``; return (grading result, reported value, found)."""
     nonce = secrets.token_hex(16)
-    grading = await CodingTools(directory, _bootstrap_command(task["grade"], nonce), 120,
-                                sandbox=sandbox_profile(task.get("sandbox"))).execute(
-        "run_verification", {"criteria": []})
+    read, write = os.pipe()
+    try:
+        os.write(write, nonce.encode())
+        os.close(write)
+        write = None
+        tools = CodingTools(directory, _bootstrap_command(task["grade"], read), 120,
+                            sandbox=sandbox_profile(task.get("sandbox")))
+        tools.extra_fds = (read,)
+        grading = await tools.execute("run_verification", {"criteria": []})
+    finally:
+        os.close(read)
+        if write is not None:
+            os.close(write)
     value, found = _verdict(grading, nonce)
     return grading, value, found
+
+
+# Git metadata and files that change how Git behaves; .gitignore and .github are ordinary files.
+_GIT_METADATA = {".git", ".gitattributes", ".gitmodules"}
 
 
 def _valid_files(files) -> bool:
     return isinstance(files, dict) and all(
         isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts
-        and not any(part.startswith(".git") for part in Path(path).parts) and isinstance(text, str)
+        and not any(part in _GIT_METADATA for part in Path(path).parts) and isinstance(text, str)
         for path, text in files.items())
 
 
@@ -179,7 +296,10 @@ def validate_suite(suite) -> dict[str, Any]:
         except (TypeError, ValueError):
             raise ValueError(f"{task['name']}: expect must be plain JSON, without NaN or infinity") from None
         command_args(task["verification"])
-        _bootstrap_command(command_args(task["grade"]), "x")
+        try:
+            _bootstrap_command(command_args(task["grade"]), 0)
+        except ValueError as exc:
+            raise ValueError(f"{task['name']}: {exc}") from None
         sandbox_profile(task.get("sandbox"))
         budgets_for("coding", task.get("budgets", {}))
     return suite
@@ -362,10 +482,6 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
     a candidate skill list into every attempt. ``jobs`` attempts run at once; the report's order does not
     depend on which finishes first.
     """
-    owns_registry = registry is None
-    if registry is None:
-        from .providers import ProviderRegistry
-        registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
     if not 1 <= repeat <= 20:
         raise ValueError("repeat must be between 1 and 20")
     if not 1 <= jobs <= 64:
@@ -373,6 +489,11 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
     extra_skills = _skills(list(extra_skills), "extra skills")
     suite = validate_suite(suite)
     targets = [parse_target(item) if isinstance(item, str) else tuple(item) for item in targets]
+    # Everything is validated before a registry exists, so a bad argument cannot leak one.
+    owns_registry = registry is None
+    if registry is None:
+        from .providers import ProviderRegistry
+        registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
     attempts = []
     owner = tempfile.TemporaryDirectory(prefix="horizon-eval-") if workdir is None else None
     base = Path(owner.name if owner else workdir)
