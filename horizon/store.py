@@ -36,19 +36,18 @@ def skill_hash(skill: dict[str, Any]) -> str:
 def skill_gate_valid(skill: dict[str, Any]) -> bool:
     """Whether a skill's recorded gate allows it to reach the model in its current text.
 
-    A gate record must be an "activated" or "forced" decision for exactly this text (skill_hash). A skill with
-    no gate record at all is grandfathered: it was activated before the eval gate existed (or seeded by the
-    harness), and its text cannot have changed unnoticed, because any later text edit drops it to draft and
-    clears the gate. A malformed or stale record is never valid.
+    A gate record must be an "activated", "forced" or "legacy" decision for exactly this text (skill_hash).
+    "legacy" is written by the migration for skills that were active or paused before the eval gate existed.
+    A skill with no gate record, or a malformed or stale one, is never valid.
     """
     raw = skill.get("gate")
     if raw is None or raw == "":
-        return True
+        return False
     try:
         gate = json.loads(raw) if isinstance(raw, str) else raw
     except ValueError:
         return False
-    return isinstance(gate, dict) and gate.get("decision") in ("activated", "forced") \
+    return isinstance(gate, dict) and gate.get("decision") in ("activated", "forced", "legacy") \
         and gate.get("skill_hash") == skill_hash(skill)
 
 
@@ -195,6 +194,14 @@ class Store:
                     CREATE INDEX skills_status_idx ON skills(status, created_at DESC, id);
                     COMMIT;
                 """)
+            # Skills that were active or paused before the eval gate existed get an explicit "legacy" gate record
+            # for their current text; from here on a missing gate record is invalid for runtime use.
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute("SELECT * FROM skills WHERE gate IS NULL AND status IN ('active','paused')").fetchall():
+                conn.execute("UPDATE skills SET gate = ? WHERE id = ? AND gate IS NULL",
+                             (json.dumps({"decision": "legacy", "skill_hash": skill_hash(dict(row)),
+                                          "reason": "active or paused before the eval gate existed"}), row["id"]))
+            conn.execute("COMMIT")
             try:
                 conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, content='memories', content_rowid='rowid')")
                 conn.executescript("""
@@ -931,7 +938,10 @@ class Store:
             return [dict(row) for row in rows]
 
     def update_skill(self, id: str, title: str | None = None, description: str | None = None,
-                     instructions: str | None = None, status: str | None = None) -> dict[str, Any] | None:
+                     instructions: str | None = None, status: str | None = None, *,
+                     require_gate: bool = False) -> dict[str, Any] | None:
+        """Update a skill. With ``require_gate`` a write that leaves the skill active is refused (ValueError)
+        unless its gate record is valid for the resulting text, checked in the same transaction as the write."""
         if status is not None and status not in SKILL_STATUSES:
             raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         now = _now()
@@ -957,7 +967,10 @@ class Store:
                 assignments.append("updated_at = ?")
                 values.extend((now, id))
                 conn.execute(f"UPDATE skills SET {', '.join(assignments)} WHERE id = ?", values)
-            return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+            result = dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+            if require_gate and status == "active" and not skill_gate_valid(result):
+                raise ValueError("This skill has not passed the eval gate for its current text.")  # rolls back
+            return result
 
         return self._transaction(update)
 

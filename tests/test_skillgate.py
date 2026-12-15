@@ -441,8 +441,14 @@ def test_runtime_skips_active_skills_whose_gate_hash_is_stale_but_keeps_legacy_o
     from horizon.store import skill_gate_valid
     store, _, _ = make_store(tmp_path)
     legacy = store.create_skill("Legacy", "d", "text")["id"]
-    store.update_skill(legacy, status="active")  # no gate record: grandfathered
-    assert skill_gate_valid(store.get_skill(legacy))
+    paused = store.create_skill("Paused", "d", "text")["id"]
+    store.update_skill(legacy, status="active")
+    store.update_skill(paused, status="active")
+    store.update_skill(paused, status="paused")
+    assert not skill_gate_valid(store.get_skill(legacy))  # a missing gate record is invalid at runtime
+    store = Store(tmp_path / "s.sqlite3")  # reopening migrates active and paused skills to an explicit legacy gate
+    assert json.loads(store.get_skill(legacy)["gate"])["decision"] == "legacy"
+    assert skill_gate_valid(store.get_skill(legacy)) and skill_gate_valid(store.get_skill(paused))
     gated = store.create_skill("Gated", "d", "text")["id"]
     store.set_skill_gate(gated, "active", {"decision": "activated", "skill_hash": skill_hash(store.get_skill(gated))})
     assert skill_gate_valid(store.get_skill(gated))
@@ -481,3 +487,16 @@ def test_skills_table_rebuild_keeps_provenance_and_gate(tmp_path):
     conn.close()
     skill = Store(path).get_skill("s")
     assert skill["provenance"] == "deterministic" and skill["gate"] == '{"decision": "forced"}'
+
+
+def test_require_gate_checks_inside_the_write_and_legacy_paused_skill_resumes(tmp_path):
+    store, _, _ = make_store(tmp_path)
+    ident = store.create_skill("T", "d", "text")["id"]
+    with pytest.raises(ValueError):
+        store.update_skill(ident, status="active", require_gate=True)
+    assert store.get_skill(ident)["status"] == "draft"
+    store.set_skill_gate(ident, "draft", {"decision": "legacy", "skill_hash": skill_hash(store.get_skill(ident))})
+    with pytest.raises(ValueError):  # text changed in the same call: the old record no longer matches
+        store.update_skill(ident, instructions="other", status="active", require_gate=True)
+    assert store.get_skill(ident)["instructions"] == "text"
+    assert store.update_skill(ident, status="active", require_gate=True)["status"] == "active"

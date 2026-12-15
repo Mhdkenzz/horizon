@@ -779,23 +779,18 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if body.get("status") == "active" and (existing.get("status") != "active" or edited):
             # Every way into active (draft, rejected or paused, or an edit of an active skill) needs a gate
             # record for exactly this text, unless the user deliberately forces it (recorded on the skill).
-            merged = {**existing, **{key: body[key] for key in SKILL_FIELDS if key in body}}
-            try:
-                gate = json.loads(existing.get("gate") or "null")
-            except ValueError:
-                gate = None
-            passed = isinstance(gate, dict) and gate.get("decision") in ("activated", "forced") \
-                and gate.get("skill_hash") == skill_hash(merged)
             if force:
                 updated = store.force_activate_skill(skill_id, {key: body[key] for key in SKILL_FIELDS if key in body})
                 if updated is None:
                     raise HTTPException(404, "Skill not found")
                 return {"skill": updated}
-            if not passed:
-                raise HTTPException(409, "This skill has not passed the eval gate for its current text. Run "
-                                         "`horizon skills gate`, or activate it deliberately with force=true "
-                                         "(`horizon skill activate ID --force`).")
-        updated = store.update_skill(skill_id, **body)
+        try:
+            updated = store.update_skill(skill_id, require_gate=True, **body)
+        except ValueError:
+            # The gate check runs inside the write's transaction, so a concurrent edit cannot slip past it.
+            raise HTTPException(409, "This skill has not passed the eval gate for its current text. Run "
+                                     "`horizon skills gate`, or activate it deliberately with force=true "
+                                     "(`horizon skill activate ID --force`).")
         if updated is None:
             raise HTTPException(404, "Skill not found")
         return {"skill": updated}

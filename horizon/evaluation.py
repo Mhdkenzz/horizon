@@ -54,7 +54,7 @@ from typing import Any
 from .coding import CodingTools, Workspaces, command_args, git, sandbox_profile
 from .ledger import Ledger, budgets_for
 from .runtime import Runtime
-from .store import Store
+from .store import Store, skill_hash
 from .tools import Toolbox
 
 SUITES_DIRECTORY = Path(__file__).parent / "evals"
@@ -432,8 +432,10 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         seeded.append(store.add_memory(item["content"], scope="project", source="user",
                                        repository_id=repository["id"], kind=item["kind"], key=item["key"])["id"])
     for item in _skills(task.get("skills", []) + list(extra_skills)) if skills else []:
-        store.update_skill(store.create_skill(item["title"], item["description"], item["instructions"])["id"],
-                           status="active")
+        created = store.create_skill(item["title"], item["description"], item["instructions"])
+        store.set_skill_gate(created["id"], "draft", {"decision": "activated", "skill_hash": skill_hash(created),
+                                                      "reason": "seeded into a throwaway evaluation store"})
+        store.update_skill(created["id"], status="active", require_gate=True)
     conversation = store.create_conversation(title=task["name"], mode="coding")["id"]
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
               **({"criteria": task["criteria"]} if task.get("criteria") else {}),
