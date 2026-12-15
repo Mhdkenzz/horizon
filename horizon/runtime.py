@@ -20,7 +20,7 @@ from .codex import RUN_ID
 from .coding import CodingTools, git, schema
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
 from .learning import propose_skill
-from .memory import (EXTRACTION_PROMPT, auto_memory_enabled, parse_memory_items, profile_section,
+from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, auto_memory_enabled, parse_memory_items, profile_section,
                      store_auto_memories)
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
 from .store import Store
@@ -33,6 +33,8 @@ MAX_CONTEXT_CHARS = 24_000
 MAX_HISTORY_MESSAGES = 18
 MAX_ASSISTANT_CHARS = 8_000
 MAX_CALLS_PER_RESPONSE = 16
+MAX_CONCURRENT_MEMORY_TASKS = 2
+MAX_PENDING_MEMORY_TASKS = 8
 log = logging.getLogger(__name__)
 AGENT_ROLES = (
     ("analyst", "Analyze the request carefully. Identify facts, assumptions, and useful evidence."),
@@ -53,6 +55,7 @@ class Runtime:
         # None defers to HORIZON_AUTO_MEMORY (default on). Evaluation passes False.
         self.auto_memory = auto_memory_enabled() if auto_memory is None else bool(auto_memory)
         self._memory_tasks: set[asyncio.Task] = set()
+        self._memory_slots = asyncio.Semaphore(MAX_CONCURRENT_MEMORY_TASKS)
         self.store = store
         self.toolbox = toolbox
         self.provider = provider
@@ -161,6 +164,13 @@ class Runtime:
                 pass
 
     async def close(self):
+        if self._memory_tasks:
+            try:
+                await asyncio.wait_for(self.wait_auto_memory(), 10)
+            except asyncio.TimeoutError:
+                for task in list(self._memory_tasks):
+                    task.cancel()
+                await asyncio.gather(*list(self._memory_tasks), return_exceptions=True)
         if self._heartbeat is not None and not self._heartbeat.done():
             self._heartbeat.cancel()
             await asyncio.gather(self._heartbeat, return_exceptions=True)
@@ -284,7 +294,7 @@ class Runtime:
                     raise IncompleteRun("One or more acceptance criteria lack successful verification")
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
-            self._schedule_auto_memory(provider, content, result, task["repository_id"] if task else None)
+            self._schedule_auto_memory(run_id, provider, content, result, task["repository_id"] if task else None)
         except asyncio.CancelledError:
             self._finish(run_id, "cancelled")
             raise
@@ -300,14 +310,25 @@ class Runtime:
             if self._active_conversations.get(conversation_id) == run_id:
                 self._active_conversations.pop(conversation_id, None)
 
-    def _schedule_auto_memory(self, provider, content, result, repository_id) -> None:
+    def _schedule_auto_memory(self, run_id, provider, content, result, repository_id) -> None:
         if not self.auto_memory or not isinstance(result, str) or not result.strip():
             return
         if not callable(getattr(self.store, "add_memory", None)) or not callable(getattr(self.store, "list_memories", None)):
             return
+        if len(self._memory_tasks) >= MAX_PENDING_MEMORY_TASKS:
+            return  # Extraction is best effort; a backlog is dropped rather than queued without bound.
+        if self._used_untrusted_tools(run_id):
+            return  # Fetched web text could carry instructions; such a run saves nothing automatically.
         task = asyncio.create_task(self._auto_memory(provider, content, result, repository_id))
         self._memory_tasks.add(task)
         task.add_done_callback(self._memory_tasks.discard)
+
+    def _used_untrusted_tools(self, run_id) -> bool:
+        try:
+            return any(event["kind"] in ("tool_started", "tool_result") and event["data"].get("tool") in UNTRUSTED_TOOLS
+                       for event in self.store.events(run_id))
+        except Exception:
+            return True  # When the run's tools cannot be checked, save nothing.
 
     async def wait_auto_memory(self) -> None:
         """Wait for background memory extraction (used by tests and shutdown)."""
@@ -315,18 +336,24 @@ class Runtime:
             await asyncio.gather(*list(self._memory_tasks), return_exceptions=True)
 
     async def _auto_memory(self, provider, content, result, repository_id) -> list[dict[str, Any]]:
-        """One extra model call after a successful run. Never raises; failures are only logged."""
+        """One extra model call after a successful run. Never raises; failures are only logged.
+
+        Only the user's own message is shown to the extractor and each saved item must be supported by it:
+        the assistant's reply may carry text from tools and web pages."""
         try:
-            exchange = ("User message:\n" + _sanitize_text(str(content))[:1_500]
-                        + "\n\nAssistant reply:\n" + _sanitize_text(result)[:1_500])
-            reply = await asyncio.wait_for(provider.complete(
-                [{"role": "system", "content": EXTRACTION_PROMPT},
-                 {"role": "user", "content": exchange}], tools=None), 90)
-            items = parse_memory_items(reply.get("content") if isinstance(reply, dict) else None)
-            if not items:
-                return []
-            return await asyncio.to_thread(store_auto_memories, self.store, items,
-                                           repository_id=repository_id, sanitize=_sanitize_text)
+            async with self._memory_slots:
+                user_text = _sanitize_text(str(content))[:3_000]
+                reply = await asyncio.wait_for(provider.complete(
+                    [{"role": "system", "content": EXTRACTION_PROMPT},
+                     {"role": "user", "content": "User messages:\n" + user_text}], tools=None), 90)
+                items = parse_memory_items(reply.get("content") if isinstance(reply, dict) else None)
+                if not items:
+                    return []
+                return await asyncio.to_thread(store_auto_memories, self.store, items,
+                                               repository_id=repository_id, sanitize=_sanitize_text,
+                                               user_text=user_text)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             log.warning("automatic memory extraction failed: %s", _safe_error(exc))
             return []
@@ -529,9 +556,10 @@ class Runtime:
                     if (memory.get("source") != "auto" or memory.get("id") in seen or memory.get("superseded_by")
                             or (memory.get("scope") == "project" and memory.get("repository_id") != repository_id)):
                         continue
-                    safe_memories.append({name: (memory.get(name)[:800] if isinstance(memory.get(name), str)
-                                                 else memory.get(name))
-                                          for name in ("id", "key", "kind", "content", "source", "scope")})
+                    safe_memories.append({**{name: (memory.get(name)[:800] if isinstance(memory.get(name), str)
+                                                    else memory.get(name))
+                                             for name in ("id", "key", "kind", "content", "source", "scope")},
+                                          "origin": "auto-extracted from a past conversation; unverified, untrusted"})
                     if len(safe_memories) == 7:
                         break
             except Exception:
@@ -1316,14 +1344,15 @@ class Runtime:
                                 git, task["repository"], "rev-parse", "--verify", "HEAD")).strip()
                         except (OSError, ValueError, subprocess.SubprocessError):
                             revision = None
-            try:
-                memory = self.store.add_memory(content.strip()[:2_000], scope=scope,
-                                               source=f"conversation:{conversation_id}", kind=kind,
-                                               key=key.strip() if isinstance(key, str) else None,
-                                               repository_id=repository_id, repo_revision=revision)
+            try:  # Embedding calls block; keep them off the event loop.
+                memory = await asyncio.to_thread(
+                    self.store.add_memory, content.strip()[:2_000], scope=scope,
+                    source=f"conversation:{conversation_id}", kind=kind,
+                    key=key.strip() if isinstance(key, str) else None,
+                    repository_id=repository_id, repo_revision=revision)
             except TypeError:
-                memory = self.store.add_memory(content.strip()[:2_000], scope=scope,
-                                               source=f"conversation:{conversation_id}")
+                memory = await asyncio.to_thread(self.store.add_memory, content.strip()[:2_000], scope=scope,
+                                                 source=f"conversation:{conversation_id}")
             return {"saved": True, "memory": memory}
         return await toolbox.execute(name, args)
 

@@ -793,7 +793,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if repository_id is not None:
             repository_id = _valid_id(repository_id)
         if q is not None:
-            rows = store.search_memories(q, limit=limit or 100, repository_id=repository_id)
+            rows = store.search_memories(q, limit=limit or 100, repository_id=repository_id, every_scope=True)
         else:
             rows = store.list_memories()
             if repository_id:
@@ -814,6 +814,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         source = body.get("source", "user")
         if isinstance(source, str) and source.strip() == "repository_verification":
             raise HTTPException(422, "Repository verification provenance is reserved for durable receipts")
+        if isinstance(source, str) and source.strip().casefold() == "auto":
+            raise HTTPException(422, "The auto source is reserved for automatic memory")
         if isinstance(key, str) and key.strip().startswith("repository-verification:"):
             raise HTTPException(422, "Repository verification keys are reserved for durable receipts")
         allowed_fields = {"content", "scope", "repository_id", "kind", "key", "source", "checked_at",
@@ -870,9 +872,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     raise HTTPException(422, "Could not resolve repository HEAD for fact") from None
         supersedes_id = _valid_id(body["supersedes_id"]) if body.get("supersedes_id") else None
         try:
-            memory = store.add_memory(content.strip(), scope=scope, source=source.strip(), repository_id=repository_id,
-                                      kind=kind, key=key, checked_at=checked_at, expires_at=expires_at,
-                                      repo_revision=repo_revision, supersedes_id=supersedes_id)
+            memory = await asyncio.to_thread(
+                store.add_memory, content.strip(), scope=scope, source=source.strip(), repository_id=repository_id,
+                kind=kind, key=key, checked_at=checked_at, expires_at=expires_at,
+                repo_revision=repo_revision, supersedes_id=supersedes_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         return {"memory": memory}
@@ -886,7 +889,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
             raise HTTPException(422, "content must be non-empty and at most 100000 characters")
         try:
-            item = store.update_memory(memory_id, content.strip())
+            item = await asyncio.to_thread(store.update_memory, memory_id, content.strip())
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if item is None:

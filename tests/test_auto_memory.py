@@ -94,12 +94,12 @@ class AutoStore(MemoryStore):
         return list(self.memories)
 
 
-def run_chat(store, replies, **kw):
+def run_chat(store, replies, content="I always use tabs. My password is hunter2", **kw):
     provider = QueueProvider(replies)
     runtime = Runtime(store, FakeToolbox(), provider, auto_memory=True, **kw)
 
     async def go():
-        run = runtime.start("c1", "I always use tabs. My password is hunter2")
+        run = runtime.start("c1", content)
         await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
         await runtime.wait_auto_memory()
         return run
@@ -114,7 +114,8 @@ def test_extraction_stores_dedupes_and_redacts():
                       '{"text":"Prefers  TABS over spaces!"},'
                       '{"text":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"},'
                       '{"text":"Project deploys to Fly.io","kind":"decision","scope":"project"}]')
-    provider, runtime, run = run_chat(store, [assistant("ok"), reply])
+    provider, runtime, run = run_chat(store, [assistant("ok"), reply],
+                                      content="I always use tabs. My password is hunter2. The project deploys to Fly.io")
     assert store.runs_by_id[run["id"]]["status"] == "completed"
     auto = [m for m in store.memories if m["source"] == "auto"]
     assert [m["content"] for m in auto] == ["Project deploys to Fly.io"]

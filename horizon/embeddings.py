@@ -2,17 +2,32 @@
 
 from __future__ import annotations
 
+import ipaddress
+import logging
 import math
 import os
 import threading
 import time
 from array import array
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
 FAILURE_COOLDOWN_SECONDS = 60.0
+log = logging.getLogger(__name__)
+_warned_endpoints: set[str] = set()
+
+
+def _is_loopback(endpoint: str) -> bool:
+    host = (urlsplit(endpoint).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def pack(vector: list[float]) -> bytes:
@@ -51,6 +66,10 @@ class OllamaEmbedder:
                  timeout: float = 5.0, transport: httpx.BaseTransport | None = None):
         self.endpoint = (endpoint or os.environ.get("OLLAMA_ENDPOINT") or "http://127.0.0.1:11434").rstrip("/")
         self.model = model or os.environ.get("HORIZON_EMBED_MODEL") or DEFAULT_EMBED_MODEL
+        if not _is_loopback(self.endpoint) and self.endpoint not in _warned_endpoints:
+            _warned_endpoints.add(self.endpoint)
+            log.warning("Embeddings endpoint %s is not a loopback address: memory text will be sent there",
+                        urlsplit(self.endpoint).hostname)
         self.timeout = timeout
         self._transport = transport
         self._down_until = 0.0

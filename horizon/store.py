@@ -139,6 +139,7 @@ class Store:
                 ("supersedes_id", "TEXT"),
                 ("superseded_by", "TEXT"),
                 ("embedding", "BLOB"),
+                ("embedding_model", "TEXT"),
             ):
                 if name not in memory_columns:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
@@ -452,7 +453,8 @@ class Store:
     def add_memory(self, content: str, scope: str = "project", source: str = "user",
                    repository_id: str | None = None, *, kind: str = "note", key: str | None = None,
                    checked_at: str | None = None, expires_at: str | None = None,
-                   repo_revision: str | None = None, supersedes_id: str | None = None) -> dict[str, Any]:
+                   repo_revision: str | None = None, supersedes_id: str | None = None,
+                   embedding: list[float] | None = None) -> dict[str, Any]:
         now, ident = _now(), str(uuid.uuid4())
         if not isinstance(kind, str) or kind not in {"note", "preference", "decision", "fact"}:
             raise ValueError("Invalid memory kind")
@@ -479,8 +481,11 @@ class Store:
                 "supersedes_id": supersedes_id, "superseded_by": None,
                 "repository_id": repository_id}
 
-        vector = self._embed_texts([content])
-        embedding = pack(vector[0]) if vector else None
+        if embedding is None:  # Callers that embedded a batch already pass the unit vector.
+            vector = self._embed_texts([content])
+            embedding = vector[0] if vector else None
+        blob = pack(embedding) if embedding else None
+        model = self._embedding_model() if blob else None
 
         def add(conn):
             previous = None
@@ -496,11 +501,11 @@ class Store:
                 if (previous["scope"], previous["repository_id"]) != (scope, repository_id):
                     raise ValueError("Replacement must have the same scope and repository")
             conn.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,memory_key_norm,"
-                         "checked_at,expires_at,repo_revision,supersedes_id,superseded_by,embedding) "
-                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)",
+                         "checked_at,expires_at,repo_revision,supersedes_id,superseded_by,embedding,embedding_model) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
                          (ident, content, scope, source, now, now, kind, item["memory_key"],
                           item["memory_key"].strip().casefold() if item["memory_key"] else None, checked_at,
-                          expires_at, repo_revision, supersedes_id, embedding))
+                          expires_at, repo_revision, supersedes_id, blob, model))
             if repository_id:
                 conn.execute("INSERT INTO memory_projects VALUES (?,?)", (ident, repository_id))
             if previous:
@@ -575,6 +580,7 @@ class Store:
         item["key"] = item.pop("memory_key", None)
         item.pop("memory_key_norm", None)
         item.pop("embedding", None)
+        item.pop("embedding_model", None)
         if item.get("command_id"):
             item["provenance"] = {"kind": "repository_verification", "command_id": item.pop("command_id"),
                 "revision": item.get("repo_revision"), "receipt_step_id": item.pop("receipt_step_id"),
@@ -607,53 +613,78 @@ class Store:
         except Exception:
             return None
 
+    def _embedding_model(self) -> str:
+        return str(getattr(self.embedder, "model", None) or "default")
+
     def backfill_embeddings(self, limit: int = 64) -> int:
-        """Embed memories that lack a vector. Returns the number filled; 0 when unavailable."""
+        """Embed memories that lack a vector or whose vector came from a different model.
+        Returns the number filled; 0 when unavailable."""
         if self.embedder is None:
             return 0
+        model = self._embedding_model()
         with self._connection() as c:
-            rows = c.execute("SELECT id,content FROM memories WHERE embedding IS NULL "
-                             "ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            rows = c.execute("SELECT id,content FROM memories WHERE embedding IS NULL OR embedding_model IS NOT ? "
+                             "ORDER BY created_at DESC LIMIT ?", (model, limit)).fetchall()
         vectors = self._embed_texts([row["content"] for row in rows]) if rows else None
         if not vectors:
             return 0
-        self._transaction(lambda c: [c.execute("UPDATE memories SET embedding=? WHERE id=? AND embedding IS NULL",
-                                               (pack(v), row["id"])) for row, v in zip(rows, vectors)])
+        self._transaction(lambda c: [c.execute(
+            "UPDATE memories SET embedding=?,embedding_model=? WHERE id=? AND content=?",
+            (pack(v), model, row["id"], row["content"])) for row, v in zip(rows, vectors)])
         return len(rows)
 
+    @staticmethod
+    def _scope_clause(repository_id: str | None, every_scope: bool = False) -> tuple[str, tuple]:
+        """Memories visible to one repository: user memories plus its own project memories. With no
+        repository, only unbound project memories, never another repository's."""
+        # Management views (every_scope) also keep replaced history and, with no repository, search all of them.
+        current = "" if every_scope else "m.superseded_by IS NULL AND "
+        if repository_id:
+            return current + "(m.scope='user' OR p.repository_id=?)", (repository_id,)
+        if every_scope:
+            return "1=1", ()
+        return current + "(m.scope='user' OR (m.scope='project' AND p.repository_id IS NULL))", ()
+
     def semantic_memories(self, query: str, limit: int = 20, repository_id: str | None = None,
-                          min_score: float = 0.3) -> list[tuple[dict[str, Any], float]]:
-        """Memories ranked by cosine similarity to the query, best first."""
-        vectors = self._embed_texts([query])
-        if not vectors:
-            return []
-        self.backfill_embeddings()
+                          min_score: float = 0.3, *, vector: list[float] | None = None,
+                          backfill: bool = True, every_scope: bool = False) -> list[tuple[dict[str, Any], float]]:
+        """Memories ranked by cosine similarity to the query, best first. Only vectors from the current
+        embedding model are compared."""
+        if vector is None:
+            vectors = self._embed_texts([query])
+            if not vectors:
+                return []
+            vector = vectors[0]
+        if backfill:
+            self.backfill_embeddings()
+        scope, params = self._scope_clause(repository_id, every_scope)
         with self._connection() as c:
             rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m "
                              "LEFT JOIN memory_projects p ON p.memory_id=m.id "
                              "LEFT JOIN verification_provenance v ON v.memory_id=m.id "
-                             "WHERE m.embedding IS NOT NULL AND m.superseded_by IS NULL"
-                             + (" AND (m.scope='user' OR p.repository_id=?)" if repository_id else ""),
-                             ((repository_id,) if repository_id else ())).fetchall()
+                             "WHERE m.embedding IS NOT NULL AND m.embedding_model=? AND "
+                             + scope, (self._embedding_model(), *params)).fetchall()
         scored = []
         for row in rows:
-            vector = unpack(row["embedding"])
-            score = cosine(vectors[0], vector) if vector else 0.0
+            other = unpack(row["embedding"])
+            score = cosine(vector, other) if other else 0.0
             if score >= min_score:
                 scored.append((self._memory_dict(row), score))
         scored.sort(key=lambda pair: (-pair[1], pair[0]["id"]))
         return scored[:limit]
 
-    def search_memories(self, query: str, limit: int = 5, repository_id: str | None = None) -> list[dict[str, Any]]:
+    def search_memories(self, query: str, limit: int = 5, repository_id: str | None = None, *,
+                        every_scope: bool = False) -> list[dict[str, Any]]:
         """Keyword search, fused with embedding similarity (reciprocal rank) when an embedder works."""
         limit = max(0, min(int(limit), 100))
         if not query.strip() or limit == 0:
             return []
         if self.embedder is None:
-            return self._keyword_memories(query, limit, repository_id)
+            return self._keyword_memories(query, limit, repository_id, every_scope)
         pool = max(limit * 3, 20)
-        keyword = self._keyword_memories(query, pool, repository_id)
-        semantic = [item for item, _ in self.semantic_memories(query, pool, repository_id)]
+        keyword = self._keyword_memories(query, pool, repository_id, every_scope)
+        semantic = [item for item, _ in self.semantic_memories(
+            query, pool, repository_id, every_scope=every_scope)]  # Backfills once.
         if not semantic:
             return keyword[:limit]
         scores: dict[str, float] = {}
@@ -665,31 +696,33 @@ class Store:
         order = sorted(scores, key=lambda ident: (-scores[ident], ident))
         return [by_id[ident] for ident in order[:limit]]
 
-    def _keyword_memories(self, query: str, limit: int, repository_id: str | None = None) -> list[dict[str, Any]]:
+    def _keyword_memories(self, query: str, limit: int, repository_id: str | None = None,
+                          every_scope: bool = False) -> list[dict[str, Any]]:
         terms = dict.fromkeys(term.lower() for term in re.findall(r"[\w]+", query) if len(term) > 1)
         meaningful = [term for term in terms if term not in MEMORY_STOP_WORDS][:24]
         if not meaningful:
             return []
         join = (" LEFT JOIN memory_projects p ON p.memory_id=m.id "
                 "LEFT JOIN verification_provenance v ON v.memory_id=m.id ")
+        scope, scope_params = self._scope_clause(repository_id, every_scope)
         with self._connection() as c:
             if self._fts:
                 expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in meaningful)
                 try:
                     rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories_fts f JOIN memories m ON m.rowid=f.rowid"
                                      + join + "WHERE memories_fts MATCH ?"
-                                     + (" AND (m.scope='user' OR p.repository_id=?)" if repository_id else "")
+                                     + " AND " + scope
                                      + " ORDER BY bm25(memories_fts),m.created_at DESC LIMIT ?",
-                                     ((expression, repository_id, limit) if repository_id else (expression, limit)))
+                                     (expression, *scope_params, limit))
                     return [self._memory_dict(r) for r in rows]
                 except sqlite3.OperationalError:
                     pass
             matches = " OR ".join("m.content LIKE ? ESCAPE '\\'" for _ in meaningful)
             needles = ["%" + term.replace("_", "\\_") + "%" for term in meaningful]
             return [self._memory_dict(r) for r in c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m" + join
-                        + "WHERE " + (("(m.scope='user' OR p.repository_id=?) AND ") if repository_id else "")
+                        + "WHERE " + scope + " AND "
                         + "(" + matches + ") ORDER BY m.created_at DESC LIMIT ?",
-                        ((*((repository_id,) if repository_id else ()), *needles, limit)))]
+                        ((*scope_params, *needles, limit)))]
 
     def prompt_memories(self, query: str, *, repository_id: str | None = None,
                         repo_revision: str | None = None, limit: int = 4) -> dict[str, list[dict[str, Any]]]:
@@ -785,6 +818,7 @@ class Store:
             row["key"] = row.pop("memory_key")
             row.pop("memory_key_norm", None)
             row.pop("embedding", None)
+            row.pop("embedding_model", None)
             row["status"] = "current"
             candidates.append(row)
 
@@ -830,7 +864,7 @@ class Store:
             if c.execute("SELECT 1 FROM verification_provenance WHERE memory_id=?", (id,)).fetchone():
                 raise ValueError("Repository verification facts are managed from verification receipts")
             if previous["kind"] == "note":
-                c.execute("UPDATE memories SET content=?,updated_at=?,embedding=NULL WHERE id=?", (content, now, id))
+                c.execute("UPDATE memories SET content=?,updated_at=?,embedding=NULL,embedding_model=NULL WHERE id=?", (content, now, id))
                 row = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
                                 "ON p.memory_id=m.id WHERE m.id=?", (id,)).fetchone()
                 return self._memory_dict(row)
