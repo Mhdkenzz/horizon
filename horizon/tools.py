@@ -7,6 +7,7 @@ import ipaddress
 import os
 import signal
 import socket
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -559,6 +560,34 @@ class Toolbox:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+_TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin")
+
+
+def _executable_ok(path: str) -> bool:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK) and not info.st_mode & 0o022
+
+
+def trusted_executable(name: str) -> str | None:
+    """Locate a system binary without consulting PATH.
+
+    ``HORIZON_<NAME>_PATH`` (an absolute path) overrides the search; otherwise fixed system directories are
+    searched. Every candidate, the override included, must be a regular executable file that is not
+    group- or world-writable, so a writable path can never put attacker-controlled code on the run.
+    """
+    override = os.environ.get(f"HORIZON_{name.upper()}_PATH")
+    if override:
+        return override if os.path.isabs(override) and _executable_ok(override) else None
+    for directory in _TRUSTED_BIN_DIRS:
+        path = os.path.join(directory, name)
+        if _executable_ok(path):
+            return path
+    return None
 
 
 def _limited(argv, limits):

@@ -13,7 +13,6 @@ import json
 import os
 import re
 import socket
-import stat
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -174,20 +173,9 @@ def _decode_ddg(href: str) -> str:
     return href
 
 
-_TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin")
-
-
-def trusted_executable(name: str) -> str | None:
-    """Locate a system binary in fixed directories (never via PATH), refusing group/world-writable files."""
-    for directory in _TRUSTED_BIN_DIRS:
-        path = os.path.join(directory, name)
-        try:
-            info = os.stat(path)
-        except OSError:
-            continue
-        if stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK) and not info.st_mode & 0o022:
-            return path
-    return None
+# The single implementation lives in tools.py (fixed directories, HORIZON_<NAME>_PATH override, and a
+# refusal of group/world-writable files for every caller); webtools only re-exports it under this name.
+trusted_executable = _tools.trusted_executable
 
 
 async def _curl_ddg(query: str) -> str | None:

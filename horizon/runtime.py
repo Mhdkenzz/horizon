@@ -1382,6 +1382,7 @@ async def _gather_fail_fast(*awaitables: Any) -> list[Any]:
         raise
 
 
+_READ_ONLY_WEB_WARNED = False
 WEB_TOOLS = ("web_search", "web_fetch", "browser_search", "browser_open")
 
 
@@ -1395,9 +1396,12 @@ def _web_allowed(writable: bool, allow_web: bool | None, allow_writes: bool = Tr
     if allow_web is None:
         return writable and allow_writes is not False
     if allow_web and not (writable and allow_writes is not False):
-        logging.getLogger(__name__).warning(
-            "allow_web=true enables web tools for a read-only agent; page content could steer it to leak "
-            "workspace files through request URLs")
+        global _READ_ONLY_WEB_WARNED
+        if not _READ_ONLY_WEB_WARNED:  # schemas are rebuilt on every turn; warn once per process
+            _READ_ONLY_WEB_WARNED = True
+            logging.getLogger(__name__).warning(
+                "allow_web=true enables web tools for a read-only agent; page content could steer it to leak "
+                "workspace files through request URLs")
     return bool(allow_web)
 
 

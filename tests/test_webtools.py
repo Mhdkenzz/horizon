@@ -550,10 +550,28 @@ def test_curl_is_not_killed_after_a_normal_eof(monkeypatch):
     assert run(webtools._curl_ddg("q")) == "<html>ok</html>" and not killed
 
 
-def test_explicit_allow_web_on_a_read_only_agent_is_allowed_with_a_warning(caplog):
+def test_explicit_allow_web_on_a_read_only_agent_is_allowed_with_a_warning(caplog, monkeypatch):
     import logging
+    import horizon.runtime as runtime_module
     from horizon.runtime import _web_allowed
+    monkeypatch.setattr(runtime_module, "_READ_ONLY_WEB_WARNED", False)
     assert _web_allowed(False, None) is False
     with caplog.at_level(logging.WARNING):
         assert _web_allowed(False, True) is True
+        assert _web_allowed(False, True) is True  # schemas rebuild every turn: the warning is logged once
     assert "allow_web" in caplog.text
+    assert sum("allow_web" in record.getMessage() for record in caplog.records) == 1
+
+
+def test_trusted_executable_refuses_writable_files_including_the_env_override(tmp_path, monkeypatch):
+    from horizon import tools
+    binary = tmp_path / "fakecurl"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("HORIZON_FAKECURL_PATH", str(binary))
+    assert tools.trusted_executable("fakecurl") == str(binary)
+    binary.chmod(0o775)
+    assert tools.trusted_executable("fakecurl") is None
+    monkeypatch.setenv("HORIZON_FAKECURL_PATH", "relative/curl")
+    assert tools.trusted_executable("fakecurl") is None
+    assert webtools.trusted_executable is tools.trusted_executable
