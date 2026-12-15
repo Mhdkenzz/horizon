@@ -341,7 +341,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     store = Store(root / "eval.sqlite3")
     ledger = Ledger(store)
     workspaces = Workspaces(store, root / "worktrees")
-    runtime = Runtime(store, Toolbox(root / "chat"), registry, workspaces=workspaces)
+    runtime = Runtime(store, Toolbox(root / "chat"), registry, workspaces=workspaces, auto_memory=False)
     repository = workspaces.register(_repository(root / "repo", task["files"]))
     workspace = workspaces.create(repository["id"])
     seeded = []
