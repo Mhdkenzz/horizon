@@ -42,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import re
 import os
 import secrets
 import statistics
@@ -54,7 +55,7 @@ from typing import Any
 from .coding import CodingTools, Workspaces, command_args, git, sandbox_profile
 from .ledger import Ledger, budgets_for
 from .runtime import Runtime
-from .store import Store
+from .store import Store, skill_hash
 from .tools import Toolbox
 
 SUITES_DIRECTORY = Path(__file__).parent / "evals"
@@ -432,8 +433,10 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         seeded.append(store.add_memory(item["content"], scope="project", source="user",
                                        repository_id=repository["id"], kind=item["kind"], key=item["key"])["id"])
     for item in _skills(task.get("skills", []) + list(extra_skills)) if skills else []:
-        store.update_skill(store.create_skill(item["title"], item["description"], item["instructions"])["id"],
-                           status="active")
+        created = store.create_skill(item["title"], item["description"], item["instructions"])
+        store.set_skill_gate(created["id"], "draft", {"decision": "activated", "skill_hash": skill_hash(created),
+                                                      "reason": "seeded into a throwaway evaluation store"})
+        store.update_skill(created["id"], status="active", require_gate=True)
     conversation = store.create_conversation(title=task["name"], mode="coding")["id"]
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
               **({"criteria": task["criteria"]} if task.get("criteria") else {}),
@@ -446,7 +449,8 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     except (ValueError, RuntimeError) as exc:
         workspaces.decide(workspace["id"], "discarded")
         return {**record, "status": "not_started", "error": str(exc)[:300], "graded": False,
-                "grade_error": "The run could not start"}
+                "grade_error": "The run could not start", "infra_failure": True,
+                **({"candidate_exposed": False} if extra_skills else {})}
     await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
     detail = ledger.detail(run["id"])
     grading, reported, parsed = await _run_grader(task, workspace["path"])
@@ -457,6 +461,10 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     tokens = sum(int(item.get("total_tokens") or 0) for item in usage if isinstance(item, dict))
     retrieved = {memory.get("id") for event in events if event["kind"] == "memory_retrieved"
                  for memory in event["data"].get("memories", []) if isinstance(memory, dict)}
+    exposed = {item.get("id") for event in events if event["kind"] == "skill_used"
+               for item in event["data"].get("skills", []) if isinstance(item, dict)}
+    run_error = detail["run"].get("error")
+    infra = detail["run"]["status"] == "failed" and _infrastructure_error(run_error)
     steps = detail["steps"]
     calls = [step for step in steps if step["kind"] == "tool" and step.get("name") not in HARNESS_STEPS
              and not (step.get("input") or {}).get("harness")]
@@ -472,7 +480,10 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "criteria": len(detail["criteria"]),
         "criteria_verified": sum(item["status"] == "verified" for item in detail["criteria"]),
         "graded": grade_ran and grading.get("returncode") == 0 and parsed and _same_json(reported, task["expect"]),
-        "grade_error": None if grade_ran else (grading.get("error") or "Grading did not run"),
+        "grade_error": ("Infrastructure failure: " + str(run_error)[:200]) if infra else
+                       None if grade_ran else (grading.get("error") or "Grading did not run"),
+        "infra_failure": bool(infra) or not grade_ran,
+        **({"candidate_exposed": bool(candidate_ids & exposed)} if extra_skills else {}),
         "grade_returncode": grading.get("returncode"),
         "model_turns": sum(step["kind"] == "model" for step in steps),
         "tool_calls": len(calls),
@@ -487,6 +498,15 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
             line.startswith(("+", "-")) and not line.startswith(("+++", "---")) for line in diff.splitlines()),
         "seconds": round(time.monotonic() - started, 2),
     }
+
+
+_INFRA_ERROR = re.compile(r"Provider returned HTTP (?:408|425|429|5\d\d)\b|Provider request timed out|"
+                          r"Could not connect to provider|Provider response exceeded|Provider returned invalid JSON")
+
+
+def _infrastructure_error(error) -> bool:
+    """A provider outage (rate limit, timeout, 5xx, connection) rather than something the model did."""
+    return bool(_INFRA_ERROR.search(str(error or "")))
 
 
 def select_tasks(suite, names=None, tags=None) -> dict[str, Any]:
@@ -546,6 +566,11 @@ def _row(mine) -> dict[str, Any]:
         "false_completions": sum(item["status"] == "completed" and not item["graded"]
                                  and not item.get("grade_error") for item in mine),
         "grading_errors": sum(bool(item.get("grade_error")) for item in mine),
+        # Provider outages and harness failures: not the model's fault, and they make a comparison inconclusive.
+        "infra_failures": sum(bool(item.get("infra_failure")) for item in mine),
+        # Attempts where the candidate (extra) skill was retrieved or loaded; None when no candidate was seeded.
+        "candidate_exposed": (sum(item.get("candidate_exposed") is True for item in mine)
+                              if any("candidate_exposed" in item for item in mine) else None),
         # Runs that never made a tool call: often a model writing calls as plain text.
         "no_tool_runs": sum(item.get("tool_calls") == 0 for item in mine if not item.get("grade_error")),
         "failed_tool_calls": sum(item.get("failed_tool_calls") or 0 for item in mine),
@@ -592,7 +617,8 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
                                           memories=memories, skills=skills, extra_skills=extra_skills)
                 except Exception as exc:  # One broken attempt must not lose the rest of the comparison.
                     return {**record, "status": "harness_error", "error": f"{type(exc).__name__}: "
-                            f"{str(exc)[:300]}", "graded": False, "grade_error": "Attempt failed"}
+                            f"{str(exc)[:300]}", "graded": False, "grade_error": "Attempt failed",
+                            "infra_failure": True, **({"candidate_exposed": False} if extra_skills else {})}
 
         # gather returns results in argument order, so the report is deterministic whatever finishes first.
         jobs_list = [(provider_id, model, task) for provider_id, model in targets
@@ -677,14 +703,20 @@ def compare(baseline, report) -> dict[str, Any]:
         # Rates over the shared tasks only, so adding or removing tasks does not look like a change.
         legacy = not old[name].get("by_task") and not new[name].get("by_task")  # Reports without per-task data.
 
-        def shared(row):
+        def counts(row):
+            """Raw (passes, graded attempts) over the shared tasks; None when nothing can be compared."""
             if not tasks and not legacy:
                 return None  # No common tasks: there is nothing to compare, so no rate and no delta.
             items = [row["by_task"][task] for task in tasks] if tasks else [row]
-            graded = sum(item["graded_attempts"] for item in items)
-            return round(sum(item["graded_pass"] for item in items) / graded, 3) if graded else None
+            return sum(item["graded_pass"] for item in items), sum(item["graded_attempts"] for item in items)
+
+        def shared(row):
+            pair = counts(row)
+            return round(pair[0] / pair[1], 3) if pair and pair[1] else None
         before, after = shared(old[name]), shared(new[name])
+        raw_before, raw_after = counts(old[name]), counts(new[name])
         models.append({"model": name, "tasks": len(tasks), "comparable": before is not None and after is not None,
+                       "raw_before": raw_before, "raw_after": raw_after,
                        "pass_rate_before": before, "pass_rate_after": after,
                        "change": None if before is None or after is None else round(after - before, 3),
                        "false_completions_before": old[name]["false_completions"],

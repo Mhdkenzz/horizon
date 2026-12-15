@@ -53,7 +53,7 @@ def message_options(parser, *, new=True):
 
 def parser():
     root = argparse.ArgumentParser(prog="horizon", description="Operate your local Horizon workspace.")
-    root.add_argument("--url", default=os.getenv("HORIZON_URL", "http://127.0.0.1:8787"), help="Local Horizon API base URL")
+    root.add_argument("--url", default=None, help="Local Horizon API base URL (HORIZON_URL, default http://127.0.0.1:8787)")
     groups = root.add_subparsers(dest="group", required=True)
     serve = groups.add_parser("serve", help="Start the local server")
     serve.add_argument("--port", type=int, default=8787)
@@ -503,9 +503,13 @@ def main(argv=None):
     if args.group == "eval":
         return run_eval(args)
     if args.group == "skills":
+        if args.url is not None:
+            print("horizon: `skills` works on the local database directly and ignores --url; use --db FILE",
+                  file=sys.stderr)
+            return 2
         return run_skills(args)
     try:
-        client = Client(args.url)
+        client = Client(args.url or os.getenv("HORIZON_URL") or "http://127.0.0.1:8787")
         with client.http:
             result = dispatch(client, args)
             output(result)
