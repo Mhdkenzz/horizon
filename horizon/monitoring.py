@@ -87,7 +87,15 @@ class AgentMonitor:
             profiles = conn.execute("SELECT name,config FROM agent_profiles ORDER BY name").fetchall()
         result = {}
         for profile in profiles:
-            config = json.loads(profile["config"])
+            try:
+                config = json.loads(profile["config"])
+                validate_monitor_config(config)
+            except (ValueError, TypeError, json.JSONDecodeError):
+                result[profile["name"]] = {
+                    "status": "error", "last_checked_at": None,
+                    "error": "Invalid stored monitor configuration",
+                }
+                continue
             sources = config.get("sources", [])
             interval = config.get("scan_interval_minutes", 0)
             if not sources or not interval:
@@ -152,10 +160,10 @@ class AgentMonitor:
                         continue
                 if source not in fetched:
                     try:
-                        records = await self._fetch(source, name, row["config"])
-                        if records is None:
+                        fetched_result = await self._fetch(source, name, row["config"])
+                        if fetched_result is None:
                             break
-                        fetched[source] = (records, None)
+                        fetched[source] = fetched_result
                     except httpx.HTTPStatusError as exc:
                         fetched[source] = ([], f"{source} scan failed (HTTP {exc.response.status_code})")
                     except Exception as exc:
@@ -198,6 +206,7 @@ class AgentMonitor:
                 with self.store._connection() as conn:
                     cached = {entry["item_id"]: entry["summary"] for entry in conn.execute(
                         "SELECT item_id,summary FROM agent_monitor_cache WHERE source='gmail'")}
+                partial_failures = 0
                 for message in messages:
                     ident = str(message.get("id", ""))
                     if not ident or ident in seen_ids:
@@ -212,17 +221,25 @@ class AgentMonitor:
                         f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{ident}",
                         params={"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
                         headers={"Authorization": f"Bearer {access_token}"})
-                    detail.raise_for_status()
+                    try:
+                        detail.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code == 404:
+                            partial_failures += 1
+                            continue
+                        raise
                     result.append((ident, self._gmail_summary(detail.json())))
-                return result
+                error = (f"gmail scan partially failed (HTTP 404 for {partial_failures} vanished message(s))"
+                         if partial_failures else None)
+                return result, error
             response = await client.get(
                 "https://api.github.com/notifications",
                 params={"per_page": PAGE_SIZE},
                 headers={"Authorization": f"Bearer {self.environ['HORIZON_GITHUB_NOTIFICATIONS_TOKEN']}",
                          "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
             response.raise_for_status()
-            return [(f"{item['id']}:{item.get('updated_at', '')}", self._github_summary(item)) for item in response.json()[:PAGE_SIZE]
-                    if item.get("id")]
+            return ([(f"{item['id']}:{item.get('updated_at', '')}", self._github_summary(item))
+                     for item in response.json()[:PAGE_SIZE] if item.get("id")], None)
 
     @staticmethod
     def _gmail_summary(message):

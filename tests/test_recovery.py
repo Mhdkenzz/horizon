@@ -386,6 +386,30 @@ def test_run_history_and_export_cover_the_whole_lineage(tmp_path):
         assert client.get("/api/conversations/not-a-uuid/runs").status_code == 400
 
 
+def test_run_export_includes_redacted_artifacts_and_flags_size_omissions(tmp_path, monkeypatch):
+    app = application(tmp_path, ScriptedProvider(lambda *_: text("finished")))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        ledger = app.state.ledger
+        run = ledger.start(conversation, "ollama", "test-model", "chat", "inspect", {})["id"]
+        step = ledger.begin_step(run, "tool", "run_command", None, {"command": "diagnose"})
+        ledger.finish_step(step, "succeeded", {"artifact": True}, artifact={
+            "stdout": "full diagnostic output", "api_key": "abcdefghijklmnop1234"})
+        ledger.finish(run, "completed")
+
+        exported = client.get(f"/api/runs/{run}/export").json()["lineage"][0]
+        artifact = exported["artifacts"][step]
+        assert artifact["stdout"] == "full diagnostic output"
+        assert artifact["api_key"] == "[redacted]"
+        assert "artifacts_omitted" not in exported
+
+        monkeypatch.setattr("horizon.ade_api.MAX_EXPORT_ARTIFACT_BYTES", 1)
+        limited = client.get(f"/api/runs/{run}/export").json()["lineage"][0]
+        assert step not in limited["artifacts"]
+        assert limited["artifacts_omitted"] == {
+            "step_ids": [step], "reason": "size_limit", "limit_bytes": 1}
+
+
 def test_a_late_step_result_cannot_overwrite_a_persons_resolution(tmp_path):
     from horizon.ledger import RunInactive
     store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)

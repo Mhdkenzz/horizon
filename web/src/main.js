@@ -276,9 +276,9 @@ function renderAgentSidebar() {
     feedback.textContent = "Saving agent…"; formState.feedback = feedback.textContent;
     try {
       const config = { ...(formState.config ?? {}), sources, scan_interval_minutes: scanInterval };
-      if (instructions.value.trim()) config.instructions = instructions.value.trim(); else delete config.instructions;
-      if (provider.value.trim()) config.provider = provider.value.trim(); else delete config.provider;
-      if (model.value.trim()) config.model = model.value.trim(); else delete config.model;
+      config.instructions = instructions.value.trim() || null;
+      config.provider = provider.value.trim() || null;
+      config.model = model.value.trim() || null;
       config.allow_writes = !readOnly.checked;
       const saveName = formState.editingName || name.value.trim();
       await api.saveAgent(saveName, config);
@@ -471,6 +471,23 @@ function syncJumpButton() {
   motion.presence(ui.jumpButton, far, { from: "translateY(12px) scale(.85)" });
 }
 function nearMessageBottom() { return ui.scroll.scrollHeight - ui.scroll.scrollTop - ui.scroll.clientHeight < 100; }
+async function syncPersistedConversation(conversationId) {
+  const known = new Set(state.messages.map(message => String(message.id))
+    .filter(id => id && !id.startsWith("local-")));
+  const latest = await api.conversation(conversationId, { messageLimit: MESSAGE_PAGE_SIZE });
+  const pages = [latest.messages];
+  let page = latest;
+  let overlaps = page.messages.some(message => known.has(String(message.id)));
+  while (known.size && !overlaps && page.hasMoreMessages && page.nextMessageBefore) {
+    page = await api.conversation(conversationId, {
+      messageLimit: MESSAGE_PAGE_SIZE, before: page.nextMessageBefore,
+    });
+    if (!page.messages.length) break;
+    pages.unshift(page.messages);
+    overlaps = page.messages.some(message => known.has(String(message.id)));
+  }
+  return { ...latest, messages: pages.flat() };
+}
 function mergePersistedMessages(incoming) {
   const merged = [...state.messages];
   const indexes = new Map(merged.map((message, index) => [String(message.id), index]));
@@ -939,9 +956,11 @@ function renderSkills() {
       const actions = el("div", { class: "skill-actions" });
       const save = el("button", { class: "small-primary", type: "button" }, "Save edits");
       save.addEventListener("click", async () => {
+        const submitted = { title: title.value.trim(), description: description.value.trim(), instructions: instructions.value.trim() };
         save.disabled = true;
-        try { await api.updateSkill(skill.id, { title: title.value.trim(), description: description.value.trim(), instructions: instructions.value.trim() }); state.skillEdits.delete(skill.id); state.skillsLoaded = false; await loadSkills(true); }
-        catch (error) { showNotice(`Could not save skill: ${error.message}`); save.disabled = false; }
+        title.disabled = description.disabled = instructions.disabled = true;
+        try { await api.updateSkill(skill.id, submitted); state.skillEdits.delete(skill.id); state.skillsLoaded = false; await loadSkills(true); }
+        catch (error) { showNotice(`Could not save skill: ${error.message}`); save.disabled = false; title.disabled = description.disabled = instructions.disabled = false; }
       }); actions.append(save);
       if (status !== "active") {
         const activate = el("button", { class: "text-action", type: "button" }, "Activate");
@@ -1353,7 +1372,7 @@ async function finishRun(refresh = true, terminalKind = "run_completed") {
     state.runRefreshPending.add(runId);
     try {
       const [data, conversations] = await Promise.all([
-        api.conversation(conversationId, { messageLimit: MESSAGE_PAGE_SIZE }),
+        syncPersistedConversation(conversationId),
         api.conversations(),
       ]);
       if (runGeneration !== state.runGeneration || navigationToken !== state.navigationToken || state.currentId !== conversationId || state.completedRun?.id !== runId) return;
@@ -1664,7 +1683,7 @@ async function refreshCurrentConversation(item) {
   const navigation = state.navigationToken;
   const runGeneration = state.runGeneration;
   try {
-    const data = await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE });
+    const data = await syncPersistedConversation(id);
     if (navigation !== state.navigationToken || runGeneration !== state.runGeneration || state.currentId !== id || state.running || state.busy || state.sending) return;
     const stickToBottom = nearMessageBottom();
     mergePersistedMessages(data.messages);

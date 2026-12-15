@@ -25,6 +25,7 @@ TURN_EVENTS = {"account/login/completed"}
 # A Codex thread left idle this long is dropped; the shared app server exits after SERVER_TTL unused.
 SESSION_TTL = 600
 SERVER_TTL = 900
+HEALTH_CHECK_TIMEOUT = 2
 MAX_SESSIONS = 8
 # After Codex asks for a tool, wait this long for parallel calls and the step's token usage before handing
 # the calls to Horizon. Codex does not say when it has sent every call, so the queue is never left blocking.
@@ -208,6 +209,7 @@ class AppServer:
 log = logging.getLogger(__name__)
 # The Horizon run whose model call is in flight; set by the runtime so threads can be bound to their run.
 RUN_ID: ContextVar[str | None] = ContextVar("horizon_codex_run_id", default=None)
+THREAD_BINDING: ContextVar[tuple | None] = ContextVar("horizon_codex_thread_binding", default=None)
 
 
 @dataclass
@@ -226,6 +228,8 @@ class _Session:
     user_key: str = ""
     digest: str = ""  # The exact history the thread has seen, to notice withdrawn or rewritten messages.
     run_id: str | None = None  # The run that created the thread; no other run may reuse it.
+    binding: tuple | None = None  # Conversation and agent identity that owns this thread.
+    instructions_hash: str = ""  # Exact system/developer instructions the thread was started with.
     owner: str | None = None  # The run and agent prefix of the Horizon call ids this thread answers.
     seen: dict = field(default_factory=dict)  # Codex's running token totals for this thread.
     reported: dict = field(default_factory=dict)  # Those totals as of the last reply.
@@ -248,6 +252,7 @@ class Codex:
         self._login_succeeded = False
         self._server = None
         self._workdir = None
+        self._suspect_server = None
         self._server_lock = asyncio.Lock()
         self._server_used = 0.0
         self._reaper = None
@@ -308,6 +313,13 @@ class Codex:
         async with self._server_lock:
             if self._server is not None and self._server.closed:
                 await self._discard_server()
+            if self._server is not None and self._suspect_server is self._server:
+                if any(session.busy and session.server is self._server for session in self._sessions):
+                    raise ProviderError("Codex app server is still serving an active turn; retry shortly")
+                if await self._health_check(self._server):
+                    self._suspect_server = None
+                else:
+                    await self._discard_server()
             if self._server is None:
                 server, workdir = await self._spawn()
                 try:
@@ -329,6 +341,7 @@ class Codex:
     async def _discard_server(self):
         server, workdir = self._server, self._workdir
         self._server = self._workdir = None
+        self._suspect_server = None
         self._sessions = []
         if server is not None:
             try:
@@ -338,6 +351,26 @@ class Codex:
                     workdir.cleanup()
         elif workdir is not None:
             workdir.cleanup()
+
+    async def _health_check(self, server):
+        try:
+            async with asyncio.timeout(HEALTH_CHECK_TIMEOUT):
+                await server.request("account/read", {"refreshToken": False})
+            return not server.closed
+        except (ProviderError, TimeoutError, OSError):
+            return False
+
+    async def _retire_unhealthy_after_timeout(self, server):
+        async with self._server_lock:
+            if self._server is not server or server.closed:
+                return
+            self._suspect_server = server
+            if any(session.busy and session.server is server for session in self._sessions):
+                return  # Let unrelated active turns finish before probing or retiring their process.
+            if not await self._health_check(server):
+                await self._discard_server()
+            else:
+                self._suspect_server = None
 
     async def _reap(self):
         async with self._server_lock:
@@ -489,6 +522,7 @@ class Codex:
             self._login_url = None
 
     async def complete(self, messages, tools, model, timeout):
+        server = None
         try:
             async with asyncio.timeout(timeout):
                 server = await self._shared()
@@ -497,6 +531,8 @@ class Codex:
                     return await self._native_turn(server, messages, tools, model)
                 return await self._single_turn(server, messages, tools, model)
         except TimeoutError:
+            if server is not None:
+                await self._retire_unhealthy_after_timeout(server)
             raise ProviderError("Codex request timed out") from None
         except ProviderError as exc:
             if "ChatGPT" in str(exc):
@@ -520,7 +556,12 @@ class Codex:
     async def _native_turn(self, server, messages, tools, model):
         system = _system(messages)
         history = [item for item in messages if item["role"] != "system"]
-        session, new, anchor = self._resume(history, tools, model)
+        binding = THREAD_BINDING.get()
+        if binding is not None and len(binding) == 4:
+            binding, instructions_hash = binding[:3], binding[3]
+        else:
+            instructions_hash = _instructions_hash(system)
+        session, new, anchor = self._resume(history, tools, model, binding, instructions_hash)
         if session is not None and self._stale(session, system, history[:len(history) - len(new) - 1], anchor):
             # Codex would keep content Horizon has withdrawn; replay the current context on a fresh thread.
             self._drop(session)
@@ -541,7 +582,8 @@ class Codex:
             self._native = True
             thread_id = thread["thread"]["id"]
             session = _Session(thread_id, model, _tools_key(tools), server.subscribe(thread_id), system,
-                               busy=True, server=server, run_id=RUN_ID.get())
+                               busy=True, server=server, run_id=RUN_ID.get(), binding=binding,
+                               instructions_hash=instructions_hash)
             self._sessions.append(session)
             new, anchor = history, None
         try:
@@ -559,8 +601,10 @@ class Codex:
             session.busy = False
             session.used_at = time.monotonic()
 
-    def _resume(self, history, tools, model):
+    def _resume(self, history, tools, model, binding=None, instructions_hash=None):
         """Find the open thread whose last reply is the newest assistant message Horizon sent back."""
+        if binding is None or instructions_hash is None:
+            return None, None, None
         index = next((i for i in range(len(history) - 1, -1, -1) if history[i]["role"] == "assistant"), None)
         if index is None:
             return None, None, None
@@ -569,8 +613,10 @@ class Codex:
         for session in sorted(self._sessions, key=lambda item: item.used_at, reverse=True):
             # A thread mid-run (calls awaiting results) belongs to its run alone; only one that ended on a
             # final answer may carry the conversation into a later run.
-            if (session.busy or (session.run_id != run_id and (session.pending or session.anchor is None
-                                                               or session.anchor[0] != "text")) or session.model != model or session.tools_key != key
+            if (session.busy or session.binding != binding or session.instructions_hash != instructions_hash
+                    or (session.run_id != run_id and (session.pending or session.anchor is None
+                                                       or session.anchor[0] != "text"))
+                    or session.model != model or session.tools_key != key
                     or session.user_key != _history_key(history[:index]) or not _matches(session.anchor, anchor)):
                 continue
             if not session.pending and not any(item["role"] == "user" for item in new):
@@ -816,6 +862,10 @@ def _digest(history):
     return hashlib.sha256(json.dumps([[item.get("role"), item.get("content"), item.get("tool_calls"),
                                        item.get("tool_call_id")] for item in history],
                                      ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _instructions_hash(system):
+    return hashlib.sha256(system.encode("utf-8")).hexdigest()
 
 
 def _owner(call_id):

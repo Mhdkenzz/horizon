@@ -467,6 +467,37 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         ledger.set_conversation_model(conversation_id, choice)
         return choice
 
+    @app.post("/api/conversations/{conversation_id}/runs/validate")
+    async def validate_run_inputs(conversation_id: str, request: Request):
+        """Validate a coding-run payload before the CLI reserves a worktree for it."""
+        _write_guard(request)
+        ident = _valid_id(conversation_id)
+        conversation = store.get_conversation(ident)
+        if conversation is None:
+            raise HTTPException(404, "Conversation not found")
+        if conversation.get("agents"):
+            raise HTTPException(422, "Saved agent conversations cannot use coding tasks")
+        if runtime is None:
+            raise HTTPException(503, "Runtime is unavailable")
+        data = await _body(request)
+        content = data.get("content")
+        if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
+            raise HTTPException(422, "content must be non-empty and at most 100000 characters")
+        if data.get("mode", "coding") != "coding":
+            raise HTTPException(422, "Coding run validation requires mode 'coding'")
+        provider_id, model = data.get("provider"), data.get("model")
+        if provider_id is not None and (not isinstance(provider_id, str) or provider_id not in provider_ids):
+            raise HTTPException(422, "Invalid provider")
+        if model is not None and (not isinstance(model, str) or not model or len(model) > 300):
+            raise HTTPException(422, "Invalid model")
+        if data.get("task_id") is not None:
+            raise HTTPException(422, "Do not provide a task_id during preflight validation")
+        try:
+            ade_api.run_config({**data, "mode": "coding"}, store)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(422, str(exc) or "Invalid run request") from None
+        return {"valid": True}
+
     @app.post("/api/conversations/{conversation_id}/runs")
     async def start_run(conversation_id: str, request: Request):
         _write_guard(request)
@@ -548,7 +579,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 selected_provider = ((config.get("provider") or provider_id) if members else
                                      (provider_id or config.get("provider"))
                                      or thread_choice.get("provider") or workspace_choice.get("provider"))
-                selected_model = (config.get("model") or None) if members else (model or config.get("model"))
+                selected_model = ((config.get("model") or None) if members else
+                                  (model or (config.get("model") if provider_id is None
+                                             or config.get("provider") == selected_provider else None)))
                 if len(members) > 1:
                     needs_fallback = any(not profile.get("provider") for profile in profiles)
                     if needs_fallback:

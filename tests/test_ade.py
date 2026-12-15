@@ -648,6 +648,49 @@ def test_resume_member_checks_use_stricter_permissions():
     assert members["a"]["allow_web"] is False and members["b"]["allow_writes"] is False
 
 
+def test_provider_override_does_not_keep_a_saved_agents_other_provider_model(tmp_path):
+    class EchoProvider:
+        profile = None
+
+        def __init__(self, provider_id, model):
+            self.provider_id, self.model = provider_id, model
+
+        async def complete(self, messages, tools=None):
+            return text("done")
+
+    class MultiRegistry(ProviderRegistry):
+        defaults = {"ollama": "local-default", "openai": "cloud-default"}
+
+        def __init__(self):
+            self.resolutions = []
+
+        def get_profile(self, provider_id=None):
+            provider_id = provider_id or "ollama"
+            return {"id": provider_id, "model": self.defaults[provider_id], "configured": True}
+
+        async def discover_models(self, provider_id=None):
+            provider_id = provider_id or "ollama"
+            return [self.defaults[provider_id]]
+
+        def resolve(self, provider_id=None, model=None):
+            provider_id = provider_id or "ollama"
+            self.resolutions.append((provider_id, model))
+            return EchoProvider(provider_id, model or self.defaults[provider_id])
+
+    registry = MultiRegistry()
+    with TestClient(application(tmp_path, registry), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/reviewer", json={
+            "provider": "openai", "model": "saved-cloud-model"}).status_code == 200
+        conversation = client.post("/api/conversations", json={}).json()["conversation"]
+        started = client.post(f"/api/conversations/{conversation['id']}/runs", json={
+            "content": "Review this", "agent": "reviewer", "provider": "ollama"})
+        assert started.status_code == 200, started.text
+        detail = finish(client, started.json()["run"]["id"])
+        assert detail["run"]["status"] == "completed"
+        assert detail["inputs"]["provider"] == "ollama"
+        assert registry.resolutions[0] == ("ollama", None)
+
+
 def test_continuation_blocked_by_unknown_mutation(tmp_path):
     store = Store(tmp_path / "ledger.sqlite")
     ledger = Ledger(store)

@@ -16,7 +16,8 @@ from .runtime import _sanitize_json_value
 from .monitoring import validate_monitor_config
 
 
-CLEARABLE = ("instructions", "sources", "scan_interval_minutes", "allow_web")
+CLEARABLE = ("instructions", "provider", "model", "sources", "scan_interval_minutes", "allow_web")
+MAX_EXPORT_ARTIFACT_BYTES = 5_000_000
 
 
 def _merge_budgets(saved, new):
@@ -241,9 +242,19 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         from .runtime import AGENT_ROLES
         profiles = rows("SELECT * FROM agent_profiles ORDER BY name")
         statuses = monitor.statuses() if monitor else {}
-        return {"agents": [{**row, "config": json.loads(row["config"]),
-                            **({"monitor": statuses.get(row["name"])} if monitor else {})}
-                           for row in profiles],
+        rendered = []
+        for row in profiles:
+            try:
+                config = json.loads(row["config"])
+            except (ValueError, TypeError):
+                config = {}
+                status = {"status": "error", "last_checked_at": None,
+                          "error": "Invalid stored agent configuration"}
+            else:
+                status = statuses.get(row["name"])
+            rendered.append({**row, "config": config,
+                             **({"monitor": status} if monitor else {})})
+        return {"agents": rendered,
                 "sources": monitor.source_availability() if monitor else {},
                 "room_roles": [{"name": name, "instructions": text} for name, text in AGENT_ROLES]}
 
@@ -268,7 +279,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
                         config[key] = value
                 if isinstance(saved.get("budgets"), dict) and isinstance(config.get("budgets"), dict):
                     config["budgets"] = _merge_budgets(saved["budgets"], config["budgets"])
-                validate_monitor_config(config)
+            validate_monitor_config(config)
             conn.execute("INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
                          (name, encode(config)))
         try:
@@ -357,9 +368,29 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(404, "Run not found")
         # Goals and command arguments are stored verbatim; anything shaped like a credential is redacted.
         def build():
-            return json.dumps(_sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
-                {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]},
-                0), ensure_ascii=False, default=str)
+            remaining = MAX_EXPORT_ARTIFACT_BYTES
+            lineage = []
+            for origin in ledger.lineage(run_id):
+                detail = ledger.detail(origin)
+                artifacts, omitted = {}, []
+                for step in detail["steps"]:
+                    artifact = ledger.artifact(origin, step["id"])
+                    if artifact is None:
+                        continue
+                    safe_artifact = _sanitize_json_value(artifact, 0)
+                    encoded = json.dumps(safe_artifact, ensure_ascii=False, default=str).encode("utf-8")
+                    if len(encoded) > remaining:
+                        omitted.append(step["id"])
+                        continue
+                    artifacts[step["id"]] = safe_artifact
+                    remaining -= len(encoded)
+                entry = {**detail, "events": store.events(origin), "artifacts": artifacts}
+                if omitted:
+                    entry["artifacts_omitted"] = {"step_ids": omitted, "reason": "size_limit",
+                                                  "limit_bytes": MAX_EXPORT_ARTIFACT_BYTES}
+                lineage.append(entry)
+            return json.dumps(_sanitize_json_value({"format": "horizon-run-export/1", "lineage": lineage}, 0),
+                              ensure_ascii=False, default=str)
         # Reading, redacting and encoding a long history happen off the event loop.
         return Response(await asyncio.to_thread(build), media_type="application/json")
 

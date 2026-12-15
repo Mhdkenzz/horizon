@@ -274,6 +274,39 @@ async def test_full_scan_preserves_every_summary(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_gmail_vanished_message_is_skipped_without_losing_other_results(tmp_path):
+    store = Store(tmp_path / "monitor.sqlite")
+    Ledger(store)
+    _profile(store, "reader", ["gmail"])
+    calls = []
+    routes = {
+        "https://oauth2.googleapis.com/token": FakeResponse({"access_token": "access"}),
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages": FakeResponse(
+            {"messages": [{"id": "gmail-1"}, {"id": "vanished"}, {"id": "gmail-2"}]}),
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/gmail-1": FakeResponse({
+            "payload": {"headers": [{"name": "Subject", "value": "First survives"}]}}),
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/vanished": FakeResponse({}, status=404),
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/gmail-2": FakeResponse({
+            "payload": {"headers": [{"name": "Subject", "value": "Last survives"}]}}),
+    }
+    monitor = AgentMonitor(store, environ={
+        "HORIZON_GMAIL_CLIENT_ID": "id", "HORIZON_GMAIL_CLIENT_SECRET": "secret",
+        "HORIZON_GMAIL_REFRESH_TOKEN": "refresh"},
+        client_factory=lambda **kwargs: FakeClient(routes, calls))
+
+    await monitor.scan_once()
+
+    assert any("/messages/gmail-2" in call[1] for call in calls)
+    with store._connection() as conn:
+        cached = {row["item_id"] for row in conn.execute("SELECT item_id FROM agent_monitor_cache")}
+        status = conn.execute("SELECT error FROM agent_monitor_sources WHERE profile_name='reader'").fetchone()
+        message = conn.execute("SELECT content FROM messages").fetchone()[0]
+    assert cached == {"gmail-1", "gmail-2"}
+    assert "HTTP 404" in status["error"]
+    assert "First survives" in message and "Last survives" in message
+
+
+@pytest.mark.asyncio
 async def test_monitor_scan_continues_after_unexpected_scan_error(tmp_path, monkeypatch):
     store = Store(tmp_path / "monitor.sqlite")
     monitor = AgentMonitor(store)

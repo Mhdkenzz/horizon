@@ -547,3 +547,52 @@ def test_api_needs_no_login_and_denies_framing(tmp_path):
     for path in ("/login", "/docs", "/redoc", "/openapi.json"):
         assert client.get(path).status_code == 404
     assert client.get("/api/config", headers={"Host": "evil.example"}).status_code == 400
+
+
+def test_invalid_monitor_profiles_are_rejected_and_isolated_when_stored(tmp_path):
+    client, app = setup_client(tmp_path)
+    invalid = client.put("/api/agents/new-bad-monitor", json={
+        "sources": ["calendar"], "scan_interval_minutes": 15})
+    assert invalid.status_code == 422
+
+    app.state.store._transaction(lambda conn: conn.executemany(
+        "INSERT INTO agent_profiles(name,config) VALUES (?,?)",
+        [("bad-monitor", json.dumps({"sources": ["calendar"], "scan_interval_minutes": 15})),
+         ("broken-json", "{")]))
+    response = client.get("/api/agents")
+    assert response.status_code == 200
+    agents = {agent["name"]: agent for agent in response.json()["agents"]}
+    assert agents["bad-monitor"]["monitor"]["status"] == "error"
+    assert "Invalid stored monitor configuration" in agents["bad-monitor"]["monitor"]["error"]
+    assert agents["broken-json"]["config"] == {}
+    assert agents["broken-json"]["monitor"]["status"] == "error"
+
+
+def test_agent_optional_instructions_provider_and_model_can_be_cleared(tmp_path):
+    client, _ = setup_client(tmp_path)
+    saved = client.put("/api/agents/editor", json={
+        "instructions": "Review carefully", "provider": "openai", "model": "cloud-model"})
+    assert saved.status_code == 200
+    cleared = client.put("/api/agents/editor", json={
+        "instructions": None, "provider": None, "model": None})
+    assert cleared.status_code == 200, cleared.text
+    assert not {"instructions", "provider", "model"}.intersection(cleared.json()["config"])
+
+
+def test_coding_run_preflight_rejects_invalid_inputs_before_task_creation(tmp_path):
+    client, _ = setup_client(tmp_path)
+    conversation = client.post("/api/conversations", json={"mode": "coding"}).json()["conversation"]
+    response = client.post(f"/api/conversations/{conversation['id']}/runs/validate", json={
+        "content": "Make a code change", "mode": "coding", "verification": {"invalid": True}})
+    assert response.status_code == 422
+    assert client.get("/api/coding/tasks").json()["tasks"] == []
+
+
+def test_malformed_deep_or_lone_surrogate_json_is_a_client_error(tmp_path):
+    client, _ = setup_client(tmp_path)
+    nested = b'{"value":' + b"[" * 10000 + b"0" + b"]" * 10000 + b"}"
+    deep = client.post("/api/conversations", content=nested, headers={"Content-Type": "application/json"})
+    surrogate = client.post("/api/conversations", content=b'{"title":"\\ud800"}',
+                            headers={"Content-Type": "application/json"})
+    assert deep.status_code == 422
+    assert surrogate.status_code == 422 and "lone surrogates" in surrogate.json()["detail"]

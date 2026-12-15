@@ -16,7 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from .builtin import BLOCKER_RECOVERY_GUIDANCE, BLOCKER_RECOVERY_SKILL, BUILTIN_SKILL_IDS, CLI_SKILL
-from .codex import RUN_ID
+from .codex import RUN_ID, THREAD_BINDING
 from .coding import CodingTools, git, schema, worktree_digest
 from .errors import RunBusyError
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
@@ -914,6 +914,11 @@ class Runtime:
         if profile is not None and profile.instructions and messages and messages[0].get("role") == "system":
             # Every acting path (chat, room and group agents) gets the model's own guidance.
             messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + profile.instructions}
+        instructions = [{"role": item["role"], "content": item.get("content", "")}
+                        for item in messages if item.get("role") in {"system", "developer"}]
+        instructions_hash = hashlib.sha256(json.dumps(
+            instructions, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")).hexdigest()
         schemas = _tool_schemas(toolbox, writable=writable, allow_web=config.get("allow_web"),
                                 allow_writes=config.get("allow_writes", True))
         schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
@@ -954,7 +959,7 @@ class Runtime:
         while True:
             response = await self._complete(run_id, provider,
                                             await self._context(run_id, messages, config, provider, schemas),
-                                            schemas or None, config, "act", agent)
+                                            schemas or None, config, "act", agent, instructions_hash)
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
             response_content = response.get("content")
@@ -1120,7 +1125,7 @@ class Runtime:
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
                 try:
                     final = await self._complete(run_id, provider, await self._context(run_id, messages, config, provider),
-                                                 None, config, "summarize_budget", agent)
+                                                 None, config, "summarize_budget", agent, instructions_hash)
                 except ProviderError as exc:
                     if self.ledger:
                         raise IncompleteRun("Tool call budget exhausted before a final answer") from exc
@@ -1303,7 +1308,13 @@ class Runtime:
                 facts.append(item)
         return facts
 
-    async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None):
+    async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
+                        instructions_hash=None):
+        run_record = self.store.get_run(run_id) if hasattr(self.store, "get_run") else None
+        profile_identity = config.get("bound_agent") or config.get("agent_profile") or agent or "default"
+        binding = ((run_record or {}).get("conversation_id"), str(profile_identity), agent)
+        if instructions_hash is not None:
+            binding = (*binding, instructions_hash)
         if not self.ledger:
             step = f"model-{uuid4().hex}"
             self._event(run_id, "model_started", {
@@ -1311,6 +1322,7 @@ class Runtime:
                 "provider": provider.provider_id, "model": provider.model,
             })
             started = time.monotonic()
+            binding_token = THREAD_BINDING.set(binding)
             try:
                 response = await provider.complete(messages, tools=tools)
             except Exception as exc:
@@ -1319,6 +1331,8 @@ class Runtime:
                     "error": _safe_error(exc), "duration_ms": round((time.monotonic() - started) * 1000),
                 })
                 raise
+            finally:
+                THREAD_BINDING.reset(binding_token)
             metadata = {key: response.get(key) for key in ("finish_reason", "usage", "refused")} if isinstance(response, dict) else {}
             metadata.update({"step_id": step, "phase": phase, "agent": agent, "model": provider.model,
                              "duration_ms": round((time.monotonic() - started) * 1000)})
@@ -1339,6 +1353,7 @@ class Runtime:
             "provider": provider.provider_id, "model": provider.model,
         })
         started = time.monotonic()
+        binding_token = THREAD_BINDING.set(binding)
         try:
             response = await provider.complete(messages, tools=tools)
         except Exception as exc:
@@ -1350,6 +1365,8 @@ class Runtime:
             self._event(run_id, "model_failed", {"step_id": step, "phase": phase, "agent": agent,
                                                  "model": provider.model, "error": error, "duration_ms": duration})
             raise
+        finally:
+            THREAD_BINDING.reset(binding_token)
         metadata = {key: response.get(key) for key in ("finish_reason", "usage", "refused")} if isinstance(response, dict) else {}
         metadata["duration_ms"] = round((time.monotonic() - started) * 1000)
         self._learn_token_ratio(run_id, messages, response)
