@@ -125,8 +125,10 @@ def test_remember_memory_tool_embeds_off_the_event_loop(tmp_path):
     embedder = ThreadEmbedder()
     store = Store(tmp_path / "r.sqlite3", embedder=embedder)
     runtime = Runtime(store, FakeToolbox(), QueueProvider([]), auto_memory=False)
+    conversation = store.create_conversation("t")
+    run = store.create_run(conversation["id"], "m")
     result = asyncio.run(runtime._execute_tool("remember_memory", {"content": "Likes tea", "scope": "user"},
-                                               "c1", FakeToolbox(), run_id="run"))
+                                               conversation["id"], FakeToolbox(), run_id=run["id"]))
     assert result["saved"] and embedder.on_loop and not any(embedder.on_loop)
 
 
@@ -161,7 +163,7 @@ def test_changing_the_embedding_model_re_embeds_and_never_mixes_vectors(tmp_path
     assert store.semantic_memories("car", backfill=False) == []  # Old vectors are not compared.
     assert store.backfill_embeddings() == 1
     models = {row[0] for row in sqlite3.connect(path).execute("SELECT embedding_model FROM memories")}
-    assert models == {"fake-b"}
+    assert models == {"fake-b|4"}  # endpoint host + model + dimension
     assert store.backfill_embeddings() == 0
 
 
@@ -272,7 +274,7 @@ def test_database_from_main_schema_migrates_and_backfills(tmp_path):
     assert [m["id"] for m in store.search_memories("car", 5)] == ["m1"]  # Semantic hit after backfill.
     assert store.search_memories("tea", 5) == []  # repo-1's project memory stays out of an unbound search.
     assert [m["id"] for m in store.search_memories("tea", 5, "repo-1")] == ["m2"]
-    assert {row[0] for row in sqlite3.connect(path).execute("SELECT embedding_model FROM memories")} == {"fake-a"}
+    assert {row[0] for row in sqlite3.connect(path).execute("SELECT embedding_model FROM memories")} == {"fake-a|4"}
 
 
 # --- round 2: remember_memory trust, flag, profile tags, PII ------------------------------------------

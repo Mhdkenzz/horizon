@@ -9,6 +9,8 @@ import os
 import re
 from typing import Any, Callable
 
+from .store import MemoryRunInactive
+
 MAX_AUTO_MEMORIES = 5
 MAX_MEMORY_CHARS = 300
 PROFILE_CHARS = 600
@@ -33,6 +35,28 @@ def auto_memory_enabled(env: dict[str, str] | None = None) -> bool:
     return str(env.get("HORIZON_AUTO_MEMORY", "1")).strip().lower() not in {"0", "false", "off", "no"}
 
 
+def _parse_item(entry: Any) -> dict[str, str] | None:
+    try:
+        kind, scope = None, None
+        if isinstance(entry, dict):
+            body = next((entry[name] for name in ("text", "content", "memory", "fact", "value")
+                         if isinstance(entry.get(name), str)), None)
+            kind, scope = entry.get("kind"), entry.get("scope")
+        else:
+            body = entry
+        if not isinstance(body, str):
+            return None
+        body = " ".join(body.split())[:MAX_MEMORY_CHARS]
+        if len(body) < 3:
+            return None
+        kind = kind if isinstance(kind, str) and kind in {"preference", "decision", "fact"} else "fact"
+        scope = (scope if isinstance(scope, str) and scope in {"user", "project"}
+                 else ("user" if kind == "preference" else "project"))
+        return {"text": body, "kind": kind, "scope": scope}
+    except Exception:
+        return None
+
+
 def parse_memory_items(text: Any) -> list[dict[str, str]]:
     """Leniently pull the first JSON array out of messy model output."""
     if not isinstance(text, str):
@@ -50,21 +74,10 @@ def parse_memory_items(text: Any) -> list[dict[str, str]]:
             break
     items: list[dict[str, str]] = []
     for entry in parsed or []:
-        kind, scope = None, None
-        if isinstance(entry, dict):
-            body = next((entry[name] for name in ("text", "content", "memory", "fact", "value")
-                         if isinstance(entry.get(name), str)), None)
-            kind, scope = entry.get("kind"), entry.get("scope")
-        else:
-            body = entry
-        if not isinstance(body, str):
-            continue
-        body = " ".join(body.split())[:MAX_MEMORY_CHARS]
-        if len(body) < 3:
-            continue
-        kind = kind if kind in {"preference", "decision", "fact"} else "fact"
-        scope = scope if scope in {"user", "project"} else ("user" if kind == "preference" else "project")
-        items.append({"text": body, "kind": kind, "scope": scope})
+        item = _parse_item(entry)
+        if item is None:
+            continue  # one malformed item never discards the others
+        items.append(item)
         if len(items) == MAX_AUTO_MEMORIES:
             break
     return items
@@ -137,6 +150,24 @@ def _card_number(text: str) -> bool:
     return False
 
 
+_FILLER = {"a", "an", "the", "now", "currently", "just", "simply", "actually", "really", "always"}
+_VALUE_AFTER = re.compile(r"^((?:\s+[\w'-]+){0,3}?)\s*(?:\b(?:is|are|was|were|equals?)\b\s*[:=]?|[:=])\s*", re.I)
+
+
+def _states_value(rest: str) -> bool:
+    """True for "<secret word> [few words] is/are/:/= <any token>", whatever the token's length."""
+    match = _VALUE_AFTER.match(rest)
+    if not match:
+        return False
+    tokens = re.findall(r"[^\s\"'`,;()\[\]{}]+", rest[match.end():])
+    for token in tokens[:4]:
+        word = token.strip(".,;:!?").casefold()
+        if not word or word in _FILLER:
+            continue
+        return not (word in _BENIGN_AFTER_IS or word in _STOP)
+    return False
+
+
 def looks_unsafe(text: str) -> bool:
     """True for text an automatic memory must never store: credentials stated in plain sentences,
     links, and shell pipelines. Complements the pattern-based redaction in the runtime."""
@@ -152,14 +183,9 @@ def looks_unsafe(text: str) -> bool:
         after = _tokens(text[match.end():])[:6]
         if after and after[0].casefold() in {"manager", "managers"}:
             continue  # "password manager" names a tool, not a secret
-        for number, token in enumerate(after):
-            if _secret_like(token):
-                return True
-            if token.casefold() in {"is", "are", "was", "=", ":", "equals"} and number + 1 < len(after):
-                following = after[number + 1].strip(".,;:!?\"'`").casefold()
-                if len(following) >= 6 and following not in _BENIGN_AFTER_IS and following not in _STOP:
-                    return True
-        if re.search(r"[:=]\s*\S{6,}", text[match.end():match.end() + 4] + text[match.end() + 4:match.end() + 60]):
+        if any(_secret_like(token) for token in after):
+            return True
+        if _states_value(text[match.end():]):
             return True
     return False
 
@@ -211,15 +237,32 @@ def memory_key(text: str) -> str:
     return f"auto-{slug}-{hashlib.sha1(_norm(text).encode()).hexdigest()[:6]}"
 
 
+def _resolve_scope(item: dict[str, str], repository_id: str | None) -> tuple[str, str, str | None] | None:
+    """(kind, scope, repository) an item would be saved under, or None when it must be dropped."""
+    kind = item["kind"] if item["kind"] in {"preference", "decision"} else "note"
+    scope = item["scope"]
+    if scope == "project" and not repository_id:
+        if kind == "preference":
+            scope = "user"  # A preference is about the user, not a project; keep it at user scope.
+        else:
+            return None  # A project memory with no project would leak into every repository; drop it.
+    return kind, scope, repository_id if scope == "project" else None
+
+
 def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_id: str | None = None,
                         sanitize: Callable[[str], str] = lambda value: value,
-                        user_text: str | None = None) -> list[dict[str, Any]]:
+                        user_text: str | None = None, run_id: str | None = None,
+                        run_statuses: tuple[str, ...] = ("running", "completed")) -> list[dict[str, Any]]:
     """Save new items with source "auto", skipping secrets, links and duplicates. Blocking; call off the loop.
 
-    With ``user_text``, an item is kept only when the user's own words support it. Texts are embedded in one
-    batch, and the stored vectors are backfilled at most once."""
-    existing = [m["content"] for m in store.list_memories() if not m.get("superseded_by")]
-    candidates: list[dict[str, str]] = []
+    With ``user_text``, an item is kept only when the user's own words support it. Duplicates are looked for
+    only within the item's own scope and repository. Texts are embedded in one batch; with ``run_id`` each
+    write is refused once that run is no longer active."""
+    existing: dict[tuple[str, str | None], list[str]] = {}
+    for memory in store.list_memories():
+        if not memory.get("superseded_by"):
+            existing.setdefault((memory.get("scope"), memory.get("repository_id")), []).append(memory["content"])
+    candidates: list[tuple[dict[str, str], str, str, str | None]] = []
     for item in items:
         text = item["text"]
         clean = sanitize(text)
@@ -227,44 +270,59 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
             continue  # never store anything that looks like a credential, a link or a command
         if user_text is not None and not supported_by(text, user_text):
             continue
-        if is_near_duplicate(text, existing):
+        resolved = _resolve_scope(item, repository_id)
+        if resolved is None:
             continue
-        existing.append(text)
-        candidates.append(item)
+        kind, scope, repo = resolved
+        bucket = existing.setdefault((scope, repo), [])
+        if is_near_duplicate(text, bucket):
+            continue
+        bucket.append(text)
+        candidates.append((item, kind, scope, repo))
     if not candidates:
         return []
     embed = getattr(store, "_embed_texts", None)
-    vectors = embed([item["text"] for item in candidates]) if callable(embed) else None
+    vectors = embed([item["text"] for item, *_ in candidates]) if callable(embed) else None
     if vectors:
-        store.backfill_embeddings()
+        try:
+            store.backfill_embeddings(repository_id=repository_id)
+        except TypeError:
+            store.backfill_embeddings()
     saved: list[dict[str, Any]] = []
-    for index, item in enumerate(candidates):
+    for index, (item, kind, scope, repo) in enumerate(candidates):
         text = item["text"]
         vector = vectors[index] if vectors else None
-        if vector is not None and any(score > DUPLICATE_SIMILARITY for _, score in store.semantic_memories(
-                text, 3, repository_id, min_score=DUPLICATE_SIMILARITY, vector=vector, backfill=False)):
+        if vector is not None and any(
+                score > DUPLICATE_SIMILARITY and found.get("scope") == scope and found.get("repository_id") == repo
+                for found, score in store.semantic_memories(
+                    text, 8, repository_id, min_score=DUPLICATE_SIMILARITY, vector=vector, backfill=False)):
             continue
-        kind = item["kind"] if item["kind"] in {"preference", "decision"} else "note"
-        scope = item["scope"]
-        if scope == "project" and not repository_id:
-            if kind == "preference":
-                scope = "user"  # A preference is about the user, not a project; keep it at user scope.
-            else:
-                continue  # A project memory with no project would leak into every repository; drop it.
-        kwargs = {"embedding": vector} if vector is not None else {}
-        saved.append(store.add_memory(
-            text, scope=scope, source="auto", kind=kind, key=memory_key(text) if kind != "note" else None,
-            repository_id=repository_id if scope == "project" else None, **kwargs))
+        kwargs: dict[str, Any] = {"embedding": vector} if vector is not None else {}
+        if run_id is not None:
+            kwargs.update(run_id=run_id, run_statuses=run_statuses)
+        try:
+            saved.append(store.add_memory(
+                text, scope=scope, source="auto", kind=kind, key=memory_key(text) if kind != "note" else None,
+                repository_id=repo, **kwargs))
+        except MemoryRunInactive:
+            break  # the run was cancelled meanwhile; write nothing more
     return saved
 
 
-def profile_section(store: Any, cap: int = PROFILE_CHARS) -> str:
+def profile_section(store: Any, cap: int = PROFILE_CHARS, ignored: Any = ()) -> str:
     """A short pinned 'About the user' block from the newest user-scope preference/note memories."""
     lister = getattr(store, "profile_memories", None)
     if not callable(lister):
         return ""
     lines, used = [], 0
-    for memory in lister(30):
+    try:
+        memories = lister(30, exclude_keys=ignored)
+    except TypeError:
+        memories = lister(30)
+    skip = {key.strip().casefold() for key in ignored or () if isinstance(key, str)}
+    for memory in memories:
+        if isinstance(memory.get("key"), str) and memory["key"].strip().casefold() in skip:
+            continue
         line = "- " + " ".join(str(memory.get("content", "")).split())[:200]
         if memory.get("source") == "auto":
             line += " (auto-saved, unverified)"

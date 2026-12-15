@@ -83,7 +83,7 @@ def test_parse_messy_output():
 
 class AutoStore(MemoryStore):
     def add_memory(self, content, scope="project", source="user", repository_id=None, kind="note", key=None,
-                   repo_revision=None):
+                   repo_revision=None, run_id=None, run_statuses=None, embedding=None):
         memory = {"id": f"m{len(self.memories) + 1}", "content": content, "scope": scope, "source": source,
                   "kind": kind, "key": key}
         self.memories.append(memory)
@@ -108,7 +108,7 @@ def run_chat(store, replies, content="I always use tabs. My password is hunter2"
 
 def test_extraction_stores_dedupes_and_redacts():
     store = AutoStore()
-    store.add_memory("Prefers tabs over spaces", source="user")
+    store.add_memory("Prefers tabs over spaces", source="user", scope="user")  # dedupe is per scope
     reply = assistant('[{"text":"Prefers tabs over spaces","kind":"preference"},'
                       '{"text":"Prefers  TABS over spaces!"},'
                       '{"text":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"},'

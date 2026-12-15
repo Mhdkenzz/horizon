@@ -30,6 +30,17 @@ def _is_loopback(endpoint: str) -> bool:
         return False
 
 
+def _validate_endpoint(endpoint: str) -> None:
+    """Raise ValueError unless the endpoint is a well-formed http(s) URL with a host."""
+    try:
+        parts = urlsplit(endpoint)
+        parts.port  # noqa: B018 - raises ValueError for a malformed port
+    except ValueError as exc:
+        raise ValueError("malformed embeddings endpoint URL") from exc
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("embeddings endpoint must be an http(s) URL with a host")
+
+
 def pack(vector: list[float]) -> bytes:
     return array("f", vector).tobytes()
 
@@ -64,7 +75,8 @@ class OllamaEmbedder:
 
     def __init__(self, endpoint: str | None = None, model: str | None = None, *,
                  timeout: float = 5.0, transport: httpx.BaseTransport | None = None):
-        self.endpoint = (endpoint or os.environ.get("OLLAMA_ENDPOINT") or "http://127.0.0.1:11434").rstrip("/")
+        self.endpoint = (endpoint or os.environ.get("OLLAMA_ENDPOINT") or "http://127.0.0.1:11434").strip().rstrip("/")
+        _validate_endpoint(self.endpoint)
         self.model = model or os.environ.get("HORIZON_EMBED_MODEL") or DEFAULT_EMBED_MODEL
         if not _is_loopback(self.endpoint) and self.endpoint not in _warned_endpoints:
             _warned_endpoints.add(self.endpoint)
@@ -79,7 +91,8 @@ class OllamaEmbedder:
         if not texts or time.monotonic() < self._down_until:
             return None
         try:
-            with httpx.Client(timeout=self.timeout, transport=self._transport, follow_redirects=False) as client:
+            with httpx.Client(timeout=self.timeout, transport=self._transport, follow_redirects=False,
+                              trust_env=False) as client:
                 response = client.post(self.endpoint + "/api/embed",
                                        json={"model": self.model, "input": [text[:4_000] for text in texts]})
             response.raise_for_status()
@@ -101,4 +114,8 @@ def default_embedder(env: dict[str, str] | None = None) -> Any:
     env = os.environ if env is None else env
     if str(env.get("HORIZON_EMBED", "1")).strip().lower() in {"0", "false", "off", "no"}:
         return None
-    return OllamaEmbedder(model=env.get("HORIZON_EMBED_MODEL") or None)
+    try:
+        return OllamaEmbedder(endpoint=env.get("OLLAMA_ENDPOINT") or None, model=env.get("HORIZON_EMBED_MODEL") or None)
+    except ValueError as exc:
+        log.warning("Embeddings disabled, falling back to keyword memory search: %s", exc)
+        return None

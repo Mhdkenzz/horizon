@@ -23,7 +23,7 @@ from .learning import propose_skill
 from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, looks_unsafe, auto_memory_enabled, parse_memory_items, profile_section,
                      store_auto_memories)
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
-from .store import Store
+from .store import MemoryRunInactive, Store
 from .textcalls import parse_text_tool_calls
 
 
@@ -74,6 +74,8 @@ class Runtime:
         self._heartbeat: asyncio.Task | None = None
         self._chars_per_token: dict[str, float] = {}
         self._untrusted_runs: set[str] = set()  # Runs that dispatched a tool returning outside text.
+        self._untrusted_conversations: set[str] = set()  # Conversations where any run used such a tool.
+        self._trusted_conversations: set[str] = set()  # Conversations checked clean (dropped on first such tool).
         self._trusted_runs: set[str] = set()  # Runs checked in the store and found clean (cache).
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
@@ -328,10 +330,20 @@ class Runtime:
         task.add_done_callback(self._memory_tasks.discard)
 
     def _used_untrusted_tools(self, run_id) -> bool:
-        """Blocking fallback for runs whose in-memory flag is unknown (e.g. recovered); call off the loop."""
+        """True when this run, its parent chain, or ANY run of its conversation used a tool returning outside
+        text: earlier web output stays in the chat history the model sees. Blocking; call off the loop.
+        Results are cached per conversation (a positive answer is permanent; a negative one is dropped when
+        a run of that conversation dispatches such a tool)."""
         if run_id in self._untrusted_runs:
             return True
-        if run_id in self._trusted_runs:
+        try:
+            getter = getattr(self.store, "get_run", None)
+            conversation_id = ((getter(run_id) if callable(getter) else None) or {}).get("conversation_id")
+        except Exception:
+            return True
+        if conversation_id in self._untrusted_conversations:
+            return True
+        if run_id in self._trusted_runs and (conversation_id is None or conversation_id in self._trusted_conversations):
             return False
         try:
             seen: set[str] = set()
@@ -347,9 +359,17 @@ class Runtime:
                     return True
                 inputs = self.ledger.inputs(current) if self.ledger else None
                 current = (inputs or {}).get("parent_id")
+            if conversation_id and callable(getattr(self.store, "conversation_used_tools", None)):
+                if self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS):
+                    self._untrusted_conversations.add(conversation_id)
+                    return True
         except Exception:
             return True  # When the run's tools cannot be checked, save nothing.
         self._trusted_runs.add(run_id)
+        if conversation_id:
+            if len(self._trusted_conversations) > 1_000:
+                self._trusted_conversations.clear()
+            self._trusted_conversations.add(conversation_id)
         return False
 
     async def wait_auto_memory(self) -> None:
@@ -367,6 +387,8 @@ class Runtime:
                 untrusted = await asyncio.to_thread(self._used_untrusted_tools, run_id)
                 self._untrusted_runs.discard(run_id)
                 self._trusted_runs.discard(run_id)  # the run is over; do not let the caches grow
+                if len(self._untrusted_conversations) > 1_000:
+                    self._untrusted_conversations.clear()  # recomputed from the store on demand
                 if untrusted:
                     return []
             async with self._memory_slots:
@@ -379,7 +401,7 @@ class Runtime:
                     return []
                 return await asyncio.to_thread(store_auto_memories, self.store, items,
                                                repository_id=repository_id, sanitize=_sanitize_text,
-                                               user_text=user_text)
+                                               user_text=user_text, run_id=run_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -581,7 +603,9 @@ class Runtime:
                 seen = {item.get("id") for item in safe_memories}
                 hits = await asyncio.to_thread(self.store.search_memories, content, 8, repository_id)
                 for memory in hits:
+                    ignored_key = memory.get("key")
                     if (memory.get("source") != "auto" or memory.get("id") in seen or memory.get("superseded_by")
+                            or (isinstance(ignored_key, str) and ignored_key.strip().casefold() in override_keys)
                             or (memory.get("scope") == "project" and memory.get("repository_id") != repository_id)):
                         continue
                     safe_memories.append({**{name: (memory.get(name)[:800] if isinstance(memory.get(name), str)
@@ -939,6 +963,8 @@ class Runtime:
                         started = True
                         if name in UNTRUSTED_TOOLS:
                             self._untrusted_runs.add(run_id)
+                            self._untrusted_conversations.add(conversation_id)
+                            self._trusted_conversations.discard(conversation_id)
                         self._event(run_id, "tool_started", {
                             "activity_id": activity_id, "agent": agent, "tool_call_id": call_id,
                             "tool": name, "arguments": data,
@@ -1380,11 +1406,14 @@ class Runtime:
                         except (OSError, ValueError, subprocess.SubprocessError):
                             revision = None
             # Embedding calls block; keep them off the event loop.
-            memory = await asyncio.to_thread(
-                self.store.add_memory, content.strip()[:2_000], scope=scope,
-                source=f"conversation:{conversation_id}", kind=kind,
-                key=key.strip() if isinstance(key, str) else None,
-                repository_id=repository_id, repo_revision=revision)
+            try:
+                memory = await asyncio.to_thread(
+                    self.store.add_memory, content.strip()[:2_000], scope=scope,
+                    source=f"conversation:{conversation_id}", kind=kind,
+                    key=key.strip() if isinstance(key, str) else None,
+                    repository_id=repository_id, repo_revision=revision, run_id=run_id)
+            except MemoryRunInactive:
+                return {"error": "The run is no longer active; nothing was saved"}
             return {"saved": True, "memory": memory}
         return await toolbox.execute(name, args)
 
