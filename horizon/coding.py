@@ -488,6 +488,7 @@ class CodingTools(Toolbox):
         self.bound_checks = bound_checks
         self.sandbox = sandbox or {}
         self.verification_seconds = verification_seconds
+        self.extra_fds: tuple[int, ...] = ()  # inherited by the sandboxed command (e.g. the grade nonce pipe)
 
     def schemas(self):
         tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
@@ -546,7 +547,7 @@ class CodingTools(Toolbox):
                     limits = {name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}
                     result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                                 "PYTHONDONTWRITEBYTECODE": "1"},
-                                                     timeout=self.verification_seconds, pass_fds=(fd,),
+                                                     timeout=self.verification_seconds, pass_fds=(fd, *self.extra_fds),
                                                      limits=limits, cwd=scratch)
                     status_file.seek(0)
                     try:
