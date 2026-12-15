@@ -109,7 +109,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
                 "role": "assistant", "content": "", "tool_calls": [{
                     "function": {"name": "read_file", "arguments": {"path": "a.txt"}}
                 }]
-            }, "done_reason": "stop"})
+            }, "done_reason": "stop", "done": True})
 
         provider = Provider(env={}, transport=httpx.MockTransport(handler))
         result = await provider.complete([{"role": "user", "content": "read"}], tools=[])

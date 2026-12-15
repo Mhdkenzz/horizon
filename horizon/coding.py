@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .tools import Toolbox
+from .tools import Toolbox, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
@@ -181,9 +181,18 @@ def command_args(value):
 
 
 class Workspaces:
-    def __init__(self, store, root):
+    def __init__(self, store, root, database=None):
         self.store = store
         self.root = Path(root).resolve()
+        self.database = Path(database).resolve() if database is not None else None
+
+    def protected_paths(self):
+        """Horizon's database, its SQLite sidecars and the managed worktree root."""
+        paths = [self.root]
+        if self.database is not None:
+            paths += [self.database, *(self.database.with_name(self.database.name + suffix)
+                                       for suffix in ("-wal", "-shm", "-journal"))]
+        return paths
 
     @contextlib.contextmanager
     def _root_lock(self):
@@ -208,6 +217,8 @@ class Workspaces:
         root = Path(git(path, "rev-parse", "--show-toplevel").strip()).resolve(strict=True)
         if root.is_relative_to(self.root):
             raise ValueError("Select a source repository outside Horizon worktrees")
+        if any(item.is_relative_to(root) for item in self.protected_paths()):
+            raise ValueError("Select a source repository that does not contain Horizon's database or worktrees")
         git(root, "rev-parse", "--verify", "HEAD")
         def register(conn):
             conn.execute("INSERT OR IGNORE INTO repositories VALUES (?,?)", (str(uuid.uuid4()), str(root)))
@@ -488,6 +499,7 @@ class CodingTools(Toolbox):
         self.bound_checks = bound_checks
         self.sandbox = sandbox or {}
         self.verification_seconds = verification_seconds
+        self.extra_fds: tuple[int, ...] = ()  # inherited by the sandboxed command (e.g. the grade nonce pipe)
 
     def schemas(self):
         tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
@@ -497,7 +509,8 @@ class CodingTools(Toolbox):
                             {"patch": {"type": "string"}}, ["patch"]))
         if self.verification or self.bound_checks:
             tools.append(schema("run_verification", "Run the user-approved check bound to the named acceptance criteria. "
-                                "Criteria with different checks must be verified in separate calls.",
+                                "Criteria with different checks must be verified in separate calls. A passing run "
+                                "verifies the criteria that carry their own check; no check_criterion call is needed for those.",
                                 {"criteria": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
                                 ["criteria"]))
         return tools
@@ -515,7 +528,7 @@ class CodingTools(Toolbox):
                     raise
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:
-                bubblewrap = shutil.which("bwrap")
+                bubblewrap = trusted_executable("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
                 # Validate the mounts again just before launch, so a path changed since the run was
@@ -546,7 +559,7 @@ class CodingTools(Toolbox):
                     limits = {name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}
                     result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                                 "PYTHONDONTWRITEBYTECODE": "1"},
-                                                     timeout=self.verification_seconds, pass_fds=(fd,),
+                                                     timeout=self.verification_seconds, pass_fds=(fd, *self.extra_fds),
                                                      limits=limits, cwd=scratch)
                     status_file.seek(0)
                     try:
@@ -572,10 +585,12 @@ class CodingTools(Toolbox):
             raise ValueError("Edit path must point to a regular file")
         if not before or before == after:
             raise ValueError("Provide a nonempty existing excerpt and different replacement")
-        with target.open("r", encoding="utf-8", newline="") as handle:
-            content = handle.read(1_000_001)
-        if len(content.encode("utf-8")) > 1_000_000:
-            raise ValueError("File exceeds the allowed size for targeted replacement")
+        try:
+            content = self._read_bytes(target).decode("utf-8")
+        except ValueError as exc:
+            if "byte limit" in str(exc):
+                raise ValueError("File exceeds the allowed size for targeted replacement") from None
+            raise
         if content.count(before) != 1:
             raise ValueError("Read the file again and supply an exact excerpt that occurs once")
         return self._write_file(path, content.replace(before, after, 1))
@@ -598,9 +613,14 @@ class CodingTools(Toolbox):
                 raise ValueError("Patch paths must point to regular files")
             if git(self.workspace, "check-ignore", "--", path, allowed=(0, 1)).strip():
                 raise ValueError("Patch cannot target ignored paths")
+            self._check_chain(path)
             paths.append(path)
         if not paths:
             raise ValueError("No patch changes")
         git(self.workspace, "apply", "--check", "-", text=patch)
+        for path in paths:  # git apply works from paths: look again right before it runs, and after.
+            self._check_chain(path)
         git(self.workspace, "apply", "-", text=patch)
+        for path in paths:
+            self._check_chain(path)
         return {"applied": True, "paths": paths}

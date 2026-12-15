@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import json
 import os
 import re
-import shutil
+import socket
+import zlib
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from . import tools as _tools
@@ -26,6 +29,7 @@ MAX_FETCH_CHARS = 20_000
 MAX_DOWNLOAD_BYTES = 2_000_000
 MAX_REDIRECTS = 5
 TIMEOUT = httpx.Timeout(12.0, connect=6.0)
+TOTAL_DEADLINE = 25.0  # Wall-clock limit for one whole fetch/search, whatever the per-operation timeouts say.
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 DDG_URL = "https://html.duckduckgo.com/html/"
@@ -38,9 +42,49 @@ def web_tools_enabled() -> bool:
     return os.environ.get("HORIZON_WEB_TOOLS", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+class _PinnedBackend(httpcore.AnyIOBackend):
+    """Network backend that resolves, validates and connects to the exact checked address.
+
+    httpcore connects to whatever host it is given, then sets TLS SNI / certificate checks and the Host
+    header from the request origin, so pinning the TCP address here leaves hostname verification intact
+    and closes the DNS-rebinding gap between validation and connect. Applies to every redirect hop.
+    """
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        try:
+            addresses = [ipaddress.ip_address(host.strip("[]"))]
+        except ValueError:
+            loop = asyncio.get_running_loop()
+            records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
+            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+        if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+            raise ValueError("Host resolves to a private or reserved IP address")
+        error: Exception | None = None
+        for address in addresses:
+            try:
+                return await super().connect_tcp(str(address), port, timeout=timeout,
+                                                 local_address=local_address, socket_options=socket_options)
+            except (OSError, httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                error = exc
+        raise error or OSError("Could not connect to the validated public address")
+
+
+def _pinned_transport() -> httpx.AsyncHTTPTransport:
+    # trust_env=False: an HTTP(S)_PROXY would make the proxy do the DNS lookup and defeat pinning.
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        # Fail loudly: silently skipping the pin would reopen the DNS-rebinding gap after an httpcore change.
+        raise RuntimeError("httpcore no longer exposes _pool._network_backend; cannot pin web connections")
+    pool._network_backend = _PinnedBackend()
+    return transport
+
+
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False,
-                             headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8"})
+    return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False,
+                             transport=_pinned_transport(),
+                             headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8",
+                                      "Accept-Encoding": "gzip, deflate"})
 
 
 async def _request(client: httpx.AsyncClient, method: str, url: str, *, data=None, accept: str = "*/*"):
@@ -63,15 +107,94 @@ async def _request(client: httpx.AsyncClient, method: str, url: str, *, data=Non
     raise ValueError("Too many redirects")
 
 
+def _content_encoding(response: httpx.Response) -> str:
+    """Return 'identity', 'gzip' or 'deflate'; refuse anything else (br, zstd, chains, unknown)."""
+    tokens = [t.strip().casefold() for t in response.headers.get("content-encoding", "").split(",") if t.strip()]
+    tokens = [t for t in tokens if t != "identity"]
+    if not tokens:
+        return "identity"
+    if len(tokens) == 1 and tokens[0] in {"gzip", "x-gzip", "deflate"}:
+        return "deflate" if tokens[0] == "deflate" else "gzip"
+    raise ValueError(f"Unsupported content encoding ({', '.join(tokens)}) refused")
+
+
+class _BoundedDecoder:
+    """Incremental gzip/deflate decoder whose total output never exceeds MAX_DOWNLOAD_BYTES."""
+
+    def __init__(self, kind: str):
+        self._kind = kind
+        self._d = zlib.decompressobj(47) if kind == "gzip" else None  # 47: gzip or zlib header, auto-detected
+        self._head = b""
+        self.size = 0
+        self.capped = False
+
+    def _start_deflate(self, data: bytes) -> bytes:
+        """Pick zlib-wrapped or raw deflate from the first two bytes; returns data still to be fed ('' if waiting)."""
+        self._head += data
+        if len(self._head) < 2:
+            return b""
+        b0, b1 = self._head[0], self._head[1]
+        zlib_wrapped = (b0 & 0x0F) == 8 and ((b0 << 8) | b1) % 31 == 0
+        self._d = zlib.decompressobj(47 if zlib_wrapped else -15)
+        data, self._head = self._head, b""
+        return data
+
+    def feed(self, data: bytes) -> bytes:
+        if self.capped or not data:
+            return b""
+        if self._d is None:
+            data = self._start_deflate(data)
+            if self._d is None:
+                return b""
+        out: list[bytes] = []
+        try:
+            while data and not self.capped and not self._d.eof:
+                remaining = MAX_DOWNLOAD_BYTES - self.size
+                piece = self._d.decompress(data, remaining + 1)
+                if len(piece) > remaining:
+                    piece, self.capped = piece[:remaining], True
+                self.size += len(piece)
+                out.append(piece)
+                data = self._d.unconsumed_tail
+        except zlib.error as exc:
+            raise ValueError(f"Invalid {self._kind} response body: {exc}") from exc
+        return b"".join(out)
+
+    def finish(self) -> bytes:
+        if self._d is None and self._head:  # a single stray byte: feed it so errors surface
+            self._d = zlib.decompressobj(-15)
+            data, self._head = self._head, b""
+            return self.feed(data)
+        return b""
+
+
 async def _read_capped(response: httpx.Response) -> tuple[bytes, bool]:
+    """Read at most MAX_DOWNLOAD_BYTES of wire bytes and of decoded output (gzip/deflate; no bombs)."""
+    kind = _content_encoding(response)
+    try:  # Only a response that was already buffered (not a live wire stream) has readable content.
+        buffered = response.content  # httpx has already decoded this per Content-Encoding.
+    except httpx.ResponseNotRead:
+        buffered = None
+    if buffered is not None:
+        return buffered[:MAX_DOWNLOAD_BYTES], len(buffered) > MAX_DOWNLOAD_BYTES
+    decoder = None if kind == "identity" else _BoundedDecoder(kind)
     chunks, size, capped = [], 0, False
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.aiter_raw():
         size += len(chunk)
         if size > MAX_DOWNLOAD_BYTES:
-            chunks.append(chunk[:len(chunk) - (size - MAX_DOWNLOAD_BYTES)])
+            chunk = chunk[:len(chunk) - (size - MAX_DOWNLOAD_BYTES)]
             capped = True
+        if decoder is None:
+            chunks.append(chunk)
+        else:
+            chunks.append(decoder.feed(chunk))
+            if decoder.capped:
+                capped = True
+                break
+        if capped:
             break
-        chunks.append(chunk)
+    if decoder is not None:
+        chunks.append(decoder.finish())
     return b"".join(chunks), capped
 
 
@@ -132,27 +255,74 @@ def _decode_ddg(href: str) -> str:
     return href
 
 
+# The single implementation lives in tools.py (fixed directories, HORIZON_<NAME>_PATH override, and a
+# refusal of group/world-writable files for every caller); webtools only re-exports it under this name.
+trusted_executable = _tools.trusted_executable
+
+
 async def _curl_ddg(query: str) -> str | None:
     """Fetch DuckDuckGo results with the system curl.
 
     DuckDuckGo answers Python HTTP clients with an HTTP 202 bot challenge but serves curl normally,
-    so this is the fallback when httpx gets no results. The URL is fixed and redirects are not followed.
+    so this is the fallback when httpx gets no results. The URL is fixed, redirects are not followed,
+    proxies and curlrc are ignored, the connection is pinned (--resolve) to an address validated as
+    public here, and the response read is capped.
     """
-    curl = shutil.which("curl")
+    curl = trusted_executable("curl")
     if not curl:
         return None
+    parsed = urlsplit(DDG_URL)
+    try:
+        loop = asyncio.get_running_loop()
+        records = await asyncio.wait_for(loop.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM), timeout=3)
+        addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+    except (OSError, ValueError, asyncio.TimeoutError):
+        return None
+    if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+        return None
+    pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
     proc = await asyncio.create_subprocess_exec(
-        curl, "-sS", "--proto", "=https", "--max-time", "12", "--max-filesize", str(MAX_DOWNLOAD_BYTES),
+        curl, "-q", "-sS", "--noproxy", "*", "--proto", "=https", "--max-time", "12",
+        "--max-filesize", str(MAX_DOWNLOAD_BYTES), "--resolve", f"{parsed.hostname}:443:{pinned}",
         "-A", USER_AGENT, "-H", "Accept: text/html", "--data-urlencode", f"q={query}",
         "--data-urlencode", "kl=wt-wt", "-w", "\n%{http_code}", DDG_URL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+
+    async def read_capped() -> bytes:
+        data = b""
+        while len(data) <= MAX_DOWNLOAD_BYTES + 16:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    timed_out = False
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-    except asyncio.TimeoutError:
-        proc.kill()
+        try:
+            out = await asyncio.wait_for(read_capped(), timeout=15)
+        except asyncio.TimeoutError:
+            out, timed_out = b"", True
+        over = len(out) > MAX_DOWNLOAD_BYTES + 16
+        if over or timed_out:  # kill only a curl that is still running past the cap or the deadline
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
         await proc.wait()
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        transport = getattr(proc.stdout, "_transport", None)
+        if transport is not None:
+            transport.close()
+    if over or timed_out:
         return None
-    body, _, status = out[:MAX_DOWNLOAD_BYTES + 8].decode("utf-8", "replace").rpartition("\n")
+    body, _, status = out.decode("utf-8", "replace").rpartition("\n")
     return body if proc.returncode == 0 and status.strip() == "200" else None
 
 
@@ -242,7 +412,7 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
     results: list[dict[str, str]] = []
     failure = ""
     try:
-        async with _client() as client:
+        async with asyncio.timeout(TOTAL_DEADLINE), _client() as client:
             response, _ = await _request(client, "POST", DDG_URL, data={"q": query, "kl": "wt-wt"},
                                          accept="text/html")
             try:
@@ -253,7 +423,7 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
                 results = parse_search_results(body.decode(response.encoding or "utf-8", "replace"), max_results)
             else:
                 failure = f"search endpoint returned HTTP {response.status_code}"
-    except (httpx.HTTPError, OSError, ValueError) as exc:
+    except (httpx.HTTPError, OSError, ValueError, TimeoutError) as exc:
         failure = str(exc).strip() or type(exc).__name__
     if not results:
         try:
@@ -277,6 +447,13 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
 
 
 async def web_fetch(url: Any, max_chars: Any = None, start: Any = None) -> dict[str, Any]:
+    try:
+        return await _web_fetch(url, max_chars, start)
+    except TimeoutError:
+        return {"error": f"Fetch exceeded the {TOTAL_DEADLINE:g}s total time limit", "url": str(url)[:300]}
+
+
+async def _web_fetch(url: Any, max_chars: Any, start: Any) -> dict[str, Any]:
     url = _tools._normalize_public_url(url)
     if max_chars is None:
         max_chars = DEFAULT_FETCH_CHARS
@@ -286,7 +463,7 @@ async def web_fetch(url: Any, max_chars: Any = None, start: Any = None) -> dict[
         start = 0
     if type(start) is not int or start < 0:
         raise ValueError("start must be a non-negative integer")
-    async with _client() as client:
+    async with asyncio.timeout(TOTAL_DEADLINE), _client() as client:
         response, final_url = await _request(client, "GET", url,
                                              accept="text/html,text/plain,application/json;q=0.9,*/*;q=0.1")
         try:

@@ -170,9 +170,15 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     store = Store(database, embedder=default_embedder())
     ledger = Ledger(store)
     monitor = AgentMonitor(store)
-    workspaces = Workspaces(store, database.resolve().parent / "worktrees")
+    worktrees_root = database.resolve().parent / "worktrees"
+    workspaces = Workspaces(store, worktrees_root, database=database)
     workdir.mkdir(parents=True, exist_ok=True)
-    toolbox = Toolbox(workdir, allow_terminal=terminal)
+    guarded = workspaces.protected_paths()
+    resolved_workdir = workdir.resolve()
+    if any(resolved_workdir == item or resolved_workdir.is_relative_to(item) or item.is_relative_to(resolved_workdir)
+           for item in guarded):
+        raise ValueError("The workspace must not contain or sit inside Horizon's database or worktrees")
+    toolbox = Toolbox(workdir, allow_terminal=terminal, protected=guarded)
     if registry is None:
         try:
             from .providers import ProviderRegistry
