@@ -112,6 +112,7 @@ class Store:
                     kind TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_run_idx ON events(run_id, id);
+                CREATE INDEX IF NOT EXISTS events_run_kind_idx ON events(run_id, kind);
                 CREATE TABLE IF NOT EXISTS memories (
                     id TEXT PRIMARY KEY, content TEXT NOT NULL, scope TEXT NOT NULL,
                     source TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -385,16 +386,15 @@ class Store:
     def conversation_used_tools(self, conversation_id: str, tools: Any) -> bool:
         """True when any run of the conversation started one of ``tools``."""
         names = sorted(tools)
+        if not names:
+            return False
+        marks = ",".join("?" for _ in names)
         with self._connection() as c:
-            rows = c.execute("SELECT e.data FROM events e JOIN runs r ON r.id=e.run_id "
-                             "WHERE r.conversation_id=? AND e.kind='tool_started'", (conversation_id,))
-            for row in rows:
-                try:
-                    if json.loads(row["data"]).get("tool") in names:
-                        return True
-                except (ValueError, AttributeError):
-                    continue
-        return False
+            row = c.execute(
+                "SELECT 1 FROM events e JOIN runs r ON r.id=e.run_id WHERE r.conversation_id=? "
+                f"AND e.kind='tool_started' AND json_extract(e.data,'$.tool') IN ({marks}) LIMIT 1",
+                (conversation_id, *names)).fetchone()
+        return row is not None
 
     def get_run(self, id: str) -> dict[str, Any] | None:
         with self._connection() as c:

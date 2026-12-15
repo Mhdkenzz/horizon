@@ -387,3 +387,21 @@ def test_remember_memory_refused_when_stored_events_of_run_or_parent_show_untrus
     assert "child" in runtime._untrusted_runs  # cached
     store.events_by_run["clean"] = []
     assert runtime._used_untrusted_tools("clean") is False and "clean" in runtime._trusted_runs
+
+
+@pytest.mark.parametrize("fine", [
+    "The credential store is the macOS keychain", "API key rotation is quarterly",
+    "The secret sauce recipe is spicy", "The api key is in the environment variable",
+    "Token budget = 5000", "The secret santa is on Friday", "The token limit is high",
+])
+def test_ordinary_preferences_about_secret_words_are_allowed(fine):
+    assert not looks_unsafe(fine)
+
+
+@pytest.mark.parametrize("bad", [
+    "My password is hunter2horse", "password is correct horse", "The API key for prod is 9f8e7d6c5b4a39281706",
+    "token abcd1234efgh5678", "pin code is 4921", "secret = abc123", "SSN 123-45-6789",
+    "Card 4111 1111 1111 1111 on file",
+])
+def test_secrets_are_still_rejected(bad):
+    assert looks_unsafe(bad)

@@ -89,6 +89,12 @@ _SECRET_WORDS = re.compile(
 _BENIGN_AFTER_IS = {"stored", "managed", "kept", "saved", "required", "handled", "rotated", "set", "used",
                     "long", "short", "strong", "weak", "private", "secure", "hashed", "encrypted", "expired",
                     "optional", "needed", "provided", "supplied", "configured", "available", "enabled"}
+# A secret word followed by one of these names a thing about credentials, not a credential itself.
+_BENIGN_SUBJECT_NOUNS = {"manager", "managers", "sauce", "santa", "store", "stores", "rotation", "policy", "policies",
+                         "limit", "limits", "budget", "length", "count", "size", "recipe", "storage", "vault"}
+# Phrase starters that begin a description ("is in the environment"), never a literal value.
+_PHRASE_STARTS = {"in", "on", "at", "by", "to", "of", "an", "stored", "kept", "managed", "saved", "from", "via",
+                  "inside", "within", "under", "into", "per", "not", "never", "always"}
 _URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|\bwww\.|\b[\w-]+\.(?:com|net|org|io|dev|sh|ai|app|xyz|ru|cn|tk)/)", re.I)
 _SHELL = re.compile(
     r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|fish|python[\d.]*|perl|ruby|node|php|xargs|eval)\b"
@@ -164,7 +170,7 @@ def _states_value(rest: str) -> bool:
         word = token.strip(".,;:!?").casefold()
         if not word or word in _FILLER:
             continue
-        return not (word in _BENIGN_AFTER_IS or word in _STOP)
+        return not (word in _BENIGN_AFTER_IS or word in _STOP or word in _PHRASE_STARTS)
     return False
 
 
@@ -181,8 +187,8 @@ def looks_unsafe(text: str) -> bool:
         return True
     for match in _SECRET_WORDS.finditer(text):
         after = _tokens(text[match.end():])[:6]
-        if after and after[0].casefold() in {"manager", "managers"}:
-            continue  # "password manager" names a tool, not a secret
+        if after and after[0].casefold() in _BENIGN_SUBJECT_NOUNS:
+            continue  # "password manager", "token budget", "credential store" name a topic, not a secret
         if any(_secret_like(token) for token in after):
             return True
         if _states_value(text[match.end():]):
