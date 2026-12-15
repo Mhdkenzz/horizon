@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import threading
@@ -1388,10 +1389,15 @@ def _web_allowed(writable: bool, allow_web: bool | None, allow_writes: bool = Tr
     """Per-agent web access: explicit setting wins; unset means on for writable runs, off for read-only.
 
     Read-only agents can read workspace files, so letting them reach the web would allow a hostile page
-    to make them leak file contents through request URLs.
+    to make them leak file contents through request URLs. An explicit allow_web=true still enables the web
+    for a read-only agent (a deliberate opt-in); that combination is logged as a warning.
     """
     if allow_web is None:
         return writable and allow_writes is not False
+    if allow_web and not (writable and allow_writes is not False):
+        logging.getLogger(__name__).warning(
+            "allow_web=true enables web tools for a read-only agent; page content could steer it to leak "
+            "workspace files through request URLs")
     return bool(allow_web)
 
 

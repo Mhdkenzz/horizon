@@ -102,7 +102,8 @@ def parser():
     actions["set"].add_argument("--budgets", type=json.loads)
     actions["set"].add_argument("--read-only", action="store_true")
     actions["set"].add_argument("--allow-web", dest="allow_web", action=argparse.BooleanOptionalAction, default=None,
-                                help="allow web_search/web_fetch (default: on, but off for --read-only agents)")
+                                help="allow web_search/web_fetch (default: on, but off for --read-only agents; an explicit --allow-web "
+                                     "re-enables the web for a read-only agent, which can then leak workspace files via URLs)")
     actions = subcommands(groups.add_parser("memory"), "list add update delete")
     actions["list"].add_argument("--query", help="Search all saved notes, including memory history")
     options(actions["add"], "content")

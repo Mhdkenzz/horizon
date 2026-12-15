@@ -517,3 +517,43 @@ def test_curl_output_is_capped(monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
     assert run(webtools._curl_ddg("q")) is None and killed
+
+
+def test_curl_is_not_killed_after_a_normal_eof(monkeypatch):
+    killed = []
+
+    class Proc:
+        returncode = None  # still unreaped when stdout reaches EOF, as in real life
+
+        class stdout:
+            chunks = [b"<html>ok</html>\n200"]
+
+            @classmethod
+            async def read(cls, n):
+                return cls.chunks.pop(0) if cls.chunks else b""
+
+        def kill(self):
+            killed.append(1)
+
+        async def wait(self):
+            Proc.returncode = 0
+            return 0
+
+    async def fake_exec(*argv, **kw):
+        return Proc()
+
+    async def getaddrinfo(self, host, port, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
+    assert run(webtools._curl_ddg("q")) == "<html>ok</html>" and not killed
+
+
+def test_explicit_allow_web_on_a_read_only_agent_is_allowed_with_a_warning(caplog):
+    import logging
+    from horizon.runtime import _web_allowed
+    assert _web_allowed(False, None) is False
+    with caplog.at_level(logging.WARNING):
+        assert _web_allowed(False, True) is True
+    assert "allow_web" in caplog.text

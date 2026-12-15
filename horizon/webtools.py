@@ -228,18 +228,29 @@ async def _curl_ddg(query: str) -> str | None:
             data += chunk
         return data
 
+    timed_out = False
     try:
-        out = await asyncio.wait_for(read_capped(), timeout=15)
-    except asyncio.TimeoutError:
-        out = b""
-    over = len(out) > MAX_DOWNLOAD_BYTES + 16
-    if over or proc.returncode is None:
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-    await proc.wait()
-    if over:
+            out = await asyncio.wait_for(read_capped(), timeout=15)
+        except asyncio.TimeoutError:
+            out, timed_out = b"", True
+        over = len(out) > MAX_DOWNLOAD_BYTES + 16
+        if over or timed_out:  # kill only a curl that is still running past the cap or the deadline
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await proc.wait()
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        transport = getattr(proc.stdout, "_transport", None)
+        if transport is not None:
+            transport.close()
+    if over or timed_out:
         return None
     body, _, status = out.decode("utf-8", "replace").rpartition("\n")
     return body if proc.returncode == 0 and status.strip() == "200" else None
