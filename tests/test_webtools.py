@@ -577,11 +577,73 @@ def test_trusted_executable_refuses_writable_files_including_the_env_override(tm
     assert webtools.trusted_executable is tools.trusted_executable
 
 
-def test_compressed_body_refused_and_identity_requested():
-    response = httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"x"))
-    with pytest.raises(ValueError, match="Compressed"):
-        run(webtools._read_capped(response))
-    assert webtools._client().headers["accept-encoding"] == "identity"
+def _stream_response(body: bytes, encoding: str | None, chunk: int = 4096):
+    headers = {"content-encoding": encoding} if encoding else {}
+
+    class _Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for i in range(0, len(body), chunk):
+                yield body[i:i + chunk]
+
+    return httpx.Response(200, headers=headers, stream=_Stream())
+
+
+def test_client_requests_gzip_deflate():
+    assert webtools._client().headers["accept-encoding"] == "gzip, deflate"
+
+
+def test_gzip_and_deflate_bodies_are_decoded():
+    import gzip
+    import zlib
+    raw = b"hello world " * 1000
+    body, capped = run(webtools._read_capped(_stream_response(gzip.compress(raw), "gzip")))
+    assert body == raw and not capped
+    body, capped = run(webtools._read_capped(_stream_response(zlib.compress(raw), "deflate")))
+    assert body == raw and not capped
+    co = zlib.compressobj(wbits=-15)
+    rawdeflate = co.compress(raw) + co.flush()
+    body, capped = run(webtools._read_capped(_stream_response(rawdeflate, "deflate")))
+    assert body == raw and not capped
+
+
+def test_gzip_bomb_is_capped_without_full_decompression(monkeypatch):
+    import gzip
+    import zlib
+    bomb = gzip.compress(b"\0" * 50_000_000)
+    assert len(bomb) < webtools.MAX_DOWNLOAD_BYTES
+    produced = []
+    real = zlib.decompressobj
+
+    def spy(*a, **k):
+        d = real(*a, **k)
+
+        class W:
+            def decompress(self, data, max_length=0):
+                out = d.decompress(data, max_length)
+                produced.append(len(out))
+                return out
+
+            def __getattr__(self, name):
+                return getattr(d, name)
+        return W()
+    monkeypatch.setattr(webtools.zlib, "decompressobj", spy)
+    body, capped = run(webtools._read_capped(_stream_response(bomb, "gzip")))
+    assert capped and len(body) == webtools.MAX_DOWNLOAD_BYTES
+    assert sum(produced) <= webtools.MAX_DOWNLOAD_BYTES + len(produced)
+
+
+def test_unsupported_encodings_refused():
+    for enc in ("br", "zstd", "compress", "gzip, br"):
+        with pytest.raises(ValueError, match="Unsupported content encoding"):
+            run(webtools._read_capped(_stream_response(b"x", enc)))
+
+
+def test_identity_body_unchanged_and_wire_capped():
+    body, capped = run(webtools._read_capped(_stream_response(b"abc" * 10, "identity")))
+    assert body == b"abc" * 10 and not capped
+    big = b"a" * (webtools.MAX_DOWNLOAD_BYTES + 5000)
+    body, capped = run(webtools._read_capped(_stream_response(big, None)))
+    assert len(body) == webtools.MAX_DOWNLOAD_BYTES and capped
 
 
 def test_total_deadline_stops_slow_fetch(mock_net, monkeypatch):

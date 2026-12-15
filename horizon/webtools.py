@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socket
+import zlib
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -83,7 +84,7 @@ def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False,
                              transport=_pinned_transport(),
                              headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8",
-                                      "Accept-Encoding": "identity"})
+                                      "Accept-Encoding": "gzip, deflate"})
 
 
 async def _request(client: httpx.AsyncClient, method: str, url: str, *, data=None, accept: str = "*/*"):
@@ -106,25 +107,94 @@ async def _request(client: httpx.AsyncClient, method: str, url: str, *, data=Non
     raise ValueError("Too many redirects")
 
 
+def _content_encoding(response: httpx.Response) -> str:
+    """Return 'identity', 'gzip' or 'deflate'; refuse anything else (br, zstd, chains, unknown)."""
+    tokens = [t.strip().casefold() for t in response.headers.get("content-encoding", "").split(",") if t.strip()]
+    tokens = [t for t in tokens if t != "identity"]
+    if not tokens:
+        return "identity"
+    if len(tokens) == 1 and tokens[0] in {"gzip", "x-gzip", "deflate"}:
+        return "deflate" if tokens[0] == "deflate" else "gzip"
+    raise ValueError(f"Unsupported content encoding ({', '.join(tokens)}) refused")
+
+
+class _BoundedDecoder:
+    """Incremental gzip/deflate decoder whose total output never exceeds MAX_DOWNLOAD_BYTES."""
+
+    def __init__(self, kind: str):
+        self._kind = kind
+        self._d = zlib.decompressobj(47) if kind == "gzip" else None  # 47: gzip or zlib header, auto-detected
+        self._head = b""
+        self.size = 0
+        self.capped = False
+
+    def _start_deflate(self, data: bytes) -> bytes:
+        """Pick zlib-wrapped or raw deflate from the first two bytes; returns data still to be fed ('' if waiting)."""
+        self._head += data
+        if len(self._head) < 2:
+            return b""
+        b0, b1 = self._head[0], self._head[1]
+        zlib_wrapped = (b0 & 0x0F) == 8 and ((b0 << 8) | b1) % 31 == 0
+        self._d = zlib.decompressobj(47 if zlib_wrapped else -15)
+        data, self._head = self._head, b""
+        return data
+
+    def feed(self, data: bytes) -> bytes:
+        if self.capped or not data:
+            return b""
+        if self._d is None:
+            data = self._start_deflate(data)
+            if self._d is None:
+                return b""
+        out: list[bytes] = []
+        try:
+            while data and not self.capped and not self._d.eof:
+                remaining = MAX_DOWNLOAD_BYTES - self.size
+                piece = self._d.decompress(data, remaining + 1)
+                if len(piece) > remaining:
+                    piece, self.capped = piece[:remaining], True
+                self.size += len(piece)
+                out.append(piece)
+                data = self._d.unconsumed_tail
+        except zlib.error as exc:
+            raise ValueError(f"Invalid {self._kind} response body: {exc}") from exc
+        return b"".join(out)
+
+    def finish(self) -> bytes:
+        if self._d is None and self._head:  # a single stray byte: feed it so errors surface
+            self._d = zlib.decompressobj(-15)
+            data, self._head = self._head, b""
+            return self.feed(data)
+        return b""
+
+
 async def _read_capped(response: httpx.Response) -> tuple[bytes, bool]:
-    """Read at most MAX_DOWNLOAD_BYTES of raw wire bytes; compressed bodies are refused (no bombs)."""
-    encoding = response.headers.get("content-encoding", "").strip().casefold()
-    if encoding and encoding != "identity":
-        raise ValueError(f"Compressed response ({encoding}) refused; identity encoding was requested")
-    chunks, size, capped = [], 0, False
+    """Read at most MAX_DOWNLOAD_BYTES of wire bytes and of decoded output (gzip/deflate; no bombs)."""
+    kind = _content_encoding(response)
     try:  # Only a response that was already buffered (not a live wire stream) has readable content.
-        buffered = response.content
+        buffered = response.content  # httpx has already decoded this per Content-Encoding.
     except httpx.ResponseNotRead:
         buffered = None
     if buffered is not None:
         return buffered[:MAX_DOWNLOAD_BYTES], len(buffered) > MAX_DOWNLOAD_BYTES
+    decoder = None if kind == "identity" else _BoundedDecoder(kind)
+    chunks, size, capped = [], 0, False
     async for chunk in response.aiter_raw():
         size += len(chunk)
         if size > MAX_DOWNLOAD_BYTES:
-            chunks.append(chunk[:len(chunk) - (size - MAX_DOWNLOAD_BYTES)])
+            chunk = chunk[:len(chunk) - (size - MAX_DOWNLOAD_BYTES)]
             capped = True
+        if decoder is None:
+            chunks.append(chunk)
+        else:
+            chunks.append(decoder.feed(chunk))
+            if decoder.capped:
+                capped = True
+                break
+        if capped:
             break
-        chunks.append(chunk)
+    if decoder is not None:
+        chunks.append(decoder.finish())
     return b"".join(chunks), capped
 
 
