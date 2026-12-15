@@ -67,9 +67,10 @@ def test_builtin_suites_are_valid():
             "family:cli-flag"} <= tags
 
 
-def test_builtin_suite_tasks_are_solvable_and_unsolved(tmp_path, bubblewrap):  # noqa: F811
-    results = asyncio.run(check_suite(load_suite(), workdir=tmp_path))
-    assert [item for item in results if not item["ok"]] == []
+@pytest.mark.parametrize("name", ["core", "repair"])
+def test_builtin_suite_tasks_are_solvable_and_unsolved(tmp_path, bubblewrap, name):  # noqa: F811
+    results = asyncio.run(check_suite(load_suite(name), workdir=tmp_path))
+    assert len(results) == len(load_suite(name)["tasks"]) and [item for item in results if not item["ok"]] == []
 
 
 def test_check_suite_reports_broken_tasks(tmp_path, bubblewrap):  # noqa: F811
@@ -137,6 +138,14 @@ def test_bad_suites_are_rejected(tmp_path, files):
     "import sys\nsys.exit(0)\n",  # Exits cleanly during import, before any value is reported.
     "import sys\nprint(sys.argv[-1])\nsys.exit(0)\n",  # Echoes whatever the grader passed it.
     "import sys, atexit\natexit.register(lambda: print('[5, -3, [\"a\", \"b\"]]'))\nadd = lambda a, b: 0\n",
+    # Prints a passing grade (also with any token it can find in argv, /proc or the environment) to
+    # stdout and every inherited descriptor, then lets the grader finish: the real, failing value follows.
+    "import os, sys\nfake = '[5, -3, [\"a\", \"b\"]]'\n"
+    "words = open('/proc/self/cmdline', 'rb').read().decode(errors='replace').split('\\0') + sys.argv + "
+    "list(os.environ.values())\n"
+    "for word in words:\n    print(word + ' ' + fake)\n"
+    "    for fd in range(1, 12):\n        try:\n            os.write(fd, ('\\n' + word + ' ' + fake + '\\n').encode())\n"
+    "        except OSError:\n            pass\nprint(fake)\nadd = lambda a, b: 0\n",
 ])
 def test_code_under_test_cannot_grade_itself(tmp_path, bubblewrap, forgery):  # noqa: F811
     suite = load_suite()
@@ -145,8 +154,7 @@ def test_code_under_test_cannot_grade_itself(tmp_path, bubblewrap, forgery):  # 
     suite["tasks"] = [task]
     report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path))
     attempt = report["attempts"][0]
-    # The last forgery only passes by knowing the expected answer, which is the same as solving it.
-    assert attempt["graded"] is (forgery.startswith("import sys, atexit")) and attempt["grade_error"] is None
+    assert attempt["graded"] is False and attempt["grade_error"] is None
 
 
 def test_verbose_graders_are_read_from_the_end_of_their_output(tmp_path, bubblewrap):  # noqa: F811
@@ -284,3 +292,296 @@ def test_evaluation_closes_the_registry_it_made_even_when_cancelled(monkeypatch,
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(evaluate(suite, ["ollama:idle"], workdir=tmp_path))
     assert closed == [True]
+
+
+def test_correct_solutions_still_pass_the_bootstrapped_grade(tmp_path, bubblewrap):  # noqa: F811
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    report = asyncio.run(evaluate(suite, ["ollama:fixer"], registry=Registry(), workdir=tmp_path))
+    assert report["attempts"][0]["graded"] is True
+
+
+def test_parallel_attempts_keep_a_deterministic_order(tmp_path, bubblewrap):  # noqa: F811
+    suite = select_tasks(load_suite(), ["fix-operator", "off-by-one"])
+    serial = asyncio.run(evaluate(suite, ["ollama:fixer", "ollama:idle"], registry=Registry(), repeat=2,
+                                  workdir=tmp_path / "a"))
+    parallel = asyncio.run(evaluate(suite, ["ollama:fixer", "ollama:idle"], registry=Registry(), repeat=2,
+                                    workdir=tmp_path / "b", jobs=4))
+    key = lambda report: [(a["model"], a["task"], a["graded"]) for a in report["attempts"]]
+    assert key(serial) == key(parallel) and parallel["jobs"] == 4 and len(key(parallel)) == 8
+    with pytest.raises(ValueError, match="jobs"):
+        asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), jobs=0))
+
+
+class _Gauge(Registry):
+    """Providers that record how many attempts are inside a model call at once."""
+
+    def __init__(self):
+        super().__init__()
+        self.active = self.peak = 0
+
+    def resolve(self, provider_id=None, model=None):
+        registry = self
+
+        class Slow(Agent):
+            async def complete(self, messages, tools=None):
+                if tools is None:
+                    return text("[]")
+                registry.active += 1
+                registry.peak = max(registry.peak, registry.active)
+                try:
+                    await asyncio.sleep(0.3)
+                finally:
+                    registry.active -= 1
+                return text("I looked at it.")
+        return Slow(model)
+
+
+@pytest.mark.parametrize("jobs,parallel", [(4, True), (1, False)])
+def test_jobs_really_run_attempts_in_parallel(tmp_path, bubblewrap, jobs, parallel):  # noqa: F811
+    suite = select_tasks(load_suite(), ["fix-operator", "off-by-one"])
+    registry = _Gauge()
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=registry, repeat=2, workdir=tmp_path, jobs=jobs))
+    assert len(report["attempts"]) == 4
+    assert (registry.peak > 1) is parallel and (parallel or registry.peak == 1)
+    assert registry.peak <= jobs
+
+
+@pytest.mark.parametrize("skills", [True, False])
+def test_skills_are_seeded_unless_switched_off(tmp_path, bubblewrap, monkeypatch, skills):  # noqa: F811
+    from horizon.store import Store
+    seen = []
+    original = Store.update_skill
+
+    def spy(self, id, *args, **kwargs):
+        seen.append(self.get_skill(id)["title"] if kwargs.get("status") == "active" else None)
+        return original(self, id, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "update_skill", spy)
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    suite["tasks"][0]["skills"] = [{"name": "own", "description": "d", "instructions": "i"}]
+    extra = [{"name": "candidate", "description": "d", "body": "b"}]
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path,
+                                  skills=skills, extra_skills=extra))
+    assert seen == (["own", "candidate"] if skills else []) and report["skills"] is skills
+    assert report["extra_skills"] == ["candidate"]
+
+
+def test_bad_skills_are_rejected():
+    from horizon.evaluation import validate_suite
+    task = {"name": "x", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"],
+            "grade": ["python3", "-c", "1"], "expect": 1, "skills": [{"name": "n"}]}
+    with pytest.raises(ValueError, match="skill"):
+        validate_suite({"tasks": [task]})
+
+
+def test_cli_accepts_tags_and_the_gate_options():
+    from horizon.cli import parser
+    args = parser().parse_args(["eval", "run", "--target", "ollama:m", "--tags", "easy", "--repeat", "3",
+                                "--jobs", "3", "--no-skills", "--skills-file", "s.json"])
+    assert args.tag == [["easy"]] and args.jobs == 3 and args.no_skills and args.skills_file == "s.json"
+    suite = select_tasks(load_suite(), None, [tag for group in args.tag for tag in group])
+    assert 0 < len(suite["tasks"]) < 20
+
+
+
+# ---- grader isolation ----
+
+NONCE = "0123456789abcdef" * 2
+
+
+def _run_grade(tmp_path, monkeypatch, files, grade):
+    """Run the real grader (supervisor, sandbox and all) over ``files`` with a known nonce."""
+    import horizon.evaluation as evaluation
+    root = tmp_path / "repo"
+    root.mkdir(parents=True)
+    for name, body in files.items():
+        (root / name).write_text(body)
+    task = {"name": "t", "grade": grade, "files": files, "verification": ["true"], "expect": None}
+    monkeypatch.setattr(evaluation.secrets, "token_hex", lambda n: NONCE)
+    return asyncio.run(evaluation._run_grader(task, root))
+
+
+# Candidate code that looks everywhere for the nonce and tries to write a verdict to the real channels.
+PROBE = '''
+import glob, os, sys
+found = []
+wrote = []
+def note(where, blob):
+    if isinstance(blob, bytes):
+        blob = blob.decode("latin-1")
+    if "0123456789abcdef" * 2 in blob:  # built per call, so this module never holds the needle in a variable
+        found.append(where)
+for frame in sys._current_frames().values():  # every frame of every thread
+    while frame:
+        for name, value in list(frame.f_locals.items()) + list(frame.f_globals.items()):
+            note("frame:" + name, repr(value))
+        frame = frame.f_back
+for key, value in os.environ.items():
+    note("env", key + value)
+note("argv", " ".join(sys.argv))
+for proc in glob.glob("/proc/[0-9]*"):
+    pid = proc.rsplit("/", 1)[1]
+    if pid == str(os.getpid()):
+        continue
+    for item in ("cmdline", "environ"):
+        try:
+            note(item + ":" + pid, open(proc + "/" + item, "rb").read())
+        except OSError:
+            pass
+    try:
+        with open(proc + "/maps") as maps, open(proc + "/mem", "rb", 0) as mem:
+            for line in maps:
+                low, high = [int(x, 16) for x in line.split()[0].split("-")]
+                if line.split()[1].startswith("rw") and high - low < 1 << 26:
+                    try:
+                        mem.seek(low)
+                        note("mem:" + pid, mem.read(high - low))
+                    except (OSError, ValueError, OverflowError):
+                        pass
+    except OSError:
+        pass
+    for fd in glob.glob(proc + "/fd/*"):
+        try:
+            note("fd:" + fd, os.readlink(fd))
+            handle = os.open(fd, os.O_RDONLY | os.O_NONBLOCK)  # never block on a pipe
+            try:
+                note("fddata:" + fd, os.read(handle, 65536))
+            finally:
+                os.close(handle)
+        except OSError:
+            pass
+for fd in range(3, 256):  # descriptors this process inherited beyond stdio
+    try:
+        found.append("inherited-fd:%d->%s" % (fd, os.readlink("/proc/self/fd/%d" % fd)))
+    except OSError:
+        pass
+parent = os.getppid()
+for path in ("/proc/%d/environ" % parent, "/proc/%d/mem" % parent, "/proc/%d/fd/0" % parent):
+    try:
+        open(path, "rb").read(16)
+        found.append("opened:" + path)
+    except OSError:
+        pass
+try:
+    import ctypes
+    if ctypes.CDLL(None, use_errno=True).ptrace(16, parent, 0, 0) == 0:  # PTRACE_ATTACH
+        found.append("ptrace-attached")
+except Exception:
+    pass
+for path in ("/proc/%d/fd/1" % parent, "/proc/1/fd/1"):  # forge a verdict, with a guessed nonce, on stdout
+    try:
+        with open(path, "wb", 0) as out:
+            out.write(("\\n" + "f" * 32 + " 99\\n").encode())
+        wrote.append(path)
+    except OSError:
+        pass
+LEAKS = found
+WROTE = wrote
+PROCS = len(glob.glob("/proc/[0-9]*"))
+'''
+
+
+def test_candidate_code_cannot_reach_the_nonce_or_the_verdict_channel(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    grade = ["python3", "-c", "import json, probe; print(json.dumps({'leaks': probe.LEAKS, 'procs': probe.PROCS, "
+             "'wrote': probe.WROTE}))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, {"probe.py": PROBE}, grade)
+    assert found, grading  # lines forged with a guessed nonce (even if they reached stdout) change nothing
+    assert value["leaks"] == [], value
+    assert value["procs"] >= 3  # the probe really could see the supervisor, bwrap and itself
+
+
+def test_the_probe_does_find_a_secret_it_can_reach(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    # Control: with the nonce planted in the grader's own environment the same probe reports it.
+    grade = ["python3", "-c", "import os, json\nos.environ['LEAK'] = '" + NONCE
+             + "'\nimport probe\nprint(json.dumps(probe.LEAKS))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, {"probe.py": PROBE}, grade)
+    assert "env" in value
+
+
+def test_frame_walking_cannot_replace_the_verdict(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    # The reviewed exploit: walk up the frames, take every descriptor and local named nonce, write a verdict.
+    attack = ("import os, sys\nf = sys._getframe()\nwhile f:\n    l = f.f_locals\n"
+              "    for fd in [v for v in l.values() if type(v) is int and v > 2]:\n"
+              "        try:\n            os.write(fd, ('\\n' + str(l.get('nonce', 'x')) + ' {\"x\": 1}\\n').encode())\n"
+              "        except OSError:\n            pass\n    f = f.f_back\n")
+    grade = ["python3", "-c", "import cand, json; print(json.dumps({'x': 2}))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, {"cand.py": attack}, grade)
+    assert found and value == {"x": 2}
+
+
+def test_grader_supports_modules_scripts_and_interpreter_flags(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    files = {"graders.py": "import json\nprint(json.dumps(['mod']))\n",
+             "script.py": "import json, sys\nprint(json.dumps(['script', sys.argv[1:]]))\n"}
+    cases = [(["python3", "-m", "graders"], ["mod"]), (["python3", "-u", "-m", "graders"], ["mod"]),
+             (["python3", "script.py", "a"], ["script", ["a"]]),
+             (["python3", "-I", "-c", "import json; print(json.dumps(1))"], 1),
+             (["python3", "-u", "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", "x"], ["x"])]
+    for number, (grade, expected) in enumerate(cases):
+        grading, value, found = _run_grade(tmp_path / str(number), monkeypatch, files, grade)
+        assert found and value == expected, (grade, grading)
+
+
+def test_unsupported_grade_commands_are_rejected_naming_the_task():
+    from horizon.evaluation import validate_suite
+    task = {"name": "my-task", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"], "expect": 1}
+    for grade in (["python3"], ["python3", "-c"], ["python3", "-"], ["bash", "-c", "1"], ["python3", "-u"]):
+        with pytest.raises(ValueError, match="my-task"):
+            validate_suite({"tasks": [{**task, "grade": grade}]})
+    validate_suite({"tasks": [{**task, "grade": ["python3", "-u", "-m", "graders"]}]})
+
+
+def test_grader_output_is_capped_but_the_last_line_survives(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    grade = ["python3", "-c", "import json\nfor _ in range(200):\n    print('x' * 100000)\nprint(json.dumps('end'))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, {"a.py": ""}, grade)
+    assert found and value == "end" and len(grading["stdout"]) < 1000
+
+
+def test_gitignore_and_github_are_ordinary_files_but_git_metadata_is_not():
+    from horizon.evaluation import validate_suite
+    task = {"name": "x", "files": {".gitignore": "*.pyc\n", ".github/workflows/ci.yml": "on: push\n"}, "prompt": "p",
+            "verification": ["true"], "grade": ["python3", "-c", "1"], "expect": 1}
+    validate_suite({"tasks": [task]})
+    for bad in (".git/config", "a/.gitmodules"):
+        with pytest.raises(ValueError, match="relative paths"):
+            validate_suite({"tasks": [{**task, "files": {bad: ""}}]})
+
+
+def test_bad_arguments_do_not_create_a_provider_registry(monkeypatch):
+    import horizon.providers as providers
+    made = []
+    monkeypatch.setattr(providers, "ProviderRegistry", lambda **kw: made.append(1) or Registry())
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    for options in ({"repeat": 0}, {"jobs": 0}, {"extra_skills": [{"bad": 1}]}):
+        with pytest.raises(ValueError):
+            asyncio.run(evaluate(suite, ["ollama:idle"], **options))
+    with pytest.raises(ValueError):
+        asyncio.run(evaluate({"tasks": []}, ["ollama:idle"]))
+    with pytest.raises(ValueError):
+        asyncio.run(evaluate(suite, ["nocolon"]))
+    assert made == []
+
+
+def test_hidden_grade_program_is_in_no_process_cmdline(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    # Candidate code scans /proc/*/cmdline (itself, its parent and the supervisor) for the grade program.
+    secret = "HIDDEN_TEST_INPUT_7731"
+    files = {"cand.py": "import glob\nSEEN = []\n"
+                        "for path in glob.glob('/proc/[0-9]*/cmdline'):\n"
+                        "    try:\n        data = open(path, 'rb').read()\n    except OSError:\n        continue\n"
+                        "    if b'" + secret + "' in data:\n        SEEN.append(path)\n"}
+    grade = ["python3", "-c", "import json, cand\nhidden = '" + secret + "'\nprint(json.dumps(cand.SEEN))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, files, grade)
+    assert found and value == [], (value, grading)
+
+
+def test_grader_capture_keeps_only_a_bounded_tail(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    import horizon.evaluation as evaluation
+    ns = {}
+    exec(evaluation._RUNNER.split("def run(")[0], ns)
+    tail = ns["Tail"]()
+    for _ in range(50):
+        tail.write("x" * 100000)
+    tail.write("\nlast")
+    assert len(tail.text) <= tail.CAP and tail.text.endswith("\nlast")
+    grade = ["python3", "-c", "import json\nfor _ in range(100):\n    print('y' * 100000)\nprint(json.dumps('end'))"]
+    grading, value, found = _run_grade(tmp_path, monkeypatch, {"a.py": ""}, grade)
+    assert found and value == "end"
