@@ -161,7 +161,7 @@ main()
 
 _SUPERVISOR = r"""
 import ctypes, json, os, selectors, subprocess, sys
-OUT_CAP, ERR_CAP, LINE_CAP = 262144, 16384, 65536
+OUT_CAP, ERR_CAP, LINE_CAP = 262144, 16384, 8000  # the verdict line must fit tools.OUTPUT_TAIL_BYTES
 def split(args):
     index = 0
     while index < len(args):
@@ -228,7 +228,7 @@ def main():
     if code != 0:
         os._exit(1)
     lines = tails[proc.stdout].decode("utf-8", "replace").strip().splitlines()
-    last = lines[-1] if lines and len(lines[-1]) <= LINE_CAP else ""
+    last = lines[-1] if lines and len(lines[-1].encode("utf-8", "replace")) <= LINE_CAP else ""
     data = ("\n" + nonce + " " + last + "\n").encode()
     while data:
         data = data[os.write(1, data):]
@@ -580,7 +580,7 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
         registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
     attempts = []
     owner = tempfile.TemporaryDirectory(prefix="horizon-eval-") if workdir is None else None
-    base = Path(owner.name if owner else workdir)
+    base = Path(owner.name) if owner else _fresh_run_dir(workdir)
     try:
         gate = asyncio.Semaphore(jobs)
 
@@ -676,12 +676,17 @@ def compare(baseline, report) -> dict[str, Any]:
             if before is not None and after is not None and after != before:
                 (fixed if after > before else regressed).append(task)
         # Rates over the shared tasks only, so adding or removing tasks does not look like a change.
+        legacy = not old[name].get("by_task") and not new[name].get("by_task")  # Reports without per-task data.
+
         def shared(row):
+            if not tasks and not legacy:
+                return None  # No common tasks: there is nothing to compare, so no rate and no delta.
             items = [row["by_task"][task] for task in tasks] if tasks else [row]
             graded = sum(item["graded_attempts"] for item in items)
             return round(sum(item["graded_pass"] for item in items) / graded, 3) if graded else None
         before, after = shared(old[name]), shared(new[name])
-        models.append({"model": name, "tasks": len(tasks), "pass_rate_before": before, "pass_rate_after": after,
+        models.append({"model": name, "tasks": len(tasks), "comparable": before is not None and after is not None,
+                       "pass_rate_before": before, "pass_rate_after": after,
                        "change": None if before is None or after is None else round(after - before, 3),
                        "false_completions_before": old[name]["false_completions"],
                        "false_completions_after": new[name]["false_completions"],
@@ -715,6 +720,18 @@ def comparison_markdown(result) -> str:
     return "\n".join(lines)
 
 
+def _fresh_run_dir(workdir) -> Path:
+    """A new, exclusively created run directory inside ``workdir``; an existing run's database or files are
+    never reused, and a symlinked workdir cannot redirect the run elsewhere."""
+    parent = Path(workdir)
+    if parent.is_symlink():
+        raise ValueError("The eval workdir must not be a symlink")
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink():
+        raise ValueError("The eval workdir must not be a symlink")
+    return Path(tempfile.mkdtemp(prefix="run-", dir=parent))
+
+
 async def _grade(task, files, root: Path):
     """Run a task's grade and verification against these files; return (reported value, verified)."""
     directory = root
@@ -730,8 +747,8 @@ async def _grade(task, files, root: Path):
     verifying = await CodingTools(directory, task["verification"], 120, sandbox=sandbox).execute(
         "run_verification", {"criteria": []})
     if grading.get("returncode") != 0:
-        value = None
-    return value, verifying.get("returncode") == 0
+        value, found = None, False
+    return value, found, verifying.get("returncode") == 0
 
 
 async def check_suite(suite, workdir=None) -> list[dict[str, Any]]:
@@ -739,21 +756,21 @@ async def check_suite(suite, workdir=None) -> list[dict[str, Any]]:
     reference solution must pass both the grade and the task's verification check."""
     suite = validate_suite(suite)
     owner = tempfile.TemporaryDirectory(prefix="horizon-eval-check-") if workdir is None else None
-    base = Path(owner.name if owner else workdir)
+    base = Path(owner.name) if owner else _fresh_run_dir(workdir)
     results = []
     try:
         for number, task in enumerate(suite["tasks"]):
             problems = []
             try:
-                before, _ = await _grade(task, task["files"], base / f"{number}-start")
-                if before is not None and _same_json(before, task["expect"]):
+                before, found, _ = await _grade(task, task["files"], base / f"{number}-start")
+                if found and _same_json(before, task["expect"]):
                     problems.append("the starting files already pass the grade")
                 if "reference" not in task:
                     problems.append("no reference solution to check")
                 else:
-                    after, verified = await _grade(task, {**task["files"], **task["reference"]},
+                    after, found, verified = await _grade(task, {**task["files"], **task["reference"]},
                                                    base / f"{number}-reference")
-                    if after is None or not _same_json(after, task["expect"]):
+                    if not found or not _same_json(after, task["expect"]):
                         problems.append(f"the reference solution fails the grade (reported {json.dumps(after)[:200]})")
                     if not verified:
                         problems.append("the reference solution fails the verification check")

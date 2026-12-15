@@ -212,7 +212,7 @@ def test_evaluation_grades_each_model_independently(tmp_path, bubblewrap):  # no
     assert rows["fixer"]["by_task"]["fix-operator"]["graded_pass"] == 1
     assert rows["fixer"]["by_tag"]["bugfix"]["graded_pass"] == 1 and rows["idle"]["by_tag"]["easy"]["graded_pass"] == 0
     # Every attempt starts from a fresh fixture repository.
-    assert "a - b" in (tmp_path / "attempt-2" / "repo" / "calc.py").read_text()
+    assert "a - b" in next(tmp_path.glob("run-*/attempt-2")).joinpath("repo", "calc.py").read_text()
 
 
 def test_grade_comparison_is_strict_json():
@@ -585,3 +585,36 @@ def test_grader_capture_keeps_only_a_bounded_tail(tmp_path, bubblewrap, monkeypa
     grade = ["python3", "-c", "import json\nfor _ in range(100):\n    print('y' * 100000)\nprint(json.dumps('end'))"]
     grading, value, found = _run_grade(tmp_path, monkeypatch, {"a.py": ""}, grade)
     assert found and value == "end"
+
+
+def test_compare_without_common_tasks_is_not_comparable():
+    from horizon.evaluation import compare
+
+    def report(task):
+        row = {"provider": "p", "model": "m", "graded_pass": 1, "graded_attempts": 1, "false_completions": 0,
+               "median_seconds": 1, "by_task": {task: {"graded_pass": 1, "graded_attempts": 1}}}
+        return {"summary": [row]}
+    result = compare(report("a"), report("b"))["models"][0]
+    assert result["comparable"] is False and result["change"] is None and result["pass_rate_before"] is None
+
+
+def test_workdir_is_never_reused_or_followed_through_symlink(tmp_path):
+    from horizon.evaluation import _fresh_run_dir
+    first, second = _fresh_run_dir(tmp_path / "w"), _fresh_run_dir(tmp_path / "w")
+    assert first != second and first.is_dir()
+    (tmp_path / "link").symlink_to(tmp_path / "w")
+    with pytest.raises(ValueError, match="symlink"):
+        _fresh_run_dir(tmp_path / "link")
+
+
+def test_null_grade_result_counts_as_a_found_verdict():
+    from horizon.evaluation import _verdict
+    assert _verdict({"stdout": "noise\nabc null\n"}, "abc") == (None, True)
+    assert _verdict({"stdout": "noise\n"}, "abc") == (None, False)
+
+
+def test_grader_verdict_line_fits_the_output_tail():
+    from horizon import evaluation, tools
+    import re
+    cap = int(re.search(r"LINE_CAP = 262144, 16384, (\d+)", evaluation._SUPERVISOR).group(1))
+    assert cap + 64 < tools.OUTPUT_TAIL_BYTES
