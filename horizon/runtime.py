@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import threading
@@ -20,6 +21,7 @@ from .coding import CodingTools, git, schema
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
 from .learning import propose_skill
 from .providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
+from . import webtools
 from .store import Store
 from .textcalls import parse_text_tool_calls
 
@@ -639,6 +641,10 @@ class Runtime:
                 model = model or fallback.get("model")
             provider = self._resolve_provider(provider_id, model)
             member_config = {**config, **profile}
+            explicit_web = [value for value in (config.get("allow_web"), profile.get("allow_web"))
+                            if value is not None]
+            if explicit_web:  # Either side can turn web off; a member profile cannot re-enable it.
+                member_config["allow_web"] = all(explicit_web)
             member_config["budgets"] = budgets_for("chat", {**config.get("budgets", {}),
                                                                **profile.get("budgets", {})})
             member_config["allow_writes"] = False
@@ -698,7 +704,8 @@ class Runtime:
         if profile is not None and profile.instructions and messages and messages[0].get("role") == "system":
             # Every acting path (chat, room and group agents) gets the model's own guidance.
             messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + profile.instructions}
-        schemas = _tool_schemas(toolbox, writable=writable)
+        schemas = _tool_schemas(toolbox, writable=writable, allow_web=config.get("allow_web"),
+                                allow_writes=config.get("allow_writes", True))
         schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
                               {"requested": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
                                "offset": {"type": "integer", "minimum": 0},
@@ -837,6 +844,8 @@ class Runtime:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
                         result = {"error": "Tool arguments must be a JSON object"}
+                    elif name in WEB_TOOLS and name not in definitions and webtools.web_tools_enabled():
+                        result = {"error": "Web tools are disabled for this agent (allow_web is false)"}
                     elif not isinstance(name, str) or name not in definitions:
                         available = ", ".join(sorted(definitions)) or "none"
                         requested = name[:100] if isinstance(name, str) else "invalid name"
@@ -1476,13 +1485,40 @@ async def _gather_fail_fast(*awaitables: Any) -> list[Any]:
         raise
 
 
-def _tool_schemas(toolbox: Any, writable: bool) -> list[dict[str, Any]]:
+_READ_ONLY_WEB_WARNED = False
+WEB_TOOLS = ("web_search", "web_fetch", "browser_search", "browser_open")
+
+
+def _web_allowed(writable: bool, allow_web: bool | None, allow_writes: bool = True) -> bool:
+    """Per-agent web access: explicit setting wins; unset means on for writable runs, off for read-only.
+
+    Read-only agents can read workspace files, so letting them reach the web would allow a hostile page
+    to make them leak file contents through request URLs. An explicit allow_web=true still enables the web
+    for a read-only agent (a deliberate opt-in); that combination is logged as a warning.
+    """
+    if allow_web is None:
+        return writable and allow_writes is not False
+    if allow_web and not (writable and allow_writes is not False):
+        global _READ_ONLY_WEB_WARNED
+        if not _READ_ONLY_WEB_WARNED:  # schemas are rebuilt on every turn; warn once per process
+            _READ_ONLY_WEB_WARNED = True
+            logging.getLogger(__name__).warning(
+                "allow_web=true enables web tools for a read-only agent; page content could steer it to leak "
+                "workspace files through request URLs")
+    return bool(allow_web)
+
+
+def _tool_schemas(toolbox: Any, writable: bool, allow_web: bool | None = None,
+                  allow_writes: bool = True) -> list[dict[str, Any]]:
     schemas = toolbox.schemas() or []
+    web = _web_allowed(writable, allow_web, allow_writes)
     output = []
     for schema in schemas:
         function = schema.get("function", {}) if isinstance(schema, dict) else {}
         name = function.get("name")
-        if (writable and name == "remember_memory") or (writable or name in ("list_files", "read_file", "web_search", "web_fetch")):
+        if name in WEB_TOOLS and not web:
+            continue
+        if (writable and name == "remember_memory") or (writable or name in ("list_files", "read_file", *WEB_TOOLS)):
             output.append(schema)
     if writable:
         output.append({"type": "function", "function": {

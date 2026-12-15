@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import json
 import os
 import re
-import shutil
+import socket
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import httpcore
 import httpx
 
 from . import tools as _tools
@@ -38,8 +40,47 @@ def web_tools_enabled() -> bool:
     return os.environ.get("HORIZON_WEB_TOOLS", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+class _PinnedBackend(httpcore.AnyIOBackend):
+    """Network backend that resolves, validates and connects to the exact checked address.
+
+    httpcore connects to whatever host it is given, then sets TLS SNI / certificate checks and the Host
+    header from the request origin, so pinning the TCP address here leaves hostname verification intact
+    and closes the DNS-rebinding gap between validation and connect. Applies to every redirect hop.
+    """
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        try:
+            addresses = [ipaddress.ip_address(host.strip("[]"))]
+        except ValueError:
+            loop = asyncio.get_running_loop()
+            records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
+            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+        if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+            raise ValueError("Host resolves to a private or reserved IP address")
+        error: Exception | None = None
+        for address in addresses:
+            try:
+                return await super().connect_tcp(str(address), port, timeout=timeout,
+                                                 local_address=local_address, socket_options=socket_options)
+            except (OSError, httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                error = exc
+        raise error or OSError("Could not connect to the validated public address")
+
+
+def _pinned_transport() -> httpx.AsyncHTTPTransport:
+    # trust_env=False: an HTTP(S)_PROXY would make the proxy do the DNS lookup and defeat pinning.
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        # Fail loudly: silently skipping the pin would reopen the DNS-rebinding gap after an httpcore change.
+        raise RuntimeError("httpcore no longer exposes _pool._network_backend; cannot pin web connections")
+    pool._network_backend = _PinnedBackend()
+    return transport
+
+
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False,
+    return httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False,
+                             transport=_pinned_transport(),
                              headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8"})
 
 
@@ -132,27 +173,74 @@ def _decode_ddg(href: str) -> str:
     return href
 
 
+# The single implementation lives in tools.py (fixed directories, HORIZON_<NAME>_PATH override, and a
+# refusal of group/world-writable files for every caller); webtools only re-exports it under this name.
+trusted_executable = _tools.trusted_executable
+
+
 async def _curl_ddg(query: str) -> str | None:
     """Fetch DuckDuckGo results with the system curl.
 
     DuckDuckGo answers Python HTTP clients with an HTTP 202 bot challenge but serves curl normally,
-    so this is the fallback when httpx gets no results. The URL is fixed and redirects are not followed.
+    so this is the fallback when httpx gets no results. The URL is fixed, redirects are not followed,
+    proxies and curlrc are ignored, the connection is pinned (--resolve) to an address validated as
+    public here, and the response read is capped.
     """
-    curl = shutil.which("curl")
+    curl = trusted_executable("curl")
     if not curl:
         return None
+    parsed = urlsplit(DDG_URL)
+    try:
+        loop = asyncio.get_running_loop()
+        records = await asyncio.wait_for(loop.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM), timeout=3)
+        addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+    except (OSError, ValueError, asyncio.TimeoutError):
+        return None
+    if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+        return None
+    pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
     proc = await asyncio.create_subprocess_exec(
-        curl, "-sS", "--proto", "=https", "--max-time", "12", "--max-filesize", str(MAX_DOWNLOAD_BYTES),
+        curl, "-q", "-sS", "--noproxy", "*", "--proto", "=https", "--max-time", "12",
+        "--max-filesize", str(MAX_DOWNLOAD_BYTES), "--resolve", f"{parsed.hostname}:443:{pinned}",
         "-A", USER_AGENT, "-H", "Accept: text/html", "--data-urlencode", f"q={query}",
         "--data-urlencode", "kl=wt-wt", "-w", "\n%{http_code}", DDG_URL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+
+    async def read_capped() -> bytes:
+        data = b""
+        while len(data) <= MAX_DOWNLOAD_BYTES + 16:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    timed_out = False
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-    except asyncio.TimeoutError:
-        proc.kill()
+        try:
+            out = await asyncio.wait_for(read_capped(), timeout=15)
+        except asyncio.TimeoutError:
+            out, timed_out = b"", True
+        over = len(out) > MAX_DOWNLOAD_BYTES + 16
+        if over or timed_out:  # kill only a curl that is still running past the cap or the deadline
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
         await proc.wait()
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        transport = getattr(proc.stdout, "_transport", None)
+        if transport is not None:
+            transport.close()
+    if over or timed_out:
         return None
-    body, _, status = out[:MAX_DOWNLOAD_BYTES + 8].decode("utf-8", "replace").rpartition("\n")
+    body, _, status = out.decode("utf-8", "replace").rpartition("\n")
     return body if proc.returncode == 0 and status.strip() == "200" else None
 
 

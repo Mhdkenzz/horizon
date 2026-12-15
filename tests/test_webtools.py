@@ -1,5 +1,7 @@
 import asyncio
+import socket
 
+import httpcore
 import httpx
 import pytest
 
@@ -175,7 +177,9 @@ def test_web_fetch_follows_public_redirect_and_loop_limit(mock_net, tmp_path):
 def test_schemas_exposed_in_read_only_runs(tmp_path, monkeypatch):
     box = Toolbox(tmp_path)
     read_only = {item["function"]["name"] for item in _tool_schemas(box, writable=False)}
-    assert read_only == {"list_files", "read_file", "web_search", "web_fetch"}
+    assert read_only == {"list_files", "read_file"}  # web is opt-in (allow_web) for read-only agents
+    opted_in = {item["function"]["name"] for item in _tool_schemas(box, writable=False, allow_web=True)}
+    assert opted_in == {"list_files", "read_file", "web_search", "web_fetch", "browser_search", "browser_open"}
     writable = {item["function"]["name"] for item in _tool_schemas(box, writable=True)}
     assert {"web_search", "web_fetch", "browser_open"} <= writable
 
@@ -201,3 +205,373 @@ def test_web_search_uses_curl_when_python_client_is_challenged(mock_net, tmp_pat
 def test_html_to_text_drops_empty_list_and_heading_markers():
     _title, text = webtools.html_to_text("<ul><li><a href='/'></a></li><li>real</li></ul><h3></h3><p>body</p>")
     assert text == "- real\n\nbody"
+
+
+# ---- DNS pinning ----
+
+def _fake_getaddrinfo(answers):
+    """answers: list of IP-lists; each resolution pops the next list (simulates DNS rebinding)."""
+    async def getaddrinfo(self, host, port, **kw):
+        ips = answers.pop(0) if len(answers) > 1 else answers[0]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ips]
+    return getaddrinfo
+
+
+@pytest.fixture
+def pin(monkeypatch):
+    connected = []
+
+    async def fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        connected.append((host, port))
+        raise httpcore.ConnectError("stop")
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", fake_connect)
+    return connected
+
+
+def _resolve_with(monkeypatch, answers):
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", _fake_getaddrinfo(answers))
+
+
+def test_pinned_backend_connects_to_validated_ip(monkeypatch, pin):
+    _resolve_with(monkeypatch, [["93.184.216.34"]])
+    with pytest.raises(httpcore.ConnectError):
+        run(webtools._PinnedBackend().connect_tcp("example.com", 443))
+    assert pin == [("93.184.216.34", 443)]
+
+
+def test_pinned_backend_blocks_private_and_mixed_answers(monkeypatch, pin):
+    _resolve_with(monkeypatch, [["127.0.0.1"]])
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("rebind.example", 443))
+    _resolve_with(monkeypatch, [["93.184.216.34", "10.0.0.5"]])
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("mixed.example", 443))
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("127.0.0.1", 11434))
+    assert pin == []
+
+
+def test_rebinding_second_resolution_cannot_reach_loopback(monkeypatch, pin):
+    # First lookup (validation) is public, second (connect) is loopback: the connect-time check refuses.
+    _resolve_with(monkeypatch, [["93.184.216.34"], ["127.0.0.1"]])
+    run(tools_module._validate_public_url("https://rebind.example/"))
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("rebind.example", 443))
+    assert pin == []
+
+
+def test_every_redirect_hop_is_pinned(monkeypatch, pin):
+    _resolve_with(monkeypatch, [["93.184.216.34"], ["1.1.1.1"]])
+    # Skip the pre-check so only the connect-time pin is exercised across hops.
+    async def ok(url):
+        return None
+    monkeypatch.setattr(tools_module, "_validate_public_url", ok)
+
+    async def go():
+        async with webtools._client() as client:
+            for url in ("https://a.example/", "https://b.example/"):
+                with pytest.raises(httpx.ConnectError):
+                    await client.get(url)
+    run(go())
+    assert pin == [("93.184.216.34", 443), ("1.1.1.1", 443)]
+
+
+def test_client_ignores_proxy_env(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+    client = webtools._client()
+    assert client._trust_env is False and isinstance(client._transport._pool._network_backend, webtools._PinnedBackend)
+    run(client.aclose())
+
+
+# ---- allow_web ----
+
+def _names(schemas):
+    return {s["function"]["name"] for s in schemas}
+
+
+def test_allow_web_defaults_in_schemas(tmp_path):
+    box = Toolbox(tmp_path)
+    assert {"web_search", "web_fetch"} <= _names(_tool_schemas(box, writable=True))
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(box, writable=False))
+    assert {"web_search", "web_fetch", "read_file"} <= _names(_tool_schemas(box, writable=False, allow_web=True))
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(box, writable=True, allow_web=False))
+
+
+def test_allow_web_kill_switch_still_wins(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_WEB_TOOLS", "0")
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(Toolbox(tmp_path), writable=True, allow_web=True))
+
+
+def test_allow_web_profile_validation_and_merge():
+    from horizon import ade_api
+    assert ade_api.profile_config({"allow_web": False}) == {"allow_web": False}
+    with pytest.raises(ValueError):
+        ade_api.profile_config({"allow_web": "yes"})
+    store = type("S", (), {})()
+    ade_api.load_agent = lambda s, n: {"allow_web": False} if n == "p" else {"allow_writes": False}
+    try:
+        assert ade_api.run_config({"agent": "p", "allow_web": True}, store)["allow_web"] is False
+        assert "allow_web" not in ade_api.run_config({"agent": "q"}, store)
+        assert ade_api.run_config({"agent": "q", "allow_web": True}, store)["allow_web"] is True
+    finally:
+        import importlib
+        importlib.reload(ade_api)
+
+
+# ---- review fixes ----
+
+WEB4 = {"web_search", "web_fetch", "browser_search", "browser_open"}
+
+
+def test_read_only_agent_profile_gets_no_web_tools(tmp_path):
+    # Chat runs call _agent_loop(writable=True); allow_writes=false must still withhold web tools.
+    box = Toolbox(tmp_path)
+    assert not WEB4 & _names(_tool_schemas(box, writable=True, allow_writes=False))
+    assert WEB4 <= _names(_tool_schemas(box, writable=True, allow_writes=True))
+    assert WEB4 <= _names(_tool_schemas(box, writable=True, allow_web=True, allow_writes=False))
+
+
+def test_allow_web_false_blocks_browser_tools(tmp_path):
+    names = _names(_tool_schemas(Toolbox(tmp_path), writable=True, allow_web=False))
+    assert not WEB4 & names and "read_file" in names
+
+
+def test_member_profile_cannot_override_request_allow_web_false(tmp_path):
+    from horizon import runtime
+    seen = {}
+
+    class Stub(runtime.Runtime):
+        def __init__(self):
+            pass
+
+        def _resolve_provider(self, provider_id, model):
+            return object()
+
+        def _event(self, *a, **k):
+            pass
+
+        async def _agent_loop(self, run_id, conversation_id, provider, messages, agent, writable, max_calls, config, toolbox):
+            seen[agent] = config.get("allow_web")
+            return "ok"
+
+    class Store:
+        def messages(self, _c):
+            return []
+
+    rt = Stub()
+    rt.store = Store()
+    rt.toolbox = Toolbox(tmp_path)
+    rt._run_memories = lambda run_id: []
+    provider = type("P", (), {"provider_id": "x"})()
+    members = [{"name": "m1", "config": {"allow_web": True, "provider": "x"}},
+               {"name": "m2", "config": {"provider": "x"}}]
+    config = {"allow_web": False, "agent_profiles": members, "budgets": {"tool_calls": 2}}
+    run(rt._run_profile_group("r", "c", "hi", provider, [], config))
+    assert seen == {"m1": False, "m2": False}
+    config["allow_web"] = True
+    run(rt._run_profile_group("r", "c", "hi", provider, [], config))
+    assert seen == {"m1": True, "m2": True}
+    config.pop("allow_web")
+    run(rt._run_profile_group("r", "c", "hi", provider, [], config))
+    assert seen == {"m1": True, "m2": None}
+
+
+@pytest.mark.parametrize("ip", ["64:ff9b::7f00:1", "64:ff9b::a00:5", "64:ff9b:1::1", "::ffff:127.0.0.1"])
+def test_nat64_targets_rejected(monkeypatch, pin, ip):
+    _resolve_with(monkeypatch, [[ip]])
+    with pytest.raises(ValueError):
+        run(webtools._PinnedBackend().connect_tcp("nat.example", 443))
+    with pytest.raises(ValueError):
+        run(tools_module._validate_public_url("http://nat.example/"))
+    assert not tools_module._is_public_url_shape(f"http://[{ip}]/")
+    assert pin == []
+
+
+class _FakeStream(httpcore.AsyncNetworkStream):
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def read(self, max_bytes, timeout=None):
+        data, self.payload = self.payload, b""
+        return data
+
+    async def write(self, buffer, timeout=None):
+        pass
+
+    async def aclose(self):
+        pass
+
+    def get_extra_info(self, info):
+        return None
+
+
+def test_real_client_redirect_pins_every_hop(monkeypatch):
+    """Real _client()/_request(); only getaddrinfo and the TCP connect are stubbed."""
+    ips = {"a.example": "93.184.216.34", "b.example": "1.1.1.1"}
+    connected = []
+
+    async def getaddrinfo(self, host, port, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ips[host], port))]
+
+    async def connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        connected.append(host)
+        if host == ips["a.example"]:
+            return _FakeStream(b"HTTP/1.1 302 Found\r\nLocation: http://b.example/x\r\nContent-Length: 0\r\n\r\n")
+        return _FakeStream(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\ndone")
+
+    pinned = []
+    original = webtools._PinnedBackend.connect_tcp
+
+    async def spy(self, host, port, *a, **k):
+        pinned.append(host)
+        return await original(self, host, port, *a, **k)
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    monkeypatch.setattr(webtools._PinnedBackend, "connect_tcp", spy)
+    result = run(webtools.web_fetch("http://a.example/"))
+    assert result["text"] == "done" and result["url"] == "http://b.example/x"
+    assert pinned == ["a.example", "b.example"]  # both hops went through _PinnedBackend
+    assert connected == ["93.184.216.34", "1.1.1.1"]  # and connected to the validated IPs
+
+
+def test_transport_fails_loudly_if_httpcore_internals_change(monkeypatch):
+    class Pool:
+        pass
+
+    class Transport:
+        _pool = Pool()
+
+        def __init__(self, **kw):
+            pass
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", Transport)
+    with pytest.raises(RuntimeError, match="_network_backend"):
+        webtools._pinned_transport()
+
+
+def test_curl_fallback_is_hardened(monkeypatch):
+    import os
+    captured = {}
+
+    class Proc:
+        returncode = 0
+
+        class stdout:
+            chunks = [b"<html>x</html>\n200"]
+
+            @classmethod
+            async def read(cls, n):
+                return cls.chunks.pop(0) if cls.chunks else b""
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*argv, **kw):
+        captured["argv"], captured["kw"] = argv, kw
+        return Proc()
+
+    async def getaddrinfo(self, host, port, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
+    assert run(webtools._curl_ddg("q")) == "<html>x</html>"
+    argv = captured["argv"]
+    assert argv[0] == "/usr/bin/curl" and "-q" in argv
+    assert argv[argv.index("--noproxy") + 1] == "*"
+    assert argv[argv.index("--resolve") + 1] == "html.duckduckgo.com:443:93.184.216.34"
+    assert set(captured["kw"]["env"]) <= {"PATH", "LANG"}
+    # A private resolution is refused without spawning curl.
+    captured.clear()
+
+    async def private(self, host, port, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", private)
+    assert run(webtools._curl_ddg("q")) is None and not captured
+    assert os.path.isabs(webtools.trusted_executable("curl") or "/")
+
+
+def test_curl_output_is_capped(monkeypatch):
+    killed = []
+
+    class Proc:
+        returncode = None
+
+        class stdout:
+            @staticmethod
+            async def read(n):
+                return b"x" * n
+
+        def kill(self):
+            killed.append(1)
+            Proc.returncode = -9
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*argv, **kw):
+        return Proc()
+
+    async def getaddrinfo(self, host, port, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
+    assert run(webtools._curl_ddg("q")) is None and killed
+
+
+def test_curl_is_not_killed_after_a_normal_eof(monkeypatch):
+    killed = []
+
+    class Proc:
+        returncode = None  # still unreaped when stdout reaches EOF, as in real life
+
+        class stdout:
+            chunks = [b"<html>ok</html>\n200"]
+
+            @classmethod
+            async def read(cls, n):
+                return cls.chunks.pop(0) if cls.chunks else b""
+
+        def kill(self):
+            killed.append(1)
+
+        async def wait(self):
+            Proc.returncode = 0
+            return 0
+
+    async def fake_exec(*argv, **kw):
+        return Proc()
+
+    async def getaddrinfo(self, host, port, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
+    assert run(webtools._curl_ddg("q")) == "<html>ok</html>" and not killed
+
+
+def test_explicit_allow_web_on_a_read_only_agent_is_allowed_with_a_warning(caplog, monkeypatch):
+    import logging
+    import horizon.runtime as runtime_module
+    from horizon.runtime import _web_allowed
+    monkeypatch.setattr(runtime_module, "_READ_ONLY_WEB_WARNED", False)
+    assert _web_allowed(False, None) is False
+    with caplog.at_level(logging.WARNING):
+        assert _web_allowed(False, True) is True
+        assert _web_allowed(False, True) is True  # schemas rebuild every turn: the warning is logged once
+    assert "allow_web" in caplog.text
+    assert sum("allow_web" in record.getMessage() for record in caplog.records) == 1
+
+
+def test_trusted_executable_refuses_writable_files_including_the_env_override(tmp_path, monkeypatch):
+    from horizon import tools
+    binary = tmp_path / "fakecurl"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("HORIZON_FAKECURL_PATH", str(binary))
+    assert tools.trusted_executable("fakecurl") == str(binary)
+    binary.chmod(0o775)
+    assert tools.trusted_executable("fakecurl") is None
+    monkeypatch.setenv("HORIZON_FAKECURL_PATH", "relative/curl")
+    assert tools.trusted_executable("fakecurl") is None
+    assert webtools.trusted_executable is tools.trusted_executable
