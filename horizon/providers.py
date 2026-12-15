@@ -198,6 +198,10 @@ class Provider:
         settings = {"profile": profile, "timeout": self._timeout_override or profile.timeout or DEFAULT_TIMEOUT,
                     "context_tokens": None, "output_tokens": None, "prompt_tokens": None}
         if self.provider_id == "ollama":
+            if profile.idle_timeout and profile.idle_timeout > settings["timeout"]:
+                # Surfaces once when the provider is configured, not on every request.
+                raise ValueError(f"Model profile: idle_timeout ({profile.idle_timeout}s) must not be longer than "
+                                 f"the effective timeout ({settings['timeout']}s)")
             context = profile.context_tokens or OLLAMA_CONTEXT
             output = min(profile.output_tokens or OLLAMA_OUTPUT, context // 2)
             settings.update(context_tokens=context, output_tokens=output, prompt_tokens=context - output)
