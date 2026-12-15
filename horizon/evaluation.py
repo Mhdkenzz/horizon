@@ -91,17 +91,36 @@ def load_suite(path=None) -> dict[str, Any]:
 # early sys.exit calls in the code under test cannot print after, or instead of, the grader's final line.
 # The runner holds no secret and no descriptor beyond stdio; stdout is a pipe to the supervisor alone.
 _RUNNER = r"""
-import io, json, os, sys, traceback
+import collections, io, json, os, sys, traceback
 class Tail(io.TextIOBase):
     # Keeps only the last CAP characters of what the grader prints, so a flood cannot exhaust memory.
     CAP = 262144
     def __init__(self):
-        self.text = ""
+        self.chunks = collections.deque()
+        self.size = 0
     def writable(self):
         return True
     def write(self, data):
-        self.text = (self.text + data)[-self.CAP:]
+        if len(data) >= self.CAP:
+            self.chunks.clear()
+            data = data[-self.CAP:]
+            self.size = 0
+        if data:
+            self.chunks.append(data)
+            self.size += len(data)
+        while self.size > self.CAP:  # trim from the front only when over the cap
+            extra = self.size - self.CAP
+            head = self.chunks[0]
+            if len(head) <= extra:
+                self.chunks.popleft()
+                self.size -= len(head)
+            else:
+                self.chunks[0] = head[extra:]
+                self.size -= extra
         return len(data)
+    @property
+    def text(self):
+        return "".join(self.chunks)
 def run(kind, rest):
     capture = sys.stdout = Tail()
     namespace = {"__name__": "__main__"}
@@ -274,10 +293,13 @@ async def _run_grader(task, directory):
             data = _plan(task["grade"], nonce)
             while data:
                 data = data[os.write(write, data):]
-        except OSError:
+        except Exception:
             pass
         finally:
-            os.close(write)
+            try:
+                os.close(write)
+            except OSError:
+                pass
 
     feeder = threading.Thread(target=feed, daemon=True)
     try:
@@ -287,10 +309,12 @@ async def _run_grader(task, directory):
         feeder.start()
         grading = await tools.execute("run_verification", {"criteria": []})
     finally:
-        if not feeder.is_alive() and not feeder.ident:
-            os.close(write)  # never started
+        started = feeder.ident is not None
+        if not started:
+            os.close(write)  # the thread never ran, so nothing else will close it
         os.close(read)  # a feeder still writing gets EPIPE and stops
-        feeder.join(5)
+        if started:
+            await asyncio.to_thread(feeder.join, 5)
     value, found = _verdict(grading, nonce)
     return grading, value, found
 
