@@ -12,6 +12,17 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 
+def _min_gain(text):
+    import math
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value) or not 0 <= value < 1:
+        raise argparse.ArgumentTypeError("min-gain must be a finite number with 0 <= value < 1")
+    return value
+
+
 def subcommands(parser, names):
     actions = parser.add_subparsers(dest="action", required=True)
     return {name: actions.add_parser(name) for name in names.split()}
@@ -42,7 +53,7 @@ def message_options(parser, *, new=True):
 
 def parser():
     root = argparse.ArgumentParser(prog="horizon", description="Operate your local Horizon workspace.")
-    root.add_argument("--url", default=os.getenv("HORIZON_URL", "http://127.0.0.1:8787"), help="Local Horizon API base URL")
+    root.add_argument("--url", default=None, help="Local Horizon API base URL (HORIZON_URL, default http://127.0.0.1:8787)")
     groups = root.add_subparsers(dest="group", required=True)
     serve = groups.add_parser("serve", help="Start the local server")
     serve.add_argument("--port", type=int, default=8787)
@@ -78,8 +89,13 @@ def parser():
         actions[action].add_argument("--suite", help="Built-in suite name (core, repair) or a suite JSON file. "
                                                      "Defaults to core.")
         actions[action].add_argument("--task", action="append", help="Only this task. Repeat for more.")
-        actions[action].add_argument("--tag", action="append", help="Only tasks with this tag. Repeat for more.")
+        actions[action].add_argument("--tag", "--tags", dest="tag", action="append", nargs="+", metavar="TAG",
+                                     help="Only tasks with this tag, e.g. --tags easy. Repeat or list several.")
     actions["run"].add_argument("--repeat", type=int, default=1, help="Attempts per task and model")
+    actions["run"].add_argument("--jobs", type=int, default=1, help="Attempts to run at once (default 1)")
+    actions["run"].add_argument("--no-skills", action="store_true", help="Do not seed any skills")
+    actions["run"].add_argument("--skills-file", help="JSON list of skills (name, description, instructions) "
+                                                      "seeded as active skills into every attempt")
     actions["run"].add_argument("--output", help="Write the full JSON report here")
     actions["run"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
     actions["run"].add_argument("--baseline", help="An earlier JSON report to score this run against")
@@ -87,6 +103,24 @@ def parser():
                                 help="Do not seed the memories tasks define, to measure what memory adds")
     actions["compare"].add_argument("baseline", help="Earlier JSON report")
     actions["compare"].add_argument("report", help="Later JSON report")
+    actions = subcommands(groups.add_parser("skills", help="Eval-gate learned skills (runs in this process)"),
+                          "list gate")
+    for action in actions.values():
+        action.add_argument("--db", help="Database file (default: HORIZON_DB or the standard location)")
+    actions["gate"].add_argument("skill", help="Skill id or exact name")
+    actions["gate"].add_argument("--target", required=True, metavar="PROVIDER:MODEL", help="Model to evaluate with")
+    actions["gate"].add_argument("--suite", help="Built-in suite name or suite JSON file (default core)")
+    actions["gate"].add_argument("--tags", nargs="+", default=["easy"], metavar="TAG", help="Only tasks with these tags")
+    actions["gate"].add_argument("--repeat", type=int, default=5,
+                                 help="Attempts per task and run (default 5; more repeats make a lucky pass less likely)")
+    actions["gate"].add_argument("--jobs", type=int, default=1)
+    actions["gate"].add_argument("--baseline", help="Cached without-skill report.json for this target; skips that run")
+    actions["gate"].add_argument("--min-gain", type=_min_gain, default=0.0,
+                                 help="Pass-rate gain that must be exceeded, 0 <= value < 1")
+    actions["gate"].add_argument("--min-extra-passes", type=int, default=2,
+                                 help="Passing attempts the skill must add over the baseline, as a noise margin")
+    actions["gate"].add_argument("--max-regressions", type=int, default=0, help="Tasks allowed to get worse")
+    actions["gate"].add_argument("--provider-timeout", type=int)
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
     actions["draft"].add_argument("message", help="Task text, or - to read stdin")
     actions["draft"].add_argument("--provider")
@@ -100,7 +134,14 @@ def parser():
     for flag in ("provider", "model", "instructions"):
         actions["set"].add_argument(f"--{flag}")
     actions["set"].add_argument("--budgets", type=json.loads)
-    actions["set"].add_argument("--read-only", action="store_true")
+    actions["set"].add_argument("--read-only", action="store_true", help="Same as --no-allow-writes")
+    actions["set"].add_argument("--allow-writes", action=argparse.BooleanOptionalAction, default=None,
+                                help="Let the agent write (--allow-writes) or not (--no-allow-writes)")
+    actions["set"].add_argument("--clear", action="append", choices=("instructions", "sources", "scan_interval_minutes", "allow_web"),
+                                default=[], help="Remove a saved optional field")
+    actions["set"].add_argument("--allow-web", dest="allow_web", action=argparse.BooleanOptionalAction, default=None,
+                                help="allow web_search/web_fetch (default: on, but off for --read-only agents; an explicit --allow-web "
+                                     "re-enables the web for a read-only agent, which can then leak workspace files via URLs)")
     actions = subcommands(groups.add_parser("memory"), "list add update delete")
     actions["list"].add_argument("--query", help="Search all saved notes, including memory history")
     options(actions["add"], "content")
@@ -114,9 +155,12 @@ def parser():
     options(actions["update"], "id content")
     options(actions["delete"], "id")
     actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause")
-    actions["list"].add_argument("--status", choices=("draft", "active", "paused"))
+    actions["list"].add_argument("--status", choices=("draft", "active", "paused", "rejected"))
     for action in ("show", "edit", "activate", "pause"):
         options(actions[action], "id")
+    actions["activate"].add_argument("--force", action="store_true",
+                                     help="Activate a draft or rejected skill that has not passed the eval gate "
+                                          "(recorded on the skill)")
     for flag in ("title", "description", "instructions"):
         actions["edit"].add_argument(f"--{flag}")
         actions["create"].add_argument(f"--{flag}", required=True)
@@ -314,8 +358,16 @@ def dispatch(client, args):
         if action == "delete":
             return client.call("DELETE", path)
         profile = fields(args, "provider model instructions budgets")
-        if args.read_only:
+        if args.read_only and args.allow_writes:
+            raise ValueError("--read-only conflicts with --allow-writes")
+        if args.allow_writes is not None:
+            profile["allow_writes"] = args.allow_writes
+        elif args.read_only:
             profile["allow_writes"] = False
+        if args.allow_web is not None:
+            profile["allow_web"] = args.allow_web
+        for name in args.clear:
+            profile[name] = None
         return client.call("PUT", path, profile)
     if group == "memory":
         if action == "list":
@@ -337,6 +389,8 @@ def dispatch(client, args):
             return client.call("POST", "skills", fields(args, "title description instructions"))
         changes = fields(args, "title description instructions") if action == "edit" else {
             "status": "active" if action == "activate" else "paused"}
+        if action == "activate" and args.force:
+            changes["force"] = True
         return client.call("PATCH", f"skills/{ident}", changes)
     if group == "repo":
         if action == "list":
@@ -378,7 +432,8 @@ def run_eval(args):
             _print(comparison_markdown(compare(*(json.loads(Path(path).read_text(encoding="utf-8"))
                                                  for path in (args.baseline, args.report)))))
             return 0
-        suite = select_tasks(load_suite(args.suite), args.task, args.tag)
+        suite = select_tasks(load_suite(args.suite), args.task,
+                              [tag for group in args.tag or () for tag in group])
         if args.action == "check":
             results = asyncio.run(check_suite(suite))
             for item in results:
@@ -386,8 +441,10 @@ def run_eval(args):
                        "".join("\n      " + problem for problem in item["problems"]))
             return 0 if all(item["ok"] for item in results) else 1
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
+        extra_skills = json.loads(Path(args.skills_file).read_text(encoding="utf-8")) if args.skills_file else []
         report = asyncio.run(evaluate(suite, args.target, repeat=args.repeat,
-                                      provider_timeout=args.provider_timeout, memories=not args.no_memories))
+                                      provider_timeout=args.provider_timeout, memories=not args.no_memories, skills=not args.no_skills,
+                                      extra_skills=extra_skills, jobs=args.jobs))
         if args.output:
             Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
     except (ValueError, OSError) as exc:
@@ -403,6 +460,37 @@ def run_eval(args):
     return 0
 
 
+def run_skills(args):
+    """List skills with their last gate result, or gate one against an eval suite. No server needed."""
+    import asyncio
+    import os
+
+    from .api import state_root
+    from .store import Store
+    store = Store(args.db or os.environ.get("HORIZON_DB") or state_root() / "dev-v1.sqlite3")
+    if args.action == "list":
+        for skill in store.list_skills():
+            gate = json.loads(skill["gate"]) if skill.get("gate") else None
+            note = f"  gate: {gate['decision']} ({gate['reason']})" if gate else ""
+            _print(f"{skill['id']}  {skill['status']:<8}  {skill['title']}{note}")
+        return 0
+    from .evaluation import load_suite
+    from .skillgate import gate_skill
+    try:
+        result = asyncio.run(gate_skill(store, args.skill, load_suite(args.suite), args.target, tags=args.tags,
+                                        repeat=args.repeat, jobs=args.jobs, baseline=args.baseline,
+                                        min_gain=args.min_gain, max_regressions=args.max_regressions,
+                                        min_extra_passes=args.min_extra_passes,
+                                        provider_timeout=args.provider_timeout))
+    except (ValueError, OSError) as exc:
+        print(f"horizon: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    _print(f"{result['decision']}: {result['reason']}")
+    return 0 if result["decision"] == "activated" else 1
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # Plain messages may not fit a narrow console encoding.
         if hasattr(stream, "reconfigure"):
@@ -414,8 +502,14 @@ def main(argv=None):
         return 0
     if args.group == "eval":
         return run_eval(args)
+    if args.group == "skills":
+        if args.url is not None:
+            print("horizon: `skills` works on the local database directly and ignores --url; use --db FILE",
+                  file=sys.stderr)
+            return 2
+        return run_skills(args)
     try:
-        client = Client(args.url)
+        client = Client(args.url or os.getenv("HORIZON_URL") or "http://127.0.0.1:8787")
         with client.http:
             result = dispatch(client, args)
             output(result)

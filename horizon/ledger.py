@@ -172,6 +172,18 @@ class Ledger:
                                       "LIMIT 1", (conversation_id,)).fetchone()
                 if newest and newest["id"] != parent_id:
                     raise ValueError("Resume from the thread's latest run")
+            if parent_id and config.get("allow_writes", True):
+                # Any writable continuation must wait for an unresolved mutation in its own workspace.
+                chain, cursor = [], parent_id
+                while cursor and cursor not in chain:
+                    chain.append(cursor)
+                    row = conn.execute("SELECT parent_id,task_id FROM run_inputs WHERE run_id=?", (cursor,)).fetchone()
+                    if row and row["task_id"] == task_id:
+                        if conn.execute("SELECT 1 FROM run_steps WHERE run_id=? AND mutates=1 AND status NOT IN "
+                                        "('succeeded','failed')", (cursor,)).fetchone():
+                            raise ValueError("A previous action has an unknown outcome; inspect the workspace and "
+                                             "resolve each step as applied or not applied before continuing")
+                    cursor = row["parent_id"] if row else None
             if conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
                             (conversation_id,)).fetchone():
                 raise ValueError("Restore the archived thread before starting a run")

@@ -40,7 +40,8 @@ def propose_skill(store: Any, episode: dict[str, Any]) -> dict[str, Any] | None:
             f"- Goal: {goal or 'Complete the task carefully.'}\n"
             f"- Reported result: {result or 'The user marked the task successful.'}"
         )
-    return store.create_skill(title, description, instructions, episode_id)
+    return store.create_skill(title, description, instructions, episode_id,
+                              provenance="deterministic draft from a user-approved episode")
 
 
 def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
@@ -135,3 +136,79 @@ def _sentence(goal: str, result: str) -> str:
     if result:
         description += f" Observed outcome: {result}"
     return description[:1_000]
+
+
+MODEL_PROVENANCE = "model-written draft from a user-approved episode"
+MAX_SKILL_CHARS = 1500
+
+_WRITER_PROMPT = (
+    "You write short, reusable skills for a coding agent. From the task and tool trace below, write one "
+    "general skill that would help with similar future tasks. Reply with ONLY a JSON object: "
+    '{"name": "<=60 chars", "description": "one line", "when_to_use": "one sentence", '
+    '"steps": ["3 to 8 short imperative steps"]}. Keep the whole skill under 1200 characters. '
+    "Never include secrets, credentials, or user-specific values."
+)
+
+
+def _parse_skill_json(text: str) -> dict[str, Any] | None:
+    text = (text or "").strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence:
+        text = fence.group(1).strip()
+    if not text.startswith("{"):
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        text = text[start:end + 1]
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _model_skill(text: str) -> tuple[str, str, str] | None:
+    """Validate model output into (title, description, instructions), or None if unusable."""
+    data = _parse_skill_json(text)
+    if not data:
+        return None
+    name, description, when = (" ".join(str(data.get(key) or "").split()) for key in ("name", "description", "when_to_use"))
+    steps = data.get("steps")
+    if not isinstance(steps, list):
+        return None
+    steps = [" ".join(str(step).split()) for step in steps if isinstance(step, (str, int, float)) and str(step).strip()]
+    if not (name and description and when and 2 <= len(steps) <= 12):
+        return None
+    instructions = f"When to use: {when}\nSteps:\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
+    if len(name) > 80 or len(description) > 300 or len(instructions) > MAX_SKILL_CHARS:
+        return None
+    # Anything the redactor would change means the model echoed a secret; do not keep it.
+    if any(_sanitize_text(value) != value for value in (name, description, instructions)):
+        return None
+    return name, description, instructions
+
+
+async def write_skill_with_model(store: Any, episode: dict[str, Any], provider: Any) -> tuple[str, str, str] | None:
+    """One model call that turns a redacted task and tool trace into a skill; None on any failure."""
+    try:
+        steps = _tool_steps(store, episode)
+        trace = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1)) or "(no tool calls observed)"
+        content = (f"Task: {_clean(episode.get('goal'), 800)}\nOutcome: {_clean(episode.get('result'), 800)}\n"
+                   f"Tool trace:\n{trace}")
+        reply = await provider.complete([{"role": "system", "content": _WRITER_PROMPT},
+                                         {"role": "user", "content": content}], None)
+        return _model_skill(str(reply.get("content") or "") if isinstance(reply, dict) else "")
+    except Exception:  # Drafting is best effort; the deterministic draft stays.
+        return None
+
+
+async def improve_draft(store: Any, skill: dict[str, Any] | None, episode: dict[str, Any] | None,
+                        provider: Any) -> dict[str, Any] | None:
+    """Replace a deterministic draft with a model-written one. Returns the updated skill, else None."""
+    if not skill or not episode or skill.get("status") != "draft" or skill.get("provenance") == MODEL_PROVENANCE:
+        return None
+    written = await write_skill_with_model(store, episode, provider)
+    if written is None:
+        return None
+    from .store import skill_hash
+    return store.set_skill_draft(skill["id"], *written, MODEL_PROVENANCE, expect_hash=skill_hash(skill))

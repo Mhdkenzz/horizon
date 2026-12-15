@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -12,16 +14,47 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+from .embeddings import cosine, normalize, pack, unpack
 
 SKILLS_DEFINITION = """(
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL,
     evidence_episode_id TEXT UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
-    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused', 'rejected')),
     success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
     failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
-    last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    provenance TEXT, gate TEXT
 )"""
+SKILL_STATUSES = ("draft", "active", "paused", "rejected")
+
+
+def skill_hash(skill: dict[str, Any]) -> str:
+    """Fingerprint of what a skill tells the model: a gate decision is only valid for this exact text."""
+    text = json.dumps([skill.get("title"), skill.get("description"), skill.get("instructions")], ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def skill_gate_valid(skill: dict[str, Any]) -> bool:
+    """Whether a skill's recorded gate allows it to reach the model in its current text.
+
+    A gate record must be an "activated", "forced" or "legacy" decision for exactly this text (skill_hash).
+    "legacy" is written by the migration for skills that were active or paused before the eval gate existed.
+    A skill with no gate record, or a malformed or stale one, is never valid.
+    """
+    raw = skill.get("gate")
+    if raw is None or raw == "":
+        return False
+    try:
+        gate = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return False
+    return isinstance(gate, dict) and gate.get("decision") in ("activated", "forced", "legacy") \
+        and gate.get("skill_hash") == skill_hash(skill)
+
+
 MEMORY_STOP_WORDS = set("a an and are can could did do does for from how i in is it me of on or please should that the to was what when where which who will with would you your".split())
 
 
@@ -29,18 +62,47 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+class MemoryRunInactive(Exception):
+    """A memory write was refused because its run is no longer active."""
+
+
 class Store:
     """Small thread-safe SQLite store; each operation owns its connection."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, embedder: Any = None):
+        # Optional object with embed(list[str]) -> list[vector] | None; failures degrade to keyword search.
+        self.embedder = embedder
+        self._embed_dim = 0
+        self._backfill_failed: set[tuple[str, str]] = set()  # vectors that failed once; not retried this process
         self.path = str(Path(path).expanduser()) if str(path) != ":memory:" else ":memory:"
-        if self.path != ":memory:":
-            Path(self.path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        if self.path != ":memory:" and not self.path.startswith("file:"):
+            self._secure_storage()
         self._fts = False
         self._skills_fts = False
         self._run_waiters_lock = threading.Lock()
         self._run_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
         self._initialize()
+        if self.path != ":memory:" and not self.path.startswith("file:"):
+            self._secure_storage()  # -wal/-shm now exist
+
+    def _secure_storage(self) -> None:
+        """Keep the state private: a directory Horizon creates (or a `.horizon` state directory) is 0700 and
+        the database with its -wal/-shm files is 0600; looser existing modes are tightened."""
+        database = Path(self.path)
+        directory = database.parent
+        created = not directory.exists()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            if created or directory.name == ".horizon":
+                os.chmod(directory, 0o700)
+            if not database.exists():
+                os.close(os.open(database, os.O_CREAT | os.O_RDWR, 0o600))
+            for suffix in ("", "-wal", "-shm"):
+                path = Path(str(database) + suffix)
+                if path.exists() and (path.stat().st_mode & 0o077):
+                    os.chmod(path, 0o600)
+        except OSError:
+            pass  # Best effort on filesystems without POSIX modes.
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, uri=self._uri)
@@ -101,6 +163,7 @@ class Store:
                     kind TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_run_idx ON events(run_id, id);
+                CREATE INDEX IF NOT EXISTS events_run_kind_idx ON events(run_id, kind);
                 CREATE TABLE IF NOT EXISTS memories (
                     id TEXT PRIMARY KEY, content TEXT NOT NULL, scope TEXT NOT NULL,
                     source TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -134,6 +197,8 @@ class Store:
                 ("repo_revision", "TEXT"),
                 ("supersedes_id", "TEXT"),
                 ("superseded_by", "TEXT"),
+                ("embedding", "BLOB"),
+                ("embedding_model", "TEXT"),
             ):
                 if name not in memory_columns:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
@@ -149,18 +214,39 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS verification_provenance_command ON verification_provenance(command_id);
             """)
-            if any(row["name"] == "evidence_episode_id" and row["notnull"]
-                   for row in conn.execute("PRAGMA table_info(skills)")):
-                conn.executescript(f"""
-                    BEGIN IMMEDIATE;
-                    DROP TABLE IF EXISTS skills_fts;
-                    CREATE TABLE skills_next {SKILLS_DEFINITION};
-                    INSERT INTO skills_next SELECT * FROM skills;
-                    DROP TABLE skills;
-                    ALTER TABLE skills_next RENAME TO skills;
-                    CREATE INDEX skills_status_idx ON skills(status, created_at DESC, id);
-                    COMMIT;
-                """)
+            # One write transaction for the schema read, the rebuild and the one-time legacy-gate migration, so
+            # concurrent openers cannot each rebuild from a stale read and erase gate or provenance columns.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                skill_columns = list(conn.execute("PRAGMA table_info(skills)"))
+                skill_sql = (conn.execute("SELECT sql FROM sqlite_master WHERE name = 'skills'").fetchone() or [""])[0] or ""
+                if (any(row["name"] == "evidence_episode_id" and row["notnull"] for row in skill_columns)
+                        or "'rejected'" not in skill_sql or "provenance" not in skill_sql):
+                    # Rebuild once: older tables lack the 'rejected' status and the provenance/gate columns.
+                    shared = ", ".join(row["name"] for row in skill_columns)  # every existing column
+                    for statement in (
+                            "DROP TABLE IF EXISTS skills_fts",
+                            f"CREATE TABLE skills_next {SKILLS_DEFINITION}",
+                            f"INSERT INTO skills_next({shared}) SELECT {shared} FROM skills",
+                            "DROP TABLE skills",
+                            "ALTER TABLE skills_next RENAME TO skills",
+                            "CREATE INDEX skills_status_idx ON skills(status, created_at DESC, id)"):
+                        conn.execute(statement)
+                # Skills that were active or paused before the eval gate existed get an explicit "legacy" gate
+                # record for their current text. This runs once (PRAGMA user_version 0 -> 1); afterwards a
+                # skill with no gate record stays invalid instead of being approved on the next open.
+                if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+                    for row in conn.execute(
+                            "SELECT * FROM skills WHERE gate IS NULL AND status IN ('active','paused')").fetchall():
+                        conn.execute("UPDATE skills SET gate = ? WHERE id = ? AND gate IS NULL",
+                                     (json.dumps({"decision": "legacy", "skill_hash": skill_hash(dict(row)),
+                                                  "reason": "active or paused before the eval gate existed"}),
+                                      row["id"]))
+                    conn.execute("PRAGMA user_version = 1")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
             try:
                 conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, content='memories', content_rowid='rowid')")
                 conn.executescript("""
@@ -369,6 +455,19 @@ class Store:
             return self._dict(c.execute("SELECT * FROM runs WHERE conversation_id=? "
                                         "ORDER BY created_at DESC,rowid DESC LIMIT 1", (conversation_id,)).fetchone())
 
+    def conversation_used_tools(self, conversation_id: str, tools: Any) -> bool:
+        """True when any run of the conversation started one of ``tools``."""
+        names = sorted(tools)
+        if not names:
+            return False
+        marks = ",".join("?" for _ in names)
+        with self._connection() as c:
+            row = c.execute(
+                "SELECT 1 FROM events e JOIN runs r ON r.id=e.run_id WHERE r.conversation_id=? "
+                f"AND e.kind='tool_started' AND json_extract(e.data,'$.tool') IN ({marks}) LIMIT 1",
+                (conversation_id, *names)).fetchone()
+        return row is not None
+
     def get_run(self, id: str) -> dict[str, Any] | None:
         with self._connection() as c:
             return self._dict(c.execute("SELECT * FROM runs WHERE id = ?", (id,)).fetchone())
@@ -447,7 +546,12 @@ class Store:
     def add_memory(self, content: str, scope: str = "project", source: str = "user",
                    repository_id: str | None = None, *, kind: str = "note", key: str | None = None,
                    checked_at: str | None = None, expires_at: str | None = None,
-                   repo_revision: str | None = None, supersedes_id: str | None = None) -> dict[str, Any]:
+                   repo_revision: str | None = None, supersedes_id: str | None = None,
+                   embedding: list[float] | None = None, run_id: str | None = None,
+                   run_statuses: tuple[str, ...] = ("running",)) -> dict[str, Any]:
+        """Save a memory. With ``run_id`` the write happens only while that run is still in one of
+        ``run_statuses``; the check and the insert share one transaction, so a run cancelled meanwhile
+        saves nothing (MemoryRunInactive)."""
         now, ident = _now(), str(uuid.uuid4())
         if not isinstance(kind, str) or kind not in {"note", "preference", "decision", "fact"}:
             raise ValueError("Invalid memory kind")
@@ -474,7 +578,17 @@ class Store:
                 "supersedes_id": supersedes_id, "superseded_by": None,
                 "repository_id": repository_id}
 
+        if embedding is None:  # Callers that embedded a batch already pass the unit vector.
+            vector = self._embed_texts([content])
+            embedding = vector[0] if vector else None
+        blob = pack(embedding) if embedding else None
+        model = self._embedding_fingerprint(len(embedding)) if blob else None
+
         def add(conn):
+            if run_id is not None:
+                run = conn.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
+                if run is None or run["status"] not in run_statuses:
+                    raise MemoryRunInactive("The run is no longer active; the memory was not saved")
             previous = None
             if supersedes_id:
                 previous = conn.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
@@ -488,11 +602,11 @@ class Store:
                 if (previous["scope"], previous["repository_id"]) != (scope, repository_id):
                     raise ValueError("Replacement must have the same scope and repository")
             conn.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,memory_key_norm,"
-                         "checked_at,expires_at,repo_revision,supersedes_id,superseded_by) "
-                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                         "checked_at,expires_at,repo_revision,supersedes_id,superseded_by,embedding,embedding_model) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
                          (ident, content, scope, source, now, now, kind, item["memory_key"],
                           item["memory_key"].strip().casefold() if item["memory_key"] else None, checked_at,
-                          expires_at, repo_revision, supersedes_id))
+                          expires_at, repo_revision, supersedes_id, blob, model))
             if repository_id:
                 conn.execute("INSERT INTO memory_projects VALUES (?,?)", (ident, repository_id))
             if previous:
@@ -566,6 +680,8 @@ class Store:
         item = dict(row)
         item["key"] = item.pop("memory_key", None)
         item.pop("memory_key_norm", None)
+        item.pop("embedding", None)
+        item.pop("embedding_model", None)
         if item.get("command_id"):
             item["provenance"] = {"kind": "repository_verification", "command_id": item.pop("command_id"),
                 "revision": item.get("repo_revision"), "receipt_step_id": item.pop("receipt_step_id"),
@@ -585,34 +701,170 @@ class Store:
                         "outcome": item.pop("outcome")}
             return items
 
-    def search_memories(self, query: str, limit: int = 5, repository_id: str | None = None) -> list[dict[str, Any]]:
+    def _embed_texts(self, texts: list[str]) -> list[list[float]] | None:
+        """Unit-length embeddings, or None whenever embedding is unavailable. Never raises."""
+        if self.embedder is None or not texts:
+            return None
+        try:
+            vectors = self.embedder.embed(list(texts))
+            if not vectors or len(vectors) != len(texts):
+                return None
+            normalized = [normalize([float(x) for x in vector]) for vector in vectors]
+            return None if any(vector is None for vector in normalized) else normalized
+        except Exception:
+            return None
+
+    def _embedding_base(self) -> str:
+        """Endpoint host and model name; two servers or models never share vectors."""
+        model = str(getattr(self.embedder, "model", None) or "default")
+        endpoint = str(getattr(self.embedder, "endpoint", None) or "")
+        try:
+            parts = urlsplit(endpoint)
+            host = f"{parts.hostname or ''}:{parts.port or ''}" if endpoint else ""
+        except ValueError:
+            host = ""
+        return f"{host}|{model}" if host else model
+
+    def _embedding_fingerprint(self, dimension: int) -> str:
+        return f"{self._embedding_base()}|{int(dimension)}"
+
+    def backfill_embeddings(self, limit: int = 64, repository_id: str | None = None, *,
+                            every_scope: bool = False) -> int:
+        """Embed visible memories that lack a vector or whose vector came from another endpoint, model
+        or dimension. Only memories in the given scope are selected, so another repository's text is
+        never sent to the embedding server. Each vector is committed on its own and a bad one is skipped.
+        Returns the number filled; 0 when unavailable."""
+        if self.embedder is None:
+            return 0
+        base = self._embedding_base()
+        known = self._embedding_fingerprint(self._embed_dim) if self._embed_dim else None
+        scope, scope_params = self._scope_clause(repository_id, every_scope)
+        with self._connection() as c:
+            rows = c.execute(
+                "SELECT m.id,m.content FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                "WHERE (m.embedding IS NULL OR m.embedding_model IS NULL OR "
+                "substr(m.embedding_model,1,?)!=? OR (? IS NOT NULL AND m.embedding_model!=?)) AND " + scope
+                + " ORDER BY m.created_at DESC LIMIT ?",
+                (len(base) + 1, base + "|", known, known, *scope_params, limit + len(self._backfill_failed))).fetchall()
+        rows = [row for row in rows if (row["id"], row["content"]) not in self._backfill_failed][:limit]
+        if not rows or self.embedder is None:
+            return 0
+        try:
+            vectors = self.embedder.embed([row["content"] for row in rows])
+        except Exception:
+            return 0
+        if not vectors or len(vectors) != len(rows):
+            return 0
+        filled = 0
+        for row, raw in zip(rows, vectors):
+            try:
+                vector = normalize([float(x) for x in raw])
+            except (TypeError, ValueError):
+                vector = None
+            if vector is not None:
+                self._embed_dim = len(vector)
+            if vector is None:
+                self._backfill_failed.add((row["id"], row["content"]))
+                continue
+            try:
+                done = self._transaction(lambda c, row=row, vector=vector: c.execute(
+                    "UPDATE memories SET embedding=?,embedding_model=? WHERE id=? AND content=?",
+                    (pack(vector), self._embedding_fingerprint(len(vector)), row["id"], row["content"])).rowcount)
+            except sqlite3.Error:
+                continue
+            filled += 1 if done else 0
+        return filled
+
+    @staticmethod
+    def _scope_clause(repository_id: str | None, every_scope: bool = False) -> tuple[str, tuple]:
+        """Memories visible to one repository: user memories plus its own project memories. With no
+        repository, only unbound project memories, never another repository's."""
+        # Management views (every_scope) also keep replaced history and, with no repository, search all of them.
+        current = "" if every_scope else "m.superseded_by IS NULL AND "
+        if repository_id:
+            return current + "(m.scope='user' OR p.repository_id=?)", (repository_id,)
+        if every_scope:
+            return "1=1", ()
+        return current + "(m.scope='user' OR (m.scope='project' AND p.repository_id IS NULL))", ()
+
+    def semantic_memories(self, query: str, limit: int = 20, repository_id: str | None = None,
+                          min_score: float = 0.3, *, vector: list[float] | None = None,
+                          backfill: bool = True, every_scope: bool = False) -> list[tuple[dict[str, Any], float]]:
+        """Memories ranked by cosine similarity to the query, best first. Only vectors from the current
+        embedding model are compared."""
+        if vector is None:
+            vectors = self._embed_texts([query])
+            if not vectors:
+                return []
+            vector = vectors[0]
+        if backfill:
+            self.backfill_embeddings(repository_id=repository_id, every_scope=every_scope)
+        scope, params = self._scope_clause(repository_id, every_scope)
+        with self._connection() as c:
+            rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m "
+                             "LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                             "LEFT JOIN verification_provenance v ON v.memory_id=m.id "
+                             "WHERE m.embedding IS NOT NULL AND m.embedding_model=? AND "
+                             + scope, (self._embedding_fingerprint(len(vector)), *params)).fetchall()
+        scored = []
+        for row in rows:
+            other = unpack(row["embedding"])
+            score = cosine(vector, other) if other else 0.0
+            if score >= min_score:
+                scored.append((self._memory_dict(row), score))
+        scored.sort(key=lambda pair: (-pair[1], pair[0]["id"]))
+        return scored[:limit]
+
+    def search_memories(self, query: str, limit: int = 5, repository_id: str | None = None, *,
+                        every_scope: bool = False) -> list[dict[str, Any]]:
+        """Keyword search, fused with embedding similarity (reciprocal rank) when an embedder works."""
         limit = max(0, min(int(limit), 100))
         if not query.strip() or limit == 0:
             return []
+        if self.embedder is None:
+            return self._keyword_memories(query, limit, repository_id, every_scope)
+        pool = max(limit * 3, 20)
+        keyword = self._keyword_memories(query, pool, repository_id, every_scope)
+        semantic = [item for item, _ in self.semantic_memories(
+            query, pool, repository_id, every_scope=every_scope)]  # Backfills once.
+        if not semantic:
+            return keyword[:limit]
+        scores: dict[str, float] = {}
+        by_id: dict[str, dict[str, Any]] = {}
+        for ranking in (keyword, semantic):
+            for rank, item in enumerate(ranking):
+                scores[item["id"]] = scores.get(item["id"], 0.0) + 1.0 / (60 + rank)
+                by_id.setdefault(item["id"], item)
+        order = sorted(scores, key=lambda ident: (-scores[ident], ident))
+        return [by_id[ident] for ident in order[:limit]]
+
+    def _keyword_memories(self, query: str, limit: int, repository_id: str | None = None,
+                          every_scope: bool = False) -> list[dict[str, Any]]:
         terms = dict.fromkeys(term.lower() for term in re.findall(r"[\w]+", query) if len(term) > 1)
         meaningful = [term for term in terms if term not in MEMORY_STOP_WORDS][:24]
         if not meaningful:
             return []
         join = (" LEFT JOIN memory_projects p ON p.memory_id=m.id "
                 "LEFT JOIN verification_provenance v ON v.memory_id=m.id ")
+        scope, scope_params = self._scope_clause(repository_id, every_scope)
         with self._connection() as c:
             if self._fts:
                 expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in meaningful)
                 try:
                     rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories_fts f JOIN memories m ON m.rowid=f.rowid"
                                      + join + "WHERE memories_fts MATCH ?"
-                                     + (" AND (m.scope='user' OR p.repository_id=?)" if repository_id else "")
+                                     + " AND " + scope
                                      + " ORDER BY bm25(memories_fts),m.created_at DESC LIMIT ?",
-                                     ((expression, repository_id, limit) if repository_id else (expression, limit)))
+                                     (expression, *scope_params, limit))
                     return [self._memory_dict(r) for r in rows]
                 except sqlite3.OperationalError:
                     pass
             matches = " OR ".join("m.content LIKE ? ESCAPE '\\'" for _ in meaningful)
             needles = ["%" + term.replace("_", "\\_") + "%" for term in meaningful]
             return [self._memory_dict(r) for r in c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m" + join
-                        + "WHERE " + (("(m.scope='user' OR p.repository_id=?) AND ") if repository_id else "")
+                        + "WHERE " + scope + " AND "
                         + "(" + matches + ") ORDER BY m.created_at DESC LIMIT ?",
-                        ((*((repository_id,) if repository_id else ()), *needles, limit)))]
+                        ((*scope_params, *needles, limit)))]
 
     def prompt_memories(self, query: str, *, repository_id: str | None = None,
                         repo_revision: str | None = None, limit: int = 4) -> dict[str, list[dict[str, Any]]]:
@@ -638,12 +890,14 @@ class Store:
                         "SELECT m.*,p.repository_id FROM memories_fts f JOIN memories m ON m.rowid=f.rowid "
                         "LEFT JOIN memory_projects p ON p.memory_id=m.id WHERE memories_fts MATCH ? "
                         "AND m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
+                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) "
                         + scope_clause + " ORDER BY bm25(memories_fts),m.created_at DESC LIMIT 500",
                         (expression, *scope_args))]
                     if terms:
                         key_hits = conn.execute(
                             "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
                             "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
+                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) "
                             "AND (" + " OR ".join("m.memory_key_norm LIKE ?" for _ in terms) + ") "
                             + scope_clause + " ORDER BY m.created_at DESC,m.id LIMIT 500",
                             (*tuple(f"%{term}%" for term in terms), *scope_args))
@@ -655,7 +909,8 @@ class Store:
                 like_params = tuple(value for term in terms for value in (f"%{term}%", f"%{term}%"))
                 relevant = [dict(row) for row in conn.execute(
                     "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
-                    "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL AND (" +
+                    "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
+                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) AND (" +
                     token_conditions + ")" + scope_clause + " ORDER BY m.created_at DESC,m.id LIMIT 500",
                     (*like_params, *scope_args))]
             # Expand each bounded search hit to every active sibling key before
@@ -667,6 +922,7 @@ class Store:
                 siblings = [dict(row) for row in conn.execute(
                     "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
                     "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
+                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) "
                     f"AND m.memory_key_norm IN ({placeholders})" + scope_clause,
                     (*keys, *scope_args))]
                 # The same row can be selected both as a hit and as a sibling.
@@ -707,6 +963,8 @@ class Store:
                     continue
             row["key"] = row.pop("memory_key")
             row.pop("memory_key_norm", None)
+            row.pop("embedding", None)
+            row.pop("embedding_model", None)
             row["status"] = "current"
             candidates.append(row)
 
@@ -752,7 +1010,7 @@ class Store:
             if c.execute("SELECT 1 FROM verification_provenance WHERE memory_id=?", (id,)).fetchone():
                 raise ValueError("Repository verification facts are managed from verification receipts")
             if previous["kind"] == "note":
-                c.execute("UPDATE memories SET content=?,updated_at=? WHERE id=?", (content, now, id))
+                c.execute("UPDATE memories SET content=?,updated_at=?,embedding=NULL,embedding_model=NULL WHERE id=?", (content, now, id))
                 row = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
                                 "ON p.memory_id=m.id WHERE m.id=?", (id,)).fetchone()
                 return self._memory_dict(row)
@@ -770,6 +1028,19 @@ class Store:
                             "ON p.memory_id=m.id WHERE m.id=?", (ident,)).fetchone()
             return self._memory_dict(row)
         return self._transaction(update)
+
+    def profile_memories(self, limit: int = 20, exclude_keys: Any = ()) -> list[dict[str, Any]]:
+        """Current user-scope preferences and notes, most recently updated first. Memories whose key is
+        in ``exclude_keys`` (a run's ignored memories) are left out before the limit applies."""
+        excluded = sorted({key.strip().casefold() for key in exclude_keys or () if isinstance(key, str) and key.strip()})
+        skip = ("AND (m.memory_key_norm IS NULL OR m.memory_key_norm NOT IN (" + ",".join("?" for _ in excluded) + ")) "
+                if excluded else "")
+        with self._connection() as c:
+            rows = c.execute("SELECT m.* FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                             "WHERE m.scope='user' AND p.repository_id IS NULL AND m.kind IN ('preference','note') "
+                             "AND m.superseded_by IS NULL AND m.source!='repository_verification' " + skip
+                             + "ORDER BY m.updated_at DESC,m.id LIMIT ?", (*excluded, max(0, min(int(limit), 100))))
+            return [self._memory_dict(r) for r in rows]
 
     def delete_memory(self, id: str) -> bool:
         return bool(self._transaction(lambda c: c.execute("DELETE FROM memories WHERE id = ?", (id,)).rowcount))
@@ -862,7 +1133,7 @@ class Store:
         return self._transaction(update)
 
     def create_skill(self, title: str, description: str, instructions: str,
-                     evidence_episode_id: str | None = None) -> dict[str, Any] | None:
+                     evidence_episode_id: str | None = None, provenance: str | None = None) -> dict[str, Any] | None:
         now, ident = _now(), str(uuid.uuid4())
 
         def create(conn):
@@ -873,9 +1144,10 @@ class Store:
                 return None
             conn.execute(
                 "INSERT INTO skills(id, title, description, instructions, evidence_episode_id, status, "
-                "success_count, failure_count, last_used_at, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'draft', 0, 0, NULL, ?, ?)",
-                (ident, str(title), str(description), str(instructions), evidence_episode_id, now, now),
+                "success_count, failure_count, last_used_at, created_at, updated_at, provenance) "
+                "VALUES (?, ?, ?, ?, ?, 'draft', 0, 0, NULL, ?, ?, ?)",
+                (ident, str(title), str(description), str(instructions), evidence_episode_id, now, now,
+                 None if provenance is None else str(provenance)),
             )
             return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (ident,)).fetchone())
 
@@ -886,8 +1158,8 @@ class Store:
             return self._dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
 
     def list_skills(self, status: str | None = None) -> list[dict[str, Any]]:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         with self._connection() as conn:
             if status is None:
                 rows = conn.execute("SELECT * FROM skills ORDER BY created_at DESC, id")
@@ -896,31 +1168,114 @@ class Store:
             return [dict(row) for row in rows]
 
     def update_skill(self, id: str, title: str | None = None, description: str | None = None,
-                     instructions: str | None = None, status: str | None = None) -> dict[str, Any] | None:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+                     instructions: str | None = None, status: str | None = None, *,
+                     require_gate: bool = False) -> dict[str, Any] | None:
+        """Update a skill. With ``require_gate`` a write that leaves the skill active is refused (ValueError)
+        unless its gate record is valid for the resulting text, checked in the same transaction as the write."""
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         now = _now()
         fields = {"title": title, "description": description, "instructions": instructions, "status": status}
 
         def update(conn):
-            if not conn.execute("SELECT 1 FROM skills WHERE id = ?", (id,)).fetchone():
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row:
                 return None
             assignments, values = [], []
             for key, value in fields.items():
                 if value is not None:
                     assignments.append(f"{key} = ?")
                     values.append(str(value) if key != "status" else value)
+            # A text change to a skill that is not a draft invalidates whatever tested it: it goes back to
+            # draft with its gate cleared (an explicit status in the same call is the caller's decision).
+            if status is None and row["status"] != "draft" and any(
+                    value is not None and str(value) != row[key]
+                    for key, value in fields.items() if key != "status"):
+                assignments.extend(("status = ?", "gate = ?"))
+                values.extend(("draft", None))
             if assignments:
                 assignments.append("updated_at = ?")
                 values.extend((now, id))
                 conn.execute(f"UPDATE skills SET {', '.join(assignments)} WHERE id = ?", values)
+            result = dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+            if require_gate and status == "active" and not skill_gate_valid(result):
+                raise ValueError("This skill has not passed the eval gate for its current text.")  # rolls back
+            return result
+
+        return self._transaction(update)
+
+    def set_skill_gate(self, id: str, status: str, gate: dict[str, Any], provenance: str | None = None, *,
+                       expect_hash: str | None = None, expect_status: str | None = None) -> dict[str, Any] | None:
+        """Persist an eval-gate decision (JSON) together with the status it produced.
+
+        With ``expect_hash`` / ``expect_status`` this is a compare-and-set: if the skill's text or status
+        changed since the gate started, nothing is written and ValueError is raised.
+        """
+        if status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
+        now = _now()
+
+        def update(conn):
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row:
+                return None
+            if (expect_hash is not None and skill_hash(dict(row)) != expect_hash) or (
+                    expect_status is not None and row["status"] != expect_status):
+                raise ValueError("The skill was edited or its status changed while the gate ran; "
+                                 "nothing was recorded. Run the gate again.")
+            conn.execute("UPDATE skills SET status = ?, gate = ?, updated_at = ?"
+                         + (", provenance = ?" if provenance is not None else "") + " WHERE id = ?",
+                         [status, json.dumps(gate), now] + ([provenance] if provenance is not None else []) + [id])
             return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
 
         return self._transaction(update)
 
+    def force_activate_skill(self, id: str, changes: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Activate a skill that has not passed the gate, as a deliberate user override.
+
+        The override is recorded in the skill's gate field (decision "forced", the text hash, and the
+        gate record it replaced), so it can be audited and is never mistaken for a passed gate.
+        """
+        now = _now()
+
+        def update(conn):
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row:
+                return None
+            merged = {**dict(row), **{key: value for key, value in (changes or {}).items()
+                                       if key in ("title", "description", "instructions")}}
+            previous = json.loads(row["gate"]) if row["gate"] else None
+            gate = {"decision": "forced", "forced_at": now, "skill_hash": skill_hash(merged),
+                    "previous_status": row["status"], "previous_gate": previous,
+                    "reason": "activated by the user without a passing eval gate"}
+            conn.execute("UPDATE skills SET title = ?, description = ?, instructions = ?, status = 'active', "
+                         "gate = ?, updated_at = ? WHERE id = ?",
+                         (merged["title"], merged["description"], merged["instructions"], json.dumps(gate), now, id))
+            return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+
+        return self._transaction(update)
+
+    def set_skill_draft(self, id: str, title: str, description: str, instructions: str, provenance: str, *,
+                        expect_hash: str | None = None) -> dict[str, Any] | None:
+        """Replace a still-draft skill's text (a model rewrite); other statuses are left alone.
+
+        With ``expect_hash`` the rewrite is dropped if the user edited the draft in the meantime."""
+        now = _now()
+
+        def update(conn):
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
+            if not row or (expect_hash is not None and skill_hash(dict(row)) != expect_hash):
+                return None
+            cur = conn.execute("UPDATE skills SET title = ?, description = ?, instructions = ?, provenance = ?, "
+                               "updated_at = ? WHERE id = ? AND status = 'draft'",
+                               (title, description, instructions, provenance, now, id))
+            return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()) if cur.rowcount else None
+
+        return self._transaction(update)
+
     def search_skills(self, query: str, status: str | None = "active", limit: int = 3) -> list[dict[str, Any]]:
-        if status is not None and status not in ("draft", "active", "paused"):
-            raise ValueError("status must be 'draft', 'active', or 'paused'")
+        if status is not None and status not in SKILL_STATUSES:
+            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
         limit = max(0, min(int(limit), 100))
         terms = re.findall(r"[\w]+", query, flags=re.UNICODE)
         if not terms or limit == 0:

@@ -16,8 +16,22 @@ from .runtime import _sanitize_json_value
 from .monitoring import validate_monitor_config
 
 
+CLEARABLE = ("instructions", "sources", "scan_interval_minutes", "allow_web")
+
+
+def _merge_budgets(saved, new):
+    """Per-mode, per-key merge, so naming one budget does not drop the others."""
+    merged = dict(saved)
+    for key, value in new.items():
+        merged[key] = _merge_budgets(merged[key], value) if isinstance(value, dict) and isinstance(
+            merged.get(key), dict) else value
+    return merged
+
+
 def profile_config(body):
-    if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes",
+    # An explicit null clears an optional field; it is dropped before validation.
+    body = {key: value for key, value in body.items() if not (value is None and key in CLEARABLE)}
+    if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes", "allow_web",
                       "sources", "scan_interval_minutes"}:
         raise ValueError("Unknown agent profile field")
     for name, maximum in (("provider", 100), ("model", 300), ("instructions", 4000)):
@@ -26,6 +40,8 @@ def profile_config(body):
     budgets_for("chat", body.get("budgets", {}))
     if "allow_writes" in body and type(body["allow_writes"]) is not bool:
         raise ValueError("allow_writes must be a boolean")
+    if "allow_web" in body and type(body["allow_web"]) is not bool:
+        raise ValueError("allow_web must be a boolean")
     return body
 
 
@@ -48,6 +64,11 @@ def run_config(body, store):
         **profile, **({"agent_profile": profile_name} if profile_name is not None else {}), "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
         "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
     }
+    if type(body.get("allow_web", True)) is not bool:
+        raise ValueError("allow_web must be a boolean")
+    explicit = [value for value in (profile.get("allow_web"), body.get("allow_web")) if value is not None]
+    if explicit:  # Either side may turn web off; unset means "writable runs only" (runtime._web_allowed).
+        config["allow_web"] = all(explicit)
     if "memory_overrides" in body:
         keys = body["memory_overrides"]
         if (not isinstance(keys, list) or len(keys) > 50 or
@@ -232,17 +253,21 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         if not re.fullmatch("[a-zA-Z0-9_-]{1,60}", name):
             raise HTTPException(422, "Use letters, numbers, underscore or dash in agent names")
         data = await body(request)
+        cleared = {key for key in CLEARABLE if isinstance(data, dict) and key in data and data[key] is None}
         try:
-            config = profile_config(data)
+            config = dict(profile_config(data))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         def save(conn):
             previous = conn.execute("SELECT config FROM agent_profiles WHERE name=?", (name,)).fetchone()
             if previous:
                 saved = json.loads(previous["config"])
-                for key in ("sources", "scan_interval_minutes"):
-                    if key not in data and key in saved:
-                        config[key] = saved[key]
+                # An update is partial: omitted fields (including allow_writes) keep their stored value.
+                for key, value in saved.items():
+                    if key not in data and key not in cleared:
+                        config[key] = value
+                if isinstance(saved.get("budgets"), dict) and isinstance(config.get("budgets"), dict):
+                    config["budgets"] = _merge_budgets(saved["budgets"], config["budgets"])
                 validate_monitor_config(config)
             conn.execute("INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
                          (name, encode(config)))
@@ -291,8 +316,18 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             profile = load_agent(store, name) if name else None
             if name and profile is None:
                 raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
-            # A profile made read-only since the run started keeps its resumed runs read-only too.
-            return {"run": runtime.resume(run_id, read_only=bool(profile) and profile.get("allow_writes") is False)}
+            # Resume applies the stricter of the saved and current permissions: a profile made read-only or
+            # web-off since the run started keeps its resumed runs that way, for the group members too.
+            members = {}
+            for member in saved.get("agent_profiles") or []:
+                current = load_agent(store, member["name"])
+                if current is None:
+                    raise ValueError(f"Agent profile {member['name']} was deleted; start a new run instead")
+                members[member["name"]] = current
+            return {"run": runtime.resume(
+                run_id, read_only=bool(profile) and profile.get("allow_writes") is False,
+                web_off=bool(profile) and profile.get("allow_web") is False,
+                member_profiles=members)}
         except HTTPException:
             raise
         except (ValueError, RuntimeError) as exc:

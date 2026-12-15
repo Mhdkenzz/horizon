@@ -105,11 +105,23 @@ def test_partial_provider_response_does_not_execute_tools_or_create_episode(tmp_
 
 
 def test_exhausted_tool_budget_is_incomplete(tmp_path):
-    provider = ScriptedProvider(lambda turn, *_: use("list_files") if turn == 1 else text("Blocked."))
+    # The model asks for more tools than the budget allows: the extra call is refused, the run is cut short.
+    def two_calls(turn, *_):
+        if turn == 1:
+            return text("", tool_calls=[{"function": {"name": "list_files", "arguments": "{}"}}] * 2)
+        return text("Blocked.")
+    provider = ScriptedProvider(two_calls)
     with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
         detail = finish(client, start(client, budgets={"tool_calls": 1}))
         assert detail["run"]["status"] == "incomplete"
         assert "budget" in detail["run"]["error"].lower()
+
+
+def test_using_the_last_allowed_tool_call_still_completes_with_a_final_answer(tmp_path):
+    provider = ScriptedProvider(lambda turn, *_: use("list_files") if turn == 1 else text("All done."))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        detail = finish(client, start(client, budgets={"tool_calls": 1}))
+        assert detail["run"]["status"] == "completed"
 
 
 def test_atomic_finalization_and_unknown_mutation_recovery(tmp_path):
@@ -311,7 +323,8 @@ def test_cli_and_frontend_share_threads_selection_profiles_and_skills(tmp_path, 
         assert config["default_provider"] == "ollama" and config["providers"][0]["default_model"] == "selected-model"
         skill = command("skill", "create", "--title", "Small changes", "--description", "Keep patches small",
                         "--instructions", "Read the file first")["skill"]
-        command("skill", "activate", skill["id"])
+        assert cli.main(["skill", "activate", skill["id"]]) == 2  # a draft must pass the eval gate or be forced
+        command("skill", "activate", skill["id"], "--force")
         assert api.get("/api/skills?status=active").json()["skills"][1]["id"] == skill["id"]
         assert "horizon code review" in command("skill", "show", "horizon-cli")["skill"]["instructions"]
 
@@ -594,3 +607,87 @@ def test_builtin_skill_is_discovered_then_loaded_in_pages(tmp_path):
         detail = finish(client, start(client, content="Use the Horizon CLI to explain thread selection."))
         assert detail["run"]["status"] == "completed"
         assert [step["name"] for step in detail["steps"] if step["kind"] == "tool"] == ["load_skill", "load_skill"]
+
+
+def test_truncated_verification_output_keeps_receipt_fields():
+    from horizon.runtime import _truncate_result
+    result = {"stdout": "o" * 20_000, "stderr": "e" * 20_000, "returncode": 0, "command_completed": True,
+              "step_id": "step-1", "verified_criteria": ["c1", "c2"]}
+    output = _truncate_result(result)
+    assert output["step_id"] == "step-1" and output["verified_criteria"] == ["c1", "c2"]
+    assert output["returncode"] == 0 and output["command_completed"] is True
+    assert output["stdout"].startswith("o") and output["stderr"].startswith("e")
+    assert len(json.dumps(output)) <= 4_000
+
+
+def test_resume_member_checks_use_stricter_permissions():
+    from horizon.runtime import Runtime
+    seen = {}
+
+    class Probe(Runtime):
+        def __init__(self):
+            pass
+
+    import types
+    probe = Probe()
+    probe.store = types.SimpleNamespace(get_run=lambda _id: {"status": "failed", "conversation_id": "c", "model": "m", "mode": "chat", "id": "r"},
+                                        latest_run=lambda _c: {"id": "r"})
+    probe.ledger = types.SimpleNamespace(
+        inputs=lambda _id: {"goal": "g", "provider": None, "task_id": None, "config": {
+            "agent_profiles": [{"name": "a", "config": {"allow_web": True}}, {"name": "b", "config": {}}]}},
+        uncertain_steps=lambda _id: [])
+    probe.start = lambda *a, **k: seen.update(k) or "ok"
+    with pytest.raises(ValueError, match="no longer exists"):
+        probe.resume("r", member_profiles={"a": {}})
+    probe.resume("r", member_profiles={"a": {"allow_web": False}, "b": {"allow_writes": False}})
+    members = {m["name"]: m["config"] for m in seen["config"]["agent_profiles"]}
+    assert members["a"]["allow_web"] is False and members["b"]["allow_writes"] is False
+
+
+def test_continuation_blocked_by_unknown_mutation(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "test-model", "chat", "do task", {})["id"]
+    ledger.begin_step(run, "tool", "write_file", None, {"path": "a"}, mutates=True)
+    assert ledger.recover() == 1
+    with pytest.raises(ValueError, match="unknown outcome"):
+        ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+    step = ledger.steps(run)[0]["id"]
+    ledger.resolve_step(run, step, "not_applied")
+    assert ledger.start(conversation, "ollama", "test-model", "chat", "again", {}, parent_id=run)
+
+
+def test_register_rejects_repository_containing_state(tmp_path, repo):
+    from horizon.coding import Workspaces
+
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    Workspaces(store, tmp_path / "isolated").register(repo)  # unrelated repo is fine
+    guarded = Workspaces(store, repo / "worktrees", database=repo / "state.sqlite")
+    with pytest.raises(ValueError, match="database or worktrees"):
+        guarded.register(repo)
+
+
+def test_agent_update_is_partial_and_keeps_read_only(tmp_path):
+    provider = ScriptedProvider(lambda *_: text())
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/reader", json={"allow_writes": False, "instructions": "Look only"}).status_code == 200
+        assert client.put("/api/agents/reader", json={"model": "other-model"}).status_code == 200
+        config = next(a["config"] for a in client.get("/api/agents").json()["agents"] if a["name"] == "reader")
+        assert config["allow_writes"] is False
+        assert config["instructions"] == "Look only" and config["model"] == "other-model"
+
+
+def test_agent_update_merges_budgets_and_null_clears_optional_fields(tmp_path):
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1") as client:
+        assert client.put("/api/agents/a", json={"allow_writes": False, "instructions": "Look only",
+                                                  "sources": ["github"], "scan_interval_minutes": 30,
+                                                  "budgets": {"tool_calls": 3, "model_turns": 5}}).status_code == 200
+        config = client.put("/api/agents/a", json={"budgets": {"tool_calls": 4}}).json()["config"]
+        assert config["budgets"] == {"tool_calls": 4, "model_turns": 5} and config["allow_writes"] is False
+        config = client.put("/api/agents/a", json={"allow_writes": True, "instructions": None}).json()["config"]
+        assert config["allow_writes"] is True and "instructions" not in config and config["sources"] == ["github"]
+        assert client.put("/api/agents/a", json={"sources": None}).status_code == 422  # Scanning still needs sources.
+        config = client.put("/api/agents/a", json={"sources": None, "scan_interval_minutes": None}).json()["config"]
+        assert "sources" not in config and "scan_interval_minutes" not in config
