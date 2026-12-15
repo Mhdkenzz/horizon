@@ -617,3 +617,27 @@ def test_truncated_verification_output_keeps_receipt_fields():
     assert output["returncode"] == 0 and output["command_completed"] is True
     assert output["stdout"].startswith("o") and output["stderr"].startswith("e")
     assert len(json.dumps(output)) <= 4_000
+
+
+def test_resume_member_checks_use_stricter_permissions():
+    from horizon.runtime import Runtime
+    seen = {}
+
+    class Probe(Runtime):
+        def __init__(self):
+            pass
+
+    import types
+    probe = Probe()
+    probe.store = types.SimpleNamespace(get_run=lambda _id: {"status": "failed", "conversation_id": "c", "model": "m", "mode": "chat", "id": "r"},
+                                        latest_run=lambda _c: {"id": "r"})
+    probe.ledger = types.SimpleNamespace(
+        inputs=lambda _id: {"goal": "g", "provider": None, "task_id": None, "config": {
+            "agent_profiles": [{"name": "a", "config": {"allow_web": True}}, {"name": "b", "config": {}}]}},
+        uncertain_steps=lambda _id: [])
+    probe.start = lambda *a, **k: seen.update(k) or "ok"
+    with pytest.raises(ValueError, match="no longer exists"):
+        probe.resume("r", member_profiles={"a": {}})
+    probe.resume("r", member_profiles={"a": {"allow_web": False}, "b": {"allow_writes": False}})
+    members = {m["name"]: m["config"] for m in seen["config"]["agent_profiles"]}
+    assert members["a"]["allow_web"] is False and members["b"]["allow_writes"] is False

@@ -7,6 +7,7 @@ import ipaddress
 import os
 import signal
 import socket
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,19 @@ def _normalize_public_url(raw_url: Any) -> str:
     return urlunsplit((parsed.scheme.casefold(), parsed.netloc, parsed.path or "/", parsed.query, ""))
 
 
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+
+
+def is_public_address(address: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    """is_global plus NAT64 prefixes (which can translate to internal IPv4 hosts) and mapped-IPv4 checks."""
+    if address.version == 6:
+        if address.ipv4_mapped is not None:
+            return is_public_address(address.ipv4_mapped)
+        if any(address in net for net in _NAT64):
+            return False
+    return address.is_global
+
+
 def _is_public_url_shape(url: str) -> bool:
     try:
         parsed = urlsplit(url)
@@ -53,7 +67,7 @@ def _is_public_url_shape(url: str) -> bool:
                 host.endswith((".localhost", ".local", ".internal", ".test", ".invalid"))):
             return False
         try:
-            return ipaddress.ip_address(host).is_global
+            return is_public_address(ipaddress.ip_address(host))
         except ValueError:
             return "." in host
     except (TypeError, ValueError):
@@ -71,13 +85,13 @@ async def _validate_public_url(url: str) -> None:
     except ValueError:
         address = None
     if address is not None:
-        if not address.is_global:
+        if not is_public_address(address):
             raise ValueError("Private or reserved IP addresses are not allowed")
         return
     loop = asyncio.get_running_loop()
     records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
     addresses = {ipaddress.ip_address(record[4][0]) for record in records}
-    if not addresses or any(not address.is_global for address in addresses):
+    if not addresses or any(not is_public_address(address) for address in addresses):
         raise ValueError("Host resolves to a private or reserved IP address")
 
 
@@ -88,7 +102,7 @@ async def _open_public_connection(host: str, port: int):
     candidates = []
     for family, socktype, proto, _canonname, sockaddr in records:
         address = ipaddress.ip_address(sockaddr[0])
-        if not address.is_global:
+        if not is_public_address(address):
             raise ValueError("Host resolves to a private or reserved IP address")
         candidates.append((family, socktype, proto, sockaddr))
     if not candidates:
@@ -546,6 +560,34 @@ class Toolbox:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+_TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin")
+
+
+def _executable_ok(path: str) -> bool:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK) and not info.st_mode & 0o022
+
+
+def trusted_executable(name: str) -> str | None:
+    """Locate a system binary without consulting PATH.
+
+    ``HORIZON_<NAME>_PATH`` (an absolute path) overrides the search; otherwise fixed system directories are
+    searched. Every candidate, the override included, must be a regular executable file that is not
+    group- or world-writable, so a writable path can never put attacker-controlled code on the run.
+    """
+    override = os.environ.get(f"HORIZON_{name.upper()}_PATH")
+    if override:
+        return override if os.path.isabs(override) and _executable_ok(override) else None
+    for directory in _TRUSTED_BIN_DIRS:
+        path = os.path.join(directory, name)
+        if _executable_ok(path):
+            return path
+    return None
 
 
 def _limited(argv, limits):
