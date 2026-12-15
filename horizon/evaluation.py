@@ -424,7 +424,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     store = Store(root / "eval.sqlite3")
     ledger = Ledger(store)
     workspaces = Workspaces(store, root / "worktrees")
-    runtime = Runtime(store, Toolbox(root / "chat"), registry, workspaces=workspaces)
+    runtime = Runtime(store, Toolbox(root / "chat"), registry, workspaces=workspaces, auto_memory=False)
     repository = workspaces.register(_repository(root / "repo", task["files"]))
     workspace = workspaces.create(repository["id"])
     seeded = []
@@ -466,7 +466,8 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     run_error = detail["run"].get("error")
     infra = detail["run"]["status"] == "failed" and _infrastructure_error(run_error)
     steps = detail["steps"]
-    calls = [step for step in steps if step["kind"] == "tool" and step.get("name") not in HARNESS_STEPS]
+    calls = [step for step in steps if step["kind"] == "tool" and step.get("name") not in HARNESS_STEPS
+             and not (step.get("input") or {}).get("harness")]
     try:
         diff = workspaces.review(workspace["id"])["diff"]
     except ValueError:

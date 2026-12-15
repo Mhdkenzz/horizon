@@ -7,7 +7,9 @@ import ipaddress
 import os
 import signal
 import socket
+import stat
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
@@ -39,6 +41,19 @@ def _normalize_public_url(raw_url: Any) -> str:
     return urlunsplit((parsed.scheme.casefold(), parsed.netloc, parsed.path or "/", parsed.query, ""))
 
 
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+
+
+def is_public_address(address: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    """is_global plus NAT64 prefixes (which can translate to internal IPv4 hosts) and mapped-IPv4 checks."""
+    if address.version == 6:
+        if address.ipv4_mapped is not None:
+            return is_public_address(address.ipv4_mapped)
+        if any(address in net for net in _NAT64):
+            return False
+    return address.is_global
+
+
 def _is_public_url_shape(url: str) -> bool:
     try:
         parsed = urlsplit(url)
@@ -53,7 +68,7 @@ def _is_public_url_shape(url: str) -> bool:
                 host.endswith((".localhost", ".local", ".internal", ".test", ".invalid"))):
             return False
         try:
-            return ipaddress.ip_address(host).is_global
+            return is_public_address(ipaddress.ip_address(host))
         except ValueError:
             return "." in host
     except (TypeError, ValueError):
@@ -71,13 +86,13 @@ async def _validate_public_url(url: str) -> None:
     except ValueError:
         address = None
     if address is not None:
-        if not address.is_global:
+        if not is_public_address(address):
             raise ValueError("Private or reserved IP addresses are not allowed")
         return
     loop = asyncio.get_running_loop()
     records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
     addresses = {ipaddress.ip_address(record[4][0]) for record in records}
-    if not addresses or any(not address.is_global for address in addresses):
+    if not addresses or any(not is_public_address(address) for address in addresses):
         raise ValueError("Host resolves to a private or reserved IP address")
 
 
@@ -88,7 +103,7 @@ async def _open_public_connection(host: str, port: int):
     candidates = []
     for family, socktype, proto, _canonname, sockaddr in records:
         address = ipaddress.ip_address(sockaddr[0])
-        if not address.is_global:
+        if not is_public_address(address):
             raise ValueError("Host resolves to a private or reserved IP address")
         candidates.append((family, socktype, proto, sockaddr))
     if not candidates:
@@ -200,9 +215,11 @@ class _PublicBrowserProxy:
 
 
 class Toolbox:
-    def __init__(self, workspace: str | os.PathLike[str], allow_terminal: bool = False):
+    def __init__(self, workspace: str | os.PathLike[str], allow_terminal: bool = False, protected=()):
         self.workspace = Path(workspace).expanduser().resolve()
         self.allow_terminal = bool(allow_terminal)
+        # Horizon's own state (database and its sidecars, managed worktrees) is never reachable by file tools.
+        self.protected = tuple(Path(item).expanduser().resolve() for item in protected)
 
     def schemas(self) -> list[dict[str, Any]]:
         tools = [
@@ -249,7 +266,96 @@ class Toolbox:
             raise ValueError("path must stay within the workspace") from exc
         if any(self._private_part(part) for part in resolved.relative_to(self.workspace).parts):
             raise ValueError("access to private paths is not allowed")
+        if any(resolved == item or resolved.is_relative_to(item) for item in self.protected):
+            raise ValueError("access to private paths is not allowed")
         return resolved
+
+    def _walk_dir(self, parts, *, make_dirs: bool = False) -> int:
+        """Open a directory beneath the workspace one component at a time, never following a symlink.
+
+        Returns a descriptor the caller must close. A component swapped for a symlink after validation
+        fails (ELOOP/ENOTDIR) instead of escaping the workspace.
+        """
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        current = os.open(self.workspace, flags)
+        try:
+            for part in parts:
+                try:
+                    following = os.open(part, flags, dir_fd=current)
+                except FileNotFoundError:
+                    if not make_dirs:
+                        raise
+                    try:
+                        os.mkdir(part, 0o777, dir_fd=current)
+                    except FileExistsError:
+                        pass
+                    following = os.open(part, flags, dir_fd=current)
+                os.close(current)
+                current = following
+            return current
+        except BaseException:
+            os.close(current)
+            raise
+
+    def _protected_inodes(self) -> set[tuple[int, int]]:
+        found = set()
+        for item in self.protected:
+            try:
+                info = os.lstat(item)
+            except OSError:
+                continue
+            found.add((info.st_dev, info.st_ino))
+        return found
+
+    def _refuse_aliased(self, info) -> None:
+        """A path check cannot see that a workspace file is a hard link to Horizon's own state."""
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ValueError("access to files with multiple hard links is not allowed")
+        if (info.st_dev, info.st_ino) in self._protected_inodes():
+            raise ValueError("access to private paths is not allowed")
+
+    def _check_chain(self, relative: str, *, allow_missing: bool = True) -> None:
+        """lstat a target and every parent beneath the workspace: no symlinks, hard links or protected inodes."""
+        parts = Path(relative).parts
+        current = self.workspace
+        for number, part in enumerate(parts):
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                if allow_missing:
+                    return
+                raise ValueError("path does not exist") from None
+            last = number == len(parts) - 1
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError("symbolic links are not allowed")
+            if not last and not stat.S_ISDIR(info.st_mode):
+                raise ValueError("path must point to a regular file")
+            if last and not stat.S_ISREG(info.st_mode):
+                raise ValueError("path must point to a regular file")
+            self._refuse_aliased(info)
+
+    def _read_bytes(self, path: Path, limit: int = MAX_FILE_BYTES) -> bytes:
+        """Read a regular file beneath the workspace through descriptors; fail if it exceeds the limit."""
+        parts = path.relative_to(self.workspace).parts
+        if not parts:
+            raise ValueError("path is not a file")
+        directory = self._walk_dir(parts[:-1])
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("path is not a file")
+            self._refuse_aliased(info)
+            if info.st_size > limit:
+                raise ValueError(f"file exceeds {limit} byte limit")
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f"file exceeds {limit} byte limit")
+        return data
 
     @staticmethod
     def _private_part(name: str) -> bool:
@@ -398,8 +504,14 @@ class Toolbox:
         path = self._path(raw_path)
         if not path.is_dir():
             raise ValueError("path is not a directory")
+        directory = self._walk_dir(path.relative_to(self.workspace).parts)
+        try:
+            with os.scandir(directory) as scanner:
+                names = [entry.name for entry in scanner]
+        finally:
+            os.close(directory)
         entries = []
-        for child in sorted(path.iterdir(), key=lambda p: p.name.casefold()):
+        for child in sorted((path / name for name in names), key=lambda p: p.name.casefold()):
             if self._private_part(child.name):
                 continue
             # Resolve every entry before exposing it; omit escaping symlinks.
@@ -420,11 +532,7 @@ class Toolbox:
 
     def _read_file(self, raw_path: str, start_line=None, line_count=None) -> dict[str, Any]:
         path = self._path(raw_path)
-        if not path.is_file():
-            raise ValueError("path is not a file")
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ValueError(f"file exceeds {MAX_FILE_BYTES} byte limit")
-        content = path.read_text(encoding="utf-8")
+        content = self._read_bytes(path).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         if len(content.encode("utf-8")) > MAX_FILE_BYTES:
             raise ValueError(f"file exceeds {MAX_FILE_BYTES} byte limit")
         result = {"path": path.relative_to(self.workspace).as_posix(), "content": content}
@@ -452,10 +560,12 @@ class Toolbox:
                 scanned += 1
                 if scanned > 2000 or len(matches) >= 40:
                     return {"matches": matches[:40], "truncated": True}
-                if path.stat().st_size > MAX_FILE_BYTES:
-                    continue
                 try:
-                    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    text = self._read_bytes(path).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                except ValueError:
+                    continue  # Too large or no longer a regular file.
+                try:
+                    for number, line in enumerate(text.splitlines(), 1):
                         if query in line:
                             matches.append({"path": path.relative_to(self.workspace).as_posix(),
                                             "line": number, "text": line[:300]})
@@ -473,18 +583,35 @@ class Toolbox:
         if len(content.encode("utf-8")) > MAX_FILE_BYTES:
             raise ValueError(f"content exceeds {MAX_FILE_BYTES} byte limit")
         path = self._path(raw_path, allow_missing=True)
-        if path.exists() and not path.is_file():
+        parts = path.relative_to(self.workspace).parts
+        if not parts:
             raise ValueError("path is not a file")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as item:
-            pending = Path(item.name)
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        directory = self._walk_dir(parts[:-1], make_dirs=True)
+        pending = f".{parts[-1][:64]}.{uuid.uuid4().hex}.tmp"
         try:
-            pending.write_text(content, encoding="utf-8")
-            if path.exists():
-                pending.chmod(path.stat().st_mode & 0o777)
-            pending.replace(path)
+            mode = None
+            try:
+                info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+            if info is not None:
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("path is not a file")
+                mode = info.st_mode & 0o777
+            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=directory)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content.encode("utf-8"))
+                if mode is not None:
+                    os.fchmod(handle.fileno(), mode)
+            os.rename(pending, parts[-1], src_dir_fd=directory, dst_dir_fd=directory)
         finally:
-            pending.unlink(missing_ok=True)
+            try:
+                os.unlink(pending, dir_fd=directory)
+            except OSError:
+                pass
+            os.close(directory)
         return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8"))}
 
     async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=(), limits=None,
@@ -548,12 +675,39 @@ class Toolbox:
             pass
 
 
+TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin")
+
+
+def _executable_ok(path: str) -> bool:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK) and not info.st_mode & 0o022
+
+
+def trusted_executable(name: str) -> str | None:
+    """Locate a system binary without consulting PATH.
+
+    ``HORIZON_<NAME>_PATH`` (an absolute path) overrides the search; otherwise fixed system directories are
+    searched. Every candidate, the override included, must be a regular executable file that is not
+    group- or world-writable, so a writable path can never put attacker-controlled code on the run.
+    """
+    override = os.environ.get(f"HORIZON_{name.upper()}_PATH")
+    if override:
+        return override if os.path.isabs(override) and _executable_ok(override) else None
+    for directory in TRUSTED_BIN_DIRS:
+        path = os.path.join(directory, name)
+        if _executable_ok(path):
+            return path
+    return None
+
+
 def _limited(argv, limits):
     """Prefix argv with prlimit. Each limit is clamped to this process's hard limit, so a request above
     what the service may grant lowers to that ceiling instead of failing before the check starts."""
     import resource
-    import shutil as _shutil
-    prlimit = _shutil.which("prlimit")
+    prlimit = trusted_executable("prlimit")
     if not prlimit:
         raise ValueError("prlimit (util-linux) is required for sandbox resource limits")
     table = {"memory_mb": ("--as", resource.RLIMIT_AS, 1024 * 1024),
