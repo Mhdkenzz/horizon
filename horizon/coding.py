@@ -246,6 +246,14 @@ def _scratch_copy(source, target):
             os.chmod(destination, stat.S_IMODE(info.st_mode))
 
 
+def _horizon_package_data_mask(package_dir, readonly_roots=("/usr",)):
+    """Return packaged eval data visible through one of the sandbox's read-only mounts."""
+    package = Path(package_dir).resolve(strict=False)
+    evals = package / "evals"
+    roots = (Path(root).resolve(strict=False) for root in readonly_roots)
+    return str(evals) if any(evals.is_relative_to(root) for root in roots) else None
+
+
 def command_args(value):
     if (not isinstance(value, list) or not 1 <= len(value) <= 40
             or any(not isinstance(arg, str) or not arg or "\0" in arg or len(arg) > 2000 for arg in value)):
@@ -572,7 +580,7 @@ def schema(name, description, properties, required):
 
 class CodingTools(Toolbox):
     def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
-                 private_roots=()):
+                 private_roots=(), readonly_binds=()):
         super().__init__(path)
         self.private_roots = tuple(private_roots)
         self.verification = verification
@@ -580,6 +588,7 @@ class CodingTools(Toolbox):
         self.sandbox = sandbox or {}
         self.verification_seconds = verification_seconds
         self.extra_fds: tuple[int, ...] = ()  # inherited by the sandboxed command (e.g. the grade nonce pipe)
+        self.readonly_binds = tuple(readonly_binds)
 
     def schemas(self):
         tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
@@ -631,6 +640,12 @@ class CodingTools(Toolbox):
                             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
                             "--tmpfs", "/tmp", *workspace_mount, "--chdir", "/workspace",
                             "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+                    for source, destination in self.readonly_binds:
+                        argv.extend(["--dir", destination, "--ro-bind", str(source), destination])
+                    package_mask = _horizon_package_data_mask(
+                        Path(__file__).resolve().parent, ("/usr", *self.sandbox.get("mounts", [])))
+                    if package_mask:
+                        argv.extend(["--tmpfs", package_mask])
                     for mount in self.sandbox.get("mounts", []):
                         argv.extend(["--ro-bind", mount, mount])
                     # Bubblewrap reports a command's exit separately from setup and exec failures.

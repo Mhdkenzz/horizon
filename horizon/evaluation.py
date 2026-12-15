@@ -124,6 +124,8 @@ class Tail(io.TextIOBase):
         return "".join(self.chunks)
 def run(kind, rest):
     capture = sys.stdout = Tail()
+    sys.path.insert(0, "/grader")
+    sys.path.append("/workspace")
     namespace = {"__name__": "__main__"}
     try:
         import runpy
@@ -190,6 +192,8 @@ def main():
     plan = json.loads(b"".join(chunks).decode())
     nonce = plan["nonce"]
     flags, kind, rest = split(plan["args"])
+    if "-I" not in flags:
+        flags.insert(0, "-I")
     plan_read, plan_write = os.pipe()
     proc = subprocess.Popen([sys.executable, *flags, "-c", RUNNER, str(plan_read)], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, pass_fds=(plan_read,))
@@ -284,14 +288,93 @@ def _verdict(grading, nonce):
     return None, False
 
 
+def _grade_target(command):
+    """Locate a Python command's inline code, module, or script target."""
+    args, index = command[1:], 0
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-c", "-m"):
+            return arg, args[index + 1], index + 1
+        if arg in ("-W", "-X"):
+            index += 2
+        elif arg.startswith("-") and arg != "-":
+            index += 1
+        else:
+            return "script", arg, index
+    return None, None, None
+
+
+def _copy_grade_file(files, relative, destination):
+    text = files.get(relative)
+    if not isinstance(text, str):
+        return False
+    target = destination / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return True
+
+
+def _trusted_grade_command(task, directory, destination):
+    """Resolve suite-local grader code from the immutable suite fixture, never the edited worktree."""
+    command = list(task["grade"])
+    kind, target, index = _grade_target(command)
+    files = task.get("files", {})
+    if kind == "-c" or kind is None:
+        return command, False
+
+    if kind == "script":
+        script = Path(target)
+        if target.startswith("/workspace/"):
+            relative = Path(target).relative_to("/workspace").as_posix()
+        elif script.is_absolute():
+            return command, False  # An absolute non-workspace script is not candidate-editable.
+        else:
+            relative = script.as_posix()
+        normalized = Path(relative)
+        if normalized.is_absolute() or ".." in normalized.parts:
+            raise ValueError("Grade script must be a suite file or an absolute trusted path")
+        relative = normalized.as_posix().removeprefix("./")
+        if not _copy_grade_file(files, relative, destination):
+            if (Path(directory) / relative).exists():
+                raise ValueError(f"Grade script {relative} is in the candidate worktree, not the suite")
+            raise ValueError(f"Grade script {relative} is missing from the suite files")
+        command[index + 1] = "/grader/" + relative
+        return command, True
+
+    # For -m, snapshot any suite-local module and its package initializers. A module added only to
+    # the editable worktree is refused instead of becoming trusted grader code.
+    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", target):
+        return command, False
+    module_path = target.replace(".", "/")
+    candidates = (module_path + ".py", module_path + "/__main__.py")
+    module_file = next((path for path in candidates if path in files), None)
+    if module_file is None:
+        if any((Path(directory) / path).exists() for path in candidates):
+            raise ValueError(f"Grade module {target} is in the candidate worktree, not the suite")
+        return command, False
+    _copy_grade_file(files, module_file, destination)
+    parts = module_path.split("/")
+    for end in range(1, len(parts) + 1):
+        init_file = "/".join(parts[:end]) + "/__init__.py"
+        if init_file in files:
+            _copy_grade_file(files, init_file, destination)
+    return command, True
+
+
 async def _run_grader(task, directory):
     """Grade the files in ``directory``; return (grading result, reported value, found)."""
+    with tempfile.TemporaryDirectory(prefix="horizon-grader-") as trusted_dir:
+        grade_command, has_trusted_files = _trusted_grade_command(task, directory, Path(trusted_dir))
+        return await _run_grader_command(task, directory, grade_command, trusted_dir, has_trusted_files)
+
+
+async def _run_grader_command(task, directory, grade_command, trusted_dir, has_trusted_files):
     nonce = secrets.token_hex(16)
     read, write = os.pipe()
 
     def feed():  # off the event loop: the plan may exceed the pipe buffer
         try:
-            data = _plan(task["grade"], nonce)
+            data = _plan(grade_command, nonce)
             while data:
                 data = data[os.write(write, data):]
         except Exception:
@@ -304,8 +387,9 @@ async def _run_grader(task, directory):
 
     feeder = threading.Thread(target=feed, daemon=True)
     try:
-        tools = CodingTools(directory, _bootstrap_command(task["grade"], read), 120,
-                            sandbox=sandbox_profile(task.get("sandbox")))
+        tools = CodingTools(directory, _bootstrap_command(grade_command, read), 120,
+                            sandbox=sandbox_profile(task.get("sandbox")),
+                            readonly_binds=(((trusted_dir, "/grader"),) if has_trusted_files else ()))
         tools.extra_fds = (read,)
         feeder.start()
         grading = await tools.execute("run_verification", {"criteria": []})
@@ -765,21 +849,28 @@ def _fresh_run_dir(workdir) -> Path:
 
 async def _grade(task, files, root: Path):
     """Run a task's grade and verification against these files; return (reported value, verified)."""
-    directory = root
-    directory.mkdir(parents=True)
-    for relative, text in files.items():
-        target = directory / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+    root.mkdir(parents=True)
+    repository = _repository(root / "repo", files)
+    directory = root / "workspace"
+    git(repository, "worktree", "add", "--detach", str(directory), "HEAD")
     sandbox = sandbox_profile(task.get("sandbox"))
     grading, value, found = await _run_grader(task, directory)
     if grading.get("error"):
         raise RuntimeError(grading["error"])
-    verifying = await CodingTools(directory, task["verification"], 120, sandbox=sandbox).execute(
-        "run_verification", {"criteria": []})
+    limits = budgets_for("coding", task.get("budgets", {}))
+    checks = [task["verification"]]
+    checks.extend(item["check"] for item in task.get("criteria", [])
+                  if isinstance(item, dict) and item.get("check"))
+    distinct_checks = list({tuple(command_args(check)): command_args(check) for check in checks}.values())
+    verified = True
+    for check in distinct_checks:
+        verifying = await CodingTools(directory, check, limits["verification_seconds"], sandbox=sandbox).execute(
+            "run_verification", {"criteria": []})
+        verified = (verifying.get("command_completed") is True and verifying.get("returncode") == 0
+                    and not verifying.get("timed_out") and not verifying.get("error")) and verified
     if grading.get("returncode") != 0:
         value, found = None, False
-    return value, found, verifying.get("returncode") == 0
+    return value, found, verified
 
 
 async def check_suite(suite, workdir=None) -> list[dict[str, Any]]:

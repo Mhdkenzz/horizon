@@ -140,6 +140,28 @@ def test_sandbox_changes_verification_identity_but_not_legacy_ids():
     assert plain != Runtime._verification_identity("repo", ["true"], {"workspace": "scratch"})
 
 
+def test_horizon_eval_data_is_masked_only_when_packaged_under_usr(monkeypatch, tmp_path, bubblewrap):  # noqa: F811
+    import horizon.coding as coding
+    from horizon.coding import _horizon_package_data_mask
+
+    assert _horizon_package_data_mask("/usr/local/lib/python3.11/site-packages/horizon") == \
+        "/usr/local/lib/python3.11/site-packages/horizon/evals"
+    assert _horizon_package_data_mask("/opt/horizon") is None
+    assert _horizon_package_data_mask("/opt/horizon", ("/usr", "/opt")) == "/opt/horizon/evals"
+    monkeypatch.setattr(coding, "__file__", "/usr/lib/python3.11/site-packages/horizon/coding.py")
+    commands = []
+
+    async def capture(self, argv, **kwargs):
+        commands.extend(argv)
+        return {"returncode": 0, "stdout": "", "stderr": "", "timed_out": False}
+
+    monkeypatch.setattr(coding.CodingTools, "_run_command", capture)
+    asyncio.run(coding.CodingTools(tmp_path, ["true"]).execute("run_verification", {"criteria": []}))
+    assert any(arg == "--tmpfs" and commands[index + 1] ==
+               "/usr/lib/python3.11/site-packages/horizon/evals"
+               for index, arg in enumerate(commands[:-1]))
+
+
 def test_sandbox_only_for_coding_runs(tmp_path):
     from fastapi.testclient import TestClient
     from test_ade import ScriptedProvider, application, text

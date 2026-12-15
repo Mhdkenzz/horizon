@@ -58,9 +58,11 @@ def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
             starts[call_id] = data
         elif kind == "tool_result" and call_id and call_id not in seen:
             seen.add(call_id)
-            start = starts.get(call_id, {})
+            start = starts.get(call_id)
             result = data.get("result")
-            if not isinstance(result, dict) or result.get("error"):
+            if (start is None or data.get("status") != "done" or not isinstance(result, dict)
+                    or result.get("error") or result.get("timed_out") or result.get("outcome_unknown")
+                    or ("returncode" in result and result.get("returncode") != 0)):
                 continue
             arguments = start.get("arguments")
             if _contains_credentials(arguments) or _contains_credentials(result):
