@@ -12,8 +12,8 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
+import stat
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -56,7 +56,7 @@ class _PinnedBackend(httpcore.AnyIOBackend):
             loop = asyncio.get_running_loop()
             records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
             addresses = [ipaddress.ip_address(record[4][0]) for record in records]
-        if not addresses or any(not address.is_global for address in addresses):
+        if not addresses or any(not _tools.is_public_address(address) for address in addresses):
             raise ValueError("Host resolves to a private or reserved IP address")
         error: Exception | None = None
         for address in addresses:
@@ -71,7 +71,11 @@ class _PinnedBackend(httpcore.AnyIOBackend):
 def _pinned_transport() -> httpx.AsyncHTTPTransport:
     # trust_env=False: an HTTP(S)_PROXY would make the proxy do the DNS lookup and defeat pinning.
     transport = httpx.AsyncHTTPTransport(trust_env=False)
-    transport._pool._network_backend = _PinnedBackend()
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        # Fail loudly: silently skipping the pin would reopen the DNS-rebinding gap after an httpcore change.
+        raise RuntimeError("httpcore no longer exposes _pool._network_backend; cannot pin web connections")
+    pool._network_backend = _PinnedBackend()
     return transport
 
 
@@ -170,27 +174,74 @@ def _decode_ddg(href: str) -> str:
     return href
 
 
+_TRUSTED_BIN_DIRS = ("/usr/bin", "/bin", "/usr/local/bin")
+
+
+def trusted_executable(name: str) -> str | None:
+    """Locate a system binary in fixed directories (never via PATH), refusing group/world-writable files."""
+    for directory in _TRUSTED_BIN_DIRS:
+        path = os.path.join(directory, name)
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK) and not info.st_mode & 0o022:
+            return path
+    return None
+
+
 async def _curl_ddg(query: str) -> str | None:
     """Fetch DuckDuckGo results with the system curl.
 
     DuckDuckGo answers Python HTTP clients with an HTTP 202 bot challenge but serves curl normally,
-    so this is the fallback when httpx gets no results. The URL is fixed and redirects are not followed.
+    so this is the fallback when httpx gets no results. The URL is fixed, redirects are not followed,
+    proxies and curlrc are ignored, the connection is pinned (--resolve) to an address validated as
+    public here, and the response read is capped.
     """
-    curl = shutil.which("curl")
+    curl = trusted_executable("curl")
     if not curl:
         return None
+    parsed = urlsplit(DDG_URL)
+    try:
+        loop = asyncio.get_running_loop()
+        records = await asyncio.wait_for(loop.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM), timeout=3)
+        addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+    except (OSError, ValueError, asyncio.TimeoutError):
+        return None
+    if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+        return None
+    pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
     proc = await asyncio.create_subprocess_exec(
-        curl, "-sS", "--proto", "=https", "--max-time", "12", "--max-filesize", str(MAX_DOWNLOAD_BYTES),
+        curl, "-q", "-sS", "--noproxy", "*", "--proto", "=https", "--max-time", "12",
+        "--max-filesize", str(MAX_DOWNLOAD_BYTES), "--resolve", f"{parsed.hostname}:443:{pinned}",
         "-A", USER_AGENT, "-H", "Accept: text/html", "--data-urlencode", f"q={query}",
         "--data-urlencode", "kl=wt-wt", "-w", "\n%{http_code}", DDG_URL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+
+    async def read_capped() -> bytes:
+        data = b""
+        while len(data) <= MAX_DOWNLOAD_BYTES + 16:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        out = await asyncio.wait_for(read_capped(), timeout=15)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
+        out = b""
+    over = len(out) > MAX_DOWNLOAD_BYTES + 16
+    if over or proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.wait()
+    if over:
         return None
-    body, _, status = out[:MAX_DOWNLOAD_BYTES + 8].decode("utf-8", "replace").rpartition("\n")
+    body, _, status = out.decode("utf-8", "replace").rpartition("\n")
     return body if proc.returncode == 0 and status.strip() == "200" else None
 
 
