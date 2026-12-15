@@ -163,7 +163,8 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     retrieved = {memory.get("id") for event in events if event["kind"] == "memory_retrieved"
                  for memory in event["data"].get("memories", []) if isinstance(memory, dict)}
     steps = detail["steps"]
-    calls = [step for step in steps if step["kind"] == "tool" and step.get("name") not in HARNESS_STEPS]
+    calls = [step for step in steps if step["kind"] == "tool" and step.get("name") not in HARNESS_STEPS
+             and not (step.get("input") or {}).get("harness")]
     try:
         diff = workspaces.review(workspace["id"])["diff"]
     except ValueError:

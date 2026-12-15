@@ -21,7 +21,7 @@ SMALL_MODEL_GUIDANCE = (
     "step_id from the successful run_verification result. Finish with a one-line summary and no tool call.")
 
 FIELDS = {"timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions"}
+          "instructions", "stop_nudges"}
 MODES = {"chat", "coding"}
 
 
@@ -35,6 +35,7 @@ class ModelProfile:
     text_tool_calls: bool = False  # Accept tool calls the model wrote as text instead of structured calls.
     budgets: dict[str, dict[str, int]] = field(default_factory=dict)  # Defaults per mode, under user overrides.
     instructions: str = ""  # Extra system-prompt guidance.
+    stop_nudges: int = 2  # Times a coding run may be sent back to work when it stops with criteria unverified.
 
     def budgets_for(self, mode: str) -> dict[str, int]:
         return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))
@@ -43,7 +44,7 @@ class ModelProfile:
         return {"name": self.name, "timeout": self.timeout, "context_tokens": self.context_tokens,
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
-                "instructions": bool(self.instructions)}
+                "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges}
 
 
 # Parameter counts in Ollama tags, such as qwen3:4b-instruct, llama3.2:3b or phi4-mini:3.8b.
@@ -86,6 +87,8 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: temperature must be between 0 and 2")
     if "text_tool_calls" in entry and type(entry["text_tool_calls"]) is not bool:
         raise ValueError(f"{where}: text_tool_calls must be true or false")
+    if "stop_nudges" in entry and (type(entry["stop_nudges"]) is not int or entry["stop_nudges"] < 0):
+        raise ValueError(f"{where}: stop_nudges must be a non-negative integer")
     if "instructions" in entry and not isinstance(entry["instructions"], str):
         raise ValueError(f"{where}: instructions must be text")
     budgets = entry.get("budgets", {})
