@@ -826,6 +826,8 @@ class Runtime:
                     if self.ledger:
                         self._tool_uses[run_id] = used + 1
                     args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
+                    if args is not None:
+                        args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
                         result = {"error": "Tool arguments must be a JSON object"}
                     elif not isinstance(name, str) or name not in definitions:
@@ -869,12 +871,8 @@ class Runtime:
                     result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0
                 )
                 tool_status = "skipped" if not started else "failed" if failed else "done"
-                self._event(run_id, "tool_result", {
-                    "agent": agent, "id": persisted_tool.get("id") if isinstance(persisted_tool, dict) else None,
-                    "activity_id": activity_id, "tool_call_id": call_id, "tool": name,
-                    "status": tool_status, "result": output,
-                    **({"step_id": result["step_id"]} if isinstance(result, dict) and result.get("step_id") else {}),
-                })
+                self._tool_result_event(run_id, agent, activity_id, call_id, name, result, output, tool_status,
+                                        persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
                 if self.ledger and writable:
                     self._plan_event(run_id)
             if calls_used >= max_calls or self.ledger and self._tool_uses.get(run_id, 0) >= config["budgets"]["tool_calls"]:
@@ -905,6 +903,13 @@ class Runtime:
                     raise IncompleteRun("Tool call budget exhausted")
                 return final_message["content"]
 
+    def _tool_result_event(self, run_id, agent, activity_id, call_id, name, result, output, status, message_id=None):
+        self._event(run_id, "tool_result", {
+            "agent": agent, "id": message_id, "activity_id": activity_id, "tool_call_id": call_id, "tool": name,
+            "status": status, "result": output,
+            **({"step_id": result["step_id"]} if isinstance(result, dict) and result.get("step_id") else {}),
+        })
+
     def _unverified_criteria(self, run_id, toolbox, writable):
         """Criteria still unverified in a coding-task run; empty for chat runs and read-only agents."""
         if not self.ledger or not writable or not isinstance(toolbox, CodingTools):
@@ -924,17 +929,26 @@ class Runtime:
                 groups.setdefault(encode(command), []).append(item)
         if not groups:
             return ""
-        used = self._tool_uses.get(run_id, 0)
-        if used >= config["budgets"]["tool_calls"]:
-            return ""
         group = max(groups.values(), key=len)
         ids = [item["id"] for item in group]
-        self._tool_uses[run_id] = used + 1
-        self._event(run_id, "tool_started", {"activity_id": f"tool-{uuid4().hex}", "agent": agent,
-                                             "tool": "run_verification", "arguments": {"criteria": ids,
-                                                                                       "harness": True}})
-        result = await self._tool(run_id, "run_verification", {"criteria": ids, "harness": True},
-                                  conversation_id, agent, toolbox)
+        # The harness check runs once per stop and is not charged to the model's tool-call budget.
+        activity_id, call_id = f"tool-{uuid4().hex}", f"harness-{uuid4().hex}"
+        self._event(run_id, "tool_started", {"activity_id": activity_id, "agent": agent, "tool_call_id": call_id,
+                                             "tool": "run_verification", "arguments": {"criteria": ids},
+                                             "harness": True})
+        try:
+            result = await self._tool(run_id, "run_verification", {"criteria": ids},
+                                      conversation_id, agent, toolbox, harness=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", None,
+                                    {"error": _safe_error(exc)}, "failed")
+            raise
+        failed = isinstance(result, dict) and (
+            result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
+        self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
+                                _truncate_result(result), "failed" if failed else "done")
         passed = (isinstance(result, dict) and result.get("command_completed") is True
                   and result.get("returncode") == 0 and not result.get("timed_out") and not result.get("error")
                   and result.get("step_id"))
@@ -1113,12 +1127,16 @@ class Runtime:
         end = offset + 700
         return {"text": value[offset:end], "next_offset": end if end < len(value) else None}
 
-    async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None):
+    async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None,
+                    harness=False):
         if not self.ledger:
             return await self._execute_tool(name, args, conversation_id, toolbox, run_id=run_id,
                                             available_schemas=available_schemas)
         import hashlib
         inputs = self._logged_arguments(name, args)
+        inputs.pop("harness", None)
+        if harness:
+            inputs["harness"] = True
         mutates = name in MUTATING_TOOLS
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
