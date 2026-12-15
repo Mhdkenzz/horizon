@@ -74,6 +74,7 @@ class Runtime:
         self._heartbeat: asyncio.Task | None = None
         self._chars_per_token: dict[str, float] = {}
         self._untrusted_runs: set[str] = set()  # Runs that dispatched a tool returning outside text.
+        self._trusted_runs: set[str] = set()  # Runs checked in the store and found clean (cache).
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
               mode: str = "chat", provider_id: str | None = None, *,
@@ -309,6 +310,7 @@ class Runtime:
             self._run_commitments.pop(run_id, None)
             self._chars_per_token.pop(run_id, None)
             self._untrusted_runs.discard(run_id)
+            self._trusted_runs.discard(run_id)
             if self._active_conversations.get(conversation_id) == run_id:
                 self._active_conversations.pop(conversation_id, None)
 
@@ -327,14 +329,28 @@ class Runtime:
 
     def _used_untrusted_tools(self, run_id) -> bool:
         """Blocking fallback for runs whose in-memory flag is unknown (e.g. recovered); call off the loop."""
+        if run_id in self._untrusted_runs:
+            return True
+        if run_id in self._trusted_runs:
+            return False
         try:
-            try:
-                events = self.store.events(run_id, kind="tool_started")
-            except TypeError:
-                events = [e for e in self.store.events(run_id) if e["kind"] == "tool_started"]
-            return any(event["data"].get("tool") in UNTRUSTED_TOOLS for event in events)
+            seen: set[str] = set()
+            current = run_id
+            while current and current not in seen and len(seen) < 100:  # the run and its parent chain
+                seen.add(current)
+                try:
+                    events = self.store.events(current, kind="tool_started")
+                except TypeError:
+                    events = [e for e in self.store.events(current) if e["kind"] == "tool_started"]
+                if any(event["data"].get("tool") in UNTRUSTED_TOOLS for event in events):
+                    self._untrusted_runs.add(run_id)
+                    return True
+                inputs = self.ledger.inputs(current) if self.ledger else None
+                current = (inputs or {}).get("parent_id")
         except Exception:
             return True  # When the run's tools cannot be checked, save nothing.
+        self._trusted_runs.add(run_id)
+        return False
 
     async def wait_auto_memory(self) -> None:
         """Wait for background memory extraction (used by tests and shutdown)."""
@@ -347,8 +363,12 @@ class Runtime:
         Only the user's own message is shown to the extractor and each saved item must be supported by it:
         the assistant's reply may carry text from tools and web pages."""
         try:
-            if run_id is not None and await asyncio.to_thread(self._used_untrusted_tools, run_id):
-                return []
+            if run_id is not None:
+                untrusted = await asyncio.to_thread(self._used_untrusted_tools, run_id)
+                self._untrusted_runs.discard(run_id)
+                self._trusted_runs.discard(run_id)  # the run is over; do not let the caches grow
+                if untrusted:
+                    return []
             async with self._memory_slots:
                 user_text = _sanitize_text(str(content))[:3_000]
                 reply = await asyncio.wait_for(provider.complete(
@@ -1332,7 +1352,7 @@ class Runtime:
             content = args.get("content")
             if not isinstance(content, str) or not content.strip():
                 return {"error": "content must be a non-empty string"}
-            if run_id is not None and run_id in self._untrusted_runs:
+            if run_id is not None and await asyncio.to_thread(self._used_untrusted_tools, run_id):
                 return {"error": "remember_memory is disabled in a run that used web or browser tools, because "
                                  "their text is untrusted; ask the user to save it directly"}
             if (_sanitize_text(content) != content or "[redacted" in content or looks_unsafe(content)):
@@ -1359,15 +1379,12 @@ class Runtime:
                                 git, task["repository"], "rev-parse", "--verify", "HEAD")).strip()
                         except (OSError, ValueError, subprocess.SubprocessError):
                             revision = None
-            try:  # Embedding calls block; keep them off the event loop.
-                memory = await asyncio.to_thread(
-                    self.store.add_memory, content.strip()[:2_000], scope=scope,
-                    source=f"conversation:{conversation_id}", kind=kind,
-                    key=key.strip() if isinstance(key, str) else None,
-                    repository_id=repository_id, repo_revision=revision)
-            except TypeError:
-                memory = await asyncio.to_thread(self.store.add_memory, content.strip()[:2_000], scope=scope,
-                                                 source=f"conversation:{conversation_id}")
+            # Embedding calls block; keep them off the event loop.
+            memory = await asyncio.to_thread(
+                self.store.add_memory, content.strip()[:2_000], scope=scope,
+                source=f"conversation:{conversation_id}", kind=kind,
+                key=key.strip() if isinstance(key, str) else None,
+                repository_id=repository_id, repo_revision=revision)
             return {"saved": True, "memory": memory}
         return await toolbox.execute(name, args)
 

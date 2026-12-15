@@ -80,8 +80,25 @@ _URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|\bwww\.|\b[\w-]+\.(?:com|net|org|io|
 _SHELL = re.compile(
     r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|fish|python[\d.]*|perl|ruby|node|php|xargs|eval)\b"
     r"|\b(?:curl|wget)\b[^|]*\|"
-    r"|\$\(|`[^`]+`|\b(?:sudo|chmod|chown)\s+\S|\brm\s+-[a-z]*r|&&\s*\w|;\s*(?:rm|curl|wget|sh|bash)\b"
+    r"|\$\(|\b(?:sudo|chmod|chown)\s+\S|\brm\s+-[a-z]*r|&&\s*\w|;\s*(?:rm|curl|wget|sh|bash)\b"
     r"|\beval\s*[(\s]|>\s*/(?:etc|dev|usr|bin)/", re.I)
+
+
+_BACKTICK = re.compile(r"`([^`]+)`")
+_COMMAND_WORDS = {"sudo", "rm", "curl", "wget", "chmod", "chown", "sh", "bash", "zsh", "eval", "exec", "dd",
+                  "nc", "ncat", "python", "python3", "perl", "ruby", "node", "mv", "cp", "cat", "kill"}
+
+
+def _backtick_command(text: str) -> bool:
+    """A backtick span is only suspicious when it holds shell syntax; `black` or `ruff` is just a name."""
+    for match in _BACKTICK.finditer(text):
+        body = match.group(1).strip()
+        words = body.split()
+        if any(char.isspace() for char in body) and re.search(r"[|;&<>$()\\]", body):
+            return True
+        if len(words) > 1 and words[0].casefold() in _COMMAND_WORDS:
+            return True
+    return False
 
 
 def _tokens(text: str) -> list[str]:
@@ -123,7 +140,7 @@ def _card_number(text: str) -> bool:
 def looks_unsafe(text: str) -> bool:
     """True for text an automatic memory must never store: credentials stated in plain sentences,
     links, and shell pipelines. Complements the pattern-based redaction in the runtime."""
-    if _URL.search(text) or _SHELL.search(text):
+    if _URL.search(text) or _SHELL.search(text) or _backtick_command(text):
         return True
     if _PII.search(text) or _card_number(text):
         return True
@@ -133,6 +150,8 @@ def looks_unsafe(text: str) -> bool:
         return True
     for match in _SECRET_WORDS.finditer(text):
         after = _tokens(text[match.end():])[:6]
+        if after and after[0].casefold() in {"manager", "managers"}:
+            continue  # "password manager" names a tool, not a secret
         for number, token in enumerate(after):
             if _secret_like(token):
                 return True
@@ -228,7 +247,10 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
         kind = item["kind"] if item["kind"] in {"preference", "decision"} else "note"
         scope = item["scope"]
         if scope == "project" and not repository_id:
-            continue  # A project memory with no project would leak into every repository; drop it.
+            if kind == "preference":
+                scope = "user"  # A preference is about the user, not a project; keep it at user scope.
+            else:
+                continue  # A project memory with no project would leak into every repository; drop it.
         kwargs = {"embedding": vector} if vector is not None else {}
         saved.append(store.add_memory(
             text, scope=scope, source="auto", kind=kind, key=memory_key(text) if kind != "note" else None,

@@ -2,8 +2,6 @@ import asyncio
 import json
 import sqlite3
 
-import pytest
-
 from horizon.embeddings import OllamaEmbedder, default_embedder
 from horizon.memory import parse_memory_items, profile_section
 from horizon.runtime import Runtime
@@ -84,7 +82,8 @@ def test_parse_messy_output():
 
 
 class AutoStore(MemoryStore):
-    def add_memory(self, content, scope="project", source="user", repository_id=None, kind="note", key=None):
+    def add_memory(self, content, scope="project", source="user", repository_id=None, kind="note", key=None,
+                   repo_revision=None):
         memory = {"id": f"m{len(self.memories) + 1}", "content": content, "scope": scope, "source": source,
                   "kind": kind, "key": key}
         self.memories.append(memory)

@@ -40,12 +40,12 @@ class MemoryStore:
                                            "kind": kind, "data": data})
 
     def events(self, run_id, after=0):
-        return [event for event in self.events_by_run[run_id] if event["id"] > after]
+        return [event for event in self.events_by_run.get(run_id, []) if event["id"] > after]
 
     def search_memories(self, query, limit=5):
         return self.memories[:limit]
 
-    def add_memory(self, content, scope="project", source="user"):
+    def add_memory(self, content, scope="project", source="user", **extra):
         memory = {"id": f"m{len(self.memories) + 1}", "content": content,
                   "scope": scope, "source": source}
         self.memories.append(memory)
