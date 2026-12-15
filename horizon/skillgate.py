@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import math
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -42,9 +43,16 @@ def decide(comparison: dict[str, Any], target: str, *, min_gain: float = 0.0, ma
     least ``min_extra_passes`` more graded attempts than the baseline, and at most ``max_regressions``
     tasks got worse (default none)."""
     row = next((item for item in comparison["models"] if item["model"] == target), None)
-    if row is None or row["change"] is None:
+    if row is None or row["change"] is None or row.get("comparable") is False:
         return False, "no comparable graded results for the target"
-    if row["change"] <= min_gain:
+    # Decide from the raw counts, not the rounded rates the report shows.
+    before, after = row.get("raw_before"), row.get("raw_after")
+    if before and after and before[1] and after[1]:
+        gain = Fraction(after[0], after[1]) - Fraction(before[0], before[1])
+        exceeds = gain > Fraction(str(min_gain))
+    else:
+        exceeds = row["change"] > min_gain
+    if not exceeds:
         return False, f"pass rate {row['pass_rate_before']} -> {row['pass_rate_after']} is not above the required gain {min_gain}"
     if passes_gained is not None and passes_gained < min_extra_passes:
         return False, (f"only {passes_gained} more passing attempt(s) than the baseline; "
@@ -128,14 +136,27 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
     expected = len(task_names) * repeat
     incomplete = [label for label, row in (("baseline", base_row), ("with-skill", skill_row))
                   if row is None or row.get("graded_attempts") != expected]
+    infra = [label for label, row in (("baseline", base_row), ("with-skill", skill_row))
+             if row is not None and row.get("infra_failures")]
+    unexposed = skill_row is not None and not skill_row.get("candidate_exposed")
     passes_gained = (skill_row["graded_pass"] - base_row["graded_pass"]) if not incomplete else None
-    if incomplete:
+    inconclusive = None
+    if infra:
+        inconclusive = (f"inconclusive: infrastructure failures (provider outage, timeout or harness error) in the "
+                        f"{' and '.join(infra)} run(s); they are not model failures, so nothing was decided")
+    elif unexposed:
+        inconclusive = ("inconclusive: the model never saw the candidate skill (it was not retrieved or loaded in "
+                        "any with-skill attempt), so the result says nothing about it")
+    if inconclusive:
+        activate, reason = False, inconclusive
+    elif incomplete:
         activate, reason = False, (f"the {' and '.join(incomplete)} run(s) did not grade all {expected} attempts "
                                    f"({len(task_names)} tasks x {repeat}); ungraded attempts are not ignored")
     else:
         activate, reason = decide(comparison, name, min_gain=min_gain, max_regressions=max_regressions,
                                   passes_gained=passes_gained, min_extra_passes=min_extra_passes)
-    gate = {"decision": "activated" if activate else "rejected", "reason": reason, "target": name,
+    decision = "inconclusive" if inconclusive else "activated" if activate else "rejected"
+    gate = {"decision": decision, "reason": reason, "target": name,
             "skill_hash": started_hash, "tags": list(tags), "repeat": repeat, "min_gain": min_gain,
             "max_regressions": max_regressions, "min_extra_passes": min_extra_passes,
             "expected_attempts": expected, "passes_gained": passes_gained,
@@ -144,6 +165,6 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
             "comparison": next((row for row in comparison["models"] if row["model"] == name), None),
             "baseline_summary": base_row, "with_skill_summary": skill_row,
             "decided_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
-    updated = store.set_skill_gate(skill["id"], "active" if activate else "rejected", gate,
+    updated = store.set_skill_gate(skill["id"], "active" if activate else started_status if inconclusive else "rejected", gate,
                                    expect_hash=started_hash, expect_status=started_status)
     return {"decision": gate["decision"], "reason": reason, "skill": updated, "gate": gate}

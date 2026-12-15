@@ -556,10 +556,14 @@ class Runtime:
             if episode is None:
                 return None
             changed = not existing or existing.get("outcome") != outcome
+            # Only a draft created by this call may be queued for a model rewrite; a retried thumbs-up returns
+            # the existing draft, which the user may have edited since.
+            had_draft = any(item.get("evidence_episode_id") == episode.get("id")
+                            for item in self.store.list_skills()) if outcome == "succeeded" else True
             draft = propose_skill(self.store, episode) if outcome == "succeeded" else None
             if draft and changed:
                 self._event(run_id, "skill_proposed", {"id": draft.get("id"), "title": draft.get("title")})
-            return {"episode": episode, "skill": draft}
+            return {"episode": episode, "skill": draft, "draft_created": bool(draft) and not had_draft}
 
     async def rewrite_draft(self, run_id: str, skill: dict[str, Any] | None) -> dict[str, Any] | None:
         """Ask the run's own model to rewrite a deterministic draft; keep the draft if that fails."""

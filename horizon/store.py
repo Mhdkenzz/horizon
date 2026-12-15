@@ -178,30 +178,39 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS verification_provenance_command ON verification_provenance(command_id);
             """)
-            skill_columns = list(conn.execute("PRAGMA table_info(skills)"))
-            skill_sql = (conn.execute("SELECT sql FROM sqlite_master WHERE name = 'skills'").fetchone() or [""])[0] or ""
-            if (any(row["name"] == "evidence_episode_id" and row["notnull"] for row in skill_columns)
-                    or "'rejected'" not in skill_sql or "provenance" not in skill_sql):
-                # Rebuild once: older tables lack the 'rejected' status and the provenance/gate columns.
-                shared = ", ".join(row["name"] for row in skill_columns)  # every existing column, incl. provenance, gate
-                conn.executescript(f"""
-                    BEGIN IMMEDIATE;
-                    DROP TABLE IF EXISTS skills_fts;
-                    CREATE TABLE skills_next {SKILLS_DEFINITION};
-                    INSERT INTO skills_next({shared}) SELECT {shared} FROM skills;
-                    DROP TABLE skills;
-                    ALTER TABLE skills_next RENAME TO skills;
-                    CREATE INDEX skills_status_idx ON skills(status, created_at DESC, id);
-                    COMMIT;
-                """)
-            # Skills that were active or paused before the eval gate existed get an explicit "legacy" gate record
-            # for their current text; from here on a missing gate record is invalid for runtime use.
+            # One write transaction for the schema read, the rebuild and the one-time legacy-gate migration, so
+            # concurrent openers cannot each rebuild from a stale read and erase gate or provenance columns.
             conn.execute("BEGIN IMMEDIATE")
-            for row in conn.execute("SELECT * FROM skills WHERE gate IS NULL AND status IN ('active','paused')").fetchall():
-                conn.execute("UPDATE skills SET gate = ? WHERE id = ? AND gate IS NULL",
-                             (json.dumps({"decision": "legacy", "skill_hash": skill_hash(dict(row)),
-                                          "reason": "active or paused before the eval gate existed"}), row["id"]))
-            conn.execute("COMMIT")
+            try:
+                skill_columns = list(conn.execute("PRAGMA table_info(skills)"))
+                skill_sql = (conn.execute("SELECT sql FROM sqlite_master WHERE name = 'skills'").fetchone() or [""])[0] or ""
+                if (any(row["name"] == "evidence_episode_id" and row["notnull"] for row in skill_columns)
+                        or "'rejected'" not in skill_sql or "provenance" not in skill_sql):
+                    # Rebuild once: older tables lack the 'rejected' status and the provenance/gate columns.
+                    shared = ", ".join(row["name"] for row in skill_columns)  # every existing column
+                    for statement in (
+                            "DROP TABLE IF EXISTS skills_fts",
+                            f"CREATE TABLE skills_next {SKILLS_DEFINITION}",
+                            f"INSERT INTO skills_next({shared}) SELECT {shared} FROM skills",
+                            "DROP TABLE skills",
+                            "ALTER TABLE skills_next RENAME TO skills",
+                            "CREATE INDEX skills_status_idx ON skills(status, created_at DESC, id)"):
+                        conn.execute(statement)
+                # Skills that were active or paused before the eval gate existed get an explicit "legacy" gate
+                # record for their current text. This runs once (PRAGMA user_version 0 -> 1); afterwards a
+                # skill with no gate record stays invalid instead of being approved on the next open.
+                if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+                    for row in conn.execute(
+                            "SELECT * FROM skills WHERE gate IS NULL AND status IN ('active','paused')").fetchall():
+                        conn.execute("UPDATE skills SET gate = ? WHERE id = ? AND gate IS NULL",
+                                     (json.dumps({"decision": "legacy", "skill_hash": skill_hash(dict(row)),
+                                                  "reason": "active or paused before the eval gate existed"}),
+                                      row["id"]))
+                    conn.execute("PRAGMA user_version = 1")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
             try:
                 conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, content='memories', content_rowid='rowid')")
                 conn.executescript("""

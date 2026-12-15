@@ -43,7 +43,8 @@ def report(rates, name="p:m", repeat=3, extra=(), **settings):
             "extra_skills": list(extra), **settings,
             "summary": [{"provider": "p", "model": "m", "graded_attempts": repeat * len(rates),
                          "attempts": repeat * len(rates), "graded_pass": total, "false_completions": 0,
-                         "median_seconds": 1, "by_task": by_task}]}
+                         "median_seconds": 1, "by_task": by_task, "infra_failures": 0,
+                         "candidate_exposed": repeat * len(rates) if extra else None}]}
 
 
 def run_gate(monkeypatch, store, before, after, repeat=3, **kw):
@@ -144,7 +145,8 @@ def test_ungraded_attempts_do_not_drop_out_of_the_pass_rate(monkeypatch):
 
     async def fake(suite, targets, **options):
         extra = options.get("extra_skills")
-        data = report({"a": 1.0 if extra else 0.0, "b": 1.0}, repeat=options["repeat"])
+        data = report({"a": 1.0 if extra else 0.0, "b": 1.0}, repeat=options["repeat"],
+                      extra=[e["name"] for e in extra or ()])
         if extra:  # two of the six attempts could not be graded; the remaining four all pass
             row = data["summary"][0]
             row["graded_attempts"] -= 2
@@ -446,7 +448,10 @@ def test_runtime_skips_active_skills_whose_gate_hash_is_stale_but_keeps_legacy_o
     store.update_skill(paused, status="active")
     store.update_skill(paused, status="paused")
     assert not skill_gate_valid(store.get_skill(legacy))  # a missing gate record is invalid at runtime
-    store = Store(tmp_path / "s.sqlite3")  # reopening migrates active and paused skills to an explicit legacy gate
+    conn = store._connect()
+    conn.execute("PRAGMA user_version = 0")  # as in a database from before the gate feature existed
+    conn.close()
+    store = Store(tmp_path / "s.sqlite3")  # opening it migrates active and paused skills to an explicit legacy gate
     assert json.loads(store.get_skill(legacy)["gate"])["decision"] == "legacy"
     assert skill_gate_valid(store.get_skill(legacy)) and skill_gate_valid(store.get_skill(paused))
     gated = store.create_skill("Gated", "d", "text")["id"]
@@ -500,3 +505,94 @@ def test_require_gate_checks_inside_the_write_and_legacy_paused_skill_resumes(tm
         store.update_skill(ident, instructions="other", status="active", require_gate=True)
     assert store.get_skill(ident)["instructions"] == "text"
     assert store.update_skill(ident, status="active", require_gate=True)["status"] == "active"
+
+
+def test_legacy_migration_runs_once_and_later_ungated_skills_stay_invalid(tmp_path):
+    from horizon.store import skill_gate_valid
+    store, _, _ = make_store(tmp_path)
+    later = store.create_skill("Later", "d", "text")["id"]
+    store.update_skill(later, status="active")  # active without a gate record
+    store = Store(tmp_path / "s.sqlite3")
+    store = Store(tmp_path / "s.sqlite3")
+    assert store.get_skill(later)["gate"] is None and not skill_gate_valid(store.get_skill(later))
+
+
+def test_concurrent_openers_do_not_erase_gate_and_provenance(tmp_path):
+    import sqlite3
+    import threading
+    path = tmp_path / "old.sqlite3"
+    Store(path)
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        DROP TABLE IF EXISTS skills_fts;
+        DROP TABLE skills;
+        CREATE TABLE skills (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
+            instructions TEXT NOT NULL, evidence_episode_id TEXT,
+            status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'paused')),
+            success_count INTEGER NOT NULL DEFAULT 0, failure_count INTEGER NOT NULL DEFAULT 0,
+            last_used_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, provenance TEXT, gate TEXT);
+        INSERT INTO skills(id,title,description,instructions,status,created_at,updated_at,provenance,gate)
+        VALUES ('s','t','d','i','paused','c','u','deterministic','{"decision": "forced"}');
+    """)
+    conn.commit()
+    conn.close()
+    errors = []
+
+    def opener():
+        try:
+            Store(path)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+    threads = [threading.Thread(target=opener) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    skill = Store(path).get_skill("s")
+    assert not errors and skill["provenance"] == "deterministic" and skill["gate"] == '{"decision": "forced"}'
+
+
+def test_gate_is_inconclusive_on_infrastructure_failures_or_no_exposure(monkeypatch):
+    for key, value, word in (("infra_failures", 1, "infrastructure"), ("candidate_exposed", 0, "never saw")):
+        store, _, _ = make_store()
+        seed_skill(store)
+
+        async def fake(suite, targets, _key=key, _value=value, **options):
+            extra = options.get("extra_skills")
+            data = report({"a": 1.0 if extra else 0.0}, repeat=options["repeat"], extra=[e["name"] for e in extra or ()])
+            if extra:
+                data["summary"][0][_key] = _value
+            return data
+        monkeypatch.setattr(skillgate, "evaluate", fake)
+        result = asyncio.run(skillgate.gate_skill(store, "s1", suite_for("a"), "p:m", repeat=3))
+        assert result["decision"] == "inconclusive" and word in result["reason"]
+        assert store.get_skill("s1")["status"] == "draft"
+
+
+def test_gain_threshold_uses_raw_counts_not_rounded_rates():
+    comparison = {"models": [{"model": "p:m", "change": 0.0, "comparable": True, "raw_before": (1, 3),
+                              "raw_after": (2, 3), "pass_rate_before": 0.333, "pass_rate_after": 0.667,
+                              "regressed": []}]}
+    assert skillgate.decide(comparison, "p:m", min_gain=0.333)[0] is True  # 1/3 gain, exactly above 0.333
+    assert skillgate.decide(comparison, "p:m", min_gain=0.34)[0] is False
+    none = {"models": [{**comparison["models"][0], "comparable": False, "change": None}]}
+    assert skillgate.decide(none, "p:m")[0] is False
+
+
+def test_skills_group_rejects_url(capsys):
+    assert main(["--url", "http://example.invalid", "skills", "list"]) == 2
+    assert "--db" in capsys.readouterr().err
+
+
+def test_retried_thumbs_up_does_not_queue_a_rewrite_of_an_existing_draft(tmp_path):
+    from horizon.runtime import Runtime
+    store, conv, run = make_store(tmp_path)
+    store.record_episode(run, conv, "fix the parser", "done")
+    runtime = Runtime.__new__(Runtime)
+    import threading
+    runtime.store, runtime.ledger, runtime._outcome_lock = store, None, threading.RLock()
+    runtime._event = lambda *a, **k: None
+    runtime._skills_for_run = lambda _run: []
+    first = runtime.record_outcome(run, "succeeded")
+    second = runtime.record_outcome(run, "succeeded")
+    assert first["draft_created"] is True and second["draft_created"] is False

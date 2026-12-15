@@ -692,7 +692,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     raise HTTPException(503, "Runtime did not return an outcome result")
                 skill = result["skill"]
                 rewrite = getattr(runtime, "rewrite_draft", None)
-                if skill and callable(rewrite) and (skill.get("provenance") or "").startswith("deterministic"):
+                if (skill and callable(rewrite) and result.get("draft_created", True)
+                        and (skill.get("provenance") or "").startswith("deterministic")):
                     schedule_rewrite(rewrite, run_id, skill)  # the model call must not hold this request
                 return {"episode": result["episode"], "skill": skill}
 
