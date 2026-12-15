@@ -16,7 +16,7 @@ from .monitoring import validate_monitor_config
 
 
 def profile_config(body):
-    if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes",
+    if body.keys() - {"provider", "model", "instructions", "budgets", "allow_writes", "allow_web",
                       "sources", "scan_interval_minutes"}:
         raise ValueError("Unknown agent profile field")
     for name, maximum in (("provider", 100), ("model", 300), ("instructions", 4000)):
@@ -25,6 +25,8 @@ def profile_config(body):
     budgets_for("chat", body.get("budgets", {}))
     if "allow_writes" in body and type(body["allow_writes"]) is not bool:
         raise ValueError("allow_writes must be a boolean")
+    if "allow_web" in body and type(body["allow_web"]) is not bool:
+        raise ValueError("allow_web must be a boolean")
     return body
 
 
@@ -47,6 +49,11 @@ def run_config(body, store):
         **profile, **({"agent_profile": profile_name} if profile_name is not None else {}), "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
         "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
     }
+    if type(body.get("allow_web", True)) is not bool:
+        raise ValueError("allow_web must be a boolean")
+    explicit = [value for value in (profile.get("allow_web"), body.get("allow_web")) if value is not None]
+    if explicit:  # Either side may turn web off; unset means "writable runs only" (runtime._web_allowed).
+        config["allow_web"] = all(explicit)
     if "memory_overrides" in body:
         keys = body["memory_overrides"]
         if (not isinstance(keys, list) or len(keys) > 50 or
