@@ -611,7 +611,9 @@ class Runtime:
                 "After each action compare its receipt to the checklist. Fix failures and verify again. "
                 "Never report success without evidence. The check_criterion tool links a criterion to a "
                 "step_id returned by a successful tool. For repository work use run_verification with "
-                "the criterion ids, then use its receipt with check_criterion. "
+                "the ids of criteria that share one check (a separate call for each different check); a "
+                "passing run verifies criteria that carry their own check, and check_criterion with the "
+                "latest step_id is for the others. "
                 "For patches use standard git diff format with file headers and newline terminated hunks."
                 " Use replace_text with a unique before/after excerpt for a simple edit."
                 + (self._skill_directory(skills) if skills else "")
@@ -746,8 +748,17 @@ class Runtime:
                 schemas.append(schema("check_criterion", "Link observed evidence to an acceptance criterion",
                                       {key: {"type": "string"} for key in ("criterion_id", "step_id", "note")},
                                       ["criterion_id", "step_id", "note"]))
+        allow = getattr(profile, "tools_allow", None)
+        if allow is not None and isinstance(toolbox, CodingTools):
+            # Calls to anything outside the list are refused as not exposed, via the definitions below.
+            # load_skill and read_artifact stay whenever the run has skills or artifacts to read.
+            keep = set(allow) | ({"load_skill"} if self._run_skills.get(run_id) else set()) | {"read_artifact"}
+            schemas = [item for item in schemas if item["function"]["name"] in keep]
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         calls_used = 0
+        nudges = 0
+        auto_checked = False
+        limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
             response = await self._complete(run_id, provider,
                                             self._context(run_id, messages, config, provider, schemas),
@@ -810,6 +821,29 @@ class Runtime:
             if truncated or refused:
                 raise IncompleteRun("Provider refused the request" if refused else "Provider response was truncated")
             if not tool_calls:
+                unverified = self._unverified_criteria(run_id, toolbox, writable)
+                if unverified:
+                    # Give the model a second chance before the run is failed for unverified criteria.
+                    if not auto_checked:
+                        auto_checked = True
+                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
+                        unverified = self._unverified_criteria(run_id, toolbox, writable)
+                    else:
+                        note = ""
+                    limit = getattr(getattr(provider, "profile", None), "stop_nudges", 2)
+                    if unverified and nudges < limit:
+                        nudges += 1
+                        listing = "; ".join(f"{item['id']}: {item['description'][:160]}" for item in unverified[:8])
+                        nudge = {"role": "user", "content": (
+                            (note + " " if note else "") +
+                            "You stopped, but these acceptance criteria are not verified yet: " + listing +
+                            ". Do not finish yet. Finish the fix if needed, call run_verification with these "
+                            "criterion ids, then call check_criterion for each with the step_id of the "
+                            "successful run_verification result.")}
+                        messages.append(nudge)
+                        self._event(run_id, "stop_nudge", {"agent": agent, "attempt": nudges,
+                                                           "criteria": [item["id"] for item in unverified]})
+                        continue
                 return assistant_message["content"]
             for call in tool_calls:
                 activity_id = f"tool-{uuid4().hex}"
@@ -822,10 +856,13 @@ class Runtime:
                 used = self._tool_uses.get(run_id, 0)
                 if calls_used > max_calls or self.ledger and used >= config["budgets"]["tool_calls"]:
                     result = {"error": "Tool call limit reached"}
+                    limit_refused = True
                 else:
                     if self.ledger:
                         self._tool_uses[run_id] = used + 1
                     args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
+                    if args is not None:
+                        args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
                         result = {"error": "Tool arguments must be a JSON object"}
                     elif name in WEB_TOOLS and name not in definitions and webtools.web_tools_enabled():
@@ -871,12 +908,8 @@ class Runtime:
                     result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0
                 )
                 tool_status = "skipped" if not started else "failed" if failed else "done"
-                self._event(run_id, "tool_result", {
-                    "agent": agent, "id": persisted_tool.get("id") if isinstance(persisted_tool, dict) else None,
-                    "activity_id": activity_id, "tool_call_id": call_id, "tool": name,
-                    "status": tool_status, "result": output,
-                    **({"step_id": result["step_id"]} if isinstance(result, dict) and result.get("step_id") else {}),
-                })
+                self._tool_result_event(run_id, agent, activity_id, call_id, name, result, output, tool_status,
+                                        persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
                 if self.ledger and writable:
                     self._plan_event(run_id)
             if calls_used >= max_calls or self.ledger and self._tool_uses.get(run_id, 0) >= config["budgets"]["tool_calls"]:
@@ -903,9 +936,76 @@ class Runtime:
                 persisted = self._persist_message(conversation_id, final_message, agent)
                 self._event(run_id, "message", {"id": persisted.get("id") if isinstance(persisted, dict) else None,
                                                  "agent": agent, **final_message})
-                if self.ledger:
+                if self.ledger and limit_refused:
                     raise IncompleteRun("Tool call budget exhausted")
+                # Using exactly the last allowed call is not a failure: the final answer stands, and unmet
+                # acceptance criteria still make the run incomplete at the run level.
+                if self.ledger and not auto_checked:
+                    unverified = self._unverified_criteria(run_id, toolbox, writable)
+                    if unverified:
+                        auto_checked = True
+                        await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
                 return final_message["content"]
+
+    def _tool_result_event(self, run_id, agent, activity_id, call_id, name, result, output, status, message_id=None):
+        self._event(run_id, "tool_result", {
+            "agent": agent, "id": message_id, "activity_id": activity_id, "tool_call_id": call_id, "tool": name,
+            "status": status, "result": output,
+            **({"step_id": result["step_id"]} if isinstance(result, dict) and result.get("step_id") else {}),
+        })
+
+    def _unverified_criteria(self, run_id, toolbox, writable):
+        """Criteria still unverified in a coding-task run; empty for chat runs and read-only agents."""
+        if not self.ledger or not writable or not isinstance(toolbox, CodingTools):
+            return []
+        if not (self.ledger.inputs(run_id) or {}).get("task_id"):
+            return []
+        return [item for item in self.ledger.criteria(run_id) if item["status"] != "verified"]
+
+    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:
+        """Run the approved check once for the unverified criteria and record it through the ledger.
+
+        Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in unverified:
+            command = self.ledger.criterion_command(run_id, item)
+            if command:
+                groups.setdefault(encode(command), []).append(item)
+        if not groups:
+            return ""
+        group = max(groups.values(), key=len)
+        ids = [item["id"] for item in group]
+        # The harness check runs once per stop and is not charged to the model's tool-call budget.
+        activity_id, call_id = f"tool-{uuid4().hex}", f"harness-{uuid4().hex}"
+        self._event(run_id, "tool_started", {"activity_id": activity_id, "agent": agent, "tool_call_id": call_id,
+                                             "tool": "run_verification", "arguments": {"criteria": ids},
+                                             "harness": True})
+        try:
+            result = await self._tool(run_id, "run_verification", {"criteria": ids},
+                                      conversation_id, agent, toolbox, harness=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", None,
+                                    {"error": _safe_error(exc)}, "failed")
+            raise
+        failed = isinstance(result, dict) and (
+            result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
+        self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
+                                _truncate_result(result), "failed" if failed else "done")
+        passed = (isinstance(result, dict) and result.get("command_completed") is True
+                  and result.get("returncode") == 0 and not result.get("timed_out") and not result.get("error")
+                  and result.get("step_id"))
+        if not passed:
+            detail = ""
+            if isinstance(result, dict):
+                detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
+            return ("The harness ran the verification check for " + ", ".join(ids) +
+                    " and it failed" + (": " + detail if detail else "") + ".")
+        verified = [item["id"] for item in group if "verified" in self.ledger.check(
+            run_id, item["id"], result["step_id"], "Harness ran the bound verification check; it passed")]
+        return ("The harness ran the verification check and it passed for " + ", ".join(verified) + "."
+                if verified else "")
 
     def _context(self, run_id, messages, config, provider=None, tools=None):
         if not self.ledger:
@@ -1071,12 +1171,16 @@ class Runtime:
         end = offset + 700
         return {"text": value[offset:end], "next_offset": end if end < len(value) else None}
 
-    async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None):
+    async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None,
+                    harness=False):
         if not self.ledger:
             return await self._execute_tool(name, args, conversation_id, toolbox, run_id=run_id,
                                             available_schemas=available_schemas)
         import hashlib
         inputs = self._logged_arguments(name, args)
+        inputs.pop("harness", None)
+        if harness:
+            inputs["harness"] = True
         mutates = name in MUTATING_TOOLS
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
@@ -1094,7 +1198,7 @@ class Runtime:
                         latest = old
             if latest is not None and latest["status"] == "succeeded":
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
-        verification_command, verification_error = None, None
+        verification_command, verification_error, named = None, None, []
         if name == "run_verification" and isinstance(toolbox, CodingTools):
             saved = {item["id"]: item for item in self.ledger.criteria(run_id)}
             named = [saved[item] for item in args.get("criteria", []) if item in saved]
@@ -1184,6 +1288,15 @@ class Runtime:
                     checked_at=checked.isoformat(timespec="microseconds").replace("+00:00", "Z"),
                     expires_at=expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
                     receipt_step_id=step, passed=passed)
+            if passed:
+                # One-step verify: the passing run is the real evidence for criteria bound to this check.
+                verified = []
+                for item in named:
+                    if item.get("check") and "error" not in self.ledger.check(
+                            run_id, item["id"], step, "Bound check passed (exit 0)"):
+                        verified.append(item["id"])
+                if verified:
+                    result = {**result, "verified_criteria": verified}
             return {**result, "step_id": step}
         if len(encode(result)) > 1800:
             receipt = {key: value for key, value in result.items() if key in {
@@ -1510,13 +1623,55 @@ def _validate_arguments(arguments, definition):
     return None
 
 
+_RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
+                             "error", "status", "recovered"})
+_STREAM_CAP = 1_200
+
+
+def _clip(value: str, cap: int) -> str:
+    if len(value) <= cap:
+        return value
+    keep = max(0, cap - 40)
+    return value[:keep // 2] + f"...[{len(value) - keep} chars truncated]..." + value[len(value) - keep // 2:]
+
+
 def _truncate_result(result: Any) -> Any:
+    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A dict loses text from its large fields (stdout and
+    stderr each separately), never from its receipt fields such as step_id or verified_criteria."""
     try:
         encoded = json.dumps(result, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         encoded = json.dumps({"result": str(result)}, ensure_ascii=False)
-    if len(encoded) > MAX_TOOL_OUTPUT_CHARS:
-        encoded = encoded[:MAX_TOOL_OUTPUT_CHARS - 32] + '...[truncated]'
+    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
+        return json.loads(encoded)
+    try:
+        value = json.loads(encoded)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        for name in ("stdout", "stderr"):
+            if isinstance(value.get(name), str):
+                value[name] = _clip(value[name], _STREAM_CAP)
+        for cap in (1_000, 600, 300, 120):
+            if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+                return value
+            for name, item in list(value.items()):
+                if name in _RECEIPT_FIELDS:
+                    continue
+                if isinstance(item, str):
+                    value[name] = _clip(item, cap)
+                elif isinstance(item, (list, dict)):
+                    text = json.dumps(item, ensure_ascii=False)
+                    if len(text) > cap:
+                        value[name] = _clip(text, cap)
+        if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+            return value
+        kept = {name: item for name, item in value.items() if name in _RECEIPT_FIELDS}
+        rest = json.dumps({name: item for name, item in value.items() if name not in _RECEIPT_FIELDS},
+                          ensure_ascii=False)
+        return {**kept, "truncated": True,
+                "text": rest[:max(0, MAX_TOOL_OUTPUT_CHARS - len(json.dumps(kept, ensure_ascii=False)) - 64)]}
+    encoded = encoded[:MAX_TOOL_OUTPUT_CHARS - 32] + '...[truncated]'
     try:
         return json.loads(encoded)
     except json.JSONDecodeError:

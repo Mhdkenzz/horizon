@@ -105,11 +105,23 @@ def test_partial_provider_response_does_not_execute_tools_or_create_episode(tmp_
 
 
 def test_exhausted_tool_budget_is_incomplete(tmp_path):
-    provider = ScriptedProvider(lambda turn, *_: use("list_files") if turn == 1 else text("Blocked."))
+    # The model asks for more tools than the budget allows: the extra call is refused, the run is cut short.
+    def two_calls(turn, *_):
+        if turn == 1:
+            return text("", tool_calls=[{"function": {"name": "list_files", "arguments": "{}"}}] * 2)
+        return text("Blocked.")
+    provider = ScriptedProvider(two_calls)
     with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
         detail = finish(client, start(client, budgets={"tool_calls": 1}))
         assert detail["run"]["status"] == "incomplete"
         assert "budget" in detail["run"]["error"].lower()
+
+
+def test_using_the_last_allowed_tool_call_still_completes_with_a_final_answer(tmp_path):
+    provider = ScriptedProvider(lambda turn, *_: use("list_files") if turn == 1 else text("All done."))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        detail = finish(client, start(client, budgets={"tool_calls": 1}))
+        assert detail["run"]["status"] == "completed"
 
 
 def test_atomic_finalization_and_unknown_mutation_recovery(tmp_path):
@@ -594,6 +606,17 @@ def test_builtin_skill_is_discovered_then_loaded_in_pages(tmp_path):
         detail = finish(client, start(client, content="Use the Horizon CLI to explain thread selection."))
         assert detail["run"]["status"] == "completed"
         assert [step["name"] for step in detail["steps"] if step["kind"] == "tool"] == ["load_skill", "load_skill"]
+
+
+def test_truncated_verification_output_keeps_receipt_fields():
+    from horizon.runtime import _truncate_result
+    result = {"stdout": "o" * 20_000, "stderr": "e" * 20_000, "returncode": 0, "command_completed": True,
+              "step_id": "step-1", "verified_criteria": ["c1", "c2"]}
+    output = _truncate_result(result)
+    assert output["step_id"] == "step-1" and output["verified_criteria"] == ["c1", "c2"]
+    assert output["returncode"] == 0 and output["command_completed"] is True
+    assert output["stdout"].startswith("o") and output["stderr"].startswith("e")
+    assert len(json.dumps(output)) <= 4_000
 
 
 def test_resume_member_checks_use_stricter_permissions():
