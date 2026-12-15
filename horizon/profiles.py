@@ -22,8 +22,14 @@ SMALL_MODEL_GUIDANCE = (
     "only for criteria it reports as not verified. Finish with a one-line summary and no tool call.")
 
 # The few coding tools a small model needs; every extra schema costs it context and turns.
-SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "run_verification",
-                     "check_criterion")
+SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch",
+                     "run_verification", "check_criterion")
+
+# Every tool name a run can expose; tools_allow may only name these.
+KNOWN_TOOLS = frozenset({
+    "list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch", "run_verification",
+    "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
+    "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open"})
 
 FIELDS = {"timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
           "instructions", "stop_nudges", "idle_timeout", "keep_alive", "tools_allow"}
@@ -115,9 +121,13 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: stop_nudges must be a non-negative integer")
     if "instructions" in entry and not isinstance(entry["instructions"], str):
         raise ValueError(f"{where}: instructions must be text")
-    if "tools_allow" in entry and entry["tools_allow"] is not None and not (
-            isinstance(entry["tools_allow"], list) and all(isinstance(n, str) and n for n in entry["tools_allow"])):
-        raise ValueError(f"{where}: tools_allow must be null or a list of tool names")
+    if "tools_allow" in entry and entry["tools_allow"] is not None:
+        names = entry["tools_allow"]
+        if not (isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)):
+            raise ValueError(f"{where}: tools_allow must be null or a non-empty list of tool names")
+        unknown_tools = sorted(set(names) - KNOWN_TOOLS)
+        if unknown_tools:
+            raise ValueError(f"{where}: tools_allow has unknown tools: {', '.join(unknown_tools)}")
     budgets = entry.get("budgets", {})
     if not isinstance(budgets, dict) or set(budgets) - MODES or not all(isinstance(v, dict) for v in budgets.values()):
         raise ValueError(f"{where}: budgets maps chat or coding to budget values")

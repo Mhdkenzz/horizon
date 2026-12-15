@@ -224,7 +224,7 @@ def test_coding_conversation_accepts_checks_without_repeating_mode(tmp_path, rep
         assert response.status_code == 200, response.text
 
 
-def _verify_run(tmp_path, repo, sub_body, script, profile=None):
+def _verify_run(tmp_path, repo, sub_body, script, profile=None, content="Make add and sub work."):
     """Run a coding task with an unbound 'Adds numbers' criterion and a bound 'Subtracts numbers' one."""
     import subprocess
     from horizon.coding import ENV
@@ -253,7 +253,7 @@ def _verify_run(tmp_path, repo, sub_body, script, profile=None):
         task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
         thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
         run = client.post(f"/api/conversations/{thread}/runs", json={
-            "content": "Make add and sub work.", "mode": "coding", "task_id": task["id"], "verification": ADD,
+            "content": content, "mode": "coding", "task_id": task["id"], "verification": ADD,
             "criteria": ["Adds numbers", {"description": "Subtracts numbers", "check": SUB}]}).json()["run"]["id"]
         detail = finish(client, run)
     status = {item["description"]: item["status"] for item in detail["coverage"]["criteria"]}
@@ -301,7 +301,7 @@ def test_tools_allow_filters_schemas_and_rejects_other_calls(tmp_path, repo, bub
 
     profile = ModelProfile("t", tools_allow=("read_file", "run_verification"))
     seen, status, detail = _verify_run(tmp_path, repo, "a - b", script, profile)
-    assert set(seen["tools"]) == {"read_file", "run_verification"}
+    assert set(seen["tools"]) == {"read_file", "run_verification", "read_artifact"}
     assert "not exposed" in seen["results"][0]["error"]
 
 
@@ -312,12 +312,33 @@ def test_no_allowlist_exposes_every_tool(tmp_path, repo, bubblewrap):  # noqa: F
 
 def test_small_profile_allowlist_and_validation(tmp_path):
     from horizon.profiles import resolve_profile
-    assert "check_criterion" in resolve_profile("ollama", "qwen3:4b").tools_allow
+    assert {"check_criterion", "write_file", "apply_patch"} <= set(resolve_profile("ollama", "qwen3:4b").tools_allow)
     assert resolve_profile("ollama", "qwen2.5-coder:32b").tools_allow is None
     assert resolve_profile("codex", "gpt-5").tools_allow is None
     path = tmp_path / "p.json"
     path.write_text(json.dumps([{"provider": "ollama", "tools_allow": ["read_file"]}]))
     assert resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)}).tools_allow == ("read_file",)
     path.write_text(json.dumps([{"provider": "ollama", "tools_allow": "read_file"}]))
+    with pytest.raises(ValueError, match="tools_allow"):
+        resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)})
+
+
+def test_small_model_keeps_skill_and_artifact_tools_when_they_are_in_play(tmp_path, repo, bubblewrap):  # noqa: F811
+    from horizon.profiles import resolve_profile
+    profile = resolve_profile("ollama", "qwen3:4b")
+    seen, *_ = _verify_run(tmp_path, repo, "a - b", lambda *_: None, profile,
+                           content="Use the horizon cli skill to make add and sub work.")
+    assert {"load_skill", "read_artifact", "apply_patch", "replace_text"} <= set(seen["tools"])
+    assert "web_fetch" not in seen["tools"] and "workspace_status" not in seen["tools"]
+    (tmp_path / "plain").mkdir()
+    seen, *_ = _verify_run(tmp_path / "plain", repo, "a  -  b", lambda *_: None, profile)
+    assert "load_skill" not in seen["tools"] and "read_artifact" in seen["tools"]
+
+
+@pytest.mark.parametrize("allow", [[], ["read_file", "nope"], ["write_files"]])
+def test_tools_allow_must_be_non_empty_and_known(tmp_path, allow):
+    from horizon.profiles import resolve_profile
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps([{"provider": "ollama", "tools_allow": allow}]))
     with pytest.raises(ValueError, match="tools_allow"):
         resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)})

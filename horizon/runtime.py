@@ -725,7 +725,9 @@ class Runtime:
         allow = getattr(profile, "tools_allow", None)
         if allow is not None and isinstance(toolbox, CodingTools):
             # Calls to anything outside the list are refused as not exposed, via the definitions below.
-            schemas = [item for item in schemas if item["function"]["name"] in allow]
+            # load_skill and read_artifact stay whenever the run has skills or artifacts to read.
+            keep = set(allow) | ({"load_skill"} if self._run_skills.get(run_id) else set()) | {"read_artifact"}
+            schemas = [item for item in schemas if item["function"]["name"] in keep]
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         calls_used = 0
         nudges = 0
