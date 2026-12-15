@@ -22,6 +22,8 @@ MAX_LIST_ENTRIES = 500
 OUTPUT_TAIL_BYTES = 16_384
 MAX_OUTPUT_BYTES = 20_000
 MAX_COMMAND_SECONDS = 10
+POST_KILL_DRAIN_SECONDS = 1.0
+MAX_SEARCH_ENTRIES = 20_000
 MAX_BROWSER_TEXT = 12_000
 MAX_BROWSER_RESULTS = 8
 MAX_BROWSER_SECONDS = 20
@@ -266,7 +268,9 @@ class Toolbox:
             raise ValueError("path must stay within the workspace") from exc
         if any(self._private_part(part) for part in resolved.relative_to(self.workspace).parts):
             raise ValueError("access to private paths is not allowed")
-        if any(resolved == item or resolved.is_relative_to(item) for item in self.protected):
+        if any((resolved == item or resolved.is_relative_to(item))
+               and not (self.workspace != item and self.workspace.is_relative_to(item))
+               for item in self.protected):
             raise ValueError("access to private paths is not allowed")
         return resolved
 
@@ -314,6 +318,27 @@ class Toolbox:
         if (info.st_dev, info.st_ino) in self._protected_inodes():
             raise ValueError("access to private paths is not allowed")
 
+    def _checked_entry(self, path: Path, *, directory: bool | None = None):
+        """Validate every component and the target inode before walking, reading, or listing it."""
+        relative = path.relative_to(self.workspace)
+        if relative.parts:
+            self._path(relative.as_posix())
+        current = self.workspace
+        info = None
+        for number, part in enumerate(relative.parts):
+            current = current / part
+            info = os.lstat(current)
+            self._refuse_aliased(info)
+            last = number == len(relative.parts) - 1
+            if not last and (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)):
+                raise ValueError("path must stay within the workspace")
+        if info is not None and directory is not None:
+            if directory and not stat.S_ISDIR(info.st_mode):
+                raise ValueError("path is not a directory")
+            if not directory and not stat.S_ISREG(info.st_mode):
+                raise ValueError("path is not a regular file")
+        return info
+
     def _check_chain(self, relative: str, *, allow_missing: bool = True) -> None:
         """lstat a target and every parent beneath the workspace: no symlinks, hard links or protected inodes."""
         parts = Path(relative).parts
@@ -357,11 +382,32 @@ class Toolbox:
             raise ValueError(f"file exceeds {limit} byte limit")
         return data
 
+    def _read_snapshot(self, path: Path, limit: int = MAX_FILE_BYTES):
+        """Read a file and capture the opened inode identity used by conditional atomic edits."""
+        parts = path.relative_to(self.workspace).parts
+        if not parts:
+            raise ValueError("path is not a file")
+        directory = self._walk_dir(parts[:-1])
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("path is not a file")
+            self._refuse_aliased(info)
+            if info.st_size > limit:
+                raise ValueError(f"file exceeds {limit} byte limit")
+            content = handle.read(limit + 1)
+            if len(content) > limit:
+                raise ValueError(f"file exceeds {limit} byte limit")
+            return content, (info.st_dev, info.st_ino)
+
     @staticmethod
     def _private_part(name: str) -> bool:
         lowered = name.casefold()
-        return (lowered == ".git" or lowered == ".horizon" or lowered == ".env" or
-                lowered.startswith(".env.") or lowered in {
+        return (lowered == ".git" or lowered == ".horizon" or lowered.startswith(".env") or lowered in {
                     "private", "secrets", ".ssh", ".aws", ".gnupg", ".azure",
                     ".kube", ".docker", ".config", ".netrc", ".npmrc",
                     ".pypirc", ".git-credentials", ".dockerconfigjson", "id_rsa",
@@ -379,7 +425,7 @@ class Toolbox:
                 return await asyncio.to_thread(self._read_file, arguments.get("path"),
                                                arguments.get("start_line"), arguments.get("line_count"))
             if name == "search_code":
-                return self._search(arguments.get("query"), arguments.get("path", "."))
+                return await asyncio.to_thread(self._search, arguments.get("query"), arguments.get("path", "."))
             if name == "write_file":
                 return self._write_file(arguments.get("path"), arguments.get("content"))
             if name in {"web_search", "web_fetch"} and not web_tools_enabled():
@@ -467,8 +513,12 @@ class Toolbox:
 
         async with _PublicBrowserProxy() as proxy:
             async with async_playwright() as playwright:
-                browser = await playwright.chromium.launch(
-                    headless=True, proxy={"server": proxy.url, "bypass": "<-loopback>"})
+                try:
+                    browser = await playwright.chromium.launch(
+                        headless=True, chromium_sandbox=True,
+                        proxy={"server": proxy.url, "bypass": "<-loopback>"})
+                except Exception as exc:
+                    raise RuntimeError(f"Chromium could not start with its OS sandbox enabled; refusing browser access: {exc}") from exc
                 try:
                     context = await browser.new_context(
                         java_script_enabled=True,
@@ -512,20 +562,20 @@ class Toolbox:
             os.close(directory)
         entries = []
         for child in sorted((path / name for name in names), key=lambda p: p.name.casefold()):
-            if self._private_part(child.name):
-                continue
             # Resolve every entry before exposing it; omit escaping symlinks.
             try:
+                self._checked_entry(child)
                 resolved_child = child.resolve()
                 resolved_child.relative_to(self.workspace)
+                self._refuse_aliased(resolved_child.stat())
             except (ValueError, OSError):
                 continue
             relative = child.relative_to(self.workspace).as_posix()
             if any(self._private_part(part) for part in Path(relative).parts) or any(
-                self._private_part(part) for part in resolved_child.relative_to(self.workspace).parts
-            ):
+                    self._private_part(part) for part in resolved_child.relative_to(self.workspace).parts):
                 continue
-            entries.append({"name": child.name, "path": relative, "type": "directory" if child.is_dir() else "file"})
+            entries.append({"name": child.name, "path": relative,
+                            "type": "directory" if resolved_child.is_dir() else "file"})
             if len(entries) >= MAX_LIST_ENTRIES:
                 break
         return {"path": path.relative_to(self.workspace).as_posix() or ".", "entries": entries, "truncated": len(entries) >= MAX_LIST_ENTRIES}
@@ -549,35 +599,63 @@ class Toolbox:
             raise ValueError("Search query must have 1 to 256 characters")
         root = self._path(raw_path)
         matches, scanned = [], 0
-        for directory, dirs, files in os.walk(root if root.is_dir() else root.parent):
-            here = Path(directory)
-            dirs[:] = sorted(name for name in dirs if not self._private_part(name) and
-                            name not in {".venv", "node_modules", "__pycache__"} and not (here / name).is_symlink())
-            for name in sorted(files) if root.is_dir() else [root.name]:
+        root_is_dir = root.is_dir()
+        self._checked_entry(root, directory=True if root_is_dir else False)
+        pending = [root] if root_is_dir else []
+        visited = 0
+        while pending or not root_is_dir:
+            here = pending.pop() if root_is_dir else root.parent
+            try:
+                if root_is_dir:
+                    self._checked_entry(here, directory=True)
+                    with os.scandir(here) as scanner:
+                        names = []
+                        for entry in scanner:
+                            visited += 1
+                            if visited > MAX_SEARCH_ENTRIES:
+                                return {"matches": matches[:40], "truncated": True}
+                            names.append(entry.name)
+                    names.sort(key=str.casefold)
+                else:
+                    names = [root.name]
+            except (OSError, ValueError):
+                if root_is_dir:
+                    continue
+                break
+
+            subdirectories = []
+            for name in names:
+                if self._private_part(name) or (root_is_dir and name in {".venv", "node_modules", "__pycache__"}):
+                    continue
                 path = here / name
-                if path.is_symlink() or self._private_part(name) or not path.is_file():
+                try:
+                    info = self._checked_entry(path)
+                except (OSError, ValueError):
+                    continue
+                if root_is_dir and stat.S_ISDIR(info.st_mode):
+                    subdirectories.append(path)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
                     continue
                 scanned += 1
                 if scanned > 2000 or len(matches) >= 40:
                     return {"matches": matches[:40], "truncated": True}
                 try:
                     text = self._read_bytes(path).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-                except ValueError:
-                    continue  # Too large or no longer a regular file.
-                try:
-                    for number, line in enumerate(text.splitlines(), 1):
-                        if query in line:
-                            matches.append({"path": path.relative_to(self.workspace).as_posix(),
-                                            "line": number, "text": line[:300]})
-                            if len(matches) >= 40:
-                                return {"matches": matches, "truncated": True}
-                except (OSError, UnicodeError):
-                    continue
-            if not root.is_dir():
+                except (OSError, UnicodeError, ValueError):
+                    continue  # Too large, protected, or no longer a regular file.
+                for number, line in enumerate(text.splitlines(), 1):
+                    if query in line:
+                        matches.append({"path": path.relative_to(self.workspace).as_posix(),
+                                        "line": number, "text": line[:300]})
+                        if len(matches) >= 40:
+                            return {"matches": matches, "truncated": True}
+            pending.extend(reversed(subdirectories))
+            if not root_is_dir:
                 break
         return {"matches": matches, "truncated": False}
 
-    def _write_file(self, raw_path: str, content: str) -> dict[str, Any]:
+    def _write_file(self, raw_path: str, content: str, *, expected=None, create_mode=None) -> dict[str, Any]:
         if not isinstance(content, str):
             raise ValueError("content must be a string")
         if len(content.encode("utf-8")) > MAX_FILE_BYTES:
@@ -590,22 +668,52 @@ class Toolbox:
         directory = self._walk_dir(parts[:-1], make_dirs=True)
         pending = f".{parts[-1][:64]}.{uuid.uuid4().hex}.tmp"
         try:
+            def verify_expected():
+                if expected is None:
+                    return
+                expected_content, expected_identity = expected
+                try:
+                    current = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    if expected_content is None:
+                        return
+                    raise ValueError("File changed after validation; edit was not applied") from None
+                if expected_content is None or not stat.S_ISREG(current.st_mode) or \
+                        (current.st_dev, current.st_ino) != expected_identity:
+                    raise ValueError("File changed after validation; edit was not applied")
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=directory)
+                with os.fdopen(fd, "rb") as handle:
+                    opened = os.fstat(handle.fileno())
+                    if (not stat.S_ISREG(opened.st_mode)
+                            or (opened.st_dev, opened.st_ino) != expected_identity
+                            or self._read_limited(handle, MAX_FILE_BYTES + 1) != expected_content):
+                        raise ValueError("File changed after validation; edit was not applied")
+
             mode = None
             try:
                 info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
                 info = None
+            verify_expected()
             if info is not None:
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("path is not a file")
                 mode = info.st_mode & 0o777
+            elif create_mode is not None:
+                mode = create_mode
             fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                          dir_fd=directory)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(content.encode("utf-8"))
                 if mode is not None:
                     os.fchmod(handle.fileno(), mode)
-            os.rename(pending, parts[-1], src_dir_fd=directory, dst_dir_fd=directory)
+            verify_expected()
+            if expected is not None and expected[0] is None:
+                os.link(pending, parts[-1], src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                os.unlink(pending, dir_fd=directory)
+            else:
+                os.rename(pending, parts[-1], src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             try:
                 os.unlink(pending, dir_fd=directory)
@@ -613,6 +721,16 @@ class Toolbox:
                 pass
             os.close(directory)
         return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8"))}
+
+    @staticmethod
+    def _read_limited(handle, limit):
+        chunks = bytearray()
+        while len(chunks) <= limit:
+            chunk = handle.read(min(65_536, limit + 1 - len(chunks)))
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        return bytes(chunks)
 
     async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=(), limits=None,
                            cwd=None) -> dict[str, Any]:
@@ -648,17 +766,37 @@ class Toolbox:
         drains = asyncio.gather(out_task, err_task)
         completion = asyncio.gather(drains, wait_task)
         timed_out = False
+
+        async def stop_with_bounded_drain():
+            self._terminate_group(proc)
+            try:
+                return await asyncio.wait_for(asyncio.shield(completion), timeout=POST_KILL_DRAIN_SECONDS)
+            except asyncio.TimeoutError:
+                # A detached descendant can retain inherited pipe descriptors after the process group dies.
+                for stream in (proc.stdout, proc.stderr):
+                    transport = getattr(stream, "_transport", None)
+                    if transport is not None:
+                        transport.close()
+                for pending in (out_task, err_task, wait_task):
+                    if not pending.done():
+                        pending.cancel()
+                await asyncio.gather(out_task, err_task, wait_task, return_exceptions=True)
+                await asyncio.gather(completion, return_exceptions=True)
+                return None
+
         try:
             try:
-                ((out, out_size), (err, err_size)), _ = await asyncio.wait_for(
+                completed = await asyncio.wait_for(
                     asyncio.shield(completion), timeout=timeout if timeout is not None else MAX_COMMAND_SECONDS)
             except asyncio.TimeoutError:
                 timed_out = True
-                self._terminate_group(proc)
-                ((out, out_size), (err, err_size)), _ = await completion
+                completed = await stop_with_bounded_drain()
+            if completed is None:
+                out, out_size, err, err_size = b"", 0, b"", 0
+            else:
+                ((out, out_size), (err, err_size)), _ = completed
         except asyncio.CancelledError:
-            self._terminate_group(proc)
-            await asyncio.gather(completion, return_exceptions=True)
+            await stop_with_bounded_drain()
             raise
         return {"argv": argv, "returncode": proc.returncode, "stdout": out[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
                 "stderr": err[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"), "truncated": out_size > MAX_OUTPUT_BYTES or err_size > MAX_OUTPUT_BYTES,
@@ -713,7 +851,8 @@ def _limited(argv, limits):
     table = {"memory_mb": ("--as", resource.RLIMIT_AS, 1024 * 1024),
              "cpu_seconds": ("--cpu", resource.RLIMIT_CPU, 1),
              "file_mb": ("--fsize", resource.RLIMIT_FSIZE, 1024 * 1024),
-             "open_files": ("--nofile", resource.RLIMIT_NOFILE, 1)}
+             "open_files": ("--nofile", resource.RLIMIT_NOFILE, 1),
+             "processes": ("--nproc", resource.RLIMIT_NPROC, 1)}
     flags = []
     for name, value in limits.items():
         if name not in table:

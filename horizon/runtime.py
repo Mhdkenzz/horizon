@@ -89,6 +89,8 @@ class Runtime:
               request_fingerprint=None, expected_run_id=None) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("content must be a non-empty string")
+        if task_id and self.workspaces is not None:
+            self.workspaces.require_owned(task_id)
         active = self._active_conversations.get(conversation_id)
         if not (self.ledger and request_id) and active and self._is_running(active):
             raise RunBusyError("A run is already active for this conversation")
@@ -142,6 +144,11 @@ class Runtime:
     def _private_roots(self):
         path = getattr(self.store, "path", None)
         return (Path(path).resolve().parent,) if path and path != ":memory:" else ()
+
+    def _require_task_owned(self, task_id):
+        if self.workspaces is None:
+            raise ValueError("Managed coding workspaces are unavailable")
+        return self.workspaces.require_owned(task_id)
 
     async def _renew_leases(self):
         """Keep this worker's run leases current while it has active runs. A run this worker no longer
@@ -286,7 +293,7 @@ class Runtime:
         RUN_ID.set(run_id)  # Codex threads belong to the run that opened them.
         try:
             async with asyncio.timeout(config["budgets"]["seconds"]):
-                task = self.workspaces.task(task_id) if task_id else None
+                task = self._require_task_owned(task_id) if task_id else None
                 self._run_commitments[run_id] = (self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True) if self.ledger else [])
                 if task:
@@ -324,7 +331,8 @@ class Runtime:
                     toolbox = self.toolbox if not task else CodingTools(
                         task["path"], config.get("verification"), config["budgets"]["verification_seconds"],
                         bound_checks=any(item.get("check") for item in self.ledger.criteria(run_id)),
-                        sandbox=config.get("sandbox"), private_roots=self._private_roots())
+                        sandbox=config.get("sandbox"), private_roots=self._private_roots(),
+                        workspace_guard=lambda: self._require_task_owned(task["id"]))
                     result = await self._run_chat(run_id, conversation_id, content, provider, skills, config, toolbox,
                                                  agent=config.get("bound_agent"))
                 if task_id and any(item["status"] != "verified" for item in self.ledger.criteria(run_id)):
@@ -548,7 +556,8 @@ class Runtime:
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
                                       {"command_id": command_id, "revision": revision})
         result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
-                                   sandbox=config.get("sandbox"), private_roots=self._private_roots()).execute(
+                                   sandbox=config.get("sandbox"), private_roots=self._private_roots(),
+                                   workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
             "run_verification", {"criteria": []})
         observed_at = datetime.datetime.now(datetime.timezone.utc)
         completed = (isinstance(result, dict) and result.get("command_completed") is True
