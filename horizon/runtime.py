@@ -591,8 +591,9 @@ class Runtime:
                 "After each action compare its receipt to the checklist. Fix failures and verify again. "
                 "Never report success without evidence. The check_criterion tool links a criterion to a "
                 "step_id returned by a successful tool. For repository work use run_verification with "
-                "the criterion ids; a passing run verifies criteria that carry their own check, and "
-                "check_criterion with its step_id is for the others. "
+                "the ids of criteria that share one check (a separate call for each different check); a "
+                "passing run verifies criteria that carry their own check, and check_criterion with the "
+                "latest step_id is for the others. "
                 "For patches use standard git diff format with file headers and newline terminated hunks."
                 " Use replace_text with a unique before/after excerpt for a simple edit."
                 + (self._skill_directory(skills) if skills else "")

@@ -17,9 +17,11 @@ from typing import Any, Mapping
 SMALL_MODEL_GUIDANCE = (
     "Work in small steps and make exactly one tool call per reply through the tool-calling interface. "
     "For repository tasks: read the files the task names, change them with replace_text, run "
-    "run_verification with every criterion id. A passing run_verification of a criterion's own check "
-    "verifies that criterion by itself; call check_criterion with the step_id from the successful result "
-    "only for criteria it reports as not verified. Finish with a one-line summary and no tool call.")
+    "run_verification with the ids of criteria that share one check; criteria bound to different checks "
+    "need a separate run_verification call per check. A passing run_verification of a criterion's own check "
+    "verifies that criterion by itself; call check_criterion with the step_id from the latest successful "
+    "result only for criteria it does not report as verified, and verify again after any edit. "
+    "Finish with a one-line summary and no tool call.")
 
 # The few coding tools a small model needs; every extra schema costs it context and turns.
 SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch",

@@ -624,3 +624,9 @@ def test_byte_stream_generator_is_closed_when_done_ends_reading_early():
         lambda request: httpx.Response(200, stream=Tracked(parts))))
     asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
     assert closed == [True]
+
+
+def test_small_model_guidance_matches_what_run_verification_accepts():
+    from horizon.profiles import SMALL_MODEL_GUIDANCE
+    assert "every criterion id" not in SMALL_MODEL_GUIDANCE
+    assert "share one check" in SMALL_MODEL_GUIDANCE and "separate run_verification call" in SMALL_MODEL_GUIDANCE
