@@ -37,6 +37,75 @@ def git(path, *args, text=None, allowed=(0,), index=None, binary=False):
     return reply.stdout
 
 
+def worktree_digest(path):
+    """Hash Git-visible worktree files, including untracked but non-ignored entries."""
+    root = Path(path)
+    digest = hashlib.sha256()
+    try:
+        paths = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", binary=True)
+    except (ValueError, subprocess.TimeoutExpired) as exc:
+        if not root.is_dir():
+            return digest.hexdigest()
+        # Callers treat OSError as "digest unavailable" (stale evidence), never as a server error.
+        raise OSError(f"Could not list worktree files: {exc}") from None
+    for relpath in sorted(filter(None, paths.split(b"\0"))):
+        entry = root / os.fsdecode(relpath)
+        try:
+            info = entry.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+
+        item = hashlib.sha256()
+        item.update(len(relpath).to_bytes(4, "big"))
+        item.update(relpath)
+        item.update(stat.S_IFMT(info.st_mode).to_bytes(4, "big"))
+        item.update(stat.S_IMODE(info.st_mode).to_bytes(4, "big"))
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                target = os.fsencode(os.readlink(entry))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            item.update(len(target).to_bytes(8, "big"))
+            item.update(target)
+        elif stat.S_ISREG(info.st_mode):
+            descriptor = None
+            try:
+                descriptor = os.open(entry, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                                     | getattr(os, "O_NONBLOCK", 0))
+                opened = os.fstat(descriptor)
+                if (not stat.S_ISREG(opened.st_mode)
+                        or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                        or opened.st_mode != info.st_mode):
+                    continue
+                info = opened
+                content = hashlib.sha256()
+                size = 0
+                with os.fdopen(descriptor, "rb") as handle:
+                    descriptor = None
+                    while chunk := handle.read(1 << 20):
+                        size += len(chunk)
+                        content.update(chunk)
+                item.update(size.to_bytes(8, "big"))
+                item.update(content.digest())
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+        elif not stat.S_ISDIR(info.st_mode):
+            continue  # Git can list special untracked entries; they are not file content.
+
+        try:
+            current = entry.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or current.st_mode != info.st_mode):
+            continue
+        digest.update(item.digest())
+    return digest.hexdigest()
+
+
 SANDBOX_LIMITS = {"memory_mb": (64, 65536), "cpu_seconds": (1, 3600), "file_mb": (1, 10240),
                   "open_files": (16, 65536)}
 MAX_MOUNTS = 8

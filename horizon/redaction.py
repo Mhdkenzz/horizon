@@ -49,7 +49,10 @@ def sanitize_text(value: str, depth: int = 0) -> str:
         except (ValueError, TypeError, RecursionError):
             pass
         else:
-            return json.dumps(sanitize_json_value(parsed, depth + 1), ensure_ascii=False)
+            sanitized = sanitize_json_value(parsed, depth + 1)
+            if sanitized == parsed:
+                return value
+            return json.dumps(sanitized, ensure_ascii=False)
     text = value
     for pattern in _SECRET_PATTERNS:
         if "prefix" not in pattern.groupindex:

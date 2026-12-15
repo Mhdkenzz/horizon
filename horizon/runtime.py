@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from .builtin import BLOCKER_RECOVERY_GUIDANCE, BLOCKER_RECOVERY_SKILL, BUILTIN_SKILL_IDS, CLI_SKILL
 from .codex import RUN_ID
-from .coding import CodingTools, git, schema
+from .coding import CodingTools, git, schema, worktree_digest
 from .errors import RunBusyError
 from .ledger import Ledger, MUTATING_TOOLS, RunInactive, budgets_for, encode
 from .learning import improve_draft, propose_skill
@@ -66,6 +66,8 @@ class Runtime:
         self.workspaces = workspaces
         self._turns: dict[str, int] = {}
         self._tool_uses: dict[str, int] = {}
+        self._member_turns: dict[tuple[str, str], int] = {}
+        self._member_tool_uses: dict[tuple[str, str], int] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self._active_conversations: dict[str, str] = {}
         self._cancelled: set[str] = set()
@@ -113,6 +115,7 @@ class Runtime:
         if config.get("agent_profiles") and "model_turns" not in budget_overrides:
             config["budgets"]["model_turns"] = max(config["budgets"]["model_turns"],
                                                      len(config["agent_profiles"]) + 1)
+        config["run_budget_caps"] = dict(config["budgets"])
         if self.ledger:
             run, created = self.ledger.start(
                 conversation_id, selected.provider_id, selected.model, mode, content, config,
@@ -213,13 +216,22 @@ class Runtime:
             self._chars_per_token[run_id] = previous + (measured - previous) / 2
 
     def resume(self, run_id, *, read_only=False, web_off=False, member_profiles=None):
-        run, inputs = self.store.get_run(run_id), self.ledger.inputs(run_id)
+        ledger = self.ledger
+        if ledger is None:
+            raise ValueError("Only ledger-backed runs can resume")
+        run, inputs = self.store.get_run(run_id), ledger.inputs(run_id)
         if not run or not inputs or run["status"] not in {"interrupted", "incomplete", "failed", "cancelled"}:
             raise ValueError("Only a stopped run with saved inputs can resume")
         latest = self.store.latest_run(run["conversation_id"])
-        if latest is None or latest["id"] != run_id:
+        if latest is None:
             raise ValueError("Resume from the thread's latest run")
-        uncertain = self.ledger.uncertain_steps(run_id)
+        if latest["id"] != run_id:
+            task_id = inputs.get("task_id")
+            latest_inputs = ledger.inputs(latest["id"]) or {}
+            if (not task_id or latest_inputs.get("task_id") == task_id or
+                    ledger.latest_task_run(task_id) != run_id):
+                raise ValueError("Resume from the thread's latest run")
+        uncertain = ledger.uncertain_steps(run_id)
         if uncertain:
             names = ", ".join(f"{item['name']} ({item['step_id']})" for item in uncertain[:5])
             raise ValueError("A previous action has an unknown outcome; inspect the workspace and resolve "
@@ -754,7 +766,8 @@ class Runtime:
                                    budget=1_200_000 if self.ledger else MAX_CONTEXT_CHARS)
         run_inputs = self.ledger.inputs(run_id) if self.ledger else None
         if run_inputs and run_inputs.get("parent_id"):
-            context.append({"role": "user", "content": content})
+            if not context or context[-1].get("role") != "user" or context[-1].get("content") != content:
+                context.append({"role": "user", "content": content})
         context[0]["content"] += "\n" + BLOCKER_RECOVERY_GUIDANCE
         if self.auto_memory:
             try:
@@ -813,8 +826,13 @@ class Runtime:
 
         async def run_member(member):
             name, profile = member["name"], member["config"]
-            fallback = config.get("member_fallback") or {}
-            provider_id = profile.get("provider") or fallback.get("provider") or default_provider.provider_id
+            fallback = config.get("member_fallback")
+            if not fallback:
+                workspace_provider = getattr(self, "provider", None)
+                get_workspace_profile = getattr(workspace_provider, "get_profile", None)
+                workspace_default = get_workspace_profile() if callable(get_workspace_profile) else {}
+                fallback = {"provider": workspace_default.get("id"), "model": workspace_default.get("model")}
+            provider_id = profile.get("provider") or fallback.get("provider")
             model = profile.get("model")
             if not profile.get("provider"):
                 model = model or fallback.get("model")
@@ -824,8 +842,11 @@ class Runtime:
                             if value is not None]
             if explicit_web:  # Either side can turn web off; a member profile cannot re-enable it.
                 member_config["allow_web"] = all(explicit_web)
-            member_config["budgets"] = budgets_for("chat", {**config.get("budgets", {}),
-                                                               **profile.get("budgets", {})})
+            member_budgets = budgets_for("chat", {**config.get("budgets", {}), **profile.get("budgets", {})})
+            run_caps = config.get("run_budget_caps", config["budgets"])
+            member_config["budgets"] = {key: min(value, run_caps[key]) if key in run_caps else value
+                                         for key, value in member_budgets.items()}
+            member_config["run_budget_caps"] = run_caps
             member_config["allow_writes"] = False
             messages = [{"role": "system", "content":
                          str(profile.get("instructions", "")) +
@@ -834,10 +855,11 @@ class Runtime:
                          BLOCKER_RECOVERY_GUIDANCE},
                         {"role": "user", "content": content}]
             self._event(run_id, "agent_started", {"agent": name})
-            answer = await self._agent_loop(
-                run_id, conversation_id, provider, messages, agent=name, writable=False,
-                max_calls=min(2, member_config["budgets"]["tool_calls"]),
-                config=member_config, toolbox=self.toolbox)
+            async with asyncio.timeout(member_config["budgets"]["seconds"]):
+                answer = await self._agent_loop(
+                    run_id, conversation_id, provider, messages, agent=name, writable=False,
+                    max_calls=min(2, member_config["budgets"]["tool_calls"]),
+                    config=member_config, toolbox=self.toolbox)
             self._event(run_id, "agent_completed", {"agent": name})
             return name, answer
 
@@ -916,12 +938,13 @@ class Runtime:
             schemas = [item for item in schemas if item["function"]["name"] in keep]
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         calls_used = 0
+        member_key = (run_id, agent or "__run__")
         nudges = 0
         auto_checked = False
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
             response = await self._complete(run_id, provider,
-                                            self._context(run_id, messages, config, provider, schemas),
+                                            await self._context(run_id, messages, config, provider, schemas),
                                             schemas or None, config, "act", agent)
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
@@ -967,7 +990,7 @@ class Runtime:
                 assistant_message["tool_calls"] = tool_calls
             elif not assistant_message["content"].strip() and not truncated and not refused:
                 raise RuntimeError("Provider returned an empty assistant response")
-            recorded = _sanitize_json_value(assistant_message, 0) if self.ledger else assistant_message
+            recorded = _sanitize_json_value(assistant_message, 0)
             if self.ledger and recorded.get("tool_calls"):
                 for call in recorded["tool_calls"]:
                     name = call["function"]["name"]
@@ -1015,12 +1038,16 @@ class Runtime:
                 raw_arguments = function.get("arguments") if isinstance(function, dict) else None
                 calls_used += 1
                 used = self._tool_uses.get(run_id, 0)
-                if calls_used > max_calls or self.ledger and used >= config["budgets"]["tool_calls"]:
+                member_used = self._member_tool_uses.get(member_key, 0)
+                run_tool_limit = config.get("run_budget_caps", config["budgets"])["tool_calls"]
+                if (calls_used > max_calls or self.ledger and
+                        (used >= run_tool_limit or member_used >= config["budgets"]["tool_calls"])):
                     result = {"error": "Tool call limit reached"}
                     limit_refused = True
                 else:
                     if self.ledger:
                         self._tool_uses[run_id] = used + 1
+                        self._member_tool_uses[member_key] = member_used + 1
                     args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
@@ -1072,15 +1099,18 @@ class Runtime:
                 failed = isinstance(result, dict) and (
                     result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0
                 )
-                tool_status = "skipped" if not started else "failed" if failed else "done"
+                tool_status = ("skipped" if not started else "unknown" if result.get("outcome_unknown")
+                               else "failed" if failed else "done")
                 self._tool_result_event(run_id, agent, activity_id, call_id, name, result, output, tool_status,
                                         persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
                 if self.ledger and writable:
                     self._plan_event(run_id)
-            if calls_used >= max_calls or self.ledger and self._tool_uses.get(run_id, 0) >= config["budgets"]["tool_calls"]:
+            if (calls_used >= max_calls or self.ledger and
+                    (self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
+                     or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"])):
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
                 try:
-                    final = await self._complete(run_id, provider, self._context(run_id, messages, config, provider),
+                    final = await self._complete(run_id, provider, await self._context(run_id, messages, config, provider),
                                                  None, config, "summarize_budget", agent)
                 except ProviderError as exc:
                     if self.ledger:
@@ -1097,6 +1127,7 @@ class Runtime:
                     if self.ledger:
                         raise IncompleteRun("Tool call budget exhausted before a final answer")
                     raise RuntimeError("Provider returned an empty final answer after tool budget exhaustion")
+                final_content = _sanitize_text(final_content)
                 final_message = {"role": "assistant", "content": final_content[:MAX_ASSISTANT_CHARS]}
                 persisted = self._persist_message(conversation_id, final_message, agent)
                 self._event(run_id, "message", {"id": persisted.get("id") if isinstance(persisted, dict) else None,
@@ -1131,9 +1162,12 @@ class Runtime:
         """Run the approved check once for the unverified criteria and record it through the ledger.
 
         Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
+        ledger = self.ledger
+        if ledger is None:
+            return ""
         groups: dict[str, list[dict[str, Any]]] = {}
         for item in unverified:
-            command = self.ledger.criterion_command(run_id, item)
+            command = ledger.criterion_command(run_id, item)
             if command:
                 groups.setdefault(encode(command), []).append(item)
         if not groups:
@@ -1167,12 +1201,17 @@ class Runtime:
                 detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
             return ("The harness ran the verification check for " + ", ".join(ids) +
                     " and it failed" + (": " + detail if detail else "") + ".")
-        verified = [item["id"] for item in group if "verified" in self.ledger.check(
-            run_id, item["id"], result["step_id"], "Harness ran the bound verification check; it passed")]
+        verified = []
+        for item in group:
+            checked = await asyncio.to_thread(
+                ledger.check, run_id, item["id"], result["step_id"],
+                "Harness ran the bound verification check; it passed")
+            if "verified" in checked:
+                verified.append(item["id"])
         return ("The harness ran the verification check and it passed for " + ", ".join(verified) + "."
                 if verified else "")
 
-    def _context(self, run_id, messages, config, provider=None, tools=None):
+    async def _context(self, run_id, messages, config, provider=None, tools=None):
         if not self.ledger:
             return _bound_protocol_messages(messages)
         facts = self._receipts(run_id)
@@ -1204,13 +1243,7 @@ class Runtime:
             source_revision = None
             repository_fresh = True
             if task:
-                try:
-                    source_revision = git(task["repository"], "rev-parse", "--verify", "HEAD").strip()
-                    worktree_head = git(task["path"], "rev-parse", "--verify", "HEAD").strip()
-                    repository_fresh = (not git(task["path"], "status", "--porcelain", "--untracked-files=all", "--ignored").strip()
-                                        and worktree_head == source_revision == task.get("base"))
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    repository_fresh = False
+                source_revision, repository_fresh = await self._verification_snapshot(task)
             for memory in memory_events[-1]["data"]["memories"]:
                 if memory.get("source") == "repository_verification":
                     provenance = memory.get("provenance") or {}
@@ -1283,9 +1316,13 @@ class Runtime:
             self._event(run_id, "model_step", metadata)
             return response
         count = self._turns.get(run_id, 0)
-        if count >= config["budgets"]["model_turns"]:
+        member_key = (run_id, agent or "__run__")
+        member_count = self._member_turns.get(member_key, 0)
+        run_turn_limit = config.get("run_budget_caps", config["budgets"])["model_turns"]
+        if count >= run_turn_limit or member_count >= config["budgets"]["model_turns"]:
             raise IncompleteRun("Model turn budget exhausted")
         self._turns[run_id] = count + 1
+        self._member_turns[member_key] = member_count + 1
         step = self.ledger.begin_step(run_id, "model", phase, agent, {
             "model": provider.model, "provider": provider.provider_id, "context_chars": _serialized_size(messages)})
         self._event(run_id, "model_started", {
@@ -1327,6 +1364,22 @@ class Runtime:
         return _sanitize_json_value(args, 0)
 
     @staticmethod
+    def _mutating_targets(name, inputs):
+        if name == "run_command":
+            return None  # A command can touch any path in its workspace.
+        if name in {"write_file", "replace_text"}:
+            path = inputs.get("path")
+            return {path} if isinstance(path, str) else None
+        if name == "apply_patch":
+            paths = inputs.get("paths")
+            return set(paths) if isinstance(paths, list) and paths else None
+        return set()
+
+    @staticmethod
+    def _targets_overlap(first, second):
+        return first is None or second is None or bool(first.intersection(second))
+
+    @staticmethod
     def _skill_directory(skills):
         return "\nAvailable skills (load only when relevant): " + encode([
             {"id": item["id"], "title": item["title"], "description": item["description"][:160]} for item in skills])
@@ -1350,17 +1403,21 @@ class Runtime:
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
             latest = None
-            current_task = (self.ledger.inputs(run_id) or {}).get("task_id")
-            for origin in self.ledger.lineage(run_id)[:-1]:
-                if (self.ledger.inputs(origin) or {}).get("task_id") != current_task:
-                    continue  # A receipt from another workspace says nothing about this one.
-                for old in self.ledger.steps(origin):
-                    if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
-                        continue
-                    # An ordinary failure after a success (the edit was already in place) does not undo it;
-                    # only a person's not_applied resolution says the effect is missing.
-                    if old["status"] == "succeeded" or (old.get("result") or {}).get("resolution") == "not_applied":
-                        latest = old
+            prior_steps = [step for origin in self.ledger.task_lineage(run_id)[:-1]
+                           for step in self.ledger.steps(origin)]
+            for index, old in enumerate(prior_steps):
+                if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
+                    continue
+                targets = self._mutating_targets(old["name"], old["input"])
+                overwritten = any(
+                    later["status"] == "succeeded" and later["name"] in MUTATING_TOOLS and
+                    self._targets_overlap(targets, self._mutating_targets(later["name"], later["input"]))
+                    for later in prior_steps[index + 1:]
+                )
+                # A receipt is reusable only while no later successful mutation may have replaced its effect.
+                if (not overwritten and (old["status"] == "succeeded" or
+                                         (old.get("result") or {}).get("resolution") == "not_applied")):
+                    latest = old
             if latest is not None and latest["status"] == "succeeded":
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
@@ -1384,6 +1441,13 @@ class Runtime:
         step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
         verification_context = None
         verification_attempted = False
+        command_workspace = getattr(toolbox, "workspace", None) if name == "run_command" else None
+        command_digest_before = None
+        if command_workspace is not None:
+            try:
+                command_digest_before = await asyncio.to_thread(worktree_digest, command_workspace)
+            except OSError:
+                pass
         if verification_command:
             run_inputs = self.ledger.inputs(run_id) or {}
             task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
@@ -1391,9 +1455,11 @@ class Runtime:
                 before_revision, before_clean = await self._verification_snapshot(task)
                 command_id, key = self._verification_identity(task["repository_id"], verification_command,
                                                               run_inputs["config"].get("sandbox"))
-                verification_context = (task, command_id, key, before_revision, before_clean)
+                before_digest = await asyncio.to_thread(worktree_digest, task["path"])
+                verification_context = (task, command_id, key, before_revision, before_clean, before_digest)
         if name == "check_criterion":
-            result = self.ledger.check(run_id, args["criterion_id"], args["step_id"], args["note"][:400])
+            result = await asyncio.to_thread(self.ledger.check, run_id, args["criterion_id"], args["step_id"],
+                                             args["note"][:400])
         elif name == "workspace_status":
             offset = args.get("offset", 0)
             facts = self._receipts(run_id)
@@ -1426,16 +1492,32 @@ class Runtime:
                 result = {"error": _safe_error(exc)}
         result = _sanitize_json_value(result, 0)
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
+        unknown_command_outcome = False
+        if command_workspace is not None and failed:
+            try:
+                command_digest_after = await asyncio.to_thread(worktree_digest, command_workspace)
+            except OSError:
+                command_digest_after = None
+            unknown_command_outcome = (command_digest_before is None or command_digest_after is None
+                                       or command_digest_before != command_digest_after)
+            if unknown_command_outcome:
+                result["outcome_unknown"] = True
         if name == "run_verification" and verification_context:
             observed_at = datetime.datetime.now(datetime.timezone.utc)
-            task, command_id, key, revision, clean_before = verification_context
+            task, command_id, key, revision, clean_before, digest_before = verification_context
             completed = (result.get("command_completed") is True and type(result.get("returncode")) is int
                          and result["returncode"] < 128 and not result.get("timed_out") and not result.get("error"))
             passed = completed and result["returncode"] == 0
             observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
             after_revision, clean_after = await self._verification_snapshot(task)
             stable = clean_before and clean_after and revision == after_revision
+            try:
+                digest_after = await asyncio.to_thread(worktree_digest, task["path"])
+            except OSError:
+                digest_after = None
+            workspace_stable = digest_before is not None and digest_after == digest_before
             summary = {"command_id": command_id, "revision": revision,
+                "worktree_digest": digest_after, "workspace_stable": workspace_stable,
                 "outcome": ("passed" if passed else "failed") if completed else
                     ("timeout" if result.get("timed_out") else "infrastructure_error"),
                 **({"returncode": result["returncode"]} if completed else
@@ -1457,8 +1539,9 @@ class Runtime:
                 # One-step verify: the passing run is the real evidence for criteria bound to this check.
                 verified = []
                 for item in named:
-                    if item.get("check") and "error" not in self.ledger.check(
-                            run_id, item["id"], step, "Bound check passed (exit 0)"):
+                    checked = await asyncio.to_thread(self.ledger.check, run_id, item["id"], step,
+                                                       "Bound check passed (exit 0)") if item.get("check") else {}
+                    if item.get("check") and "error" not in checked:
                         verified.append(item["id"])
                 if verified:
                     result = {**result, "verified_criteria": verified}
@@ -1472,7 +1555,8 @@ class Runtime:
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
         else:
             receipt = result
-            self.ledger.finish_step(step, "failed" if failed else "succeeded", result)
+            self.ledger.finish_step(step, "unknown" if unknown_command_outcome else
+                                    "failed" if failed else "succeeded", result)
         return {**receipt, "step_id": step}
 
     async def _execute_tool(self, name: str, args: dict[str, Any], conversation_id: str, toolbox,
@@ -1587,6 +1671,8 @@ class Runtime:
             content = json.dumps(message, ensure_ascii=False)
         elif role == "tool":
             content = json.dumps(message, ensure_ascii=False)
+        if role in ("assistant", "assistant_tool_call") and isinstance(content, str):
+            content = _sanitize_text(content)
         return self.store.add_message(conversation_id, role, content, agent=agent)
 
     def _event(self, run_id: str, kind: str, data: dict[str, Any]) -> None:
@@ -1601,6 +1687,8 @@ class Runtime:
         self._run_skills.pop(run_id, None)
         self._turns.pop(run_id, None)
         self._tool_uses.pop(run_id, None)
+        self._member_turns = {key: value for key, value in self._member_turns.items() if key[0] != run_id}
+        self._member_tool_uses = {key: value for key, value in self._member_tool_uses.items() if key[0] != run_id}
         if self._active_conversations.get(conversation_id) == run_id:
             self._active_conversations.pop(conversation_id, None)
 
@@ -1668,8 +1756,8 @@ def _fallback_criteria(goal):
 
 def _safe_error(exc: Exception) -> str:
     if isinstance(exc, ProviderError):
-        return str(exc)[:500]
-    return (str(exc) or exc.__class__.__name__)[:500]
+        return _sanitize_text(str(exc))[:500]
+    return _sanitize_text(str(exc) or exc.__class__.__name__)[:500]
 
 
 async def _gather_fail_fast(*awaitables: Any) -> list[Any]:

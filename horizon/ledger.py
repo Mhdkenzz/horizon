@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .errors import RunBusyError
+from .coding import worktree_digest
 from .store import Store, _now
 
 SCHEMA = """
@@ -165,13 +166,21 @@ class Ledger:
                 if not latest or latest["id"] != expected_run_id:
                     raise ValueError("Continuation was not started because this conversation has a newer run")
             if parent_id:
-                parent = conn.execute("SELECT conversation_id FROM runs WHERE id=?", (parent_id,)).fetchone()
+                parent = conn.execute("SELECT r.conversation_id,i.task_id,i.goal FROM runs r "
+                                      "LEFT JOIN run_inputs i ON i.run_id=r.id WHERE r.id=?", (parent_id,)).fetchone()
                 if not parent or parent["conversation_id"] != conversation_id:
                     raise ValueError("Parent run must belong to the same conversation")
                 newest = conn.execute("SELECT id FROM runs WHERE conversation_id=? ORDER BY created_at DESC,rowid DESC "
                                       "LIMIT 1", (conversation_id,)).fetchone()
                 if newest and newest["id"] != parent_id:
-                    raise ValueError("Resume from the thread's latest run")
+                    newest_task = conn.execute("SELECT task_id FROM run_inputs WHERE run_id=?",
+                                               (newest["id"],)).fetchone()
+                    latest_task_run = conn.execute("SELECT run_id FROM run_inputs WHERE task_id=? "
+                                                   "ORDER BY rowid DESC LIMIT 1", (task_id,)).fetchone() if task_id else None
+                    if (not task_id or parent["task_id"] != task_id or
+                            newest_task and newest_task["task_id"] == task_id or
+                            not latest_task_run or latest_task_run["run_id"] != parent_id):
+                        raise ValueError("Resume from the thread's latest run")
             if parent_id and config.get("allow_writes", True):
                 # Any writable continuation must wait for an unresolved mutation in its own workspace.
                 chain, cursor = [], parent_id
@@ -213,8 +222,11 @@ class Ledger:
                 conn.execute("INSERT INTO messages VALUES (?, ?, 'user', ?, NULL, ?)",
                              (str(uuid.uuid4()), conversation_id, goal, now))
             else:
-                origin = conn.execute("SELECT r.mode, i.task_id FROM runs r LEFT JOIN run_inputs i ON i.run_id=r.id "
+                origin = conn.execute("SELECT r.mode, i.task_id, i.goal FROM runs r LEFT JOIN run_inputs i ON i.run_id=r.id "
                                       "WHERE r.id=?", (parent_id,)).fetchone()
+                if origin and goal != origin["goal"]:
+                    conn.execute("INSERT INTO messages VALUES (?, ?, 'user', ?, NULL, ?)",
+                                 (str(uuid.uuid4()), conversation_id, goal, now))
                 # A continuation keeps its parent's checklist (and each criterion's own check) only when it
                 # works on the same task in the same mode and brings no checklist of its own.
                 if origin and origin["mode"] == mode and origin["task_id"] == task_id and not config.get("criteria"):
@@ -410,6 +422,12 @@ class Ledger:
         task = (self.inputs(run_id) or {}).get("task_id")
         return [origin for origin in self.lineage(run_id) if (self.inputs(origin) or {}).get("task_id") == task]
 
+    def latest_task_run(self, task_id):
+        with self.store._connection() as conn:
+            row = conn.execute("SELECT run_id FROM run_inputs WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                               (task_id,)).fetchone()
+        return row["run_id"] if row else None
+
     def begin_step(self, run_id, kind, name, agent, data, *, mutates=False):
         step_id, now = str(uuid.uuid4()), _now()
         def insert(conn):
@@ -457,7 +475,31 @@ class Ledger:
     def criteria(self, run_id):
         with self.store._connection() as conn:
             rows = [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
+            inputs = conn.execute("SELECT task_id FROM run_inputs WHERE run_id=?", (run_id,)).fetchone()
+            task = conn.execute("SELECT path FROM coding_tasks WHERE id=?", (inputs["task_id"],)).fetchone() \
+                if inputs and inputs["task_id"] else None
+            verified = any(row["status"] == "verified" for row in rows)
+            receipts = {}
+            if task and verified:
+                for row in rows:
+                    if row["status"] == "verified" and row.get("evidence"):
+                        evidence = conn.execute("SELECT result FROM run_steps WHERE id=? AND run_id=?",
+                                                (row["evidence"], run_id)).fetchone()
+                        if evidence and evidence["result"]:
+                            receipts[row["evidence"]] = json.loads(evidence["result"])
+        current_digest = None
+        if task and verified:
+            try:
+                current_digest = worktree_digest(task["path"])
+            except OSError:
+                pass
         for row in rows:
+            if row["status"] == "verified" and task:
+                receipt = receipts.get(row.get("evidence")) or {}
+                if (not current_digest or receipt.get("workspace_stable") is not True
+                        or receipt.get("worktree_digest") != current_digest):
+                    row["status"] = "stale"
+                    row["note"] = "Workspace changed since verification; verify again"
             command = row.pop("check_command", None)
             row["check"] = json.loads(command) if command else None
         return rows
@@ -565,7 +607,8 @@ class Ledger:
                 "SELECT rowid AS seq,* FROM run_steps WHERE id=? AND run_id=? AND status='succeeded'",
                 (step_id, run_id)
             ).fetchone()
-            inputs = conn.execute("SELECT r.mode FROM runs r WHERE r.id=?", (run_id,)).fetchone()
+            inputs = conn.execute("SELECT r.mode,i.task_id FROM runs r JOIN run_inputs i ON i.run_id=r.id "
+                                  "WHERE r.id=?", (run_id,)).fetchone()
             coding = inputs["mode"] == "coding"
             bound = bool(criterion["check_command"])
             if not step or step["kind"] != "tool" or ((coding or bound) and step["name"] != "run_verification"):
@@ -578,6 +621,16 @@ class Ledger:
                 saved["check"] = json.loads(saved["check_command"]) if saved.get("check_command") else None
                 if json.loads(step["input"]).get("command") != self.criterion_command(run_id, saved):
                     return {"error": "This step ran a different command from the check bound to this criterion"}
+            if inputs["task_id"]:
+                task = conn.execute("SELECT path FROM coding_tasks WHERE id=?", (inputs["task_id"],)).fetchone()
+                try:
+                    current_digest = worktree_digest(task["path"]) if task else None
+                    receipt = json.loads(step["result"]) if step["result"] else {}
+                except (OSError, ValueError, TypeError):
+                    current_digest, receipt = None, {}
+                if (not current_digest or receipt.get("workspace_stable") is not True
+                        or receipt.get("worktree_digest") != current_digest):
+                    return {"error": "Workspace changed since verification; run it again"}
             if coding and any(criterion_id in json.loads(row["input"]).get("criteria", []) for row in conn.execute(
                     "SELECT input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification'",
                     (run_id, step["seq"]))):

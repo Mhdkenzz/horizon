@@ -552,11 +552,15 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 if len(members) > 1:
                     needs_fallback = any(not profile.get("provider") for profile in profiles)
                     if needs_fallback:
-                        fallback_provider = selected_provider or (registry.get_profile().get("id") if registry else None)
-                        fallback_model = model if provider_id in (None, fallback_provider) else None
+                        fallback_provider = provider_id or config.get("provider") or workspace_choice.get("provider")
+                        if not fallback_provider and registry:
+                            fallback_provider = registry.get_profile().get("id")
+                        fallback_model = model if model and provider_id in (None, fallback_provider) else None
+                        if not fallback_model and config.get("provider") == fallback_provider:
+                            fallback_model = config.get("model")
                         if not fallback_model:
-                            fallback_model = next((choice["model"] for choice in (thread_choice, workspace_choice)
-                                                   if choice.get("provider") == fallback_provider and choice.get("model")), None)
+                            fallback_model = (workspace_choice.get("model")
+                                              if workspace_choice.get("provider") == fallback_provider else None)
                         config["member_fallback"] = {"provider": fallback_provider, "model": fallback_model}
                     # Group members keep their own provider/model. Pick an explicitly
                     # configured member for run-level planning so an unrelated global

@@ -285,7 +285,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         return {"deleted": True}
 
     @app.get("/api/runs/{run_id}")
-    async def run_detail(run_id: str):
+    def run_detail(run_id: str):
         ident = valid_id(run_id)
         detail = ledger.detail(ident)
         if detail is None:
@@ -334,7 +334,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(409, str(exc)) from None
 
     @app.get("/api/conversations/{conversation_id}/runs")
-    async def conversation_runs(conversation_id: str, limit: int = 50):
+    def conversation_runs(conversation_id: str, limit: int = 50):
         conversation_id = valid_id(conversation_id)
         if store.get_conversation(conversation_id) is None:
             raise HTTPException(404, "Conversation not found")
@@ -381,7 +381,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/runs/{run_id}/coverage")
-    async def coverage(run_id: str):
+    def coverage(run_id: str):
         run_id = valid_id(run_id)
         if store.get_run(run_id) is None:
             raise HTTPException(404, "Run not found")

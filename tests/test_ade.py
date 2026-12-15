@@ -253,6 +253,9 @@ def test_coding_accept_requires_review_digest_and_uses_verified_worktree(tmp_pat
         detail = finish(client, run)
         assert detail["run"]["status"] == "completed", detail
         assert detail["criteria"][0]["status"] == "verified" and detail["criteria"][0]["evidence"]
+        verification = next(step for step in detail["steps"] if step["name"] == "run_verification"
+                            and step["status"] == "succeeded")
+        assert verification["result"]["worktree_digest"] and verification["result"]["workspace_stable"] is True
         assert "a - b" in (repo / "calc.py").read_text()
         resource = f"/api/coding/tasks/{task['id']}"
         review = client.get(resource + "/review").json()
@@ -262,6 +265,7 @@ def test_coding_accept_requires_review_digest_and_uses_verified_worktree(tmp_pat
         file = Path(task["path"]) / "calc.py"
         saved = file.read_text()
         file.write_text(saved + "\n# An out-of-band edit\n")
+        assert client.get(f"/api/runs/{run}").json()["criteria"][0]["status"] == "stale"
         assert client.post(resource + "/decision", json={"decision": "accepted", "digest": review["digest"]}).status_code == 409
         file.write_text(saved)
         decision = client.post(resource + "/decision", json={"decision": "accepted", "digest": review["digest"]})
