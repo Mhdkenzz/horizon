@@ -12,6 +12,17 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 
+def _min_gain(text):
+    import math
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value) or not 0 <= value < 1:
+        raise argparse.ArgumentTypeError("min-gain must be a finite number with 0 <= value < 1")
+    return value
+
+
 def subcommands(parser, names):
     actions = parser.add_subparsers(dest="action", required=True)
     return {name: actions.add_parser(name) for name in names.split()}
@@ -92,6 +103,24 @@ def parser():
                                 help="Do not seed the memories tasks define, to measure what memory adds")
     actions["compare"].add_argument("baseline", help="Earlier JSON report")
     actions["compare"].add_argument("report", help="Later JSON report")
+    actions = subcommands(groups.add_parser("skills", help="Eval-gate learned skills (runs in this process)"),
+                          "list gate")
+    for action in actions.values():
+        action.add_argument("--db", help="Database file (default: HORIZON_DB or the standard location)")
+    actions["gate"].add_argument("skill", help="Skill id or exact name")
+    actions["gate"].add_argument("--target", required=True, metavar="PROVIDER:MODEL", help="Model to evaluate with")
+    actions["gate"].add_argument("--suite", help="Built-in suite name or suite JSON file (default core)")
+    actions["gate"].add_argument("--tags", nargs="+", default=["easy"], metavar="TAG", help="Only tasks with these tags")
+    actions["gate"].add_argument("--repeat", type=int, default=5,
+                                 help="Attempts per task and run (default 5; more repeats make a lucky pass less likely)")
+    actions["gate"].add_argument("--jobs", type=int, default=1)
+    actions["gate"].add_argument("--baseline", help="Cached without-skill report.json for this target; skips that run")
+    actions["gate"].add_argument("--min-gain", type=_min_gain, default=0.0,
+                                 help="Pass-rate gain that must be exceeded, 0 <= value < 1")
+    actions["gate"].add_argument("--min-extra-passes", type=int, default=2,
+                                 help="Passing attempts the skill must add over the baseline, as a noise margin")
+    actions["gate"].add_argument("--max-regressions", type=int, default=0, help="Tasks allowed to get worse")
+    actions["gate"].add_argument("--provider-timeout", type=int)
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
     actions["draft"].add_argument("message", help="Task text, or - to read stdin")
     actions["draft"].add_argument("--provider")
@@ -125,9 +154,12 @@ def parser():
     options(actions["update"], "id content")
     options(actions["delete"], "id")
     actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause")
-    actions["list"].add_argument("--status", choices=("draft", "active", "paused"))
+    actions["list"].add_argument("--status", choices=("draft", "active", "paused", "rejected"))
     for action in ("show", "edit", "activate", "pause"):
         options(actions[action], "id")
+    actions["activate"].add_argument("--force", action="store_true",
+                                     help="Activate a draft or rejected skill that has not passed the eval gate "
+                                          "(recorded on the skill)")
     for flag in ("title", "description", "instructions"):
         actions["edit"].add_argument(f"--{flag}")
         actions["create"].add_argument(f"--{flag}", required=True)
@@ -356,6 +388,8 @@ def dispatch(client, args):
             return client.call("POST", "skills", fields(args, "title description instructions"))
         changes = fields(args, "title description instructions") if action == "edit" else {
             "status": "active" if action == "activate" else "paused"}
+        if action == "activate" and args.force:
+            changes["force"] = True
         return client.call("PATCH", f"skills/{ident}", changes)
     if group == "repo":
         if action == "list":
@@ -425,6 +459,37 @@ def run_eval(args):
     return 0
 
 
+def run_skills(args):
+    """List skills with their last gate result, or gate one against an eval suite. No server needed."""
+    import asyncio
+    import os
+
+    from .api import state_root
+    from .store import Store
+    store = Store(args.db or os.environ.get("HORIZON_DB") or state_root() / "dev-v1.sqlite3")
+    if args.action == "list":
+        for skill in store.list_skills():
+            gate = json.loads(skill["gate"]) if skill.get("gate") else None
+            note = f"  gate: {gate['decision']} ({gate['reason']})" if gate else ""
+            _print(f"{skill['id']}  {skill['status']:<8}  {skill['title']}{note}")
+        return 0
+    from .evaluation import load_suite
+    from .skillgate import gate_skill
+    try:
+        result = asyncio.run(gate_skill(store, args.skill, load_suite(args.suite), args.target, tags=args.tags,
+                                        repeat=args.repeat, jobs=args.jobs, baseline=args.baseline,
+                                        min_gain=args.min_gain, max_regressions=args.max_regressions,
+                                        min_extra_passes=args.min_extra_passes,
+                                        provider_timeout=args.provider_timeout))
+    except (ValueError, OSError) as exc:
+        print(f"horizon: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    _print(f"{result['decision']}: {result['reason']}")
+    return 0 if result["decision"] == "activated" else 1
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # Plain messages may not fit a narrow console encoding.
         if hasattr(stream, "reconfigure"):
@@ -436,6 +501,8 @@ def main(argv=None):
         return 0
     if args.group == "eval":
         return run_eval(args)
+    if args.group == "skills":
+        return run_skills(args)
     try:
         client = Client(args.url)
         with client.http:
