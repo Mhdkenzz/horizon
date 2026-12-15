@@ -56,6 +56,14 @@ def test_draft_plan_returns_editable_criteria_without_starting_a_run(tmp_path):
         assert client.get("/api/conversations").json()["conversations"] == []
 
 
+def test_draft_plan_validates_provider_and_model_types(tmp_path):
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text("[]"))),
+                     base_url="http://127.0.0.1") as client:
+        for field in ("provider", "model"):
+            response = client.post("/api/plan/draft", json={"content": "Plan this", field: {"invalid": True}})
+            assert response.status_code == 422
+
+
 def test_criterion_bound_to_its_own_check_needs_that_check(tmp_path, repo, bubblewrap):  # noqa: F811
     (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a + b\n")
     import subprocess

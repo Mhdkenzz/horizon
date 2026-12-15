@@ -3,11 +3,15 @@ import json
 import subprocess
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-from horizon.api import _stream_run_events, create_app
+from horizon.api import _memory_timestamp, _stream_run_events, create_app
 from horizon.ledger import Ledger
+from horizon.providers import ProviderError
+from horizon.runtime import RunBusyError
 from horizon.store import Store
 
 
@@ -388,6 +392,94 @@ def test_request_validation_and_payload_limit(tmp_path):
     assert client.post("/api/memories", json={"content": "x", "scope": "private"}).status_code == 422
     assert client.post("/api/memories", json={"content": "x", "kind": []}).status_code == 422
     assert client.post("/api/memories", content=b"x" * 1_000_001, headers={"Content-Type": "application/json"}).status_code == 413
+    assert client.post("/api/conversations", content=b"NaN", headers={"Content-Type": "application/json"}).status_code == 400
+
+
+def test_git_timeouts_are_handled_by_memory_endpoints(tmp_path, monkeypatch):
+    client, app = setup_client(tmp_path)
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.name", "Horizon Test"], check=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.email", "test@localhost"], check=True)
+    (repository / "README.md").write_text("ready\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repository), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repository), "commit", "-qm", "initial"], check=True)
+    registered = client.post("/api/repositories", json={"path": str(repository)}).json()["repository"]
+    checked = datetime.now(timezone.utc)
+    app.state.store.add_memory("Known repository fact", scope="project", repository_id=registered["id"],
+                               kind="fact", key="fact", checked_at=checked.isoformat(),
+                               expires_at=(checked + timedelta(days=1)).isoformat(), repo_revision="old")
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["git"], 20)
+
+    monkeypatch.setattr("horizon.api.git", timeout)
+    listed = client.get("/api/memories", params={"repository_id": registered["id"]})
+    assert listed.status_code == 200
+    assert listed.json()["memories"][0]["stale_reason"] == "dependency_unavailable"
+    saved = client.post("/api/memories", json={"content": "New fact", "kind": "fact", "key": "new",
+                                               "scope": "project", "repository_id": registered["id"]})
+    assert saved.status_code == 422 and "Could not resolve repository HEAD" in saved.json()["detail"]
+
+
+def test_start_run_maps_only_busy_runtime_errors_to_conflict(tmp_path):
+    client, app = setup_client(tmp_path)
+    conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+    runtime = app.state.runtime
+    for error, expected in ((ProviderError("provider unavailable"), 503),
+                            (RuntimeError("unexpected runtime failure"), 503),
+                            (RunBusyError("A run is already active for this conversation"), 409)):
+        async def fail(*args, _error=error, **kwargs):
+            raise _error
+        runtime.start = fail
+        response = client.post(f"/api/conversations/{conversation}/runs", json={"content": "hello"})
+        assert response.status_code == expected
+
+
+def test_missing_run_resume_is_not_found(tmp_path):
+    client, _ = setup_client(tmp_path)
+    missing = "00000000-0000-0000-0000-000000000001"
+    assert client.post(f"/api/runs/{missing}/resume").status_code == 404
+
+
+def test_memory_timestamp_timezone_overflow_is_validation_error():
+    with pytest.raises(HTTPException) as error:
+        _memory_timestamp("0001-01-01T00:00:00+23:59", "checked_at")
+    assert error.value.status_code == 422
+
+
+def test_cleanup_rejects_non_finite_days(tmp_path, monkeypatch):
+    async def infinite_body(request):
+        return {"days": float("inf")}
+
+    monkeypatch.setattr("horizon.api._body", infinite_body)
+    client, _ = setup_client(tmp_path)
+    response = client.post("/api/coding/cleanup", content="{}", headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+
+
+def test_codex_closes_when_runtime_shutdown_fails(tmp_path):
+    runtime = FakeRuntime(Store(tmp_path / "shutdown.sqlite"))
+
+    async def fail_close():
+        raise RuntimeError("runtime close failed")
+
+    runtime.close = fail_close
+
+    class Codex:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    registry = FakeRegistry()
+    registry.codex = Codex()
+    app = create_app(tmp_path / "shutdown.sqlite", tmp_path / "workspace", registry=registry, runtime=runtime)
+    with pytest.raises(RuntimeError, match="runtime close failed"):
+        with TestClient(app, base_url="http://127.0.0.1"):
+            pass
+    assert registry.codex.closed
 
 
 def test_expected_predecessor_requires_idempotency_request_id(tmp_path):

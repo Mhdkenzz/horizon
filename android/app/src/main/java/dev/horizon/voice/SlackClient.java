@@ -294,6 +294,10 @@ final class SlackClient {
             throw new RateLimit(Math.max(1, seconds) * 1000);
         }
         InputStream stream = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        if (stream == null) {
+            connection.disconnect();
+            throw new IllegalStateException("Slack returned HTTP " + code);
+        }
         String response;
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
             StringBuilder text = new StringBuilder();

@@ -41,6 +41,10 @@ class IncompleteRun(Exception):
     pass
 
 
+class RunBusyError(RuntimeError):
+    """A conversation already has a run in progress."""
+
+
 class Runtime:
     """Run provider turns in background tasks while persisting their visible activity."""
 
@@ -71,7 +75,7 @@ class Runtime:
             raise ValueError("content must be a non-empty string")
         active = self._active_conversations.get(conversation_id)
         if not (self.ledger and request_id) and active and self._is_running(active):
-            raise RuntimeError("A run is already active for this conversation")
+            raise RunBusyError("A run is already active for this conversation")
         selected = self._resolve_provider(provider_id, model)
         config = dict(config or {})
         if "memory_overrides" in config:

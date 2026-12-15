@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -277,6 +278,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         guard(request)
         try:
             run_id = valid_id(run_id)
+            if store.get_run(run_id) is None:
+                raise HTTPException(404, "Run not found")
             saved = (ledger.inputs(run_id) or {}).get("config") or {}
             name = saved.get("agent_profile") or saved.get("bound_agent")
             profile = load_agent(store, name) if name else None
@@ -284,6 +287,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
                 raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
             # A profile made read-only since the run started keeps its resumed runs read-only too.
             return {"run": runtime.resume(run_id, read_only=bool(profile) and profile.get("allow_writes") is False)}
+        except HTTPException:
+            raise
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
 
@@ -324,8 +329,13 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         goal = data.get("content")
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 100_000:
             raise HTTPException(422, "Provide the task text to plan")
+        provider_id, model = data.get("provider"), data.get("model")
+        if provider_id is not None and (not isinstance(provider_id, str) or len(provider_id) > 100):
+            raise HTTPException(422, "Invalid provider")
+        if model is not None and (not isinstance(model, str) or not model or len(model) > 300):
+            raise HTTPException(422, "Invalid model")
         try:
-            return await runtime.draft_criteria(goal, data.get("provider"), data.get("model"))
+            return await runtime.draft_criteria(goal, provider_id, model)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
@@ -407,6 +417,12 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         days = data.get("days", 7)
         if isinstance(days, bool) or not isinstance(days, (int, float)) or days < 0:
             raise HTTPException(422, "days must be a non-negative number")
+        try:
+            finite = math.isfinite(days)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise HTTPException(422, "days must be a finite non-negative number")
         return {"report": await git_action(workspaces.cleanup, days)}
 
     @app.post("/api/coding/tasks/{task_id}/decision")

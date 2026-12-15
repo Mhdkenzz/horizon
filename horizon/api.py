@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import subprocess
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -24,6 +25,7 @@ from .coding import Workspaces, git
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
+from .runtime import RunBusyError
 from .store import Store
 from .tools import Toolbox
 
@@ -75,9 +77,10 @@ def _memory_timestamp(value: Any, field: str) -> str:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             raise ValueError
-    except ValueError:
+        parsed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         raise HTTPException(422, f"{field} must be an ISO 8601 timestamp with a timezone") from None
-    return parsed.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return parsed.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 async def _body(request: Request) -> dict[str, Any]:
@@ -97,9 +100,13 @@ async def _body(request: Request) -> dict[str, Any]:
             raise HTTPException(413, "Request body too large")
         chunks.append(chunk)
     data = b"".join(chunks)
+
+    def reject_constant(value):
+        raise ValueError(f"Invalid JSON constant: {value}")
+
     try:
-        result = json.loads(data)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        result = json.loads(data, parse_constant=reject_constant)
+    except (ValueError, UnicodeDecodeError):
         raise HTTPException(400, "Invalid JSON") from None
     if not isinstance(result, dict):
         raise HTTPException(400, "JSON body must be an object")
@@ -199,17 +206,19 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if lease_task:
             lease_task.cancel()
         await asyncio.gather(monitor_task, *([lease_task] if lease_task else []), return_exceptions=True)
-        if runtime is not None:
-            tasks = list(getattr(runtime, "tasks", {}).values())
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if hasattr(runtime, "close"):
-                await runtime.close()
-        if codex:
-            await codex.close()
+        try:
+            if runtime is not None:
+                tasks = list(getattr(runtime, "tasks", {}).values())
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if hasattr(runtime, "close"):
+                    await runtime.close()
+        finally:
+            if codex:
+                await codex.close()
 
     app = FastAPI(title="Horizon", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.toolbox = store, toolbox
@@ -540,8 +549,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                                        provider_id=provider_id, **request_options)
             if hasattr(result, "__await__"):
                 result = await result
-        except RuntimeError:
+        except RunBusyError:
             raise HTTPException(409, "A run is already active for this conversation") from None
+        except ProviderError as exc:
+            raise HTTPException(503, str(exc)) from None
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, str(exc) or "Invalid run request") from None
         except HTTPException:
@@ -776,7 +787,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     record = next((repo_row for repo_row in workspaces.repositories() if repo_row["id"] == repo), None)
                     try:
                         revisions[repo] = git(record["path"], "rev-parse", "--verify", "HEAD").strip() if record else None
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
                         revisions[repo] = None
                 if not item.get("repo_revision"):
                     item["stale"], item["stale_reason"] = True, "unknown_revision"
@@ -865,7 +876,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                         raise HTTPException(422, "Commit source repository changes before recording a repository fact")
                 except HTTPException:
                     raise
-                except (OSError, ValueError):
+                except (OSError, ValueError, subprocess.TimeoutExpired):
                     raise HTTPException(422, "Could not resolve repository HEAD for fact") from None
         supersedes_id = _valid_id(body["supersedes_id"]) if body.get("supersedes_id") else None
         try:

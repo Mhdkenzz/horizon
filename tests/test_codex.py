@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sys
@@ -248,6 +249,99 @@ async def test_codex_rejects_api_key_auth_and_accepts_official_login(codex_regis
 
     monkeypatch.setattr(codex, "app_server", api_key_server)
     assert (await codex.describe(refresh=True))["connection"] == "sign_in"
+
+
+async def test_codex_describe_and_login_convert_unexpected_errors(codex_registry, monkeypatch):
+    codex = codex_registry.codex
+    monkeypatch.setattr(codex, "executable", lambda: "codex")
+
+    @asynccontextmanager
+    async def broken_server():
+        raise RuntimeError("protocol shape changed")
+        yield
+
+    monkeypatch.setattr(codex, "app_server", broken_server)
+    status = await codex.describe(refresh=True)
+    assert status["connection"] == "unavailable" and not status["configured"]
+
+    with pytest.raises(ProviderError, match="Could not complete Codex sign-in"):
+        await codex.start_login()
+    await codex._login
+    assert codex.login_status()["error"] == "Could not complete Codex sign-in. Try again."
+
+
+async def test_codex_rate_limit_does_not_disable_native_tools():
+    from horizon.codex import Codex
+
+    class RateLimited:
+        closed = False
+
+        async def request(self, method, params):
+            raise ProviderError("Codex usage limit reached")
+
+    codex = Codex({})
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    with pytest.raises(ProviderError, match="usage limit"):
+        await codex._native_turn(RateLimited(), [{"role": "user", "content": "hello"}], tools, "model")
+    assert codex._native is None
+
+
+async def test_codex_falls_back_on_explicit_dynamic_tools_unsupported(monkeypatch):
+    from horizon.codex import Codex
+
+    class Unsupported:
+        async def request(self, method, params):
+            raise ProviderError("Dynamic tools are unsupported by this app server")
+
+    codex = Codex({})
+    async def fallback(*args):
+        return {"role": "assistant", "content": "fallback", "tool_calls": []}
+
+    monkeypatch.setattr(codex, "_single_turn", fallback)
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    reply = await codex._native_turn(Unsupported(), [{"role": "user", "content": "hello"}], tools, "model")
+    assert reply["content"] == "fallback" and codex._native is False
+
+
+async def test_codex_reaper_rechecks_idle_state_after_acquiring_lock():
+    import time
+
+    from horizon.codex import Codex
+
+    class Server:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    codex = Codex({})
+    stale, current = Server(), Server()
+    codex._server = stale
+    codex._server_used = 0
+    await codex._server_lock.acquire()
+    reap = asyncio.create_task(codex._reap())
+    await asyncio.sleep(0)
+    codex._server, codex._server_used = current, time.monotonic()
+    codex._server_lock.release()
+    await reap
+    assert codex._server is current and not stale.closed and not current.closed
+
+
+async def test_codex_protocol_shape_errors_become_provider_errors(monkeypatch):
+    from horizon.codex import Codex
+
+    class MalformedServer:
+        async def request(self, method, params):
+            if method == "thread/start":
+                return {}
+            return {"account": {"type": "chatgpt"}}
+
+    codex = Codex({})
+    server = MalformedServer()
+    monkeypatch.setattr(codex, "_shared", lambda: asyncio.sleep(0, result=server))
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    with pytest.raises(ProviderError, match="invalid protocol response"):
+        await codex.complete([{"role": "user", "content": "hello"}], tools, "model", 5)
 
 
 def _queued_session(messages):

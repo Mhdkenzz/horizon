@@ -74,6 +74,9 @@ TOOL_REPLY = {
 def _rpc_error(error):
     # Provider errors can contain backend URLs, paths, and account details.
     message = str(error.get("message", "")).lower() if isinstance(error, dict) else ""
+    if ("dynamictools" in message or "dynamic tools" in message) and any(
+            term in message for term in ("unknown field", "unsupported", "not supported", "does not support")):
+        return ProviderError("Codex does not support Horizon dynamic tools.")
     if any(term in message for term in ("usage limit", "rate limit", "429", "quota")):
         return ProviderError("Codex usage limit reached. Check your allowance in Providers.")
     if any(term in message for term in ("unauthorized", "401", "refresh token", "sign in", "log in")):
@@ -81,6 +84,12 @@ def _rpc_error(error):
     if "model" in message and any(term in message for term in ("unsupported", "not supported", "not available", "access")):
         return ProviderError("The selected model is unavailable to this Codex account.")
     return ProviderError("Codex could not complete the request. Check your Codex connection in Providers.")
+
+
+def _dynamic_tools_unsupported(error):
+    message = str(error).lower().replace("_", " ")
+    return ("dynamictool" in message or "dynamic tool" in message) and any(
+        term in message for term in ("unsupported", "not supported", "does not support", "unknown field"))
 
 
 class AppServer:
@@ -331,10 +340,10 @@ class Codex:
             workdir.cleanup()
 
     async def _reap(self):
-        if self._server is None or any(session.busy for session in self._sessions):
-            return
-        if time.monotonic() - self._server_used >= SERVER_TTL:
-            async with self._server_lock:
+        async with self._server_lock:
+            if self._server is None or any(session.busy for session in self._sessions):
+                return
+            if time.monotonic() - self._server_used >= SERVER_TTL:
                 await self._discard_server()
 
     def _in_background(self, coroutine):
@@ -349,34 +358,39 @@ class Codex:
             if not refresh and self.status and time.monotonic() - self._status_at < STATUS_TTL:
                 return self.status
             previous = self.status
-            status = self._profile()
-            if not self.executable():
-                status.update(connection="missing", detail="Install Codex CLI on the Horizon server.")
-            else:
-                try:
-                    async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
-                        account = await server.request("account/read", {"refreshToken": False})
-                        if (account.get("account") or {}).get("type") == "chatgpt":
-                            status = self._profile(connected=True)
-                            try:
-                                async with asyncio.timeout(12):
-                                    await self._catalog(server, status)
-                            except (ProviderError, TimeoutError):
-                                pass
-                            try:
-                                async with asyncio.timeout(8):
-                                    limits = await server.request("account/rateLimits/read")
-                                status["usage"] = _rate_windows(limits)
-                            except (ProviderError, TimeoutError):
-                                pass
-                        else:
-                            status.update(connection="sign_in", detail="Connect your ChatGPT account to use Codex.")
-                except (ProviderError, TimeoutError):
-                    if not status["configured"]:
-                        if previous.get("configured"):
-                            status = {**previous, "detail": "ChatGPT connected. The latest Codex check did not finish."}
-                        else:
-                            status.update(connection="unavailable", detail="Could not reach the local Codex app server.")
+            try:
+                status = self._profile()
+                if not self.executable():
+                    status.update(connection="missing", detail="Install Codex CLI on the Horizon server.")
+                else:
+                    try:
+                        async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
+                            account = await server.request("account/read", {"refreshToken": False})
+                            if (account.get("account") or {}).get("type") == "chatgpt":
+                                status = self._profile(connected=True)
+                                try:
+                                    async with asyncio.timeout(12):
+                                        await self._catalog(server, status)
+                                except (ProviderError, TimeoutError):
+                                    pass
+                                try:
+                                    async with asyncio.timeout(8):
+                                        limits = await server.request("account/rateLimits/read")
+                                    status["usage"] = _rate_windows(limits)
+                                except (ProviderError, TimeoutError):
+                                    pass
+                            else:
+                                status.update(connection="sign_in", detail="Connect your ChatGPT account to use Codex.")
+                    except (ProviderError, TimeoutError):
+                        if not status["configured"]:
+                            if previous.get("configured"):
+                                status = {**previous, "detail": "ChatGPT connected. The latest Codex check did not finish."}
+                            else:
+                                status.update(connection="unavailable", detail="Could not reach the local Codex app server.")
+            except Exception as exc:
+                log.warning("Could not describe Codex provider (%s)", type(exc).__name__)
+                status = {"configured": False, "models": [], "model": "", "model_details": {},
+                          "connection": "unavailable", "detail": "Could not reach the local Codex app server."}
             if self.status is previous:
                 self._save_status(status)
             return self.status
@@ -463,13 +477,15 @@ class Codex:
             # The kept-open server read the old sign-in; the next turn starts one with the new one.
             async with self._server_lock:
                 await self._discard_server()
-        except (ProviderError, TimeoutError) as exc:
-            self._login_error = str(exc) if isinstance(exc, ProviderError) else "Codex sign-in expired. Try again."
+        except Exception as exc:
+            self._login_error = (str(exc) if isinstance(exc, ProviderError) else
+                                 "Codex sign-in expired. Try again." if isinstance(exc, TimeoutError) else
+                                 "Could not complete Codex sign-in. Try again.")
             if not ready.done():
                 ready.set_exception(ProviderError(self._login_error))
         finally:
             if not ready.done():
-                ready.cancel()
+                ready.set_exception(ProviderError("Codex sign-in ended before returning a URL."))
             self._login_url = None
 
     async def complete(self, messages, tools, model, timeout):
@@ -487,6 +503,8 @@ class Codex:
                 async with self._server_lock:
                     await self._discard_server()
             raise
+        except (KeyError, TypeError):
+            raise ProviderError("Codex returned an invalid protocol response") from None
 
     def _thread_params(self, instructions, model):
         params = {
@@ -513,8 +531,8 @@ class Codex:
             params["dynamicTools"] = [_dynamic_tool(tool) for tool in tools]
             try:
                 thread = await server.request("thread/start", params)
-            except ProviderError:
-                if self._native:
+            except ProviderError as exc:
+                if not _dynamic_tools_unsupported(exc):
                     raise
                 # Older Codex builds refuse Horizon's tools; they still answer in the JSON reply format.
                 reply = await self._single_turn(server, messages, tools, model)

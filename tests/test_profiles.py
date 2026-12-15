@@ -123,6 +123,28 @@ def test_text_tool_calls_are_recovered(content, expected, rest):
     assert remaining == rest and all(call["type"] == "function" and call["id"] for call in calls)
 
 
+def test_text_tool_call_parser_bounds_and_handles_deep_json():
+    nested = "[" * 5_000 + "0" + "]" * 5_000
+    assert parse_text_tool_calls(nested, TOOLS) == ([], nested)
+    oversized = '{"name":"read_file","arguments":{}}' + " " * 100_000
+    assert parse_text_tool_calls(oversized, TOOLS) == ([], oversized)
+
+
+def test_text_tool_call_parser_keeps_calls_inside_invalid_or_truncated_lists():
+    call = '{"name": "read_file", "arguments": {"path": "a"}}'
+    for content in ("[" + call + ",]", "[" + call):
+        calls, _ = parse_text_tool_calls(content, TOOLS)
+        assert [item["function"]["name"] for item in calls] == ["read_file"]
+
+
+def test_text_tool_call_parser_is_linear_on_malformed_input():
+    import time
+    started = time.monotonic()
+    for content in ("[1," * 33_000 + "x", '[{"a":' * 16_000 + "x", "[" * 99_000, "{" * 99_000):
+        parse_text_tool_calls(content, TOOLS)
+    assert time.monotonic() - started < 5
+
+
 @pytest.mark.parametrize("content", [
     "Done. The fix is in calc.py.",
     'The config looks like {"name": "read_file", "arguments": {"path": "x"}} in the docs.',  # JSON inside prose.

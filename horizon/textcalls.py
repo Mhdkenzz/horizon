@@ -21,6 +21,35 @@ _QUOTED = re.compile(r"(```|~~~).*?(?:\1|\Z)|`[^`\n]+`", re.DOTALL)
 _LEAD_IN = re.compile(r"(?i)\b(for example|for instance|e\.g\.?|example|examples|such as|like this|looks like)\b[^\n]*:\s*$")
 _DOUBLE_QUOTED = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
 MAX_TEXT_CALLS = 8
+MAX_TEXT_CALL_INPUT = 100_000
+
+
+def _container_end(text: str, start: int) -> tuple[int | None, list[int]]:
+    """End of the balanced container at start (None if it never closes), and where its direct children open."""
+    stack, children = [text[start]], []
+    quoted = escaped = False
+    for index in range(start + 1, len(text)):
+        character = text[index]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+        elif character == '"':
+            quoted = True
+        elif character in "[{":
+            if len(stack) == 1:
+                children.append(index)
+            stack.append(character)
+        elif character in "]}":
+            if not stack or (stack[-1], character) not in (("[", "]"), ("{", "}")):
+                return None, children
+            stack.pop()
+            if not stack:
+                return index + 1, children
+    return None, children
 
 
 def _objects(text: str) -> list[Any]:
@@ -33,8 +62,21 @@ def _objects(text: str) -> list[Any]:
             break
         try:
             value, end = decoder.raw_decode(text, start)
-        except ValueError:
-            index = start + 1
+        except (ValueError, RecursionError) as exc:
+            # One linear pass: skip the bad container, keeping any valid direct children
+            # (e.g. a call inside a list with a trailing comma). Rescanning every inner
+            # bracket is quadratic.
+            end, children = _container_end(text, start)
+            if not isinstance(exc, RecursionError):
+                for child in children:
+                    try:
+                        value, _ = decoder.raw_decode(text, child)
+                    except (ValueError, RecursionError):
+                        continue
+                    found.append(value)
+            if end is None:
+                break
+            index = end
             continue
         found.append(value)
         index = end
@@ -51,7 +93,7 @@ def _call(value: Any) -> tuple[str, dict[str, Any]] | None:
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
     if arguments is None and set(value) <= {"name", "tool", "tool_name"}:
         arguments = {}
@@ -85,6 +127,8 @@ def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict
     """Return (OpenAI-style tool calls, the remaining text). No calls means the content stands as written."""
     if not isinstance(content, str) or not content.strip():
         return [], content
+    if len(content) > MAX_TEXT_CALL_INPUT:
+        return [], content
     exposed = set(tools)
     quoted = [match.span() for pattern in (_QUOTED, _DOUBLE_QUOTED) for match in pattern.finditer(content)]
     tagged = []
@@ -104,7 +148,7 @@ def parse_text_tool_calls(content: str, tools: Iterable[str]) -> tuple[list[dict
                 try:
                     envelope = json.loads(payload)
                     values = envelope if isinstance(envelope, list) else [envelope]
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
             found = _calls(values)[:MAX_TEXT_CALLS - len(calls)]
             found = [call for call in found if call[0] in exposed]
