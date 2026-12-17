@@ -25,13 +25,13 @@ SMALL_MODEL_GUIDANCE = (
 
 # The few coding tools a small model needs; every extra schema costs it context and turns.
 SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch",
-                     "run_verification", "check_criterion")
+                     "run_verification", "check_criterion", "load_skill")
 
 # Every tool name a run can expose; tools_allow may only name these.
 KNOWN_TOOLS = frozenset({
     "list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch", "run_verification",
     "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
-    "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open"})
+    "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
           "instructions", "stop_nudges", "idle_timeout", "keep_alive", "tools_allow"}
@@ -51,7 +51,7 @@ class ModelProfile:
     budgets: dict[str, dict[str, int]] = field(default_factory=dict)  # Defaults per mode, under user overrides.
     instructions: str = ""  # Extra system-prompt guidance.
     stop_nudges: int = 2  # Times a coding run may be sent back to work when it stops with criteria unverified.
-    tools_allow: tuple[str, ...] | None = None  # Coding runs expose and accept only these tools; None keeps all.
+    tools_allow: tuple[str, ...] | None = None  # None keeps every tool permitted by the run.
 
     def budgets_for(self, mode: str) -> dict[str, int]:
         return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))

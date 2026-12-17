@@ -13,6 +13,7 @@ import pytest
 from horizon.coding import CodingTools, Workspaces, git, worktree_digest
 from horizon.ledger import Ledger, budgets_for, encode
 from horizon.providers import Provider, ProviderError, ProviderRegistry
+from horizon.run_policy import RunPolicy
 from horizon.runtime import IncompleteRun, Runtime
 from horizon.store import Store
 from horizon.tools import Toolbox
@@ -204,7 +205,8 @@ def test_a3_budget_summaries_and_provider_errors_are_redacted_before_persistence
     run = ledger.start(conversation, "ollama", "m", "chat", "summarize", config)["id"]
     runtime = Runtime(store, Toolbox(tmp_path), SummaryProvider(), auto_memory=False)
     asyncio.run(runtime._agent_loop(run, conversation, runtime.provider, [{"role": "user", "content": "go"}],
-                                    agent=None, writable=True, max_calls=1, config=config,
+                                    agent=None, writable=True, max_calls=1,
+                                    config={**config, "_policy": RunPolicy.for_run("chat", None, config)},
                                     toolbox=runtime.toolbox))
     persisted = json.dumps({"messages": store.messages(conversation), "events": store.events(run)})
     assert secret not in persisted
@@ -331,7 +333,8 @@ def test_a7_member_tool_limits_are_bounded_by_run_cap_and_independent_per_member
             "provider": "ollama", "model": "m"}, "agent_profiles": member_profiles}
         run = ledger.start(conversation, "ollama", "m", "chat", "Discuss", config)["id"]
         try:
-            await runtime._run_profile_group(run, conversation, "Discuss", provider, [], config)
+            await runtime._run_profile_group(run, conversation, "Discuss", provider,
+                                             {**config, "_policy": RunPolicy.for_run("chat", None, config)})
         except IncompleteRun:
             pass  # A refused call at the run-wide limit correctly makes the group incomplete.
         started = [event for event in store.events(run) if event["kind"] == "tool_started"]
@@ -391,14 +394,13 @@ def test_a9_model_discovery_has_a_total_deadline_even_when_response_keeps_progre
 
 
 def test_a10_prompt_freshness_git_checks_run_off_the_event_loop(tmp_path, repository, monkeypatch):
-    import horizon.runtime as runtime_module
+    import horizon.runtime_verification as runtime_module
 
     store, ledger, workspaces, task = _task_context(tmp_path, repository)
     conversation = store.create_conversation(mode="coding")["id"]
     budgets = budgets_for("coding", {})
     run = ledger.start(conversation, "ollama", "m", "coding", "inspect", {"budgets": budgets},
                        task_id=task["id"])["id"]
-    store.add_event(run, "memory_retrieved", {"memories": [{"id": "m1", "kind": "note", "content": "fact"}]})
     runtime = Runtime(store, Toolbox(tmp_path), ScriptedProvider(lambda *_: text()),
                       workspaces=workspaces, auto_memory=False)
     main_thread = threading.get_ident()
@@ -410,7 +412,9 @@ def test_a10_prompt_freshness_git_checks_run_off_the_event_loop(tmp_path, reposi
         return original_git(*args, **kwargs)
 
     monkeypatch.setattr(runtime_module, "git", tracked_git)
-    asyncio.run(runtime._context(run, [{"role": "user", "content": "inspect"}], {"budgets": budgets}))
+    config = {"budgets": budgets, "_policy": RunPolicy.for_run("coding", task["id"], {"budgets": budgets}),
+              "_verification_memory": [{"id": "m1", "key": "k", "kind": "note", "content": "fact"}]}
+    asyncio.run(runtime._context(run, [{"role": "user", "content": "inspect"}], config))
     assert len(calls) == 3 and all(thread_id != main_thread for thread_id in calls)
 
 

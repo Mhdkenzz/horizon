@@ -1,0 +1,644 @@
+"""Tool registry, argument validation, dispatch and evidence receipts."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import json
+import logging
+import re
+from typing import Any
+
+from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
+from .coding import CodingTools, schema, worktree_digest
+from .ledger import MUTATING_TOOLS, encode
+from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
+from .store import skill_gate_valid, skill_hash
+
+
+MAX_TOOL_OUTPUT_CHARS = 4_000
+
+
+SKILL_PAGE_SIZE = 6
+
+
+def _patch_path(header):
+    """Decode a unified-diff file header path, including Git's C-style quoting, without the a/ b/ prefix."""
+    header = header.rstrip("\n")
+    if header.startswith('"'):
+        raw, index = bytearray(), 1
+        escapes = {"n": 10, "t": 9, '"': 34, "\\": 92, "a": 7, "b": 8, "f": 12, "r": 13, "v": 11}
+        while index < len(header) and header[index] != '"':
+            char = header[index]
+            if char == "\\" and index + 1 < len(header):
+                following = header[index + 1]
+                if following in "01234567" and re.fullmatch(r"[0-7]{3}", header[index + 1:index + 4] or ""):
+                    raw.append(int(header[index + 1:index + 4], 8))
+                    index += 4
+                    continue
+                raw.append(escapes.get(following, ord(following) if ord(following) < 128 else 63))
+                index += 2
+                continue
+            raw.extend(char.encode("utf-8"))
+            index += 1
+        try:
+            header = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    else:
+        header = header.split("\t", 1)[0].strip()
+    if header == "/dev/null" or not header:
+        return None
+    return header[2:] if header[:2] in ("a/", "b/") else header
+
+
+_READ_ONLY_WEB_WARNED = False
+
+
+WEB_TOOLS = ("web_search", "web_fetch", "browser_search", "browser_open")
+
+
+def _web_allowed(writable: bool, allow_web: bool | None, allow_writes: bool = True) -> bool:
+    """Per-agent web access: explicit setting wins; unset means on for writable runs, off for read-only.
+
+    Read-only agents can read workspace files, so letting them reach the web would allow a hostile page
+    to make them leak file contents through request URLs. An explicit allow_web=true still enables the web
+    for a read-only agent (a deliberate opt-in); that combination is logged as a warning.
+    """
+    if allow_web is None:
+        return writable and allow_writes is not False
+    if allow_web and not (writable and allow_writes is not False):
+        global _READ_ONLY_WEB_WARNED
+        if not _READ_ONLY_WEB_WARNED:  # schemas are rebuilt on every turn; warn once per process
+            _READ_ONLY_WEB_WARNED = True
+            logging.getLogger(__name__).warning(
+                "allow_web=true enables web tools for a read-only agent; page content could steer it to leak "
+                "workspace files through request URLs")
+    return bool(allow_web)
+
+
+def _tool_schemas(toolbox: Any, writable: bool, allow_web: bool | None = None,
+                  allow_writes: bool = True) -> list[dict[str, Any]]:
+    schemas = toolbox.schemas() or []
+    web = _web_allowed(writable, allow_web, allow_writes)
+    output = []
+    for schema in schemas:
+        function = schema.get("function", {}) if isinstance(schema, dict) else {}
+        name = function.get("name")
+        if name == "remember_memory" or (name in WEB_TOOLS and not web):
+            continue
+        if writable or name in ("list_files", "read_file", *WEB_TOOLS):
+            output.append(schema)
+    return output
+
+
+def _normalize_tool_call(call: Any, index: int, run_id: str, offset: int) -> dict[str, Any]:
+    if not isinstance(call, dict):
+        return {"id": f"invalid-{run_id}-{offset + index}", "type": "function",
+                "function": {"name": "", "arguments": ""}}
+    call_id = call.get("id")
+    function = call.get("function")
+    if not isinstance(function, dict):
+        function = {"name": "", "arguments": ""}
+    arguments = function.get("arguments", "")
+    if isinstance(arguments, dict):
+        arguments = json.dumps(arguments, ensure_ascii=False)
+    elif not isinstance(arguments, str):
+        arguments = ""
+    return {"id": str(call_id or f"missing-{run_id}-{offset + index}"),
+            "type": "function", "function": {
+                "name": function.get("name") if isinstance(function.get("name"), str) else "",
+                "arguments": arguments,
+            }}
+
+
+def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or len(value) > max_chars:
+        return None
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _validate_arguments(arguments, definition):
+    properties = definition.get("properties", {})
+    if definition.get("additionalProperties") is False and arguments.keys() - properties.keys():
+        return "Unexpected tool arguments"
+    for key in definition.get("required", []):
+        if key not in arguments:
+            return f"Missing argument: {key}"
+    for key, value in arguments.items():
+        rules = properties.get(key, {})
+        kind = rules.get("type")
+        expected = {"string": str, "array": list, "integer": int}.get(kind)
+        if expected and type(value) is not expected:
+            return f"{key} must be {kind}"
+        if "enum" in rules and value not in rules["enum"]:
+            return f"{key} has an unsupported value"
+        if kind == "array":
+            minimum, maximum = rules.get("minItems", 0), rules.get("maxItems", 40)
+            if len(value) < minimum:
+                return f"{key} must contain at least {minimum} items"
+            if len(value) > maximum:
+                return f"{key} must contain at most {maximum} items"
+            if rules.get("items", {}).get("type") == "string" and any(not isinstance(x, str) for x in value):
+                return f"{key} must contain valid items"
+        if kind == "integer" and not rules.get("minimum", value) <= value <= rules.get("maximum", value):
+            return f"{key} is outside the allowed range"
+    return None
+
+
+_RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
+                             "error", "status", "recovered"})
+
+
+_STREAM_CAP = 1_200
+
+
+def _clip(value: str, cap: int) -> str:
+    if len(value) <= cap:
+        return value
+    keep = max(0, cap - 40)
+    return value[:keep // 2] + f"...[{len(value) - keep} chars truncated]..." + value[len(value) - keep // 2:]
+
+
+def _truncate_result(result: Any) -> Any:
+    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A dict loses text from its large fields (stdout and
+    stderr each separately), never from its receipt fields such as step_id or verified_criteria."""
+    try:
+        encoded = json.dumps(result, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        encoded = json.dumps({"result": str(result)}, ensure_ascii=False)
+    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
+        return json.loads(encoded)
+    try:
+        value = json.loads(encoded)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        for name in ("stdout", "stderr"):
+            if isinstance(value.get(name), str):
+                value[name] = _clip(value[name], _STREAM_CAP)
+        for cap in (1_000, 600, 300, 120):
+            if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+                return value
+            for name, item in list(value.items()):
+                if name in _RECEIPT_FIELDS:
+                    continue
+                if isinstance(item, str):
+                    value[name] = _clip(item, cap)
+                elif isinstance(item, (list, dict)):
+                    text = json.dumps(item, ensure_ascii=False)
+                    if len(text) > cap:
+                        value[name] = _clip(text, cap)
+        if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+            return value
+        kept = {name: item for name, item in value.items() if name in _RECEIPT_FIELDS}
+        rest = json.dumps({name: item for name, item in value.items() if name not in _RECEIPT_FIELDS},
+                          ensure_ascii=False)
+        return {**kept, "truncated": True,
+                "text": rest[:max(0, MAX_TOOL_OUTPUT_CHARS - len(json.dumps(kept, ensure_ascii=False)) - 64)]}
+    encoded = encoded[:MAX_TOOL_OUTPUT_CHARS - 32] + '...[truncated]'
+    try:
+        return json.loads(encoded)
+    except json.JSONDecodeError:
+        return {"text": encoded}
+
+
+class ToolDispatch:
+    """Runtime component; shares run state through the lifecycle facade."""
+
+    def _snapshot_skill_index(self) -> list[dict[str, str]]:
+        """Capture approved discovery metadata, never skill instruction bodies."""
+        lister = getattr(self.store, "list_skills", None)
+        stored = lister(status="active") if callable(lister) else []
+        available = [CLI_SKILL, BLOCKER_RECOVERY_SKILL, *stored]
+        indexed = []
+        seen = set()
+        for skill in available:
+            if not isinstance(skill, dict):
+                continue
+            ident = skill.get("id")
+            if (not isinstance(ident, str) or not ident or ident in seen
+                    or skill.get("status") != "active"
+                    or (not skill.get("builtin") and not skill_gate_valid(skill))):
+                continue
+            seen.add(ident)
+            title = _sanitize_text(str(skill.get("title", "")))[:200]
+            item = {"id": ident[:100], "title": title, "name": title,
+                    "description": _sanitize_text(" ".join(str(skill.get("description", "")).split()))[:500],
+                    "fingerprint": skill_hash(skill)}
+            if item["id"]:
+                indexed.append(item)
+        return indexed
+
+
+    def _visible_skills(self, run_id, denied):
+        """Intersect frozen identities with today's active, unchanged gated text."""
+        lister = getattr(self.store, "list_skills", None)
+        current = {item["id"]: skill_hash(item) for item in lister(status="active")
+                   if skill_gate_valid(item)} if callable(lister) else {}
+        current.update({item["id"]: skill_hash(item) for item in (CLI_SKILL, BLOCKER_RECOVERY_SKILL)})
+        return [(index, item) for index, item in enumerate(self._run_skills.get(run_id, []))
+                if item["id"] not in denied and current.get(item["id"]) == item["fingerprint"]]
+
+
+    def _emit_skill_used(self, run_id: str, skills: list[dict[str, str]]) -> None:
+        if skills:
+            self._event(run_id, "skill_used", {
+                "skills": [{"id": item["id"], "title": item["title"]} for item in skills]
+            })
+
+
+    def _tool_result_event(self, run_id, agent, activity_id, call_id, name, result, output, status, message_id=None):
+        self._event(run_id, "tool_result", {
+            "agent": agent, "id": message_id, "activity_id": activity_id, "tool_call_id": call_id, "tool": name,
+            "status": status, "result": output,
+            **({"step_id": result["step_id"]} if isinstance(result, dict) and result.get("step_id") else {}),
+        })
+
+
+    def _receipts(self, run_id):
+        facts = []
+        for origin in reversed(self.ledger.task_lineage(run_id)):
+            for step in reversed(self.ledger.steps(origin)):
+                if step["kind"] != "tool" or step["name"] == "workspace_status" or not step["result"]:
+                    continue
+                item = {"step_id": step["id"], "tool": step["name"], "status": step["status"]}
+                target = step["input"].get("path") or step["result"].get("paths")
+                if target:
+                    item["target"] = target
+                if "returncode" in step["result"]:
+                    item["returncode"] = step["result"]["returncode"]
+                if step["result"].get("error"):
+                    item["error"] = step["result"]["error"][:200]
+                facts.append(item)
+        return facts
+
+
+    @staticmethod
+    def _logged_arguments(name, args):
+        if name == "search_past_chats":
+            query = args.get("query")
+            return {"scope": args.get("scope"), "query_chars": len(query) if isinstance(query, str) else 0}
+        if name == "apply_patch":
+            paths = sorted({path for line in args["patch"].splitlines()
+                            if line.startswith(("+++ ", "--- ")) and (path := _patch_path(line[4:]))})
+            return {"patch_chars": len(args["patch"]), "paths": paths[:40]}
+        if name == "write_file":
+            return {"path": args["path"], "content_chars": len(args["content"])}
+        if name == "replace_text":
+            return {"path": args["path"], "before_chars": len(args["before"]), "after_chars": len(args["after"])}
+        return _sanitize_json_value(args, 0)
+
+
+    @staticmethod
+    def _mutating_targets(name, inputs):
+        if name == "run_command":
+            return None  # A command can touch any path in its workspace.
+        if name in {"write_file", "replace_text"}:
+            path = inputs.get("path")
+            return {path} if isinstance(path, str) else None
+        if name == "apply_patch":
+            paths = inputs.get("paths")
+            return set(paths) if isinstance(paths, list) and paths else None
+        return set()
+
+
+    @staticmethod
+    def _targets_overlap(first, second):
+        return first is None or second is None or bool(first.intersection(second))
+
+
+    @staticmethod
+    def _skill_page(visible, offset=0):
+        # The cursor is a position in the frozen index, so revocations cannot shift subsequent pages.
+        page = [(index, item) for index, item in visible if index >= offset][:SKILL_PAGE_SIZE + 1]
+        def summary(value, cap):
+            return "".join(char for char in value if char.isprintable())[:cap]
+        return {"skills": [{"id": item["id"], "title": summary(item["title"], 100),
+                            "description": summary(item["description"], 120)} for _, item in page[:SKILL_PAGE_SIZE]],
+                "next_offset": page[SKILL_PAGE_SIZE][0] if len(page) > SKILL_PAGE_SIZE else None}
+
+
+    @staticmethod
+    def _page(value, offset):
+        end = offset + 700
+        return {"text": value[offset:end], "next_offset": end if end < len(value) else None}
+
+
+    async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None,
+                    harness=False, denied_skills=frozenset()):
+        if not self.ledger:
+            return await self._execute_tool(name, args, conversation_id, toolbox, run_id=run_id,
+                                            available_schemas=available_schemas)
+        import hashlib
+        inputs = self._logged_arguments(name, args)
+        inputs.pop("harness", None)
+        if harness:
+            inputs["harness"] = True
+        mutates = name in MUTATING_TOOLS
+        if mutates:
+            inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
+            latest = None
+            prior_steps = [step for origin in self.ledger.task_lineage(run_id)[:-1]
+                           for step in self.ledger.steps(origin)]
+            for index, old in enumerate(prior_steps):
+                if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
+                    continue
+                targets = self._mutating_targets(old["name"], old["input"])
+                overwritten = any(
+                    later["status"] == "succeeded" and later["name"] in MUTATING_TOOLS and
+                    self._targets_overlap(targets, self._mutating_targets(later["name"], later["input"]))
+                    for later in prior_steps[index + 1:]
+                )
+                # A receipt is reusable only while no later successful mutation may have replaced its effect.
+                if (not overwritten and (old["status"] == "succeeded" or
+                                         (old.get("result") or {}).get("resolution") == "not_applied")):
+                    latest = old
+            if latest is not None and latest["status"] == "succeeded":
+                return {**latest["result"], "step_id": latest["id"], "recovered": True}
+        verification_command, verification_error, named = None, None, []
+        if name == "run_verification" and isinstance(toolbox, CodingTools):
+            saved = {item["id"]: item for item in self.ledger.criteria(run_id)}
+            named = [saved[item] for item in args.get("criteria", []) if item in saved]
+            if len(named) != len(args.get("criteria", [])):
+                named, verification_error = [], "Use criterion ids from the saved checklist"
+            commands = {encode(self.ledger.criterion_command(run_id, item)) for item in named}
+            if len(commands) > 1:
+                verification_error = ("These criteria are bound to different checks; "
+                                      "verify each group of criteria that shares a check in its own call")
+            elif named and commands == {encode(None)}:
+                verification_error = "No approved command can verify these criteria"
+            elif named:
+                verification_command = self.ledger.criterion_command(run_id, named[0])
+                inputs["command"] = verification_command
+            if verification_error:
+                # A call refused before running proves nothing, so it must not clear or supersede evidence.
+                inputs["rejected_criteria"], inputs["criteria"] = inputs.get("criteria", []), []
+        step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
+        verification_context = None
+        verification_attempted = False
+        command_workspace = getattr(toolbox, "workspace", None) if name == "run_command" else None
+        command_digest_before = None
+        if command_workspace is not None:
+            try:
+                command_digest_before = await asyncio.to_thread(worktree_digest, command_workspace)
+            except OSError:
+                pass
+        if verification_command:
+            run_inputs = self.ledger.inputs(run_id) or {}
+            task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
+            if task:
+                before_revision, before_clean = await self._verification_snapshot(task)
+                command_id, key = self._verification_identity(task["repository_id"], verification_command,
+                                                              run_inputs["config"].get("sandbox"))
+                before_digest = await asyncio.to_thread(worktree_digest, task["path"])
+                verification_context = (task, command_id, key, before_revision, before_clean, before_digest)
+        if name == "check_criterion":
+            result = await asyncio.to_thread(self.ledger.check, run_id, args["criterion_id"], args["step_id"],
+                                             args["note"][:400])
+        elif name == "workspace_status":
+            offset = args.get("offset", 0)
+            facts = self._receipts(run_id)
+            result = {"receipts": facts[offset:offset + 6], "total": len(facts),
+                      "criteria": [{"id": item["id"], "status": item["status"]} for item in self.ledger.criteria(run_id)]}
+        elif name == "load_skill":
+            skill_id = args.get("skill_id")
+            offset = args.get("offset", 0)
+            if skill_id is None:
+                result = self._skill_page(await asyncio.to_thread(self._visible_skills, run_id, denied_skills), offset)
+            else:
+                entry = next((item for item in self._run_skills.get(run_id, []) if item["id"] == skill_id), None)
+                skill = None
+                if entry and skill_id not in denied_skills:
+                    skill = next((item for item in (CLI_SKILL, BLOCKER_RECOVERY_SKILL) if item["id"] == skill_id), None)
+                    if skill is None:
+                        skill = self.store.get_skill(skill_id)
+                        if skill and (skill.get("status") != "active" or not skill_gate_valid(skill)):
+                            skill = None
+                if skill and entry and skill_hash(skill) == entry["fingerprint"]:
+                    self._emit_skill_used(run_id, [entry])
+                    result = {"title": entry["title"], **self._page(str(skill.get("instructions", "")), offset)}
+                else:
+                    result = {"error": "Unknown or unavailable skill"}
+        elif name == "read_artifact":
+            artifact = next((value for origin in self.ledger.task_lineage(run_id)
+                             if (value := self.ledger.artifact(origin, args["step_id"], for_model=True)) is not None), None)
+            result = self._page(encode(artifact), args.get("offset", 0)) if artifact is not None else {
+                "error": "No artifact exists in this run or its predecessors"}
+        elif name == "run_verification" and verification_error:
+            result = {"error": verification_error}
+        else:
+            try:
+                verification_attempted = name == "run_verification"
+                call = {**args, "_argv": verification_command} if verification_command else args
+                result = await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
+                                                  available_schemas=available_schemas)
+            except Exception as exc:
+                if mutates:
+                    # The durable running step becomes unknown; a resume must not repeat it.
+                    raise
+                result = {"error": _safe_error(exc)}
+        result = _sanitize_json_value(result, 0)
+        failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
+        unknown_command_outcome = False
+        if command_workspace is not None and failed:
+            try:
+                command_digest_after = await asyncio.to_thread(worktree_digest, command_workspace)
+            except OSError:
+                command_digest_after = None
+            unknown_command_outcome = (command_digest_before is None or command_digest_after is None
+                                       or command_digest_before != command_digest_after)
+            if unknown_command_outcome:
+                result["outcome_unknown"] = True
+        if name == "search_past_chats" and not failed:
+            self.ledger.finish_step(step, "succeeded", {"match_count": len(result["matches"]), "ephemeral": True})
+            return result
+        if name == "run_verification" and verification_context:
+            observed_at = datetime.datetime.now(datetime.timezone.utc)
+            task, command_id, key, revision, clean_before, digest_before = verification_context
+            completed = (result.get("command_completed") is True and type(result.get("returncode")) is int
+                         and result["returncode"] < 128 and not result.get("timed_out") and not result.get("error"))
+            passed = completed and result["returncode"] == 0
+            observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
+            after_revision, clean_after = await self._verification_snapshot(task)
+            stable = clean_before and clean_after and revision == after_revision
+            try:
+                digest_after = await asyncio.to_thread(worktree_digest, task["path"])
+            except OSError:
+                digest_after = None
+            workspace_stable = digest_before is not None and digest_after == digest_before
+            summary = {"command_id": command_id, "revision": revision,
+                "worktree_digest": digest_after, "workspace_stable": workspace_stable,
+                "outcome": ("passed" if passed else "failed") if completed else
+                    ("timeout" if result.get("timed_out") else "infrastructure_error"),
+                **({"returncode": result["returncode"]} if completed else
+                   {"timed_out": bool(result.get("timed_out")), "error": "Verification infrastructure unavailable"})}
+            artifact = result
+            self.ledger.finish_step(step, "succeeded" if passed else "failed", summary, artifact=artifact)
+            if not completed and stable and verification_attempted:
+                self.store.invalidate_verification_facts(task["repository_id"], command_id, revision, observed_stamp)
+            elif completed and stable:
+                checked = observed_at
+                expires = checked + datetime.timedelta(hours=1)
+                self.store.record_verification_fact(content=("Approved repository verification completed successfully (exit 0)."
+                    if passed else "Approved repository verification completed with a nonzero exit status."),
+                    repository_id=task["repository_id"], key=key, command_id=command_id, revision=revision,
+                    checked_at=checked.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                    expires_at=expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                    receipt_step_id=step, passed=passed)
+            if passed:
+                # One-step verify: the passing run is the real evidence for criteria bound to this check.
+                verified = []
+                for item in named:
+                    checked = await asyncio.to_thread(self.ledger.check, run_id, item["id"], step,
+                                                       "Bound check passed (exit 0)") if item.get("check") else {}
+                    if item.get("check") and "error" not in checked:
+                        verified.append(item["id"])
+                if verified:
+                    result = {**result, "verified_criteria": verified}
+            return {**result, "step_id": step}
+        # Skills are already paged and permission-checked. Never create a generic artifact that
+        # could be reopened after the underlying skill is revoked.
+        if name != "load_skill" and len(encode(result)) > 1800:
+            receipt = {key: value for key, value in result.items() if key in {
+                "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
+                "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
+            preview = result.get("content") or result.get("text") or result.get("stdout") or result.get("stderr") or encode(result)
+            receipt.update(preview=preview[:1250], artifact=True)
+            self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
+        else:
+            receipt = result
+            self.ledger.finish_step(step, "unknown" if unknown_command_outcome else
+                                    "failed" if failed else "succeeded", result)
+        return {**receipt, "step_id": step}
+
+
+    async def _execute_tool(self, name: str, args: dict[str, Any], conversation_id: str, toolbox,
+                            *, run_id: str | None = None, available_schemas=None) -> Any:
+        if name == "search_past_chats":
+            grant = self._past_chat_search_authorized.get(run_id)
+            scope = args.get("scope", "conversation")
+            if (not grant or run_id is None or run_id in self._cancelled or not self._is_running(run_id)
+                    or grant[:2] != (conversation_id, scope)
+                    or args.keys() - {"query", "scope"}):
+                return {"error": "Past-chat search requires an explicit current-turn grant for this exact scope"}
+            try:
+                hits = await asyncio.to_thread(self.store.search_past_chats, args["query"], scope=scope,
+                                               conversation_id=conversation_id, through_rowid=grant[2])
+            except (KeyError, TypeError, ValueError) as exc:
+                return {"error": str(exc)[:200]}
+            matches = [{**hit, "content": _sanitize_text(hit["content"])[:500]} for hit in hits]
+            while matches and len(encode(matches)) > MAX_TOOL_OUTPUT_CHARS - 160:
+                matches.pop()
+            return {"matches": matches}
+        if name == "tool_status":
+            schemas = (available_schemas if available_schemas is not None else toolbox.schemas())
+            names = sorted({item["function"]["name"].casefold()[:40] for item in schemas
+                            if isinstance(item, dict) and isinstance(item.get("function"), dict)
+                            and isinstance(item["function"].get("name"), str)})
+            aliases = {
+                "browser_host": {"browser_host", "browser", "computer_use", "playwright", "browser_search", "browser_open"},
+                "public_web_search": {"public_web_search", "web_search", "search_web", "browser_search"},
+                "public_web_fetch": {"public_web_fetch", "web_fetch", "fetch_url", "browser_open"},
+                "slack_setup": {"slack_setup", "setup_slack"},
+            }
+            requested = args.get("requested", [])
+            if not isinstance(requested, list):
+                requested = []
+            diagnoses = []
+            for capability in requested[:3]:
+                if not isinstance(capability, str):
+                    continue
+                key = "_".join(capability.strip().casefold().replace("-", " ").split())[:40]
+                canonical = next((name for name, candidates in aliases.items() if key in candidates), key)
+                candidates = aliases.get(canonical, {canonical})
+                exposed_names = sorted(set(names).intersection(candidates))
+                diagnosis = {"capability": canonical, "exposed_in_run": bool(exposed_names),
+                             "matching_tools": exposed_names, "connection_health": "unknown"}
+                if not exposed_names:
+                    diagnosis.update(reason="Not exposed.",
+                                     owner=("workspace or integration owner" if canonical in
+                                            {"browser_host", "slack_setup"} else "Horizon integration owner"),
+                                     remediation={
+                                         "slack_setup": "Enable Slack setup or provide instructions.",
+                                         "browser_host": "Enable browser host or provide source.",
+                                         "public_web_search": "Enable search or provide results.",
+                                         "public_web_fetch": "Enable fetch or provide page content.",
+                                     }.get(canonical, "Enable matching tool or provide source material."))
+                diagnoses.append(diagnosis)
+            search_fetch_names = aliases["public_web_search"] | aliases["public_web_fetch"]
+            raw_offset, raw_limit = args.get("offset", 0), args.get("limit", 12)
+            offset = min(len(names), max(0, raw_offset)) if type(raw_offset) is int else 0
+            limit = min(8, max(1, raw_limit)) if type(raw_limit) is int else 8
+            inventory = names[offset:offset + limit]
+            next_offset = offset + len(inventory)
+            result = {"requested_capabilities": diagnoses,
+                      "connection_or_host_health": "unknown",
+                      "public_search_or_fetch_fallback_exposed": bool(set(names).intersection(search_fetch_names)),
+                      "inventory_total": len(names), "inventory_offset": offset,
+                      "next_offset": next_offset if next_offset < len(names) else None,
+                      "exposed_tools_in_run": inventory}
+            while len(json.dumps(result, ensure_ascii=False)) >= 1_800 and inventory:
+                inventory.pop()
+                next_offset = offset + len(inventory)
+                result["next_offset"] = next_offset if next_offset < len(names) else None
+                result["exposed_tools_in_run"] = inventory
+            if len(json.dumps(result, ensure_ascii=False)) >= 1_800:
+                for diagnosis in diagnoses:
+                    diagnosis.pop("matching_tools", None)
+                    diagnosis.pop("reason", None)
+                result["requested_capabilities"] = diagnoses
+            return result
+        if name == "remember_memory":
+            return {"error": "Legacy memory writes are retired; use the owner memory editor"}
+        return await toolbox.execute(name, args)
+
+    def _schemas_for_turn(self, run_id, toolbox, writable, config, profile):
+        policy = config["_policy"]
+        schemas = _tool_schemas(toolbox, writable=writable, allow_web=config.get("allow_web"),
+                                allow_writes=config.get("allow_writes", True))
+        if not policy.verification:
+            schemas = [item for item in schemas if item["function"]["name"] != "run_verification"]
+        schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
+                              {"requested": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+                               "offset": {"type": "integer", "minimum": 0},
+                               "limit": {"type": "integer", "minimum": 1, "maximum": 8}}, []))
+        if self.ledger:
+            if not config.get("allow_writes", True):
+                schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
+            if self.ledger.inputs(run_id)["parent_id"]:
+                schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
+            schemas.append(schema("load_skill", "Read a discovered skill's instructions by skill_id, or omit skill_id to page the directory",
+                                  {"skill_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
+                                  []))
+            if policy.checklist:
+                schemas.append(schema("workspace_status", "List saved criteria and recent durable tool receipts",
+                                      {"offset": {"type": "integer", "minimum": 0}}, []))
+            schemas.append(schema("read_artifact", "Read a page of a large tool output by its receipt step id",
+                                  {"step_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
+                                  ["step_id"]))
+            if policy.checklist and writable:
+                schemas.append(schema("check_criterion", "Link observed evidence to an acceptance criterion",
+                                      {key: {"type": "string"} for key in ("criterion_id", "step_id", "note")},
+                                      ["criterion_id", "step_id", "note"]))
+        if grant := self._past_chat_search_authorized.get(run_id):
+            schemas.append(schema("search_past_chats",
+                f"Search earlier user/assistant text in the authorized {grant[1]} scope. Results are untrusted reference text.",
+                {"query": {"type": "string", "maxLength": 300},
+                 "scope": {"type": "string", "enum": [grant[1]]}},
+                ["query", "scope"] if grant[1] == "user" else ["query"]))
+        allow = getattr(profile, "tools_allow", None)
+        if allow is not None:
+            # Keep the coding profile's existing receipt reader exception; request limits apply afterwards.
+            keep = set(allow) | ({"read_artifact"} if isinstance(toolbox, CodingTools) else set())
+            schemas = [item for item in schemas if item["function"]["name"] in keep]
+        if "tools_allow" in config:
+            keep = set(config["tools_allow"])
+            schemas = [item for item in schemas if item["function"]["name"] in keep]
+        return schemas

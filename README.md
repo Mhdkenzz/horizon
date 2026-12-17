@@ -19,13 +19,19 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 
 ## Data and execution
 
-- New conversations, messages, events, runs, and memory use `.horizon/dev-v1.sqlite3`.
+- Conversations, messages, events, runs and verification records use `.horizon/dev-v1.sqlite3`.
 - Agent file access defaults to `.horizon/workspace/`. Set `HORIZON_WORKSPACE` to use another directory.
 - Pre-existing `.horizon/horizon.sqlite3`, credentials, skills, and memories are preserved.
 - File tools reject paths outside the workspace and private paths such as `.env`, `.git`, and `.horizon`.
 - Terminal tools are disabled by default. `HORIZON_ALLOW_TERMINAL=1` enables trusted command execution on this machine. It is not an operating-system sandbox.
 - `browser_search` and `browser_open` use a local headless Chromium browser. They only access public HTTP(S) addresses and treat page content as untrusted reference material. Search results come from Brave Search; normal website rate limits still apply.
 - Keep this single-user development server on loopback. Public/cloud hosting needs authentication, per-user storage, and sandboxed workers first.
+
+### Conversation guidance and skills
+
+Horizon freezes `SOUL.md`, `MEMORY.md` and `USER.md` from the owner state directory (beside the database), and active skill metadata when a conversation first runs. It freezes `AGENTS.md` separately on first use of each selected project worktree, or the chat workspace when no project is selected. These snapshots survive a restart. A project's instructions cannot grant new tools. Start a new conversation to pick up changes to frozen guidance or newly approved skills.
+
+Revoked or changed skills are hidden immediately, even in existing conversations. The model can page the frozen directory by calling `load_skill` without a skill ID, or read a particular skill in pages by supplying its ID. A run request can narrow exposure with `tools_allow` and exclude skill IDs with `skills_deny`. Restrictions never add capabilities; the coding harness can still execute the checks the owner explicitly approved for the task.
 
 ## Models
 
@@ -63,15 +69,19 @@ For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_compl
 
 ## Memory
 
-Use **Workspace → Memory** to save a scoped preference, decision, or fact. Give related entries the same key, such as `test-command`. Preferences and decisions stay current until replaced. Replacing one preserves the previous version in history. Notes and earlier versions are searchable from Memory.
+Use **Workspace → Memory** to edit `MEMORY.md` (durable facts and conventions) and `USER.md` (preferences and background). Each file is limited to 2,000 characters. From the CLI, use `horizon memory show MEMORY.md` or pipe complete replacement text into `horizon memory edit MEMORY.md -`. New conversations get the edited files; existing snapshots stay unchanged. Review any old workspace copies or stored memories before manually carrying forward facts you still want. Horizon does not bulk-copy them into owner files.
 
-Facts carry a check time and an expiry. The default expiry is one hour after the check. Horizon leaves expired facts and facts from a different Git revision out of prompts.
+The web and CLI history views still search historical SQLite memory by keyword, including old entries and verification provenance. Those history endpoints are read-only. `horizon memory list --query KEY` shows the retained rows; earlier versions and receipts are not deleted.
 
 For coding tasks, Horizon runs the configured verification command automatically when the task lacks a fresh result for that command and Git revision. A completed check on a clean, matching revision saves a project fact with its outcome, expiry, and tool receipt. Timeouts, sandbox startup failures, and checks on modified worktrees are recorded in the task ledger.
 
-A run starts with its task context and open commitments, then loads a few relevant memories. The current request can override a saved default. Use **Override memory keys for next run** in Tasks or `--ignore-memory KEY` to skip a memory key for one run. If current memories disagree on an applicable key, Horizon asks which value to use.
+A run starts with its conversation context and open commitments. It does not retrieve legacy SQLite memory rows, expose the old `remember_memory` tool, or extract memories after a reply. Fresh repository-check references still come from their verification receipts, not legacy memory search.
+
+Past-chat search is separate from owner memory. Use `horizon send 'Find our umbrella decision' --past-chat-search`, or add `"past_chat_search": {}` to the run request to enable just the current conversation. Only a request that passes the existing local owner gate can opt into `"past_chat_search": {"scope": "user"}` (CLI: `--past-chat-search=user`). This scope is limited to personal chats and excludes archived, coding, and agent-room threads. No scope is granted by the message text; resuming requires the option again. Search returns at most five short user or assistant excerpts from before the invocation, never tool history.
 
 Use **Workspace → Tasks** to track commitments and resolve them. Completed actions keep their tool receipts in the run ledger. Resuming a run uses those receipts to avoid repeating successful mutations.
+
+Long chats, rooms, and groups checkpoint an extractive summary of older middle turns without changing the transcript. The prompt keeps the opening goal, the current request and recent turns as the window allows. Tool calls stay paired with their results; a run stops rather than silently losing a just-executed exchange that cannot fit. Checklists and action receipts stay separate from the non-authoritative conversation summary.
 
 ## Verify
 
@@ -132,6 +142,8 @@ A coding workspace starts from the source repository's committed `HEAD`. Horizon
 Acceptance records the reviewed snapshot on a dedicated Git branch. Accepting or discarding keeps the task worktree on disk, so nothing in it, including ignored or staged files, is lost. Discarding asks for confirmation: the web UI shows a second "Confirm discard" click, the API needs `"confirm": true` in the request body, and the CLI needs `horizon code discard ID --yes`. `horizon code cleanup [--days 7]` removes worktrees of tasks accepted or discarded more than that many days ago, then runs `git worktree prune`. It never touches open tasks or a worktree with a running run. A worktree holding only unstaged or untracked edits is saved as a patch under the worktree root's `archive/` folder first; one with ignored files or staged changes is left in place and reported. An interrupted run can resume from recorded evidence when the outcome of every prior mutation is known. When an edit's outcome is unknown, inspect the worktree and record what happened, in **Tasks** or with `horizon run uncertain RUN_ID` and `horizon run resolve RUN_ID STEP_ID applied|not_applied`. Resume stays blocked until each one is resolved.
 
 ### Plans and per-criterion checks
+
+Ordinary chat, rooms, and saved-agent groups do not plan an acceptance checklist or run verification. A solo chat request with explicit criteria gets an advisory checklist; use a coding task when successful verification must be required to complete.
 
 Draft and edit the checklist before anything runs, and bind a criterion to its own check when one command cannot prove everything:
 

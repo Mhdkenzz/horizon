@@ -101,12 +101,10 @@ export const api = {
     const suffix = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
     return listFrom(await request(`/memories${suffix}`), "memories");
   },
-  async createMemory(content, scope, fields = {}) {
-    const b = await request("/memories", { method: "POST", body: JSON.stringify({ content, scope, ...fields }) });
-    return b?.memory ?? b;
-  },
-  async updateMemory(id, content) { const b = await request(`/memories/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ content }) }); return b?.memory ?? b; },
-  async deleteMemory(id) { return request(`/memories/${encodeURIComponent(id)}`, { method: "DELETE" }); },
+  memoryDocument(name) { return request(`/memory/documents/${encodeURIComponent(name)}`); },
+  saveMemoryDocument(name, content) { return request(`/memory/documents/${encodeURIComponent(name)}`, {
+    method: "PUT", body: JSON.stringify({ content }),
+  }); },
   commitments(conversationId) { return request(`/conversations/${encodeURIComponent(conversationId)}/commitments`); },
   createCommitment(conversationId, text) { return request(`/conversations/${encodeURIComponent(conversationId)}/commitments`, { method: "POST", body: JSON.stringify({ text }) }); },
   updateCommitment(conversationId, commitmentId, changes) { return request(`/conversations/${encodeURIComponent(conversationId)}/commitments/${encodeURIComponent(commitmentId)}`, { method: "PATCH", body: JSON.stringify(changes) }); },

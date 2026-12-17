@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .errors import RunBusyError
 from .coding import worktree_digest
+from .run_policy import RunPolicy
 from .store import Store, _now
 
 SCHEMA = """
@@ -196,6 +197,13 @@ class Ledger:
             if conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
                             (conversation_id,)).fetchone():
                 raise ValueError("Restore the archived thread before starting a run")
+            agent_context = (mode != "chat" or task_id or config.get("agent_profile")
+                             or config.get("bound_agent") or config.get("agent_profiles"))
+            if agent_context and conn.execute(
+                    "SELECT 1 FROM runs r JOIN run_steps s ON s.run_id=r.id WHERE r.conversation_id=? "
+                    "AND s.name='search_past_chats' AND json_extract(s.input,'$.scope')='user' LIMIT 1",
+                    (conversation_id,)).fetchone():
+                raise ValueError("Start a separate conversation; this conversation has used owner-wide chat history")
             occupied = conn.execute(
                 "SELECT 1 FROM runs r LEFT JOIN run_inputs i ON r.id=i.run_id WHERE r.status='running' "
                 "AND (r.conversation_id=? OR i.task_id=?)", (conversation_id, task_id)
@@ -229,7 +237,8 @@ class Ledger:
                                  (str(uuid.uuid4()), conversation_id, goal, now))
                 # A continuation keeps its parent's checklist (and each criterion's own check) only when it
                 # works on the same task in the same mode and brings no checklist of its own.
-                if origin and origin["mode"] == mode and origin["task_id"] == task_id and not config.get("criteria"):
+                if (origin and origin["mode"] == mode and origin["task_id"] == task_id
+                        and not config.get("criteria") and RunPolicy.for_run(mode, task_id, config).checklist):
                     conn.execute(
                         "INSERT INTO criteria(id,run_id,description,status,evidence,note,check_command) "
                         "SELECT lower(hex(randomblob(16))), ?, description, 'pending', NULL, NULL, check_command "
@@ -466,10 +475,12 @@ class Ledger:
             return [{**dict(row), "input": json.loads(row["input"]),
                      "result": json.loads(row["result"]) if row["result"] else None} for row in rows]
 
-    def artifact(self, run_id, step_id):
+    def artifact(self, run_id, step_id, *, for_model=False):
         with self.store._connection() as conn:
             row = conn.execute("SELECT a.payload FROM run_artifacts a JOIN run_steps s ON s.id=a.step_id "
-                               "WHERE s.run_id=? AND a.step_id=?", (run_id, step_id)).fetchone()
+                               "WHERE s.run_id=? AND a.step_id=? "
+                               "AND (?=0 OR s.name NOT IN ('load_skill','search_past_chats','remember_memory'))",
+                               (run_id, step_id, for_model)).fetchone()
         return json.loads(row["payload"]) if row else None
 
     def criteria(self, run_id):
@@ -607,9 +618,9 @@ class Ledger:
                 "SELECT rowid AS seq,* FROM run_steps WHERE id=? AND run_id=? AND status='succeeded'",
                 (step_id, run_id)
             ).fetchone()
-            inputs = conn.execute("SELECT r.mode,i.task_id FROM runs r JOIN run_inputs i ON i.run_id=r.id "
+            inputs = conn.execute("SELECT r.mode, i.task_id, i.config FROM runs r JOIN run_inputs i ON i.run_id=r.id "
                                   "WHERE r.id=?", (run_id,)).fetchone()
-            coding = inputs["mode"] == "coding"
+            coding = RunPolicy.for_run(inputs["mode"], inputs["task_id"], json.loads(inputs["config"])).verification
             bound = bool(criterion["check_command"])
             if not step or step["kind"] != "tool" or ((coding or bound) and step["name"] != "run_verification"):
                 return {"error": "Provide a successful verification step from this run" if coding

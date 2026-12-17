@@ -12,7 +12,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,11 +23,11 @@ from fastapi.staticfiles import StaticFiles
 
 from . import ade_api
 from .coding import Workspaces, git
-from .embeddings import default_embedder
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
 from .errors import RunBusyError
+from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, write_owner_document
 from .store import Store, skill_hash
 from .tools import Toolbox
 
@@ -71,19 +71,6 @@ def _run_request_fingerprint(body: dict[str, Any]) -> str:
     payload = {key: value for key, value in body.items() if key != "request_id"}
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _memory_timestamp(value: Any, field: str) -> str:
-    if not isinstance(value, str):
-        raise HTTPException(422, f"{field} must be an ISO 8601 timestamp with a timezone")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            raise ValueError
-        parsed = parsed.astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        raise HTTPException(422, f"{field} must be an ISO 8601 timestamp with a timezone") from None
-    return parsed.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 async def _body(request: Request) -> dict[str, Any]:
@@ -191,7 +178,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
     terminal = os.environ.get("HORIZON_ALLOW_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
-    store = Store(database, embedder=default_embedder())
+    store = Store(database)
     ledger = Ledger(store)
     monitor = AgentMonitor(store)
     worktrees_root = database.resolve().parent / "worktrees"
@@ -507,6 +494,14 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(404, "Conversation not found")
         body = await _body(request)
         content = body.get("content")
+        search_options = {}
+        if "past_chat_search" in body:
+            try:
+                scope = past_chat_scope(body["past_chat_search"])
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            # Only this guarded local owner entry point supplies the owner assertion.
+            search_options = {"past_chat_search": {"scope": scope}, "owner_authorized": True}
         request_id = _valid_id(body["request_id"]) if body.get("request_id") is not None else None
         request_fingerprint = _run_request_fingerprint(body) if request_id else None
         expected_run_id = _valid_id(body["expected_run_id"]) if body.get("expected_run_id") is not None else None
@@ -622,8 +617,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     request_options["parent_id"] = parent_id
                 result = runtime.start(conversation_id, content, model=selected_model, mode=mode,
                                        provider_id=selected_provider, config=config, task_id=task_id,
-                                       **request_options)
+                                       **request_options, **search_options)
             else:
+                if search_options:
+                    raise ValueError("Past-chat search is unavailable in this runtime")
                 request_options = {"request_id": request_id} if request_id else {}
                 result = runtime.start(conversation_id, content, model=model, mode=mode,
                                        provider_id=provider_id, **request_options)
@@ -909,7 +906,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if repository_id is not None:
             repository_id = _valid_id(repository_id)
         if q is not None:
-            rows = store.search_memories(q, limit=limit or 100, repository_id=repository_id, every_scope=True)
+            rows = store.search_memories(q, limit=limit or 100, repository_id=repository_id,
+                                         every_scope=True, use_embeddings=False)
         else:
             rows = store.list_memories()
             if repository_id:
@@ -920,105 +918,33 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         return {"memories": memory_history(rows)}
 
     @app.post("/api/memories")
-    async def add_memory(request: Request):
-        _write_guard(request)
-        body = await _body(request)
-        content, scope = body.get("content"), body.get("scope", "project")
-        repository_id = body.get("repository_id")
-        kind = body.get("kind", "note")
-        key = body.get("key")
-        source = body.get("source", "user")
-        if isinstance(source, str) and source.strip() == "repository_verification":
-            raise HTTPException(422, "Repository verification provenance is reserved for durable receipts")
-        if isinstance(source, str) and source.strip().casefold() == "auto":
-            raise HTTPException(422, "The auto source is reserved for automatic memory")
-        if isinstance(key, str) and key.strip().startswith("repository-verification:"):
-            raise HTTPException(422, "Repository verification keys are reserved for durable receipts")
-        allowed_fields = {"content", "scope", "repository_id", "kind", "key", "source", "checked_at",
-                          "expires_at", "repo_revision", "supersedes_id"}
-        if set(body) - allowed_fields:
-            raise HTTPException(422, "Unknown memory field")
-        if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
-            raise HTTPException(422, "content must be non-empty and at most 100000 characters")
-        if not isinstance(scope, str) or scope not in {"user", "project"}:
-            raise HTTPException(422, "Invalid scope")
-        if not isinstance(kind, str) or kind not in {"note", "preference", "decision", "fact"}:
-            raise HTTPException(422, "Invalid memory kind")
-        if kind != "note" and (not isinstance(key, str) or not key.strip() or len(key.strip()) > 300):
-            raise HTTPException(422, "Structured memories require a key up to 300 characters")
-        if "key" in body and (not isinstance(key, str) or len(key.strip()) > 300):
-            raise HTTPException(422, "key must be text up to 300 characters")
-        if not isinstance(source, str) or not source.strip() or len(source.strip()) > 300:
-            raise HTTPException(422, "source must be non-empty text up to 300 characters")
-        if kind != "fact" and ({"checked_at", "expires_at"} & set(body)):
-            raise HTTPException(422, "checked_at and expires_at are only valid for facts")
-        if repository_id is not None:
-            repository_id = _valid_id(repository_id)
-            if scope != "project" or not any(repo["id"] == repository_id for repo in workspaces.repositories()):
-                raise HTTPException(422, "Choose a registered repository for project memory")
-        if "repo_revision" in body:
-            raise HTTPException(422, "repo_revision is resolved from the registered repository HEAD")
-        checked_at = expires_at = repo_revision = None
-        if kind == "fact":
-            checked_at = _memory_timestamp(body["checked_at"], "checked_at") if "checked_at" in body else datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-            if "expires_at" in body:
-                expires_at = _memory_timestamp(body["expires_at"], "expires_at")
-            else:
-                try:
-                    expires_at = (datetime.fromisoformat(checked_at.replace("Z", "+00:00")) + timedelta(hours=1)).isoformat(
-                        timespec="milliseconds").replace("+00:00", "Z")
-                except OverflowError:
-                    raise HTTPException(422, "checked_at is too far in the future; provide expires_at explicitly") from None
-            if datetime.fromisoformat(expires_at.replace("Z", "+00:00")) <= datetime.fromisoformat(checked_at.replace("Z", "+00:00")):
-                raise HTTPException(422, "expires_at must be later than checked_at")
-            if repository_id:
-                record = next(repo for repo in workspaces.repositories() if repo["id"] == repository_id)
-                try:
-                    dirty = await asyncio.to_thread(git, record["path"], "status", "--porcelain")
-                    if dirty.strip():
-                        raise HTTPException(422, "Commit source repository changes before recording a repository fact")
-                    repo_revision = (await asyncio.to_thread(
-                        git, record["path"], "rev-parse", "--verify", "HEAD")).strip()
-                    dirty_after_head = await asyncio.to_thread(git, record["path"], "status", "--porcelain")
-                    if dirty_after_head.strip():
-                        raise HTTPException(422, "Commit source repository changes before recording a repository fact")
-                except HTTPException:
-                    raise
-                except (OSError, ValueError, subprocess.TimeoutExpired):
-                    raise HTTPException(422, "Could not resolve repository HEAD for fact") from None
-        supersedes_id = _valid_id(body["supersedes_id"]) if body.get("supersedes_id") else None
-        try:
-            memory = await asyncio.to_thread(
-                store.add_memory, content.strip(), scope=scope, source=source.strip(), repository_id=repository_id,
-                kind=kind, key=key, checked_at=checked_at, expires_at=expires_at,
-                repo_revision=repo_revision, supersedes_id=supersedes_id)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
-        return {"memory": memory}
-
     @app.patch("/api/memories/{memory_id}")
-    async def update_memory(memory_id: str, request: Request):
+    @app.delete("/api/memories/{memory_id}")
+    async def historical_memory_is_read_only(request: Request):
         _write_guard(request)
-        memory_id = _valid_id(memory_id)
-        body = await _body(request)
-        content = body.get("content")
-        if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
-            raise HTTPException(422, "content must be non-empty and at most 100000 characters")
+        raise HTTPException(410, "SQLite memory is read-only; edit MEMORY.md or USER.md instead")
+
+    @app.get("/api/memory/documents/{name}")
+    def get_memory_document(name: str):
+        if name not in DOCUMENTS or store.owner_root is None:
+            raise HTTPException(404, "Unknown owner memory document")
+        return {"name": name, "content": read_owner_document(store.owner_root, name), "max_chars": DOCUMENT_LIMIT}
+
+    @app.put("/api/memory/documents/{name}")
+    async def put_memory_document(name: str, request: Request):
+        _write_guard(request)
+        if name not in DOCUMENTS or store.owner_root is None:
+            raise HTTPException(404, "Unknown owner memory document")
+        payload = await _body(request)
+        if payload.keys() != {"content"}:
+            raise HTTPException(422, "Only content can be edited")
         try:
-            item = await asyncio.to_thread(store.update_memory, memory_id, content.strip())
+            await asyncio.to_thread(write_owner_document, store.owner_root, name, payload["content"])
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        if item is None:
-            raise HTTPException(404, "Memory not found")
-        return {"memory": item}
-
-    @app.delete("/api/memories/{memory_id}")
-    async def delete_memory(memory_id: str, request: Request):
-        _write_guard(request)
-        memory_id = _valid_id(memory_id)
-        if not store.delete_memory(memory_id):
-            raise HTTPException(404, "Memory not found")
-        return {"deleted": True}
+        except OSError:
+            raise HTTPException(503, "Could not save owner memory document") from None
+        return await asyncio.to_thread(get_memory_document, name)
 
     @app.get("/api/files")
     async def list_files(path: str = "."):

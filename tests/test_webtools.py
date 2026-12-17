@@ -360,19 +360,19 @@ def test_member_profile_cannot_override_request_allow_web_false(tmp_path):
 
     rt = Stub()
     rt.store = Store()
+    rt.ledger = None
     rt.toolbox = Toolbox(tmp_path)
-    rt._run_memories = lambda run_id: []
     provider = type("P", (), {"provider_id": "x"})()
     members = [{"name": "m1", "config": {"allow_web": True, "provider": "x"}},
                {"name": "m2", "config": {"provider": "x"}}]
     config = {"allow_web": False, "agent_profiles": members, "budgets": {"tool_calls": 2}}
-    run(rt._run_profile_group("r", "c", "hi", provider, [], config))
+    run(rt._run_profile_group("r", "c", "hi", provider, config))
     assert seen == {"m1": False, "m2": False}
     config["allow_web"] = True
-    run(rt._run_profile_group("r", "c", "hi", provider, [], config))
+    run(rt._run_profile_group("r", "c", "hi", provider, config))
     assert seen == {"m1": True, "m2": True}
     config.pop("allow_web")
-    run(rt._run_profile_group("r", "c", "hi", provider, [], config))
+    run(rt._run_profile_group("r", "c", "hi", provider, config))
     assert seen == {"m1": True, "m2": None}
 
 
@@ -552,8 +552,8 @@ def test_curl_is_not_killed_after_a_normal_eof(monkeypatch):
 
 def test_explicit_allow_web_on_a_read_only_agent_is_allowed_with_a_warning(caplog, monkeypatch):
     import logging
-    import horizon.runtime as runtime_module
-    from horizon.runtime import _web_allowed
+    import horizon.runtime_tools as runtime_module
+    from horizon.runtime_tools import _web_allowed
     monkeypatch.setattr(runtime_module, "_READ_ONLY_WEB_WARNED", False)
     assert _web_allowed(False, None) is False
     with caplog.at_level(logging.WARNING):

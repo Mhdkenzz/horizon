@@ -17,14 +17,16 @@ class Agent:
     def __init__(self, model):
         self.model = model
         self.turn = 0
+        self.prompts = []
 
     async def complete(self, messages, tools=None):
         if tools is None:  # Planning call.
             return text("[]")
+        self.prompts.append("\n".join(item.get("content", "") for item in messages if item.get("role") == "developer"))
         self.turn += 1
         if self.model == "idle":
             return text("I looked at it.")
-        system = messages[0]["content"]
+        system = "\n".join(item["content"] for item in messages if item.get("role") in {"system", "developer"})
         criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
         last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
         if self.turn == 1:
@@ -41,9 +43,11 @@ class Agent:
 class Registry(ProviderRegistry):
     def __init__(self):
         self.made = []
+        self.agents = []
 
     def resolve(self, provider_id=None, model=None):
         agent = Agent(model)
+        self.agents.append(agent)
         self.made.append((provider_id, model))
         return agent
 
@@ -111,10 +115,16 @@ def test_bad_task_metadata_is_rejected(field, value):
 @pytest.mark.parametrize("memories", [True, False])
 def test_seeded_memories_reach_the_run(tmp_path, bubblewrap, memories):  # noqa: F811
     suite = select_tasks(load_suite(), ["memory-error-format"])
-    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path, memories=memories))
+    registry = Registry()
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=registry, workdir=tmp_path, memories=memories))
     attempt = report["attempts"][0]
     assert attempt["memories_retrieved"] == (1 if memories else None) and attempt["tags"][0] == "memory"
     assert report["memories"] is memories and attempt["graded"] is False
+    content = suite["tasks"][0]["memories"][0]["content"]
+    docs = list(tmp_path.rglob("MEMORY.md"))
+    assert len(docs) == int(memories)
+    assert any(content in doc.read_text() for doc in docs) is memories
+    assert any("MEMORY.md" in prompt and content in prompt for agent in registry.agents for prompt in agent.prompts) is memories
 
 
 @pytest.mark.parametrize("files", [{"../escape.py": ""}, {".git/config": "[filter]"}, {"a/.gitattributes": ""}])

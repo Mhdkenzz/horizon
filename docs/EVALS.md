@@ -33,7 +33,7 @@ The JSON report also has `by_task` and `by_tag` for every model, and per attempt
 
 - **Per-model settings and text tool-call fallback**: watch `No tool calls`, failed tool calls and graded passes for small models, especially on `easy` tasks.
 - **Persistent Codex session**: median seconds and model turns for Codex targets on the same tasks.
-- **Automatic memory**: the `memory` tasks need a team convention that is only in saved memory. Run with and without `--no-memories` to see what memory adds. Today the memories are seeded; once memory is extracted automatically, these tasks can seed a prior conversation instead.
+- **Owner memory**: the `memory` tasks need a team convention that is only in the attempt's isolated `MEMORY.md`. Run with and without `--no-memories` to measure what the convention adds.
 - **Self-written skills**: tasks in the same `family:` tag (for example `family:cli-flag`) are similar, so a skill learned on one should help the other. Keep a skill only when `--baseline` shows no regressions.
 
 ## Core tasks
@@ -71,6 +71,6 @@ A suite is a JSON object with a `tasks` list. Each task has:
 - Optional `criteria`, `budgets` and `sandbox`, as for any coding run.
 - Optional `tags`: category, difficulty (`easy`, `medium`, `hard`) and `family:NAME` for similar tasks.
 - Optional `reference`: files that solve the task. They are never shown to the model; `horizon eval check` uses them to prove the starting files fail the grade and the reference passes both the grade and the verification check.
-- Optional `memories`: `{"kind": "preference" or "decision", "key": ..., "content": ...}` entries saved for the task's repository before the run.
+- Optional `memories`: `{"kind": "preference" or "decision", "key": ..., "content": ...}` entries written to the attempt's isolated owner `MEMORY.md` before the run. Together they must fit in 2,000 characters.
 
 Grades run in the same Bubblewrap sandbox as verification, with a read-only workspace and a temporary `/tmp`.

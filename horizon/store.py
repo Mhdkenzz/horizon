@@ -76,6 +76,8 @@ class Store:
         self._backfill_failed: set[tuple[str, str]] = set()  # vectors that failed once; not retried this process
         self.path = str(Path(path).expanduser()) if str(path) != ":memory:" else ":memory:"
         self._memory_write_lock = threading.RLock() if self.path == ":memory:" else None
+        self.owner_root = (Path(self.path).resolve().parent
+                           if self.path != ":memory:" and not self.path.startswith("file:") else None)
         if self.path != ":memory:" and not self.path.startswith("file:"):
             self._secure_storage()
         self._fts = False
@@ -145,6 +147,22 @@ class Store:
                     profile_name TEXT NOT NULL,
                     position INTEGER NOT NULL CHECK(position >= 0),
                     PRIMARY KEY(conversation_id, profile_name), UNIQUE(conversation_id, position)
+                );
+                CREATE TABLE IF NOT EXISTS conversation_context (
+                    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+                    snapshot TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS conversation_history_summaries (
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    view TEXT NOT NULL,
+                    through_id TEXT NOT NULL,
+                    entries TEXT NOT NULL,
+                    PRIMARY KEY (conversation_id, view)
+                );
+                CREATE TABLE IF NOT EXISTS conversation_project_context (
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    project_path TEXT NOT NULL, agents TEXT NOT NULL,
+                    PRIMARY KEY (conversation_id, project_path)
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -317,6 +335,37 @@ class Store:
     def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return dict(row) if row is not None else None
 
+    def conversation_context(self, conversation_id: str) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute("SELECT snapshot FROM conversation_context WHERE conversation_id=?",
+                               (conversation_id,)).fetchone()
+        return json.loads(row["snapshot"]) if row else None
+
+    def freeze_conversation_context(self, conversation_id: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """First capture wins, including an intentionally empty snapshot."""
+        def insert(conn):
+            conn.execute("INSERT INTO conversation_context VALUES (?, ?) ON CONFLICT(conversation_id) DO NOTHING",
+                         (conversation_id, json.dumps(snapshot, ensure_ascii=False)))
+            row = conn.execute("SELECT snapshot FROM conversation_context WHERE conversation_id=?",
+                               (conversation_id,)).fetchone()
+            return json.loads(row["snapshot"])
+        return self._transaction(insert)
+
+    def conversation_project_guidance(self, conversation_id: str, project_path: str) -> str | None:
+        with self._connection() as conn:
+            row = conn.execute("SELECT agents FROM conversation_project_context WHERE conversation_id=? AND project_path=?",
+                               (conversation_id, project_path)).fetchone()
+        return row["agents"] if row else None
+
+    def freeze_conversation_project_guidance(self, conversation_id: str, project_path: str, agents: str) -> str:
+        def insert(conn):
+            conn.execute("INSERT INTO conversation_project_context VALUES (?, ?, ?) "
+                         "ON CONFLICT(conversation_id, project_path) DO NOTHING", (conversation_id, project_path, agents))
+            row = conn.execute("SELECT agents FROM conversation_project_context WHERE conversation_id=? AND project_path=?",
+                               (conversation_id, project_path)).fetchone()
+            return row["agents"]
+        return self._transaction(insert)
+
     def create_conversation(self, title: str = "New conversation", mode: str = "chat",
                             agents=(), *, connection=None, reuse_empty: bool = False) -> dict[str, Any]:
         """Create a conversation and its ordered profile membership atomically.
@@ -402,6 +451,87 @@ class Store:
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         with self._connection() as c:
             return [dict(r) for r in c.execute("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid", (conversation_id,))]
+
+    def history_summary(self, conversation_id, view):
+        with self._connection() as conn:
+            row = conn.execute("SELECT through_id, entries FROM conversation_history_summaries "
+                               "WHERE conversation_id=? AND view=?", (conversation_id, view)).fetchone()
+        return {"through_id": row["through_id"], "entries": json.loads(row["entries"])} if row else None
+
+    def checkpoint_history(self, conversation_id, view, previous_id, through_id, entries):
+        """Publish only against the checkpoint used to build this summary."""
+        def save(conn):
+            if previous_id is None:
+                conn.execute("INSERT INTO conversation_history_summaries VALUES (?,?,?,?) "
+                             "ON CONFLICT(conversation_id, view) DO NOTHING",
+                             (conversation_id, view, through_id, json.dumps(entries, ensure_ascii=False)))
+            else:
+                conn.execute("UPDATE conversation_history_summaries SET through_id=?, entries=? "
+                             "WHERE conversation_id=? AND view=? AND through_id=?",
+                             (through_id, json.dumps(entries, ensure_ascii=False), conversation_id, view, previous_id))
+        self._transaction(save)
+
+    _PERSONAL_CHAT = ("c.mode='chat' AND NOT EXISTS (SELECT 1 FROM archived_conversations a WHERE a.conversation_id=c.id) "
+                      "AND NOT EXISTS (SELECT 1 FROM conversation_agents a WHERE a.conversation_id=c.id) "
+                      "AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id=c.id AND r.mode!='chat') "
+                      "AND NOT EXISTS (SELECT 1 FROM messages x WHERE x.conversation_id=c.id AND x.agent IS NOT NULL)")
+
+    @classmethod
+    def _personal_chat(cls, conn):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='run_inputs' AND type='table'").fetchone():
+            return cls._PERSONAL_CHAT
+        return (cls._PERSONAL_CHAT + " AND NOT EXISTS (SELECT 1 FROM runs r JOIN run_inputs i ON i.run_id=r.id "
+                "WHERE r.conversation_id=c.id AND (i.task_id IS NOT NULL OR "
+                "json_extract(i.config,'$.agent_profile') IS NOT NULL OR "
+                "json_extract(i.config,'$.bound_agent') IS NOT NULL OR "
+                "json_array_length(i.config,'$.agent_profiles') > 0))")
+
+    def allows_owner_history(self, conversation_id: str) -> bool:
+        with self._connection() as conn:
+            return conn.execute("SELECT 1 FROM conversations c WHERE c.id=? AND " + self._personal_chat(conn),
+                                (conversation_id,)).fetchone() is not None
+
+    def past_chat_boundary(self) -> int:
+        with self._connection() as conn:
+            return conn.execute("SELECT coalesce(max(rowid),0) FROM messages").fetchone()[0]
+
+    def search_past_chats(self, query: str, *, scope: str, conversation_id: str, through_rowid: int,
+                          limit: int = 5) -> list[dict[str, Any]]:
+        """Search only user/assistant text in the explicitly authorized conversation or owner history."""
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 300:
+            raise ValueError("query must contain 1 to 300 characters")
+        if scope not in ("conversation", "user"):
+            raise ValueError("scope must be conversation or user")
+        if not isinstance(conversation_id, str) or not conversation_id:
+            raise ValueError("conversation_id is required")
+        limit = max(1, min(int(limit), 5))
+        terms = list(dict.fromkeys(term for term in re.findall(r"[\w]+", query) if len(term) > 1))[:12]
+        if not terms:
+            return []
+        clauses = " OR ".join("content LIKE ? ESCAPE '!'" for _ in terms)
+        params: list[Any] = ["%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+                             for term in terms]
+        sql = ("SELECT m.conversation_id,m.role,m.content,m.created_at "
+               "FROM messages m JOIN conversations c ON c.id=m.conversation_id "
+               "WHERE m.role IN ('user','assistant') AND m.rowid<=? "
+               "AND NOT EXISTS (SELECT 1 FROM archived_conversations a WHERE a.conversation_id=c.id) "
+               "AND (" + clauses + ")")
+        params.insert(0, through_rowid)
+        if scope == "conversation":
+            sql += " AND m.conversation_id=?"
+            params.append(conversation_id)
+        with self._connection() as conn:
+            if scope == "user":
+                sql += " AND " + self._personal_chat(conn)
+            rows = [dict(row) for row in conn.execute(
+                sql + " ORDER BY m.created_at DESC,m.rowid DESC LIMIT ?", (*params, limit))]
+        pattern = re.compile("|".join(map(re.escape, terms)), re.I)
+        for row in rows:
+            text = row["content"]
+            match = pattern.search(text)
+            start = max(0, match.start() - 100) if match else 0
+            row["content"] = ("…" if start else "") + text[start:start + 498] + ("…" if len(text) > start + 498 else "")
+        return rows
 
     def message_page(self, connection: sqlite3.Connection, conversation_id: str, limit: int,
                      before: str | None = None) -> tuple[list[dict[str, Any]], bool]:
@@ -839,12 +969,12 @@ class Store:
         return scored[:limit]
 
     def search_memories(self, query: str, limit: int = 5, repository_id: str | None = None, *,
-                        every_scope: bool = False) -> list[dict[str, Any]]:
+                        every_scope: bool = False, use_embeddings: bool = True) -> list[dict[str, Any]]:
         """Keyword search, fused with embedding similarity (reciprocal rank) when an embedder works."""
         limit = max(0, min(int(limit), 100))
         if not query.strip() or limit == 0:
             return []
-        if self.embedder is None:
+        if not use_embeddings or self.embedder is None:
             return self._keyword_memories(query, limit, repository_id, every_scope)
         pool = max(limit * 3, 20)
         keyword = self._keyword_memories(query, pool, repository_id, every_scope)

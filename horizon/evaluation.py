@@ -20,7 +20,7 @@ no verdict, never a pass.
 
 Tasks carry tags (category, difficulty, family) for per-category scores, an optional reference
 solution that ``check_suite`` uses to prove each task is solvable and not already solved, and optional
-memories seeded into the attempt's store so memory use can be measured. ``compare`` diffs two reports,
+memories seeded into the attempt's owner Markdown so memory use can be measured. ``compare`` diffs two reports,
 so a harness change can be scored against the same models before and after.
 
 Tasks may also carry ``skills`` (objects with name, description and instructions, ``body`` accepted for
@@ -55,6 +55,7 @@ from typing import Any
 from .coding import CodingTools, Workspaces, command_args, git, sandbox_profile
 from .ledger import Ledger, budgets_for
 from .runtime import Runtime
+from .session_context import DOCUMENT_LIMIT, write_owner_document
 from .store import Store, skill_hash
 from .tools import Toolbox
 
@@ -452,6 +453,8 @@ def validate_suite(suite) -> dict[str, Any]:
                 for item in memories):
             raise ValueError(f"{task['name']}: memories are objects with kind (preference or decision), key "
                              "and content")
+        if len("\n".join(_memory_lines(memories))) > DOCUMENT_LIMIT:
+            raise ValueError(f"{task['name']}: memory fixture must fit in a {DOCUMENT_LIMIT}-character MEMORY.md")
         _skills(task.get("skills", []), task["name"])
         if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
             raise ValueError(f"{task['name']}: prompt is required")
@@ -501,6 +504,28 @@ def _repository(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
+def _memory_lines(items):
+    return [f"- {item['kind'].title()} ({item['key']}): {item['content']}" for item in items]
+
+
+class _EvaluationRuntime(Runtime):
+    """Measure which fixture entries reach the actual bounded model prompt."""
+
+    def __init__(self, *args, seeded=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.seeded = seeded
+        self.memory_exposed = set()
+
+    async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
+                        instructions_hash=None):
+        if self.seeded:
+            for message in messages:
+                content = message.get("content", "")
+                if message.get("role") == "developer" and "MEMORY.md (" in content:
+                    self.memory_exposed.update(index for index, line in enumerate(self.seeded) if line in content)
+        return await super()._complete(run_id, provider, messages, tools, config, phase, agent, instructions_hash)
+
+
 async def _attempt(task, provider_id, model, registry, root: Path, memories=True, skills=True,
                    extra_skills=()) -> dict[str, Any]:
     started = time.monotonic()
@@ -508,14 +533,13 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     store = Store(root / "eval.sqlite3")
     ledger = Ledger(store)
     workspaces = Workspaces(store, root / "worktrees")
-    runtime = Runtime(store, Toolbox(root / "chat"), registry, workspaces=workspaces, auto_memory=False)
+    seeded = _memory_lines(task.get("memories", [])) if memories else []
+    if seeded:
+        write_owner_document(root, "MEMORY.md", "\n".join(seeded))
+    runtime = _EvaluationRuntime(store, Toolbox(root / "chat"), registry, workspaces=workspaces,
+                                 auto_memory=False, seeded=seeded)
     repository = workspaces.register(_repository(root / "repo", task["files"]))
     workspace = workspaces.create(repository["id"])
-    seeded = []
-    for item in task.get("memories", []) if memories else []:
-        # Saved as if the user had stored them for this repository, so normal retrieval applies.
-        seeded.append(store.add_memory(item["content"], scope="project", source="user",
-                                       repository_id=repository["id"], kind=item["kind"], key=item["key"])["id"])
     for item in _skills(task.get("skills", []) + list(extra_skills)) if skills else []:
         created = store.create_skill(item["title"], item["description"], item["instructions"])
         store.set_skill_gate(created["id"], "draft", {"decision": "activated", "skill_hash": skill_hash(created),
@@ -543,8 +567,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     events = store.events(run["id"])
     usage = [event["data"].get("usage") for event in events if event["kind"] == "model_step"]
     tokens = sum(int(item.get("total_tokens") or 0) for item in usage if isinstance(item, dict))
-    retrieved = {memory.get("id") for event in events if event["kind"] == "memory_retrieved"
-                 for memory in event["data"].get("memories", []) if isinstance(memory, dict)}
+
     exposed = {item.get("id") for event in events if event["kind"] == "skill_used"
                for item in event["data"].get("skills", []) if isinstance(item, dict)}
     run_error = detail["run"].get("error")
@@ -577,7 +600,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
                                if event["kind"] == "text_tool_calls"),
         "tokens": tokens or None,
         # Seeded memories the run actually put in front of the model; None when the task seeds none.
-        "memories_retrieved": sum(ident in retrieved for ident in seeded) if seeded else None,
+        "memories_retrieved": len(runtime.memory_exposed) if seeded else None,
         "diff_lines": None if diff is None else sum(
             line.startswith(("+", "-")) and not line.startswith(("+++", "---")) for line in diff.splitlines()),
         "seconds": round(time.monotonic() - started, 2),

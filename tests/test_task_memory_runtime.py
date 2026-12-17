@@ -26,24 +26,19 @@ class EmptyToolbox:
         return []
 
 
-def test_conflict_clarification_is_deterministic_and_incomplete(tmp_path):
+def test_plain_chat_skips_plan_and_checklist_model_call(tmp_path):
     async def scenario():
         store = Store(tmp_path / "horizon.sqlite")
         conversation = store.create_conversation()["id"]
-        store.add_memory("vim", scope="user", kind="preference", key="editor")
-        store.add_memory("emacs", scope="user", kind="preference", key="editor")
         provider = NoCallProvider()
-        runtime = Runtime(store, EmptyToolbox(), provider)
+        runtime = Runtime(store, EmptyToolbox(), provider, auto_memory=False)
 
-        run = runtime.start(conversation, "Which editor should I use?")
+        run = runtime.start(conversation, "Say hello")
         await runtime.tasks[run["id"]]
 
-        assert provider.calls == 0
-        assert store.get_run(run["id"])["status"] == "incomplete"
-        answer = store.messages(conversation)[-1]
-        assert "editor" in answer["content"]
-        event = [item for item in store.events(run["id"]) if item["kind"] == "message"][-1]
-        assert event["data"]["id"] == answer["id"]
+        assert provider.calls == 1
+        assert not any(event["kind"] == "checklist" for event in store.events(run["id"]))
+        assert store.get_run(run["id"])["status"] == "completed"
     asyncio.run(scenario())
 
 
@@ -59,7 +54,7 @@ def test_commitments_stay_open_until_resolved(tmp_path):
     assert ledger.commitment(conversation, item["id"])["status"] == "completed"
 
 
-def test_run_scoped_commitments_filter_and_memory_tool_use_run_inputs(tmp_path):
+def test_run_scoped_commitments_filter(tmp_path):
     async def scenario():
         store = Store(tmp_path / "horizon.sqlite")
         conversation = store.create_conversation()["id"]
@@ -70,13 +65,6 @@ def test_run_scoped_commitments_filter_and_memory_tool_use_run_inputs(tmp_path):
         assert {item["id"] for item in ledger.commitments(conversation, run_id=run["id"])} == {
             scoped["id"], general["id"]}
 
-        runtime = Runtime(store, EmptyToolbox(), NoCallProvider())
-        await runtime._execute_tool("remember_memory", {
-            "content": "Prefer concise answers", "kind": "preference", "key": "response-style"
-        }, conversation, EmptyToolbox(), run_id=run["id"])
-        memory = store.prompt_memories("concise answers")["memories"][0]
-        assert memory["key"] == "response-style"
-        assert memory["kind"] == "preference"
     asyncio.run(scenario())
 
 

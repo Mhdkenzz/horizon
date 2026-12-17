@@ -73,7 +73,7 @@ def test_criterion_bound_to_its_own_check_needs_that_check(tmp_path, repo, bubbl
     seen = {}
 
     def respond(turn, messages, _):
-        system = messages[0]["content"]
+        system = "\n".join(item["content"] for item in messages if item.get("role") in {"system", "developer"})
         criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
         adds = next(item["id"] for item in criteria if item["description"] == "Adds numbers")
         subs = next(item["id"] for item in criteria if item["description"] == "Subtracts numbers")
@@ -166,7 +166,7 @@ def test_refused_mixed_verification_does_not_clear_existing_evidence(tmp_path, r
     seen = {}
 
     def respond(turn, messages, _):
-        system = messages[0]["content"]
+        system = "\n".join(item["content"] for item in messages if item.get("role") in {"system", "developer"})
         criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
         adds = next(item["id"] for item in criteria if item["description"] == "Adds numbers")
         subs = next(item["id"] for item in criteria if item["description"] == "Subtracts numbers")
@@ -244,7 +244,7 @@ def _verify_run(tmp_path, repo, sub_body, script, profile=None, content="Make ad
     def respond(turn, messages, tools):
         if tools:
             seen["tools"] = [item["function"]["name"] for item in tools]
-        system = messages[0]["content"]
+        system = "\n".join(item["content"] for item in messages if item.get("role") in {"system", "developer"})
         criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
         ids = {item["description"]: item["id"] for item in criteria}
         last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
@@ -340,7 +340,7 @@ def test_small_model_keeps_skill_and_artifact_tools_when_they_are_in_play(tmp_pa
     assert "web_fetch" not in seen["tools"] and "workspace_status" not in seen["tools"]
     (tmp_path / "plain").mkdir()
     seen, *_ = _verify_run(tmp_path / "plain", repo, "a  -  b", lambda *_: None, profile)
-    assert "load_skill" not in seen["tools"] and "read_artifact" in seen["tools"]
+    assert "load_skill" in seen["tools"] and "read_artifact" in seen["tools"]
 
 
 @pytest.mark.parametrize("allow", [[], ["read_file", "nope"], ["write_files"]])
