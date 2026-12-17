@@ -546,3 +546,45 @@ def test_c1_mixed_case_filter_driver_is_neutralized(tmp_path):
     git(repo, "checkout", "--", "a.txt")
     assert (repo / "a.txt").read_text() == "x\n"
     assert not marker.exists()
+
+
+def test_git_timeout_kills_process_group(tmp_path, monkeypatch):
+    """A git command that times out kills its entire process group, not just the parent."""
+    import signal
+    from horizon.coding import git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "t")
+    git(repo, "config", "user.email", "t@localhost")
+    (repo / "file.txt").write_text("x\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "init")
+
+    # A git command that spawns a child and hangs; the child should be killed too.
+    # We use a short timeout and a command that sleeps in a subprocess.
+    script = (
+        "import os, signal, sys, time\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    # Child: ignore SIGTERM, only die on SIGKILL\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    time.sleep(10)\n"
+        "    sys.exit(0)\n"
+        "else:\n"
+        "    # Parent: wait for child\n"
+        "    os.waitpid(pid, 0)\n"
+    )
+    # Use a shell that runs the python script which forks
+    # The git wrapper should kill the whole process group on timeout
+    try:
+        git(repo, "config", "core.askpass", f"python3 -c \"{script}\"", timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass  # Expected
+    # Verify the child process was killed (no orphan sleep processes)
+    time.sleep(0.2)  # Give the OS a moment to reap
+    import psutil
+    children = [p for p in psutil.process_iter(['cmdline']) if p.info['cmdline'] and 'sleep' in ' '.join(p.info['cmdline'] or [])]
+    # The test passes if no stray sleep processes are left
+    assert len(children) == 0

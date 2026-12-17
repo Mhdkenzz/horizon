@@ -540,11 +540,17 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
                                  auto_memory=False, post_task_check=False, seeded=seeded)
     repository = workspaces.register(_repository(root / "repo", task["files"]))
     workspace = workspaces.create(repository["id"])
-    for item in _skills(task.get("skills", []) + list(extra_skills)) if skills else []:
+    candidate_ids: set[str] = set()
+    task_skills = _skills(task.get("skills", [])) if skills else []
+    extra_skills_list = _skills(list(extra_skills), "extra skills") if skills else []
+    for item in task_skills + extra_skills_list:
         created = store.create_skill(item["title"], item["description"], item["instructions"])
-        store.set_skill_gate(created["id"], "draft", {"decision": "activated", "skill_hash": skill_hash(created),
-                                                      "reason": "seeded into a throwaway evaluation store"})
-        store.update_skill(created["id"], status="active", require_gate=True)
+        if created is not None:
+            store.set_skill_gate(created["id"], "draft", {"decision": "activated", "skill_hash": skill_hash(created),
+                                                          "reason": "seeded into a throwaway evaluation store"})
+            store.update_skill(created["id"], status="active", require_gate=True)
+            if item in extra_skills_list:
+                candidate_ids.add(created["id"])
     conversation = store.create_conversation(title=task["name"], mode="coding")["id"]
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
               **({"criteria": task["criteria"]} if task.get("criteria") else {}),
