@@ -60,9 +60,8 @@ def test_owner_memory_cli_edit_and_show(tmp_path, monkeypatch):
         assert dispatch(Client(), cli.parse_args(["memory", "show", "MEMORY.md"]))["content"] == "- Prefer focused diffs.\n"
 
 
-def test_legacy_rows_not_retrieved_written_or_extracted(tmp_path, monkeypatch):
-
-    monkeypatch.setenv("HORIZON_AUTO_MEMORY", "1")
+def test_legacy_rows_not_retrieved_written_or_extracted_with_auto_memory_off(tmp_path, monkeypatch):
+    # Automatic memory (tests/test_memory_design.py) is opt-out; with it off nothing is recalled or saved.
     store = Store(tmp_path / "state" / "db.sqlite3")
     for editor in ("emacs", "vim"):
         store.add_memory(editor, scope="user", key="editor", kind="preference")
@@ -81,7 +80,7 @@ def test_legacy_rows_not_retrieved_written_or_extracted(tmp_path, monkeypatch):
     provider = SessionProvider(respond)
 
     async def run():
-        runtime = Runtime(store, Toolbox(tmp_path / "workspace"), provider)
+        runtime = Runtime(store, Toolbox(tmp_path / "workspace"), provider, auto_memory=False, post_task_check=False)
         run_id = runtime.start(store.create_conversation()["id"], "What editor should I use?")["id"]
         await runtime.tasks[run_id]
         await runtime.close()

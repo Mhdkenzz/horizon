@@ -14,6 +14,8 @@ let memoryQuery = "";
 let memoryRepositories = null;
 const memoryNames = ["MEMORY.md", "USER.md"];
 let memoryDocuments = [];
+let memorySuggestions = [];
+const suggestionPending = new Set();
 const memoryDrafts = new Map();
 const memorySaving = new Set();
 // Motion bookkeeping: which messages, run steps and tabs were already on screen.
@@ -756,9 +758,11 @@ async function loadMemories(query = memoryQuery, { focusSearch = false } = {}) {
   memoryQuery = query;
   ui.contextBody.replaceChildren(el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading memory…"));
   try {
-    const [memories, repositories, documents] = await Promise.all([
+    const [memories, repositories, documents, suggestions] = await Promise.all([
       api.memories(query), api.repositories().catch(() => null), Promise.all(memoryNames.map(name => api.memoryDocument(name))),
+      api.suggestions("pending").catch(() => []),
     ]);
+    memorySuggestions = suggestions;
     if (requestId !== state.memoryRequest || state.contextTab !== "memory") return;
     if (repositories) memoryRepositories = repositories.repositories;
     memoryDocuments = documents;
@@ -772,7 +776,42 @@ async function loadMemories(query = memoryQuery, { focusSearch = false } = {}) {
     if (requestId === state.memoryRequest && state.contextTab === "memory") ui.contextBody.replaceChildren(el("p", { class: "context-error" }, `Could not load memory: ${error.message}`));
   }
 }
+function renderSuggestions() {
+  if (!memorySuggestions.length) return;
+  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SUGGESTIONS · NEED YOUR OK"));
+  for (const suggestion of memorySuggestions) {
+    const card = el("article", { class: "memory-card suggestion-card" });
+    const label = suggestion.kind === "memory_md" ? "Add to MEMORY.md (came up in several chats)" : "Post-task check";
+    const accept = el("button", { class: "text-action", type: "button" }, suggestion.kind === "memory_md" ? "Add to MEMORY.md" : "Got it");
+    const dismiss = el("button", { class: "text-action", type: "button" }, "Dismiss");
+    const sync = () => { accept.disabled = dismiss.disabled = suggestionPending.has(suggestion.id); };
+    const decide = async decision => {
+      if (suggestionPending.has(suggestion.id)) return;
+      suggestionPending.add(suggestion.id); sync();
+      try {
+        await api.decideSuggestion(suggestion.id, decision);
+        memorySuggestions = memorySuggestions.filter(item => item.id !== suggestion.id);
+        if (decision === "accept" && suggestion.kind === "memory_md") {
+          memoryDocuments = await Promise.all(memoryNames.map(name => api.memoryDocument(name)));
+          showNotice("Added to MEMORY.md. Start a new conversation to use it.");
+        }
+      } catch (error) {
+        showNotice(`Could not update suggestion: ${error.message}`);
+      } finally {
+        suggestionPending.delete(suggestion.id);
+        if (state.contextTab === "memory") renderContext();
+      }
+    };
+    accept.addEventListener("click", () => void decide("accept"));
+    dismiss.addEventListener("click", () => void decide("dismiss"));
+    card.append(el("p", { class: "memory-content" }, suggestion.text || ""),
+      el("div", { class: "memory-meta" }, el("span", {}, label), suggestion.created_at ? el("time", {}, formatDate(suggestion.created_at)) : null),
+      el("div", { class: "memory-form-actions" }, accept, dismiss));
+    sync(); ui.contextBody.append(card);
+  }
+}
 function renderMemories() {
+  renderSuggestions();
   ui.contextBody.append(el("p", { class: "context-intro" }, "Edit short owner memory files. Changes apply when a new conversation first runs, not to existing snapshots."));
   for (const document of memoryDocuments) {
     const name = document.name;

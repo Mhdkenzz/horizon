@@ -672,3 +672,4 @@ html, body, #app { overflow-x: hidden; }
 .run-history-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c9c4bb; }
 .context-body > .small-primary { align-self: flex-start; }
 .run-history-export { align-self: stretch; }
+.suggestion-card .memory-content { white-space: pre-line; }

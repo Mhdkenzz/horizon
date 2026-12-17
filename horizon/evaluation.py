@@ -537,7 +537,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     if seeded:
         write_owner_document(root, "MEMORY.md", "\n".join(seeded))
     runtime = _EvaluationRuntime(store, Toolbox(root / "chat"), registry, workspaces=workspaces,
-                                 auto_memory=False, seeded=seeded)
+                                 auto_memory=False, post_task_check=False, seeded=seeded)
     repository = workspaces.register(_repository(root / "repo", task["files"]))
     workspace = workspaces.create(repository["id"])
     for item in _skills(task.get("skills", []) + list(extra_skills)) if skills else []:

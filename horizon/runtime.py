@@ -15,9 +15,11 @@ from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools
 from .ledger import Ledger, RunInactive, budgets_for
 from .learning import improve_draft, propose_skill
+from .memory import auto_memory_enabled, post_task_check_enabled
 from .profiles import KNOWN_TOOLS
 from .providers import Provider, ProviderLimit, ProviderRegistry
 from .run_policy import RunPolicy
+from .runtime_after import AfterRun
 from .runtime_compression import MAX_CONTEXT_CHARS as MAX_CONTEXT_CHARS, _bound_protocol_messages as _bound_protocol_messages
 from .runtime_loop import AGENT_ROLES as AGENT_ROLES, MAX_ASSISTANT_CHARS as MAX_ASSISTANT_CHARS
 from .runtime_loop import ConversationLoop, IncompleteRun
@@ -30,13 +32,19 @@ from .store import Store
 from .tools import Toolbox
 
 
-class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
+class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, AfterRun):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
 
     def __init__(self, store: Any, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
-                 auto_memory: bool | None = None):
-        # Legacy auto_memory is accepted for caller compatibility and has no effect.
+                 auto_memory: bool | None = None, post_task_check: bool | None = None):
+        # Automatic SQLite memory (extract after chats, recall by search) and the post-task check default to
+        # HORIZON_AUTO_MEMORY / HORIZON_POST_TASK_CHECK; MEMORY.md and USER.md are owner-edited only.
         self.store = store
+        self.auto_memory = auto_memory_enabled() if auto_memory is None else bool(auto_memory)
+        self.post_task_check = post_task_check_enabled() if post_task_check is None else bool(post_task_check)
+        self._after_run_tasks: set[asyncio.Task] = set()
+        self._after_run_slots: asyncio.Semaphore | None = None
+        self._run_recall: dict[str, str] = {}
         self.toolbox = toolbox
         if isinstance(store, Store) and store.owner_root and isinstance(toolbox, Toolbox):
             toolbox.protect(store.owner_root / "SOUL.md")
@@ -185,6 +193,13 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
 
 
     async def close(self):
+        if self._after_run_tasks:
+            try:
+                await asyncio.wait_for(self.wait_background(), 10)
+            except TimeoutError:
+                for pending in list(self._after_run_tasks):
+                    pending.cancel()
+                await asyncio.gather(*list(self._after_run_tasks), return_exceptions=True)
         if self._heartbeat is not None and not self._heartbeat.done():
             self._heartbeat.cancel()
             await asyncio.gather(self._heartbeat, return_exceptions=True)
@@ -276,6 +291,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
                 project_path = task.get("path") if task else None
                 snapshot = await asyncio.to_thread(self._session_snapshot, conversation_id, project_path)
                 self._session_documents[run_id] = snapshot["documents"]
+                self._run_recall[run_id] = await asyncio.to_thread(
+                    self._recall_for_run, run_id, content, task.get("repository_id") if task else None, config)
                 self._run_commitments[run_id] = (self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True) if self.ledger else [])
                 if task:
@@ -305,6 +322,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
                     raise IncompleteRun("One or more acceptance criteria lack successful verification")
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
+            self._schedule_after_run(run_id, conversation_id, provider, content, result,
+                                     task.get("repository_id") if task else None, "completed")
         except asyncio.CancelledError:
             self._finish(run_id, "cancelled")
             raise
@@ -312,11 +331,13 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
             pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
             self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
+            self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
         except Exception as exc:
             self._finish(run_id, "failed", error=_safe_error(exc))
         finally:
             self._run_commitments.pop(run_id, None)
             self._session_documents.pop(run_id, None)
+            self._run_recall.pop(run_id, None)
             self._past_chat_search_authorized.pop(run_id, None)
             self._chars_per_token.pop(run_id, None)
             if self._active_conversations.get(conversation_id) == run_id:
