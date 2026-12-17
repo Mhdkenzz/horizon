@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sys
@@ -250,6 +251,99 @@ async def test_codex_rejects_api_key_auth_and_accepts_official_login(codex_regis
     assert (await codex.describe(refresh=True))["connection"] == "sign_in"
 
 
+async def test_codex_describe_and_login_convert_unexpected_errors(codex_registry, monkeypatch):
+    codex = codex_registry.codex
+    monkeypatch.setattr(codex, "executable", lambda: "codex")
+
+    @asynccontextmanager
+    async def broken_server():
+        raise RuntimeError("protocol shape changed")
+        yield
+
+    monkeypatch.setattr(codex, "app_server", broken_server)
+    status = await codex.describe(refresh=True)
+    assert status["connection"] == "unavailable" and not status["configured"]
+
+    with pytest.raises(ProviderError, match="Could not complete Codex sign-in"):
+        await codex.start_login()
+    await codex._login
+    assert codex.login_status()["error"] == "Could not complete Codex sign-in. Try again."
+
+
+async def test_codex_rate_limit_does_not_disable_native_tools():
+    from horizon.codex import Codex
+
+    class RateLimited:
+        closed = False
+
+        async def request(self, method, params):
+            raise ProviderError("Codex usage limit reached")
+
+    codex = Codex({})
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    with pytest.raises(ProviderError, match="usage limit"):
+        await codex._native_turn(RateLimited(), [{"role": "user", "content": "hello"}], tools, "model")
+    assert codex._native is None
+
+
+async def test_codex_falls_back_on_explicit_dynamic_tools_unsupported(monkeypatch):
+    from horizon.codex import Codex
+
+    class Unsupported:
+        async def request(self, method, params):
+            raise ProviderError("Dynamic tools are unsupported by this app server")
+
+    codex = Codex({})
+    async def fallback(*args):
+        return {"role": "assistant", "content": "fallback", "tool_calls": []}
+
+    monkeypatch.setattr(codex, "_single_turn", fallback)
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    reply = await codex._native_turn(Unsupported(), [{"role": "user", "content": "hello"}], tools, "model")
+    assert reply["content"] == "fallback" and codex._native is False
+
+
+async def test_codex_reaper_rechecks_idle_state_after_acquiring_lock():
+    import time
+
+    from horizon.codex import Codex
+
+    class Server:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    codex = Codex({})
+    stale, current = Server(), Server()
+    codex._server = stale
+    codex._server_used = 0
+    await codex._server_lock.acquire()
+    reap = asyncio.create_task(codex._reap())
+    await asyncio.sleep(0)
+    codex._server, codex._server_used = current, time.monotonic()
+    codex._server_lock.release()
+    await reap
+    assert codex._server is current and not stale.closed and not current.closed
+
+
+async def test_codex_protocol_shape_errors_become_provider_errors(monkeypatch):
+    from horizon.codex import Codex
+
+    class MalformedServer:
+        async def request(self, method, params):
+            if method == "thread/start":
+                return {}
+            return {"account": {"type": "chatgpt"}}
+
+    codex = Codex({})
+    server = MalformedServer()
+    monkeypatch.setattr(codex, "_shared", lambda: asyncio.sleep(0, result=server))
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    with pytest.raises(ProviderError, match="invalid protocol response"):
+        await codex.complete([{"role": "user", "content": "hello"}], tools, "model", 5)
+
+
 def _queued_session(messages):
     import asyncio
 
@@ -494,6 +588,65 @@ async def test_json_fallback_decodes_long_arguments_before_clipping():
     assert json.loads(calls[0]["function"]["arguments"])["patch"] == patch
 
 
+def test_codex_thread_reuse_requires_conversation_agent_and_instruction_identity():
+    import asyncio
+
+    from horizon.codex import Codex, _Session, _history_key, _instructions_hash, _tools_key
+    from horizon.codex import _digest
+
+    provider = Codex({})
+    history = [{"role": "user", "content": "first"},
+               {"role": "assistant", "content": "answer"},
+               {"role": "user", "content": "follow up"}]
+    system = "Developer instructions"
+    binding = ("conversation-1", "reviewer", "reviewer")
+    session = _Session("thread-1", "model", _tools_key([]), asyncio.Queue(), system,
+                       anchor=("text", "answer"), user_key=_history_key(history[:1]),
+                       digest=_digest(history[:1]), binding=binding,
+                       instructions_hash=_instructions_hash(system))
+    provider._sessions.append(session)
+
+    assert provider._resume(history, [], "model", binding, _instructions_hash(system))[0] is session
+    session.busy = False
+    assert provider._resume(history, [], "model", ("conversation-2", "reviewer", "reviewer"),
+                            _instructions_hash(system))[0] is None
+    assert provider._resume(history, [], "model", ("conversation-1", "other-agent", "other-agent"),
+                            _instructions_hash(system))[0] is None
+    assert provider._resume(history, [], "model", binding, _instructions_hash("Changed instructions"))[0] is None
+    assert provider._resume(history, [], "model")[0] is None
+
+
+async def test_codex_timeout_retires_a_server_that_fails_health_check(monkeypatch):
+    import asyncio
+
+    import horizon.codex as codex_module
+    from horizon.codex import Codex
+
+    monkeypatch.setattr(codex_module, "HEALTH_CHECK_TIMEOUT", 0.01)
+
+    class SilentServer:
+        closed = False
+
+        async def request(self, method, params=None):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            self.closed = True
+
+    provider = Codex({})
+    server = SilentServer()
+    provider._server = server
+
+    async def never_finishes(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(provider, "_native_turn", never_finishes)
+    with pytest.raises(ProviderError, match="timed out"):
+        await provider.complete([{"role": "user", "content": "hello"}], [{"type": "function"}], "m", 0.01)
+    assert provider._server is None and server.closed
+    await provider.close()
+
+
 async def test_token_usage_counts_every_update_once():
     import asyncio
 
@@ -521,7 +674,7 @@ async def test_token_usage_counts_every_update_once():
 async def test_identical_runs_never_share_a_codex_thread():
     import asyncio
 
-    from horizon.codex import Codex, RUN_ID
+    from horizon.codex import Codex, RUN_ID, THREAD_BINDING, _instructions_hash
 
     class Server:
         closed = False
@@ -547,9 +700,11 @@ async def test_identical_runs_never_share_a_codex_thread():
     provider, server = Codex({}), Server()
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
     prompt = [{"role": "system", "content": "S"}, {"role": "user", "content": "same prompt"}]
+    binding = ("conversation-1", "default", None, _instructions_hash("S"))
 
     async def first_step(run_id):
         RUN_ID.set(run_id)
+        THREAD_BINDING.set(binding)
         task = asyncio.ensure_future(provider._native_turn(server, prompt, tools, "m"))
         while not provider._sessions or provider._sessions[-1].run_id != run_id:
             await asyncio.sleep(0)
@@ -565,13 +720,14 @@ async def test_identical_runs_never_share_a_codex_thread():
     # Run b's follow-up carries the same transcript shape as a's; it may only match b's own thread.
     for run_id, reply in (("b", b), ("a", a)):
         RUN_ID.set(run_id)
+        THREAD_BINDING.set(binding)
         history = [prompt[1], {"role": "assistant", "content": "", "tool_calls": reply["tool_calls"]},
                    {"role": "tool", "tool_call_id": reply["tool_calls"][0]["id"], "content": "x"}]
-        session, _, _ = provider._resume(history, tools, "m")
+        session, _, _ = provider._resume(history, tools, "m", binding[:3], binding[3])
         assert session.run_id == run_id
         session.busy = False
     RUN_ID.set("c")
-    assert provider._resume(history, tools, "m") == (None, None, None)
+    assert provider._resume(history, tools, "m", binding[:3], binding[3]) == (None, None, None)
 
 
 async def test_late_tool_call_is_refused_instead_of_leaking_into_the_next_step():
@@ -596,16 +752,21 @@ async def test_late_tool_call_is_refused_instead_of_leaking_into_the_next_step()
 def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_threads_may_not():
     from horizon.codex import RUN_ID, Codex, _Session, _history_key
 
+    from horizon.codex import _instructions_hash
+
     history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Done"},
                {"role": "user", "content": "more"}]
     provider = Codex({})
     session = _Session("t1", "m", "[]", None, "", anchor=("text", "Done"), user_key=_history_key(history[:1]),
-                       run_id="a")
+                       run_id="a", binding=("conversation-1", "default", None),
+                       instructions_hash=_instructions_hash(""))
     provider._sessions.append(session)
     RUN_ID.set("b")
-    assert provider._resume(history, [], "m")[0] is session and session.run_id == "b"
+    binding = session.binding
+    instruction_hash = session.instructions_hash
+    assert provider._resume(history, [], "m", binding, instruction_hash)[0] is session and session.run_id == "b"
     session.busy, session.run_id, session.anchor, session.pending = False, "a", ("calls", []), [{"id": 1}]
-    assert provider._resume(history, [], "m")[0] is None
+    assert provider._resume(history, [], "m", binding, instruction_hash)[0] is None
 
 def test_codex_does_not_match_the_same_transcript_across_conversations():
     from horizon.codex import THREAD_SCOPE, Codex, _Session, _history_key
@@ -618,7 +779,7 @@ def test_codex_does_not_match_the_same_transcript_across_conversations():
     provider._sessions.append(session)
     token = THREAD_SCOPE.set(("different-chat",))
     try:
-        assert provider._resume(history, [], "m")[0] is None
+        assert provider._resume(history, [], "m", None, "")[0] is None
     finally:
         THREAD_SCOPE.reset(token)
 

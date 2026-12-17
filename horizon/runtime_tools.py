@@ -10,7 +10,7 @@ import re
 from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
-from .coding import CodingTools, schema
+from .coding import CodingTools, schema, worktree_digest
 from .ledger import MUTATING_TOOLS, encode
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
@@ -297,6 +297,24 @@ class ToolDispatch:
 
 
     @staticmethod
+    def _mutating_targets(name, inputs):
+        if name == "run_command":
+            return None  # A command can touch any path in its workspace.
+        if name in {"write_file", "replace_text"}:
+            path = inputs.get("path")
+            return {path} if isinstance(path, str) else None
+        if name == "apply_patch":
+            paths = inputs.get("paths")
+            return set(paths) if isinstance(paths, list) and paths else None
+        return set()
+
+
+    @staticmethod
+    def _targets_overlap(first, second):
+        return first is None or second is None or bool(first.intersection(second))
+
+
+    @staticmethod
     def _skill_page(visible, offset=0):
         # The cursor is a position in the frozen index, so revocations cannot shift subsequent pages.
         page = [(index, item) for index, item in visible if index >= offset][:SKILL_PAGE_SIZE + 1]
@@ -327,17 +345,21 @@ class ToolDispatch:
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
             latest = None
-            current_task = (self.ledger.inputs(run_id) or {}).get("task_id")
-            for origin in self.ledger.lineage(run_id)[:-1]:
-                if (self.ledger.inputs(origin) or {}).get("task_id") != current_task:
-                    continue  # A receipt from another workspace says nothing about this one.
-                for old in self.ledger.steps(origin):
-                    if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
-                        continue
-                    # An ordinary failure after a success (the edit was already in place) does not undo it;
-                    # only a person's not_applied resolution says the effect is missing.
-                    if old["status"] == "succeeded" or (old.get("result") or {}).get("resolution") == "not_applied":
-                        latest = old
+            prior_steps = [step for origin in self.ledger.task_lineage(run_id)[:-1]
+                           for step in self.ledger.steps(origin)]
+            for index, old in enumerate(prior_steps):
+                if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
+                    continue
+                targets = self._mutating_targets(old["name"], old["input"])
+                overwritten = any(
+                    later["status"] == "succeeded" and later["name"] in MUTATING_TOOLS and
+                    self._targets_overlap(targets, self._mutating_targets(later["name"], later["input"]))
+                    for later in prior_steps[index + 1:]
+                )
+                # A receipt is reusable only while no later successful mutation may have replaced its effect.
+                if (not overwritten and (old["status"] == "succeeded" or
+                                         (old.get("result") or {}).get("resolution") == "not_applied")):
+                    latest = old
             if latest is not None and latest["status"] == "succeeded":
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
@@ -361,6 +383,13 @@ class ToolDispatch:
         step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
         verification_context = None
         verification_attempted = False
+        command_workspace = getattr(toolbox, "workspace", None) if name == "run_command" else None
+        command_digest_before = None
+        if command_workspace is not None:
+            try:
+                command_digest_before = await asyncio.to_thread(worktree_digest, command_workspace)
+            except OSError:
+                pass
         if verification_command:
             run_inputs = self.ledger.inputs(run_id) or {}
             task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
@@ -368,9 +397,11 @@ class ToolDispatch:
                 before_revision, before_clean = await self._verification_snapshot(task)
                 command_id, key = self._verification_identity(task["repository_id"], verification_command,
                                                               run_inputs["config"].get("sandbox"))
-                verification_context = (task, command_id, key, before_revision, before_clean)
+                before_digest = await asyncio.to_thread(worktree_digest, task["path"])
+                verification_context = (task, command_id, key, before_revision, before_clean, before_digest)
         if name == "check_criterion":
-            result = self.ledger.check(run_id, args["criterion_id"], args["step_id"], args["note"][:400])
+            result = await asyncio.to_thread(self.ledger.check, run_id, args["criterion_id"], args["step_id"],
+                                             args["note"][:400])
         elif name == "workspace_status":
             offset = args.get("offset", 0)
             facts = self._receipts(run_id)
@@ -415,19 +446,35 @@ class ToolDispatch:
                 result = {"error": _safe_error(exc)}
         result = _sanitize_json_value(result, 0)
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
+        unknown_command_outcome = False
+        if command_workspace is not None and failed:
+            try:
+                command_digest_after = await asyncio.to_thread(worktree_digest, command_workspace)
+            except OSError:
+                command_digest_after = None
+            unknown_command_outcome = (command_digest_before is None or command_digest_after is None
+                                       or command_digest_before != command_digest_after)
+            if unknown_command_outcome:
+                result["outcome_unknown"] = True
         if name == "search_past_chats" and not failed:
             self.ledger.finish_step(step, "succeeded", {"match_count": len(result["matches"]), "ephemeral": True})
             return result
         if name == "run_verification" and verification_context:
             observed_at = datetime.datetime.now(datetime.timezone.utc)
-            task, command_id, key, revision, clean_before = verification_context
+            task, command_id, key, revision, clean_before, digest_before = verification_context
             completed = (result.get("command_completed") is True and type(result.get("returncode")) is int
                          and result["returncode"] < 128 and not result.get("timed_out") and not result.get("error"))
             passed = completed and result["returncode"] == 0
             observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
             after_revision, clean_after = await self._verification_snapshot(task)
             stable = clean_before and clean_after and revision == after_revision
+            try:
+                digest_after = await asyncio.to_thread(worktree_digest, task["path"])
+            except OSError:
+                digest_after = None
+            workspace_stable = digest_before is not None and digest_after == digest_before
             summary = {"command_id": command_id, "revision": revision,
+                "worktree_digest": digest_after, "workspace_stable": workspace_stable,
                 "outcome": ("passed" if passed else "failed") if completed else
                     ("timeout" if result.get("timed_out") else "infrastructure_error"),
                 **({"returncode": result["returncode"]} if completed else
@@ -449,8 +496,9 @@ class ToolDispatch:
                 # One-step verify: the passing run is the real evidence for criteria bound to this check.
                 verified = []
                 for item in named:
-                    if item.get("check") and "error" not in self.ledger.check(
-                            run_id, item["id"], step, "Bound check passed (exit 0)"):
+                    checked = await asyncio.to_thread(self.ledger.check, run_id, item["id"], step,
+                                                       "Bound check passed (exit 0)") if item.get("check") else {}
+                    if item.get("check") and "error" not in checked:
                         verified.append(item["id"])
                 if verified:
                     result = {**result, "verified_criteria": verified}
@@ -466,7 +514,8 @@ class ToolDispatch:
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
         else:
             receipt = result
-            self.ledger.finish_step(step, "failed" if failed else "succeeded", result)
+            self.ledger.finish_step(step, "unknown" if unknown_command_outcome else
+                                    "failed" if failed else "succeeded", result)
         return {**receipt, "step_id": step}
 
 

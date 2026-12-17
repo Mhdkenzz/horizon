@@ -238,6 +238,38 @@ def test_model_written_draft():
     assert "1. Read the parser" in store.get_skill(skill["id"])["instructions"]
 
 
+def test_learning_uses_only_successful_tool_results_before_applying_the_step_limit():
+    from horizon.learning import _tool_steps
+
+    store, _, run = make_store()
+    failed = [
+        ("nonzero", "failed", {"returncode": 2}),
+        ("timeout", "failed", {"timed_out": True}),
+        ("error", "failed", {"error": "failed"}),
+        ("skipped", "skipped", {"returncode": 0}),
+        ("unknown", "unknown", {"returncode": 0}),
+        ("contradictory", "done", {"returncode": 9}),
+    ]
+    for index, (name, status, result) in enumerate(failed):
+        call_id = f"bad-{index}"
+        store.add_event(run, "tool_started", {"tool_call_id": call_id, "tool": name,
+                                                "arguments": {"path": f"bad-{index}.py"}})
+        store.add_event(run, "tool_result", {"tool_call_id": call_id, "tool": name, "status": status,
+                                               "result": result})
+    store.add_event(run, "tool_result", {"tool_call_id": "missing-start", "tool": "orphan", "status": "done",
+                                           "result": {}})
+    for index in range(9):
+        call_id = f"good-{index}"
+        store.add_event(run, "tool_started", {"tool_call_id": call_id, "tool": f"success{index}",
+                                                "arguments": {"path": f"good-{index}.py"}})
+        store.add_event(run, "tool_result", {"tool_call_id": call_id, "tool": f"success{index}",
+                                               "status": "done", "result": {"returncode": 0}})
+
+    steps = _tool_steps(store, {"run_id": run})
+    assert len(steps) == 8
+    assert [step.split()[1] for step in steps] == [f"success{index}" for index in range(8)]
+
+
 @pytest.mark.parametrize("writer", [Writer(error=True), Writer("not json"), Writer(json.dumps({"name": "x"})),
                                     Writer(GOOD.replace("Read the parser", "password=hunter2hunter2")),
                                     Writer(json.dumps({"name": "n", "description": "d", "when_to_use": "w",

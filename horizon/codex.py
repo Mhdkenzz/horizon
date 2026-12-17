@@ -25,6 +25,7 @@ TURN_EVENTS = {"account/login/completed"}
 # A Codex thread left idle this long is dropped; the shared app server exits after SERVER_TTL unused.
 SESSION_TTL = 600
 SERVER_TTL = 900
+HEALTH_CHECK_TIMEOUT = 2
 MAX_SESSIONS = 8
 # After Codex asks for a tool, wait this long for parallel calls and the step's token usage before handing
 # the calls to Horizon. Codex does not say when it has sent every call, so the queue is never left blocking.
@@ -74,6 +75,9 @@ TOOL_REPLY = {
 def _rpc_error(error):
     # Provider errors can contain backend URLs, paths, and account details.
     message = str(error.get("message", "")).lower() if isinstance(error, dict) else ""
+    if ("dynamictools" in message or "dynamic tools" in message) and any(
+            term in message for term in ("unknown field", "unsupported", "not supported", "does not support")):
+        return ProviderError("Codex does not support Horizon dynamic tools.")
     if any(term in message for term in ("usage limit", "rate limit", "429", "quota")):
         return ProviderError("Codex usage limit reached. Check your allowance in Providers.")
     if any(term in message for term in ("unauthorized", "401", "refresh token", "sign in", "log in")):
@@ -81,6 +85,12 @@ def _rpc_error(error):
     if "model" in message and any(term in message for term in ("unsupported", "not supported", "not available", "access")):
         return ProviderError("The selected model is unavailable to this Codex account.")
     return ProviderError("Codex could not complete the request. Check your Codex connection in Providers.")
+
+
+def _dynamic_tools_unsupported(error):
+    message = str(error).lower().replace("_", " ")
+    return ("dynamictool" in message or "dynamic tool" in message) and any(
+        term in message for term in ("unsupported", "not supported", "does not support", "unknown field"))
 
 
 class AppServer:
@@ -199,6 +209,7 @@ class AppServer:
 log = logging.getLogger(__name__)
 # The Horizon run whose model call is in flight; set by the runtime so threads can be bound to their run.
 RUN_ID: ContextVar[str | None] = ContextVar("horizon_codex_run_id", default=None)
+THREAD_BINDING: ContextVar[tuple | None] = ContextVar("horizon_codex_thread_binding", default=None)
 THREAD_SCOPE: ContextVar[tuple | None] = ContextVar("horizon_codex_scope", default=None)
 
 
@@ -220,7 +231,9 @@ class _Session:
     protected_context: tuple[str, ...] = ()
     scope: tuple | None = None
     digest: str = ""  # The exact history the thread has seen, to notice withdrawn or rewritten messages.
-    run_id: str | None = None  # The run that owns this turn and its pending calls.
+    run_id: str | None = None  # The run that created the thread; no other run may reuse it.
+    binding: tuple | None = None  # Conversation and agent identity that owns this thread.
+    instructions_hash: str = ""  # Exact system/developer instructions the thread was started with.
     owner: str | None = None  # The run and agent prefix of the Horizon call ids this thread answers.
     seen: dict = field(default_factory=dict)  # Codex's running token totals for this thread.
     reported: dict = field(default_factory=dict)  # Those totals as of the last reply.
@@ -243,6 +256,7 @@ class Codex:
         self._login_succeeded = False
         self._server = None
         self._workdir = None
+        self._suspect_server = None
         self._server_lock = asyncio.Lock()
         self._server_used = 0.0
         self._reaper = None
@@ -303,6 +317,13 @@ class Codex:
         async with self._server_lock:
             if self._server is not None and self._server.closed:
                 await self._discard_server()
+            if self._server is not None and self._suspect_server is self._server:
+                if any(session.busy and session.server is self._server for session in self._sessions):
+                    raise ProviderError("Codex app server is still serving an active turn; retry shortly")
+                if await self._health_check(self._server):
+                    self._suspect_server = None
+                else:
+                    await self._discard_server()
             if self._server is None:
                 server, workdir = await self._spawn()
                 try:
@@ -324,6 +345,7 @@ class Codex:
     async def _discard_server(self):
         server, workdir = self._server, self._workdir
         self._server = self._workdir = None
+        self._suspect_server = None
         self._sessions = []
         if server is not None:
             try:
@@ -334,11 +356,31 @@ class Codex:
         elif workdir is not None:
             workdir.cleanup()
 
+    async def _health_check(self, server):
+        try:
+            async with asyncio.timeout(HEALTH_CHECK_TIMEOUT):
+                await server.request("account/read", {"refreshToken": False})
+            return not server.closed
+        except (ProviderError, TimeoutError, OSError):
+            return False
+
+    async def _retire_unhealthy_after_timeout(self, server):
+        async with self._server_lock:
+            if self._server is not server or server.closed:
+                return
+            self._suspect_server = server
+            if any(session.busy and session.server is server for session in self._sessions):
+                return  # Let unrelated active turns finish before probing or retiring their process.
+            if not await self._health_check(server):
+                await self._discard_server()
+            else:
+                self._suspect_server = None
+
     async def _reap(self):
-        if self._server is None or any(session.busy for session in self._sessions):
-            return
-        if time.monotonic() - self._server_used >= SERVER_TTL:
-            async with self._server_lock:
+        async with self._server_lock:
+            if self._server is None or any(session.busy for session in self._sessions):
+                return
+            if time.monotonic() - self._server_used >= SERVER_TTL:
                 await self._discard_server()
 
     def _in_background(self, coroutine):
@@ -353,34 +395,39 @@ class Codex:
             if not refresh and self.status and time.monotonic() - self._status_at < STATUS_TTL:
                 return self.status
             previous = self.status
-            status = self._profile()
-            if not self.executable():
-                status.update(connection="missing", detail="Install Codex CLI on the Horizon server.")
-            else:
-                try:
-                    async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
-                        account = await server.request("account/read", {"refreshToken": False})
-                        if (account.get("account") or {}).get("type") == "chatgpt":
-                            status = self._profile(connected=True)
-                            try:
-                                async with asyncio.timeout(12):
-                                    await self._catalog(server, status)
-                            except (ProviderError, TimeoutError):
-                                pass
-                            try:
-                                async with asyncio.timeout(8):
-                                    limits = await server.request("account/rateLimits/read")
-                                status["usage"] = _rate_windows(limits)
-                            except (ProviderError, TimeoutError):
-                                pass
-                        else:
-                            status.update(connection="sign_in", detail="Connect your ChatGPT account to use Codex.")
-                except (ProviderError, TimeoutError):
-                    if not status["configured"]:
-                        if previous.get("configured"):
-                            status = {**previous, "detail": "ChatGPT connected. The latest Codex check did not finish."}
-                        else:
-                            status.update(connection="unavailable", detail="Could not reach the local Codex app server.")
+            try:
+                status = self._profile()
+                if not self.executable():
+                    status.update(connection="missing", detail="Install Codex CLI on the Horizon server.")
+                else:
+                    try:
+                        async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
+                            account = await server.request("account/read", {"refreshToken": False})
+                            if (account.get("account") or {}).get("type") == "chatgpt":
+                                status = self._profile(connected=True)
+                                try:
+                                    async with asyncio.timeout(12):
+                                        await self._catalog(server, status)
+                                except (ProviderError, TimeoutError):
+                                    pass
+                                try:
+                                    async with asyncio.timeout(8):
+                                        limits = await server.request("account/rateLimits/read")
+                                    status["usage"] = _rate_windows(limits)
+                                except (ProviderError, TimeoutError):
+                                    pass
+                            else:
+                                status.update(connection="sign_in", detail="Connect your ChatGPT account to use Codex.")
+                    except (ProviderError, TimeoutError):
+                        if not status["configured"]:
+                            if previous.get("configured"):
+                                status = {**previous, "detail": "ChatGPT connected. The latest Codex check did not finish."}
+                            else:
+                                status.update(connection="unavailable", detail="Could not reach the local Codex app server.")
+            except Exception as exc:
+                log.warning("Could not describe Codex provider (%s)", type(exc).__name__)
+                status = {"configured": False, "models": [], "model": "", "model_details": {},
+                          "connection": "unavailable", "detail": "Could not reach the local Codex app server."}
             if self.status is previous:
                 self._save_status(status)
             return self.status
@@ -467,16 +514,19 @@ class Codex:
             # The kept-open server read the old sign-in; the next turn starts one with the new one.
             async with self._server_lock:
                 await self._discard_server()
-        except (ProviderError, TimeoutError) as exc:
-            self._login_error = str(exc) if isinstance(exc, ProviderError) else "Codex sign-in expired. Try again."
+        except Exception as exc:
+            self._login_error = (str(exc) if isinstance(exc, ProviderError) else
+                                 "Codex sign-in expired. Try again." if isinstance(exc, TimeoutError) else
+                                 "Could not complete Codex sign-in. Try again.")
             if not ready.done():
                 ready.set_exception(ProviderError(self._login_error))
         finally:
             if not ready.done():
-                ready.cancel()
+                ready.set_exception(ProviderError("Codex sign-in ended before returning a URL."))
             self._login_url = None
 
     async def complete(self, messages, tools, model, timeout):
+        server = None
         try:
             async with asyncio.timeout(timeout):
                 server = await self._shared()
@@ -485,12 +535,16 @@ class Codex:
                     return await self._native_turn(server, messages, tools, model)
                 return await self._single_turn(server, messages, tools, model)
         except TimeoutError:
+            if server is not None:
+                await self._retire_unhealthy_after_timeout(server)
             raise ProviderError("Codex request timed out") from None
         except ProviderError as exc:
             if "ChatGPT" in str(exc):
                 async with self._server_lock:
                     await self._discard_server()
             raise
+        except (KeyError, TypeError):
+            raise ProviderError("Codex returned an invalid protocol response") from None
 
     def _thread_params(self, instructions, model):
         params = {
@@ -510,7 +564,12 @@ class Codex:
         context = "\n\n".join(context_blocks)
         protected = _protected_context(context_blocks)
         history = [item for item in messages if item["role"] not in {"system", "developer"}]
-        session, new, anchor = self._resume(history, tools, model)
+        binding = THREAD_BINDING.get()
+        if binding is not None and len(binding) == 4:
+            binding, instructions_hash = binding[:3], binding[3]
+        else:
+            instructions_hash = _instructions_hash(system)
+        session, new, anchor = self._resume(history, tools, model, binding, instructions_hash)
         if session is not None and self._stale(session, system, history[:len(history) - len(new) - 1], anchor, protected):
             # Codex would keep content Horizon has withdrawn; replay the current context on a fresh thread.
             self._drop(session)
@@ -521,8 +580,8 @@ class Codex:
             params["dynamicTools"] = [_dynamic_tool(tool) for tool in tools]
             try:
                 thread = await server.request("thread/start", params)
-            except ProviderError:
-                if self._native:
+            except ProviderError as exc:
+                if not _dynamic_tools_unsupported(exc):
                     raise
                 # Older Codex builds refuse Horizon's tools; they still answer in the JSON reply format.
                 reply = await self._single_turn(server, messages, tools, model)
@@ -531,7 +590,8 @@ class Codex:
             self._native = True
             thread_id = thread["thread"]["id"]
             session = _Session(thread_id, model, _tools_key(tools), server.subscribe(thread_id), system,
-                               busy=True, server=server, run_id=RUN_ID.get(), scope=THREAD_SCOPE.get())
+                               busy=True, server=server, run_id=RUN_ID.get(), binding=binding,
+                               instructions_hash=instructions_hash, scope=THREAD_SCOPE.get())
             self._sessions.append(session)
             new, anchor = history, None
         try:
@@ -553,8 +613,10 @@ class Codex:
             session.busy = False
             session.used_at = time.monotonic()
 
-    def _resume(self, history, tools, model):
+    def _resume(self, history, tools, model, binding=None, instructions_hash=None):
         """Find the open thread whose last reply is the newest assistant message Horizon sent back."""
+        if binding is None or instructions_hash is None:
+            return None, None, None
         index = next((i for i in range(len(history) - 1, -1, -1) if history[i]["role"] == "assistant"), None)
         if index is None:
             return None, None, None
@@ -563,8 +625,11 @@ class Codex:
         for session in sorted(self._sessions, key=lambda item: item.used_at, reverse=True):
             # A thread mid-run (calls awaiting results) belongs to its run alone; only one that ended on a
             # final answer may carry the conversation into a later run.
-            if (session.busy or session.scope != THREAD_SCOPE.get() or (session.run_id != run_id and (session.pending or session.anchor is None
-                                                               or session.anchor[0] != "text")) or session.model != model or session.tools_key != key
+            if (session.busy or session.scope != THREAD_SCOPE.get()
+                    or session.binding != binding or session.instructions_hash != instructions_hash
+                    or (session.run_id != run_id and (session.pending or session.anchor is None
+                                                       or session.anchor[0] != "text"))
+                    or session.model != model or session.tools_key != key
                     or session.user_key != _history_key(history[:index]) or not _matches(session.anchor, anchor)):
                 continue
             if not session.pending and not any(item["role"] == "user" for item in new):
@@ -811,6 +876,10 @@ def _digest(history):
     return hashlib.sha256(json.dumps([[item.get("role"), item.get("content"), item.get("tool_calls"),
                                        item.get("tool_call_id")] for item in history],
                                      ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _instructions_hash(system):
+    return hashlib.sha256(system.encode("utf-8")).hexdigest()
 
 
 def _owner(call_id):

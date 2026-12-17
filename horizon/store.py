@@ -75,6 +75,7 @@ class Store:
         self._embed_dim = 0
         self._backfill_failed: set[tuple[str, str]] = set()  # vectors that failed once; not retried this process
         self.path = str(Path(path).expanduser()) if str(path) != ":memory:" else ":memory:"
+        self._memory_write_lock = threading.RLock() if self.path == ":memory:" else None
         self.owner_root = (Path(self.path).resolve().parent
                            if self.path != ":memory:" and not self.path.startswith("file:") else None)
         if self.path != ":memory:" and not self.path.startswith("file:"):
@@ -231,6 +232,11 @@ class Store:
                     outcome TEXT NOT NULL CHECK(outcome IN ('passed','failed'))
                 );
                 CREATE INDEX IF NOT EXISTS verification_provenance_command ON verification_provenance(command_id);
+                CREATE TABLE IF NOT EXISTS verification_observations (
+                    repository_id TEXT NOT NULL, command_id TEXT NOT NULL, revision TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY(repository_id, command_id, revision)
+                );
             """)
             # One write transaction for the schema read, the rebuild and the one-time legacy-gate migration, so
             # concurrent openers cannot each rebuild from a stale read and erase gate or provenance columns.
@@ -312,17 +318,18 @@ class Store:
             conn.close()
 
     def _transaction(self, fn):
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            result = fn(conn)
-            conn.commit()
-            return result
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        with (self._memory_write_lock or nullcontext()):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = fn(conn)
+                conn.commit()
+                return result
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     @staticmethod
     def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -750,6 +757,11 @@ class Store:
         now, ident = _now(), str(uuid.uuid4())
         outcome = "passed" if passed else "failed"
         def write(conn):
+            latest = conn.execute("SELECT observed_at FROM verification_observations "
+                                  "WHERE repository_id=? AND command_id=? AND revision=?",
+                                  (repository_id, command_id, revision)).fetchone()
+            if latest and latest["observed_at"] >= checked_at:
+                return {"stale": True}
             previous = conn.execute("SELECT v.memory_id FROM verification_provenance v "
                 "JOIN memory_projects p ON p.memory_id=v.memory_id JOIN memories m ON m.id=v.memory_id "
                 "WHERE p.repository_id=? AND v.command_id=? AND m.superseded_by IS NULL "
@@ -758,6 +770,10 @@ class Store:
                 current = conn.execute("SELECT checked_at FROM memories WHERE id=?", (previous["memory_id"],)).fetchone()
                 if current and current["checked_at"] and current["checked_at"] >= checked_at:
                     return {"stale": True}
+            conn.execute("INSERT INTO verification_observations VALUES (?,?,?,?) "
+                         "ON CONFLICT(repository_id,command_id,revision) DO UPDATE "
+                         "SET observed_at=excluded.observed_at",
+                         (repository_id, command_id, revision, checked_at))
             conn.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,"
                 "memory_key_norm,checked_at,expires_at,repo_revision,supersedes_id) "
                 "VALUES (?,?, 'project','repository_verification',?,?,'fact',?,?,?,?,?,?)",
@@ -799,11 +815,18 @@ class Store:
 
     def invalidate_verification_facts(self, repository_id, command_id, revision, checked_at):
         now = _now()
-        self._transaction(lambda conn: conn.execute(
-            "UPDATE memories SET expires_at=?,updated_at=? WHERE repo_revision=? AND checked_at<=? AND id IN (SELECT v.memory_id "
-            "FROM verification_provenance v JOIN memory_projects p ON p.memory_id=v.memory_id "
-            "WHERE p.repository_id=? AND v.command_id=?) AND expires_at>?",
-            (now, now, revision, checked_at, repository_id, command_id, now)))
+        def invalidate(conn):
+            conn.execute("INSERT INTO verification_observations VALUES (?,?,?,?) "
+                         "ON CONFLICT(repository_id,command_id,revision) DO UPDATE "
+                         "SET observed_at=excluded.observed_at "
+                         "WHERE excluded.observed_at>verification_observations.observed_at",
+                         (repository_id, command_id, revision, checked_at))
+            conn.execute(
+                "UPDATE memories SET expires_at=?,updated_at=? WHERE repo_revision=? AND checked_at<=? AND id IN (SELECT v.memory_id "
+                "FROM verification_provenance v JOIN memory_projects p ON p.memory_id=v.memory_id "
+                "WHERE p.repository_id=? AND v.command_id=?) AND expires_at>?",
+                (now, now, revision, checked_at, repository_id, command_id, now))
+        self._transaction(invalidate)
 
     @staticmethod
     def _memory_dict(row) -> dict[str, Any]:
@@ -1002,8 +1025,8 @@ class Store:
         limit = max(0, min(int(limit), 100))
         if limit == 0:
             return {"memories": [], "conflicts": []}
-        terms = list(dict.fromkeys(term for term in re.findall(r"[\w]+", query.lower())
-                                   if len(term) > 1 and term not in MEMORY_STOP_WORDS))[:24]
+        terms = list(dict.fromkeys(term.casefold() for term in re.findall(r"[\w]+", query)
+                                   if len(term) > 1 and term.casefold() not in MEMORY_STOP_WORDS))[:24]
         if not terms:
             return {"memories": [], "conflicts": []}
         if repository_id:
@@ -1015,6 +1038,7 @@ class Store:
         with self._connection() as conn:
             if self._fts:
                 expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+                fts_failed = False
                 try:
                     relevant = [dict(row) for row in conn.execute(
                         "SELECT m.*,p.repository_id FROM memories_fts f JOIN memories m ON m.rowid=f.rowid "
@@ -1033,8 +1057,10 @@ class Store:
                             (*tuple(f"%{term}%" for term in terms), *scope_args))
                         relevant.extend(dict(row) for row in key_hits)
                 except sqlite3.OperationalError:
-                    relevant = []
+                    fts_failed = True
             else:
+                fts_failed = True
+            if fts_failed:
                 token_conditions = " OR ".join("m.content LIKE ? OR m.memory_key LIKE ?" for _ in terms)
                 like_params = tuple(value for term in terms for value in (f"%{term}%", f"%{term}%"))
                 relevant = [dict(row) for row in conn.execute(
@@ -1123,7 +1149,8 @@ class Store:
         # Prefer exact term coverage, then recency; deterministic IDs break ties.
         def relevance(row):
             value = set(re.findall(r"[\w]+", f"{row['key']} {row['content']}".casefold()))
-            return (-sum(term in value for term in terms), row["created_at"], row["id"])
+            created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp()
+            return (-sum(term in value for term in terms), -created, row["id"])
         selected.sort(key=relevance)
         conflicts.sort()
         return {"memories": selected[:limit], "conflicts": conflicts}
@@ -1173,7 +1200,19 @@ class Store:
             return [self._memory_dict(r) for r in rows]
 
     def delete_memory(self, id: str) -> bool:
-        return bool(self._transaction(lambda c: c.execute("DELETE FROM memories WHERE id = ?", (id,)).rowcount))
+        def delete(conn):
+            memory = conn.execute("SELECT supersedes_id,superseded_by FROM memories WHERE id=?", (id,)).fetchone()
+            if memory is None:
+                return False
+            previous, replacement = memory["supersedes_id"], memory["superseded_by"]
+            if replacement:
+                conn.execute("UPDATE memories SET supersedes_id=? WHERE id=? AND supersedes_id=?",
+                             (previous, replacement, id))
+            if previous:
+                conn.execute("UPDATE memories SET superseded_by=? WHERE id=? AND superseded_by=?",
+                             (replacement, previous, id))
+            return bool(conn.execute("DELETE FROM memories WHERE id=?", (id,)).rowcount)
+        return self._transaction(delete)
 
     def record_episode(self, run_id: str, conversation_id: str, goal: str, result: str) -> dict[str, Any] | None:
         """Save one completed-run learning record, returning the existing row on retries."""

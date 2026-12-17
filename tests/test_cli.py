@@ -57,3 +57,52 @@ def test_agent_set_can_make_an_agent_writable_again_and_clear_fields():
     assert _agent_set("--clear", "instructions", "--clear", "sources") == {"instructions": None, "sources": None}
     with pytest.raises(ValueError):
         _agent_set("--read-only", "--allow-writes")
+
+
+class CodingStartClient:
+    def __init__(self, *, validation_fails=False):
+        self.calls = []
+        self.validation_fails = validation_fails
+
+    def selected(self, requested=None):
+        return requested or "conversation-id"
+
+    def call(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if method == "GET" and path == "conversations/conversation-id":
+            return {"conversation": {"id": "conversation-id", "agents": []}}
+        if method == "POST" and path.endswith("/runs/validate"):
+            if self.validation_fails:
+                raise ValueError("Invalid verification command")
+            return {"valid": True}
+        if method == "POST" and path == "coding/tasks":
+            return {"task": {"id": "created-task-id"}}
+        if method == "POST" and path.endswith("/runs"):
+            raise ValueError("Launch rejected")
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    def select(self, ident):
+        self.calls.append(("PUT", "selection", {"conversation_id": ident}))
+
+
+def _coding_args():
+    return SimpleNamespace(
+        message="Make a code change", new=False, thread="conversation-id", agent=None,
+        provider=None, model=None, criteria=None, budgets=None, read_only=False,
+        repository="repository-id", verify=["python3", "-m", "unittest"], sandbox=None, wait=False,
+    )
+
+
+def test_cli_coding_preflights_before_worktree_and_reports_task_after_launch_failure():
+    client = CodingStartClient(validation_fails=True)
+    with pytest.raises(ValueError, match="Invalid verification"):
+        send(client, _coding_args(), "coding")
+    assert [call[1] for call in client.calls] == [
+        "conversations/conversation-id", "conversations/conversation-id/runs/validate"]
+    assert client.calls[-1][2]["verification"] == ["python3", "-m", "unittest"]
+
+    client = CodingStartClient()
+    with pytest.raises(ValueError, match="created-task-id"):
+        send(client, _coding_args(), "coding")
+    paths = [call[1] for call in client.calls]
+    assert paths.index("conversations/conversation-id/runs/validate") < paths.index("coding/tasks")

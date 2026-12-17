@@ -310,6 +310,48 @@ def test_correct_solutions_still_pass_the_bootstrapped_grade(tmp_path, bubblewra
     assert report["attempts"][0]["graded"] is True
 
 
+@pytest.mark.parametrize(("grade", "filename"), [
+    (["python3", "grader.py"], "grader.py"),
+    (["python3", "-m", "graders"], "graders.py"),
+])
+def test_suite_grader_code_is_copied_outside_the_candidate_worktree(tmp_path, bubblewrap, grade, filename):  # noqa: F811
+    import horizon.evaluation as evaluation
+
+    trusted = ("# trusted suite grader\nimport json, pathlib\n"
+               "try:\n    pathlib.Path('/grader/marker').write_text('changed')\n    readonly = False\n"
+               "except OSError:\n    readonly = True\n"
+               "print(json.dumps([__file__.startswith('/grader/'), pathlib.Path(__file__).read_text().startswith('# trusted'), readonly]))\n")
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / filename).write_text("import json; print(json.dumps(['candidate']))\n")
+    (root / "pathlib.py").write_text("raise RuntimeError('candidate shadowed pathlib')\n")
+    task = {"name": "trusted-grade", "files": {filename: trusted}, "grade": grade,
+            "verification": ["true"], "expect": [True, True, True]}
+    grading, value, found = asyncio.run(evaluation._run_grader(task, root))
+    assert found and value == [True, True, True], grading
+
+
+def test_suite_check_commits_fixtures_and_runs_bound_verifications(tmp_path, bubblewrap):  # noqa: F811
+    task = {
+        "name": "ignored-fixture-and-bound-check",
+        "files": {
+            ".gitignore": "fixture.txt\n",
+            "fixture.txt": "present in the suite but ignored by Git\n",
+            "app.py": "value = 'reference'\n",
+        },
+        "reference": {"app.py": "value = 'reference'\n"},
+        "criteria": [{"description": "Bound check", "check": ["python3", "-c", "raise SystemExit(17)"]}],
+        "prompt": "Implement the fixture behavior.",
+        "verification": ["true"],
+        "grade": ["python3", "-c", "import json, pathlib; print(json.dumps(pathlib.Path('fixture.txt').read_text() if pathlib.Path('fixture.txt').exists() else 'missing'))"],
+        "expect": "present in the suite but ignored by Git\n",
+    }
+    [result] = asyncio.run(check_suite({"tasks": [task]}, workdir=tmp_path))
+    assert result["ok"] is False
+    assert any("reference solution fails the grade" in item for item in result["problems"])
+    assert any("reference solution fails the verification check" in item for item in result["problems"])
+
+
 def test_parallel_attempts_keep_a_deterministic_order(tmp_path, bubblewrap):  # noqa: F811
     suite = select_tasks(load_suite(), ["fix-operator", "off-by-one"])
     serial = asyncio.run(evaluate(suite, ["ollama:fixer", "ollama:idle"], registry=Registry(), repeat=2,

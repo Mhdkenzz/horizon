@@ -245,14 +245,17 @@ def _squash(text: str) -> str:
 
 
 def _decode_ddg(href: str) -> str:
-    href = html.unescape(href)
-    if href.startswith("//"):
-        href = "https:" + href
-    parsed = urlsplit(href)
-    if parsed.hostname and parsed.hostname.endswith("duckduckgo.com") and parsed.path.startswith("/l"):
-        target = parse_qs(parsed.query).get("uddg")
-        return target[0] if target else ""
-    return href
+    try:
+        href = html.unescape(href)
+        if href.startswith("//"):
+            href = "https:" + href
+        parsed = urlsplit(href)
+        if parsed.hostname and parsed.hostname.endswith("duckduckgo.com") and parsed.path.startswith("/l"):
+            target = parse_qs(parsed.query).get("uddg")
+            return target[0] if target else ""
+        return href
+    except (TypeError, ValueError, UnicodeError):
+        return ""
 
 
 # The single implementation lives in tools.py (fixed directories, HORIZON_<NAME>_PATH override, and a
@@ -333,7 +336,10 @@ def parse_search_results(markup: str, limit: int) -> list[dict[str, str]]:
     results, seen = [], set()
     for item in parser.results:
         url = item["url"]
-        host = urlsplit(url).hostname or ""
+        try:
+            host = urlsplit(url).hostname or ""
+        except (TypeError, ValueError, UnicodeError):
+            continue
         if url in seen or host.endswith("duckduckgo.com") or not _tools._is_public_url_shape(url):
             continue
         seen.add(url)
@@ -431,7 +437,10 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
         except OSError:
             markup = None
         if markup:
-            results = parse_search_results(markup, max_results)
+            try:
+                results = parse_search_results(markup, max_results)
+            except (TypeError, ValueError, UnicodeError) as exc:
+                failure = str(exc).strip() or type(exc).__name__
     if results:
         return {"query": query, "results": results, "untrusted_web_content": True, "notice": NOTICE}
     if toolbox is not None:

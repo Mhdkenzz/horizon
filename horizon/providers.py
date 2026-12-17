@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from typing import Any, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -36,29 +37,45 @@ def _clean_base_url(value: str) -> str:
     return value.rstrip("/")
 
 
+def _openai_api_base(value: str) -> str:
+    suffix = "/chat/completions"
+    return value[:-len(suffix)] if value.endswith(suffix) else value
+
+
+def _diagnostic_endpoint(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme and value.startswith(parsed.scheme + "://") and not parsed.netloc:
+            return parsed.scheme + "://"
+        return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))
+    except ValueError:
+        return ""
+
+
 async def _json_request(url: str, *, method: str = "GET", body: dict | None = None,
                        headers: dict[str, str] | None = None, timeout: int = DEFAULT_TIMEOUT,
                        transport: httpx.AsyncBaseTransport | None = None) -> Any:
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
-                                     transport=transport) as client:
-            async with client.stream(method, url, json=body, headers=headers or {}) as response:
-                chunks = []
-                size = 0
-                async for chunk in response.aiter_bytes():
-                    size += len(chunk)
-                    if size > MAX_RESPONSE_BYTES:
-                        raise ProviderError("Provider response exceeded the configured size limit")
-                    chunks.append(chunk)
-                payload = b"".join(chunks)
-                status_code = response.status_code
+        async with asyncio.timeout(timeout):
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
+                                         transport=transport) as client:
+                async with client.stream(method, url, json=body, headers=headers or {}) as response:
+                    chunks = []
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        if size > MAX_RESPONSE_BYTES:
+                            raise ProviderError("Provider response exceeded the configured size limit")
+                        chunks.append(chunk)
+                    payload = b"".join(chunks)
+                    status_code = response.status_code
         if status_code >= 400:
             raise ProviderError(f"Provider returned HTTP {status_code}")
         try:
             return json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderError("Provider returned invalid JSON") from None
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, TimeoutError):
         raise ProviderError("Provider request timed out") from None
     except httpx.HTTPError:
         raise ProviderError("Could not connect to provider") from None
@@ -238,12 +255,12 @@ class Provider:
 
     def get_profile(self) -> dict[str, Any]:
         if self._codex:
-            return {"id": self.provider_id, "endpoint": self.endpoint, **self._codex.status,
+            return {**self._codex.status, "id": self.provider_id, "endpoint": _diagnostic_endpoint(self.endpoint),
                     "model": self.model, "configured": bool(self._codex.status.get("configured")),
                     "model_profile": self.profile.describe()}
         return {
             "id": self.provider_id,
-            "endpoint": self.endpoint,
+            "endpoint": _diagnostic_endpoint(self.endpoint),
             "model": self.model,
             "configured": self.provider_id == "ollama" or bool(self.model),
             "model_profile": self.profile.describe(),
@@ -316,7 +333,8 @@ class Provider:
         request[token_field] = settings["output_tokens"]
         if profile.temperature is not None:
             request["temperature"] = profile.temperature
-        url = self.endpoint if self.endpoint.endswith("/chat/completions") else f"{self.endpoint}/chat/completions"
+        base = _openai_api_base(self.endpoint)
+        url = self.endpoint if self.endpoint.endswith("/chat/completions") else f"{base}/chat/completions"
         result = await _json_request(url, method="POST", body=request,
                                      headers=headers, timeout=timeout, transport=self._transport)
         if not isinstance(result, dict):
@@ -364,7 +382,8 @@ class Provider:
                                            transport=self._transport)
                 return sorted({item["name"] for item in data.get("models", []) if item.get("name")})
             headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-            endpoint = self.endpoint if self.endpoint.endswith("/models") else f"{self.endpoint}/models"
+            base = _openai_api_base(self.endpoint)
+            endpoint = base if base.endswith("/models") else f"{base}/models"
             data = await _json_request(endpoint, headers=headers, timeout=min(self.timeout, 10),
                                        transport=self._transport)
             return sorted({item["id"] for item in data.get("data", []) if item.get("id")})

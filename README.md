@@ -165,7 +165,7 @@ horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
   --sandbox '{"workspace":"scratch","mounts":["/opt/toolchains/zig-0.14"],"memory_mb":2048,"cpu_seconds":300}'
 ```
 
-`workspace` is `read_only` (default) or `scratch`, a disposable writable copy for build output. `mounts` are at most eight host directories bound read-only, never under home's private folders, temporary or runtime directories, or anything named like credentials. `memory_mb`, `cpu_seconds`, `file_mb` and `open_files` apply to each process of the check, not to the check as a whole.
+`workspace` is `read_only` (default) or `scratch`. Read-only mode binds the real worktree without a copy-size cap; private paths (including `.git`), special files, and regular files that alias protected Horizon state are masked. Ordinary hard-linked files stay visible. Scratch mode makes a disposable writable copy capped at 512 MiB; it omits private paths, special files, and protected files, while copying ordinary hard-linked files. `mounts` are at most eight host directories bound read-only, never under home's private folders, temporary or runtime directories, or anything named like credentials. Mounts are scanned again immediately before launch, but their contents can still change after that scan and before Bubblewrap opens the bind source. `memory_mb`, `cpu_seconds`, `file_mb` and `open_files` apply per process; `processes` limits processes for the user. These are not aggregate CPU or memory limits for the check.
 
 ### Model profiles
 

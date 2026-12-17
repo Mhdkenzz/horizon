@@ -280,9 +280,9 @@ function renderAgentSidebar() {
     feedback.textContent = "Saving agent…"; formState.feedback = feedback.textContent;
     try {
       const config = { ...(formState.config ?? {}), sources, scan_interval_minutes: scanInterval };
-      if (instructions.value.trim()) config.instructions = instructions.value.trim(); else delete config.instructions;
-      if (provider.value.trim()) config.provider = provider.value.trim(); else delete config.provider;
-      if (model.value.trim()) config.model = model.value.trim(); else delete config.model;
+      config.instructions = instructions.value.trim() || null;
+      config.provider = provider.value.trim() || null;
+      config.model = model.value.trim() || null;
       config.allow_writes = !readOnly.checked;
       const saveName = formState.editingName || name.value.trim();
       await api.saveAgent(saveName, config);
@@ -475,6 +475,23 @@ function syncJumpButton() {
   motion.presence(ui.jumpButton, far, { from: "translateY(12px) scale(.85)" });
 }
 function nearMessageBottom() { return ui.scroll.scrollHeight - ui.scroll.scrollTop - ui.scroll.clientHeight < 100; }
+async function syncPersistedConversation(conversationId) {
+  const known = new Set(state.messages.map(message => String(message.id))
+    .filter(id => id && !id.startsWith("local-")));
+  const latest = await api.conversation(conversationId, { messageLimit: MESSAGE_PAGE_SIZE });
+  const pages = [latest.messages];
+  let page = latest;
+  let overlaps = page.messages.some(message => known.has(String(message.id)));
+  while (known.size && !overlaps && page.hasMoreMessages && page.nextMessageBefore) {
+    page = await api.conversation(conversationId, {
+      messageLimit: MESSAGE_PAGE_SIZE, before: page.nextMessageBefore,
+    });
+    if (!page.messages.length) break;
+    pages.unshift(page.messages);
+    overlaps = page.messages.some(message => known.has(String(message.id)));
+  }
+  return { ...latest, messages: pages.flat() };
+}
 function mergePersistedMessages(incoming) {
   const merged = [...state.messages];
   const indexes = new Map(merged.map((message, index) => [String(message.id), index]));
@@ -895,9 +912,11 @@ function renderSkills() {
       const actions = el("div", { class: "skill-actions" });
       const save = el("button", { class: "small-primary", type: "button" }, "Save edits");
       save.addEventListener("click", async () => {
+        const submitted = { title: title.value.trim(), description: description.value.trim(), instructions: instructions.value.trim() };
         save.disabled = true;
-        try { await api.updateSkill(skill.id, { title: title.value.trim(), description: description.value.trim(), instructions: instructions.value.trim() }); state.skillEdits.delete(skill.id); state.skillsLoaded = false; await loadSkills(true); }
-        catch (error) { showNotice(`Could not save skill: ${error.message}`); save.disabled = false; }
+        title.disabled = description.disabled = instructions.disabled = true;
+        try { await api.updateSkill(skill.id, submitted); state.skillEdits.delete(skill.id); state.skillsLoaded = false; await loadSkills(true); }
+        catch (error) { showNotice(`Could not save skill: ${error.message}`); save.disabled = false; title.disabled = description.disabled = instructions.disabled = false; }
       }); actions.append(save);
       if (status !== "active") {
         const activate = el("button", { class: "text-action", type: "button" }, "Activate");
@@ -1309,7 +1328,7 @@ async function finishRun(refresh = true, terminalKind = "run_completed") {
     state.runRefreshPending.add(runId);
     try {
       const [data, conversations] = await Promise.all([
-        api.conversation(conversationId, { messageLimit: MESSAGE_PAGE_SIZE }),
+        syncPersistedConversation(conversationId),
         api.conversations(),
       ]);
       if (runGeneration !== state.runGeneration || navigationToken !== state.navigationToken || state.currentId !== conversationId || state.completedRun?.id !== runId) return;
@@ -1342,24 +1361,21 @@ async function finishRun(refresh = true, terminalKind = "run_completed") {
   await settleGoalWorkflowForRun(conversationId, runId, terminalKind);
 }
 
-function modelForGoal(role) {
-  const target = role === "review" ? /gpt[- .]?6[.]2[- .]?sol|gpt[- .]?6[- .]?2[- .]?sol/i : /gpt[- .]?6[- .]?luna/i;
-  for (const provider of state.config?.providers ?? []) {
-    if (!provider.configured) continue;
-    const model = (provider.models ?? []).find(value => target.test(String(value)));
-    if (model) return { provider: provider.id, model };
-  }
-  return { provider: state.provider, model: state.model };
+function modelForGoal(workflow = null) {
+  return { provider: workflow?.provider ?? state.provider, model: workflow?.model ?? state.model };
 }
 
 async function continueGoalWorkflow(terminalKind) {
   const workflow = state.goalWorkflow;
   if (!workflow || state.goalPostPending || workflow.pendingRequestId ||
       workflow.conversationId !== state.currentId || workflow.runId !== state.latestRun) return;
-  const assistant = [...state.messages].reverse().find(message => message.role === "assistant" && message.content);
   if (workflow.phase === "review") {
-    const review = assistant?.content ?? "The reviewer did not return a readable report. Inspect the diff and test output, then fix anything uncertain.";
-    if (/\bGOAL_REVIEW_CLEAR\b/.test(review) && terminalKind === "run_completed") {
+    let result = null;
+    try { result = await api.run(workflow.runId); } catch { /* Do not infer the result from the shared transcript. */ }
+    const review = typeof result?.final_result?.content === "string" ? result.final_result.content
+      : "The reviewer did not return a readable report. Inspect the diff and test output, then fix anything uncertain.";
+    if (result?.run?.status === "completed" && result.final_result?.has_tool_calls === false
+        && review.trim() === "GOAL_REVIEW_CLEAR" && terminalKind === "run_completed") {
       state.goalWorkflow = null;
       saveGoalWorkflow();
       state.activity = { title: "Goal complete", detail: "The reviewer found no remaining issues.", status: "done" };
@@ -1377,11 +1393,12 @@ async function continueGoalWorkflow(terminalKind) {
   const prompt = role === "review"
     ? `Review the current workspace diff for the goal below. Inspect relevant code and test output. Do not edit files. Look for bugs, missing requirements, regressions, and tests that were stopped early. If and only if you find no actionable issue, return exactly GOAL_REVIEW_CLEAR. Otherwise list concrete findings and evidence, without fixing them.\n\nGoal: ${workflow.goal}`
     : `Continue this goal in the same workspace. Run the relevant checks and inspect all reported failures, including output truncated by an earlier run. Fix issues, then run checks again.\n\nGoal: ${workflow.goal}\n\nIndependent review findings to address:\n${workflow.lastReview || "The previous run ended before it confirmed the checks passed."}`;
-  const choice = modelForGoal(role);
+  const choice = modelForGoal(workflow);
   const payload = { content: prompt, mode: workflow.mode, task_id: workflow.taskId,
-    provider: choice.provider, model: choice.model, expected_run_id: workflow.runId };
+    ...(workflow.agent ? {} : choice), expected_run_id: workflow.runId,
+    parent_id: workflow.runId };
+  if (workflow.agent) payload.agent = workflow.agent;
   if (workflow.verification) payload.verification = workflow.verification;
-  if (workflow.taskId) payload.parent_id = workflow.runId;
   if (role === "review") payload.allow_writes = false;
   workflow.messageStart = state.messages.length;
   workflow.pendingRequestId = crypto.randomUUID();
@@ -1488,9 +1505,9 @@ async function submitMessage(event) {
   const memoryOverrides = tasks.memoryOverrides(overrideDraftKey);
   state.busy = true; state.sending = true; state.roomAgents = []; renderActivity();
   try {
-    const setup = activeAgents.length ? {} : await tasks.prepare(state.mode);
+    const setup = activeAgents.length ? {} : await tasks.prepare(state.mode, state.latestRun);
     if (activeAgents.length === 1) setup.agent = activeAgents[0];
-    const selected = startsGoal ? modelForGoal("implement") : { provider: state.provider, model: state.model };
+    const selected = startsGoal ? modelForGoal() : { provider: state.provider, model: state.model };
     const model = activeAgents.length || setup.agent ? {} : selected;
     const runPayload = activeAgents.length ? { content: text, ...setup } : { content: text, ...model, mode: state.mode, ...setup };
     if (startsGoal) runPayload.content = text;
@@ -1501,6 +1518,7 @@ async function submitMessage(event) {
     tasks.clearMemoryOverrides(overrideDraftKey, memoryOverrides);
     if (startsGoal) {
       state.goalWorkflow = { conversationId, runId, goal: text, mode: runPayload.mode ?? state.mode,
+        provider: selected.provider, model: selected.model, agent: runPayload.agent ?? null,
         taskId: runPayload.task_id ?? null, verification: runPayload.verification ?? null,
         phase: "implement", iterations: 0, lastReview: "" };
       saveGoalWorkflow();
@@ -1621,7 +1639,7 @@ async function refreshCurrentConversation(item) {
   const navigation = state.navigationToken;
   const runGeneration = state.runGeneration;
   try {
-    const data = await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE });
+    const data = await syncPersistedConversation(id);
     if (navigation !== state.navigationToken || runGeneration !== state.runGeneration || state.currentId !== id || state.running || state.busy || state.sending) return;
     const stickToBottom = nearMessageBottom();
     mergePersistedMessages(data.messages);

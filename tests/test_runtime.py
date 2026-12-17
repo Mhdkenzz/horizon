@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 
 import httpx
 
@@ -88,6 +89,25 @@ def assistant(content="done", tool_calls=None):
     if tool_calls is not None:
         result["tool_calls"] = tool_calls
     return result
+
+
+def test_learning_and_runtime_share_full_credential_redaction():
+    from horizon.learning import _sanitize_text as learning_redactor
+    from horizon.runtime import _sanitize_text as runtime_redactor
+
+    assert learning_redactor is runtime_redactor
+    text = ("Authorization: Basic basic-secret\n"
+            "Authorization: Bearer bearer-secret\n"
+            "Authorization: Digest username=alice, response=digest-secret\n"
+            "authorization = Custom custom-secret\n"
+            "URL https://alice:password-secret@example.com/path")
+    cleaned = runtime_redactor(text)
+    assert "basic-secret" not in cleaned
+    assert "bearer-secret" not in cleaned
+    assert "digest-secret" not in cleaned and "username=alice" not in cleaned
+    assert "custom-secret" not in cleaned
+    assert "password-secret" not in cleaned
+    assert "https://***@example.com/path" in cleaned
 
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -190,6 +210,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         message_event = next(event for event in self.store.events(run["id"]) if event["kind"] == "message")
         self.assertEqual(message_event["data"]["id"], "c1-m2")
         self.assertFalse(runtime.tasks)
+
+    async def test_text_reply_with_prose_cannot_dispatch_a_mutating_tool(self):
+        content = ('I will create the file now.\n<tool_call>'
+                   '{"name":"write_file","arguments":{"path":"note.txt","content":"unsafe"}}'
+                   '</tool_call>')
+        provider = QueueProvider([assistant(content)])
+        provider.profile = SimpleNamespace(text_tool_calls=True, instructions="",
+                                           budgets_for=lambda _mode: {})
+        runtime = Runtime(self.store, self.toolbox, provider)
+        run = runtime.start("c1", "Do something")
+        await self.finish(runtime, run)
+        self.assertEqual(self.toolbox.executed, [])
+        self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "completed")
+        self.assertEqual(self.store.messages("c1")[-1]["content"], content)
 
     async def test_long_latest_user_request_is_kept_and_total_context_is_bounded(self):
         provider = QueueProvider([assistant("received")])
@@ -359,3 +393,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(runtime, run)
         self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "cancelled")
         self.assertEqual([event["kind"] for event in self.store.events(run["id"])].count("run_cancelled"), 1)
+
+
+def test_shared_redactor_covers_connection_urls_and_keeps_context():
+    from horizon.redaction import sanitize_text
+    assert "p4ss" not in sanitize_text("postgres://admin:p4ss@db:5432/app")
+    assert "hunter2" not in sanitize_text("git clone https://bob:hunter2@github.com/a/b")
+    curl = sanitize_text('curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.example.com/x')
+    assert "dXNlcjpwYXNz" not in curl and "https://api.example.com/x" in curl
+    assert sanitize_text("see https://example.com/?a=b@c") == "see https://example.com/?a=b@c"

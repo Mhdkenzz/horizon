@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .builtin import BUILTIN_SKILL_IDS
 from .codex import RUN_ID, THREAD_SCOPE
+from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools
 from .ledger import Ledger, RunInactive, budgets_for
 from .learning import improve_draft, propose_skill
@@ -21,7 +22,7 @@ from .runtime_compression import MAX_CONTEXT_CHARS as MAX_CONTEXT_CHARS, _bound_
 from .runtime_loop import AGENT_ROLES as AGENT_ROLES, MAX_ASSISTANT_CHARS as MAX_ASSISTANT_CHARS
 from .runtime_loop import ConversationLoop, IncompleteRun
 from .runtime_prompt import PromptAssembly
-from .runtime_support import _safe_episode_text, _safe_error, _sanitize_json_value as _sanitize_json_value
+from .runtime_support import _safe_episode_text, _safe_error, _sanitize_json_value as _sanitize_json_value, _sanitize_text
 from .runtime_tools import ToolDispatch, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
 from .runtime_verification import TaskVerification
 from .session_context import past_chat_scope
@@ -44,6 +45,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
         self.workspaces = workspaces
         self._turns: dict[str, int] = {}
         self._tool_uses: dict[str, int] = {}
+        self._member_turns: dict[tuple[str, str], int] = {}
+        self._member_tool_uses: dict[tuple[str, str], int] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self._active_conversations: dict[str, str] = {}
         self._cancelled: set[str] = set()
@@ -65,9 +68,11 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
               owner_authorized=False) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("content must be a non-empty string")
+        if task_id and self.workspaces is not None:
+            self.workspaces.require_owned(task_id)
         active = self._active_conversations.get(conversation_id)
         if not (self.ledger and request_id) and active and self._is_running(active):
-            raise RuntimeError("A run is already active for this conversation")
+            raise RunBusyError("A run is already active for this conversation")
         selected = self._resolve_provider(provider_id, model)
         config = dict(config or {})
         grant = None
@@ -110,6 +115,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
         if config.get("agent_profiles") and "model_turns" not in budget_overrides:
             config["budgets"]["model_turns"] = max(config["budgets"]["model_turns"],
                                                      len(config["agent_profiles"]) + 1)
+        config["run_budget_caps"] = dict(config["budgets"])
         if self.ledger:
             run, created = self.ledger.start(
                 conversation_id, selected.provider_id, selected.model, mode, content, config,
@@ -135,6 +141,11 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
         task.add_done_callback(lambda done, rid=run_id, cid=conversation_id: self._task_done(rid, cid, done))
         return run
 
+
+    def _require_task_owned(self, task_id):
+        if self.workspaces is None:
+            raise ValueError("Managed coding workspaces are unavailable")
+        return self.workspaces.require_owned(task_id)
 
     def _private_roots(self):
         path = getattr(self.store, "path", None)
@@ -181,13 +192,22 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
 
     def resume(self, run_id, *, read_only=False, web_off=False, member_profiles=None,
                past_chat_search=None, owner_authorized=False):
-        run, inputs = self.store.get_run(run_id), self.ledger.inputs(run_id)
+        ledger = self.ledger
+        if ledger is None:
+            raise ValueError("Only ledger-backed runs can resume")
+        run, inputs = self.store.get_run(run_id), ledger.inputs(run_id)
         if not run or not inputs or run["status"] not in {"interrupted", "incomplete", "failed", "cancelled"}:
             raise ValueError("Only a stopped run with saved inputs can resume")
         latest = self.store.latest_run(run["conversation_id"])
-        if latest is None or latest["id"] != run_id:
+        if latest is None:
             raise ValueError("Resume from the thread's latest run")
-        uncertain = self.ledger.uncertain_steps(run_id)
+        if latest["id"] != run_id:
+            task_id = inputs.get("task_id")
+            latest_inputs = ledger.inputs(latest["id"]) or {}
+            if (not task_id or latest_inputs.get("task_id") == task_id or
+                    ledger.latest_task_run(task_id) != run_id):
+                raise ValueError("Resume from the thread's latest run")
+        uncertain = ledger.uncertain_steps(run_id)
         if uncertain:
             names = ", ".join(f"{item['name']} ({item['step_id']})" for item in uncertain[:5])
             raise ValueError("A previous action has an unknown outcome; inspect the workspace and resolve "
@@ -252,7 +272,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
 
         try:
             async with asyncio.timeout(config["budgets"]["seconds"]):
-                task = self.workspaces.task(task_id) if policy.verification and task_id and self.workspaces else None
+                task = self._require_task_owned(task_id) if policy.verification and task_id else None
                 project_path = task.get("path") if task else None
                 snapshot = await asyncio.to_thread(self._session_snapshot, conversation_id, project_path)
                 self._session_documents[run_id] = snapshot["documents"]
@@ -277,7 +297,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
                     toolbox = self.toolbox if not task else CodingTools(
                         task["path"], config.get("verification"), config["budgets"]["verification_seconds"],
                         bound_checks=any(item.get("check") for item in self.ledger.criteria(run_id)),
-                        sandbox=config.get("sandbox"), private_roots=self._private_roots())
+                        sandbox=config.get("sandbox"), private_roots=self._private_roots(),
+                        workspace_guard=lambda: self._require_task_owned(task["id"]))
                     result = await self._run_chat(run_id, conversation_id, content, provider, config, toolbox,
                                                  agent=config.get("bound_agent"))
                 if self._unverified_criteria(run_id, policy):
@@ -376,6 +397,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
             content = json.dumps(message, ensure_ascii=False)
         elif role == "tool":
             content = json.dumps(message, ensure_ascii=False)
+        if role in ("assistant", "assistant_tool_call") and isinstance(content, str):
+            content = _sanitize_text(content)
         return self.store.add_message(conversation_id, role, content, agent=agent)
 
 
@@ -393,5 +416,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification):
         self._run_skills.pop(run_id, None)
         self._turns.pop(run_id, None)
         self._tool_uses.pop(run_id, None)
+        self._member_turns = {key: value for key, value in self._member_turns.items() if key[0] != run_id}
+        self._member_tool_uses = {key: value for key, value in self._member_tool_uses.items() if key[0] != run_id}
         if self._active_conversations.get(conversation_id) == run_id:
             self._active_conversations.pop(conversation_id, None)

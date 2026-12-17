@@ -3,11 +3,15 @@ import json
 import subprocess
 from datetime import datetime, timedelta, timezone
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from horizon.api import _stream_run_events, create_app
 from horizon.ledger import Ledger
+from horizon.providers import ProviderError
+from horizon.runtime import RunBusyError
 from horizon.store import Store
 
 
@@ -128,6 +132,52 @@ def test_run_and_sse_replay_with_last_event_id(tmp_path):
     assert len([line for line in replay.text.splitlines() if line.startswith("data: ")]) == 1
     detail = client.get(f"/api/conversations/{conversation['id']}").json()
     assert detail["messages"][0]["content"] == "hello"
+
+
+def test_database_busy_run_is_reported_as_conflict(tmp_path):
+    class Registry(FakeRegistry):
+        provider_id = "ollama"
+        model = "fake-model"
+
+    app = create_app(tmp_path / "busy.sqlite", tmp_path / "workspace", registry=Registry())
+    conversation = app.state.store.create_conversation()["id"]
+    app.state.ledger.start(conversation, "ollama", "fake-model", "chat", "first", {})
+    with pytest.raises(RunBusyError):
+        app.state.ledger.start(conversation, "ollama", "fake-model", "chat", "second", {})
+    client = TestClient(app, base_url="http://127.0.0.1:8787")
+    response = client.post(f"/api/conversations/{conversation}/runs", json={
+        "content": "second", "provider": "ollama", "model": "fake-model"})
+    assert response.status_code == 409
+
+
+def test_deep_json_and_lone_surrogate_bodies_are_rejected(tmp_path):
+    client, app = setup_client(tmp_path)
+    conversation_url = "/api/conversations"
+    nested = b'{"nested":' + b"[" * 1500 + b"0" + b"]" * 1500 + b"}"
+    too_deep = client.post(conversation_url, content=nested,
+                           headers={"content-type": "application/json"})
+    surrogate = client.post(conversation_url, content=b'{"title":"' + b"\\ud800" + b'"}',
+                            headers={"content-type": "application/json"})
+    assert too_deep.status_code == 422
+    assert surrogate.status_code == 422
+    assert app.state.store.list_conversations() == []
+
+
+def test_run_detail_exposes_its_own_final_assistant_result(tmp_path):
+    client, app = setup_client(tmp_path)
+    store, ledger = app.state.store, app.state.ledger
+    conversation = store.create_conversation()["id"]
+    run = ledger.start(conversation, "ollama", "fake-model", "chat", "review", {})
+    store.add_event(run["id"], "message", {
+        "role": "assistant", "content": "A finding remains; the text mentions GOAL_REVIEW_CLEAR."})
+    store.add_message(conversation, "assistant", "GOAL_REVIEW_CLEAR")
+
+    result = client.get(f"/api/runs/{run['id']}").json()
+    assert result["final_result"] == {
+        "role": "assistant",
+        "content": "A finding remains; the text mentions GOAL_REVIEW_CLEAR.",
+        "has_tool_calls": False,
+    }
 
 
 def test_conversation_history_pages_preserve_order_and_tool_calls(tmp_path):
@@ -347,6 +397,85 @@ def test_request_validation_and_payload_limit(tmp_path):
     assert client.put(path, json={"content": "x", "scope": "private"}).status_code == 422
     assert client.put(path, json={"content": []}).status_code == 422
     assert client.put(path, content=b"x" * 1_000_001, headers={"Content-Type": "application/json"}).status_code == 413
+    assert client.post("/api/conversations", content=b"NaN", headers={"Content-Type": "application/json"}).status_code == 400
+
+
+def test_git_timeouts_are_handled_by_memory_endpoints(tmp_path, monkeypatch):
+    client, app = setup_client(tmp_path)
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.name", "Horizon Test"], check=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.email", "test@localhost"], check=True)
+    (repository / "README.md").write_text("ready\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repository), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repository), "commit", "-qm", "initial"], check=True)
+    registered = client.post("/api/repositories", json={"path": str(repository)}).json()["repository"]
+    checked = datetime.now(timezone.utc)
+    app.state.store.add_memory("Known repository fact", scope="project", repository_id=registered["id"],
+                               kind="fact", key="fact", checked_at=checked.isoformat(),
+                               expires_at=(checked + timedelta(days=1)).isoformat(), repo_revision="old")
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["git"], 20)
+
+    monkeypatch.setattr("horizon.api.git", timeout)
+    listed = client.get("/api/memories", params={"repository_id": registered["id"]})
+    assert listed.status_code == 200
+    assert listed.json()["memories"][0]["stale_reason"] == "dependency_unavailable"
+
+
+def test_start_run_maps_only_busy_runtime_errors_to_conflict(tmp_path):
+    client, app = setup_client(tmp_path)
+    conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+    runtime = app.state.runtime
+    for error, expected in ((ProviderError("provider unavailable"), 503),
+                            (RuntimeError("unexpected runtime failure"), 503),
+                            (RunBusyError("A run is already active for this conversation"), 409)):
+        async def fail(*args, _error=error, **kwargs):
+            raise _error
+        runtime.start = fail
+        response = client.post(f"/api/conversations/{conversation}/runs", json={"content": "hello"})
+        assert response.status_code == expected
+
+
+def test_missing_run_resume_is_not_found(tmp_path):
+    client, _ = setup_client(tmp_path)
+    missing = "00000000-0000-0000-0000-000000000001"
+    assert client.post(f"/api/runs/{missing}/resume").status_code == 404
+
+
+def test_cleanup_rejects_non_finite_days(tmp_path, monkeypatch):
+    async def infinite_body(request):
+        return {"days": float("inf")}
+
+    monkeypatch.setattr("horizon.api._body", infinite_body)
+    client, _ = setup_client(tmp_path)
+    response = client.post("/api/coding/cleanup", content="{}", headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+
+
+def test_codex_closes_when_runtime_shutdown_fails(tmp_path):
+    runtime = FakeRuntime(Store(tmp_path / "shutdown.sqlite"))
+
+    async def fail_close():
+        raise RuntimeError("runtime close failed")
+
+    runtime.close = fail_close
+
+    class Codex:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    registry = FakeRegistry()
+    registry.codex = Codex()
+    app = create_app(tmp_path / "shutdown.sqlite", tmp_path / "workspace", registry=registry, runtime=runtime)
+    with pytest.raises(RuntimeError, match="runtime close failed"):
+        with TestClient(app, base_url="http://127.0.0.1"):
+            pass
+    assert registry.codex.closed
 
 
 def test_expected_predecessor_requires_idempotency_request_id(tmp_path):
@@ -368,3 +497,52 @@ def test_api_needs_no_login_and_denies_framing(tmp_path):
     for path in ("/login", "/docs", "/redoc", "/openapi.json"):
         assert client.get(path).status_code == 404
     assert client.get("/api/config", headers={"Host": "evil.example"}).status_code == 400
+
+
+def test_invalid_monitor_profiles_are_rejected_and_isolated_when_stored(tmp_path):
+    client, app = setup_client(tmp_path)
+    invalid = client.put("/api/agents/new-bad-monitor", json={
+        "sources": ["calendar"], "scan_interval_minutes": 15})
+    assert invalid.status_code == 422
+
+    app.state.store._transaction(lambda conn: conn.executemany(
+        "INSERT INTO agent_profiles(name,config) VALUES (?,?)",
+        [("bad-monitor", json.dumps({"sources": ["calendar"], "scan_interval_minutes": 15})),
+         ("broken-json", "{")]))
+    response = client.get("/api/agents")
+    assert response.status_code == 200
+    agents = {agent["name"]: agent for agent in response.json()["agents"]}
+    assert agents["bad-monitor"]["monitor"]["status"] == "error"
+    assert "Invalid stored monitor configuration" in agents["bad-monitor"]["monitor"]["error"]
+    assert agents["broken-json"]["config"] == {}
+    assert agents["broken-json"]["monitor"]["status"] == "error"
+
+
+def test_agent_optional_instructions_provider_and_model_can_be_cleared(tmp_path):
+    client, _ = setup_client(tmp_path)
+    saved = client.put("/api/agents/editor", json={
+        "instructions": "Review carefully", "provider": "openai", "model": "cloud-model"})
+    assert saved.status_code == 200
+    cleared = client.put("/api/agents/editor", json={
+        "instructions": None, "provider": None, "model": None})
+    assert cleared.status_code == 200, cleared.text
+    assert not {"instructions", "provider", "model"}.intersection(cleared.json()["config"])
+
+
+def test_coding_run_preflight_rejects_invalid_inputs_before_task_creation(tmp_path):
+    client, _ = setup_client(tmp_path)
+    conversation = client.post("/api/conversations", json={"mode": "coding"}).json()["conversation"]
+    response = client.post(f"/api/conversations/{conversation['id']}/runs/validate", json={
+        "content": "Make a code change", "mode": "coding", "verification": {"invalid": True}})
+    assert response.status_code == 422
+    assert client.get("/api/coding/tasks").json()["tasks"] == []
+
+
+def test_malformed_deep_or_lone_surrogate_json_is_a_client_error(tmp_path):
+    client, _ = setup_client(tmp_path)
+    nested = b'{"value":' + b"[" * 10000 + b"0" + b"]" * 10000 + b"}"
+    deep = client.post("/api/conversations", content=nested, headers={"Content-Type": "application/json"})
+    surrogate = client.post("/api/conversations", content=b'{"title":"\\ud800"}',
+                            headers={"Content-Type": "application/json"})
+    assert deep.status_code == 422
+    assert surrogate.status_code == 422 and "lone surrogates" in surrogate.json()["detail"]

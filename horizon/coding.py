@@ -15,26 +15,134 @@ import time
 import uuid
 from pathlib import Path
 
-from .tools import Toolbox, trusted_executable
+from .tools import MAX_FILE_BYTES, Toolbox, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
-       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
 MAX_DIFF = 1_000_000
 
 
-def git(path, *args, text=None, allowed=(0,), index=None):
+def _local_git_overrides(path):
+    """Disable repository-configured commands and filters for every Git operation."""
+    prefix = ["git", "-C", str(path)]
+    repository = subprocess.run([*prefix, "rev-parse", "--git-dir"], env=ENV,
+                                capture_output=True, timeout=20)
+    if repository.returncode:
+        return []  # Git will report the original not-a-repository error for the requested operation.
+    configured = subprocess.run([*prefix, "config", "--null", "--name-only", "--list", "--includes"],
+                                env=ENV, capture_output=True, timeout=20)
+    if configured.returncode:
+        error = configured.stderr.decode("utf-8", "replace").strip()
+        raise ValueError(error[:700] or "Could not inspect repository Git configuration")
+    # Section and variable names are case-insensitive, but subsection (driver) names are case-sensitive,
+    # so match on a normalized form and override with the key exactly as Git printed it.
+    keys = {key.decode("utf-8", "surrogateescape") for key in configured.stdout.split(b"\0") if key}
+    overrides = ["core.hooksPath=/dev/null", "core.fsmonitor=false", "core.sshCommand=false"]
+    for key in sorted(keys):
+        parts = key.split(".")
+        section, variable = parts[0].casefold(), parts[-1].casefold()
+        normalized = f"{section}.{variable}" if len(parts) == 2 else None
+        if (normalized in {"diff.external", "credential.helper", "core.askpass", "core.pager", "core.editor",
+                           "interactive.difffilter", "sequence.editor"}
+                or len(parts) > 2 and section == "filter" and variable in {"clean", "smudge", "process"}
+                or len(parts) > 2 and section == "diff" and variable in {"command", "textconv"}
+                or len(parts) > 2 and section == "merge" and variable == "driver"):
+            value = "false" if normalized == "core.askpass" else ""
+            overrides.append(f"{key}={value}")
+    return overrides
+
+
+def git(path, *args, text=None, allowed=(0,), index=None, binary=False, object_directory=None,
+        alternate_object_directories=()):
+    overrides = _local_git_overrides(path)
+    options = {"input": text, "capture_output": True,
+               "env": {**ENV, **({"GIT_INDEX_FILE": str(index)} if index else {}),
+                       **({"GIT_OBJECT_DIRECTORY": str(object_directory)} if object_directory else {}),
+                       **({"GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(map(str, alternate_object_directories))}
+                          if alternate_object_directories else {})}, "timeout": 20}
+    if not binary:
+        options.update(encoding="utf-8", errors="replace")
     reply = subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args],
-        input=text, capture_output=True, encoding="utf-8", errors="replace",
-        env={**ENV, **({"GIT_INDEX_FILE": str(index)} if index else {})}, timeout=20
+        ["git", *(item for override in overrides for item in ("-c", override)), "-C", str(path), *args],
+        **options,
     )
     if reply.returncode not in allowed:
-        raise ValueError(reply.stderr.strip()[:700] or "Git operation failed")
+        error = reply.stderr.decode("utf-8", "replace") if isinstance(reply.stderr, bytes) else reply.stderr
+        raise ValueError(error.strip()[:700] or "Git operation failed")
     return reply.stdout
 
 
+def worktree_digest(path):
+    """Hash Git-visible worktree files, including untracked but non-ignored entries."""
+    root = Path(path)
+    digest = hashlib.sha256()
+    try:
+        paths = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", binary=True)
+    except (ValueError, subprocess.TimeoutExpired) as exc:
+        if not root.is_dir():
+            return digest.hexdigest()
+        # Callers treat OSError as "digest unavailable" (stale evidence), never as a server error.
+        raise OSError(f"Could not list worktree files: {exc}") from None
+    for relpath in sorted(filter(None, paths.split(b"\0"))):
+        entry = root / os.fsdecode(relpath)
+        try:
+            info = entry.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+
+        item = hashlib.sha256()
+        item.update(len(relpath).to_bytes(4, "big"))
+        item.update(relpath)
+        item.update(stat.S_IFMT(info.st_mode).to_bytes(4, "big"))
+        item.update(stat.S_IMODE(info.st_mode).to_bytes(4, "big"))
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                target = os.fsencode(os.readlink(entry))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            item.update(len(target).to_bytes(8, "big"))
+            item.update(target)
+        elif stat.S_ISREG(info.st_mode):
+            descriptor = None
+            try:
+                descriptor = os.open(entry, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                                     | getattr(os, "O_NONBLOCK", 0))
+                opened = os.fstat(descriptor)
+                if (not stat.S_ISREG(opened.st_mode)
+                        or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                        or opened.st_mode != info.st_mode):
+                    continue
+                info = opened
+                content = hashlib.sha256()
+                size = 0
+                with os.fdopen(descriptor, "rb") as handle:
+                    descriptor = None
+                    while chunk := handle.read(1 << 20):
+                        size += len(chunk)
+                        content.update(chunk)
+                item.update(size.to_bytes(8, "big"))
+                item.update(content.digest())
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+        elif not stat.S_ISDIR(info.st_mode):
+            continue  # Git can list special untracked entries; they are not file content.
+
+        try:
+            current = entry.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or current.st_mode != info.st_mode):
+            continue
+        digest.update(item.digest())
+    return digest.hexdigest()
+
+
 SANDBOX_LIMITS = {"memory_mb": (64, 65536), "cpu_seconds": (1, 3600), "file_mb": (1, 10240),
-                  "open_files": (16, 65536)}
+                  "open_files": (16, 65536), "processes": (1, 4096)}
 MAX_MOUNTS = 8
 SCRATCH_MAX_BYTES = 512 * 1024 * 1024
 _PRIVATE_HOME = (".ssh", ".gnupg", ".aws", ".azure", ".config", ".codex", ".claude", ".docker", ".kube",
@@ -56,7 +164,10 @@ def _secret_name(name):
 def _mount_problem(path):
     """Scan an approved mount for things that must never enter the sandbox. Returns a reason or None."""
     count = 0
-    for directory, subdirectories, files in os.walk(path, followlinks=False):
+    def fail(error):
+        raise error
+
+    for directory, subdirectories, files in os.walk(path, followlinks=False, onerror=fail):
         for name in subdirectories + files:
             count += 1
             if count > MOUNT_SCAN_LIMIT:
@@ -67,8 +178,8 @@ def _mount_problem(path):
             try:
                 if stat.S_ISSOCK(entry.lstat().st_mode):
                     return f"contains a socket ({name}), which could reach a host service"
-            except OSError:
-                continue
+            except OSError as exc:
+                raise OSError(f"Could not inspect sandbox mount entry {entry}: {exc}") from exc
     return None
 
 
@@ -77,15 +188,15 @@ def sandbox_profile(value, *, private_roots=()):
 
     workspace: "read_only" (default) mounts the task worktree read-only. "scratch" runs against a
     disposable writable copy, so builds can write output without touching the worktree.
-    mounts: absolute host paths (dependency caches, toolchains) bound read-only at the same path.
+    ``mounts``: absolute host paths (dependency caches, toolchains) bound read-only at the same path.
     They may not contain or lie inside private data, sockets, temporary or runtime directories.
-    Limits cap memory, CPU time, file size and open files for each process of the check. They are
-    per process, not a total for the whole check.
+    Limits cap memory, CPU time, file size and open files per process, plus processes per user. They are
+    not aggregate CPU or memory limits for the whole check.
     """
     if value is None:
         return {}
     if not isinstance(value, dict) or value.keys() - {"workspace", "mounts", *SANDBOX_LIMITS}:
-        raise ValueError("Sandbox profile has workspace, mounts, memory_mb, cpu_seconds, file_mb and open_files")
+        raise ValueError("Sandbox profile has workspace, mounts, memory_mb, cpu_seconds, file_mb, open_files and processes")
     profile = {}
     workspace = value.get("workspace", "read_only")
     if workspace not in ("read_only", "scratch"):
@@ -105,6 +216,11 @@ def sandbox_profile(value, *, private_roots=()):
         if not isinstance(mount, str) or not mount.startswith("/") or "\0" in mount or len(mount) > 1024:
             raise ValueError("Each sandbox mount must be an absolute path")
         path = Path(mount).resolve(strict=False)
+        # /tmp is not listed: temporary directories are refused below as private data.
+        reserved = (Path("/workspace"), Path("/proc"), Path("/sys"), Path("/dev"),
+                    Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"), Path("/grader"))
+        if any(path.is_relative_to(item) or item.is_relative_to(path) for item in reserved):
+            raise ValueError(f"Sandbox mount destination overlaps a reserved sandbox path: {mount}")
         if not path.is_dir():
             raise ValueError(f"Sandbox mount must be an existing directory: {mount}")
         if path == Path("/") or home.is_relative_to(path):
@@ -116,7 +232,10 @@ def sandbox_profile(value, *, private_roots=()):
         if any(path.is_relative_to(item) or item.is_relative_to(path) for item in denied) or any(
                 _secret_name(part) for part in path.parts[1:]):
             raise ValueError(f"Sandbox mount points at or contains private data: {mount}")
-        problem = _mount_problem(path)
+        try:
+            problem = _mount_problem(path)
+        except OSError as exc:
+            raise ValueError(f"Sandbox mount could not be fully scanned: {exc}") from exc
         if problem:
             raise ValueError(f"Sandbox mount {mount} {problem}")
         resolved.append(str(path))
@@ -130,18 +249,22 @@ def sandbox_profile(value, *, private_roots=()):
     return profile
 
 
-def _scratch_copy(source, target):
+def _scratch_copy(source, target, protected_inodes=()):
     """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
     disposable directory. The walk holds a descriptor for each directory and opens entries relative to
     it without following links, so swapping a file or a parent directory mid-copy cannot pull in host
-    files. Bytes are counted as they are copied, so growing files cannot pass the size cap."""
+    files. Protected inodes are omitted, ordinary hard links are copied, and bytes are counted as copied
+    so growing files cannot pass the size cap."""
     total = 0
     target = Path(target)
-    for directory, subdirectories, files, dir_fd in os.fwalk(source, follow_symlinks=False):
+    def fail(error):
+        raise error
+
+    for directory, subdirectories, files, dir_fd in os.fwalk(source, follow_symlinks=False, onerror=fail):
         relative = Path(directory).relative_to(source)
-        if relative == Path("."):
-            subdirectories[:] = [name for name in subdirectories if name != ".git"]
-            files = [name for name in files if name != ".git"]
+        subdirectories[:] = [name for name in subdirectories
+                             if name != ".git" and not Toolbox._private_part(name)]
+        files = [name for name in files if name != ".git" and not Toolbox._private_part(name)]
         for name in list(subdirectories):
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
@@ -157,13 +280,13 @@ def _scratch_copy(source, target):
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue  # FIFOs, sockets and devices are not copied.
-            try:
-                handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-            except OSError:
-                continue
+            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
             with os.fdopen(handle, "rb") as reader:
-                if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                opened = os.fstat(reader.fileno())
+                if not stat.S_ISREG(opened.st_mode):
                     continue
+                if (opened.st_dev, opened.st_ino) in protected_inodes:
+                    continue  # Do not copy aliases of protected Horizon state.
                 with open(destination, "wb") as writer:
                     while chunk := reader.read(1 << 20):
                         total += len(chunk)
@@ -171,6 +294,66 @@ def _scratch_copy(source, target):
                             raise ValueError("Worktree is too large for a scratch verification copy")
                         writer.write(chunk)
             os.chmod(destination, stat.S_IMODE(info.st_mode))
+
+
+def _readonly_workspace_masks(workspace, toolbox):
+    """Find paths to mask after binding the real worktree read-only; fail closed on an incomplete scan."""
+    workspace = Path(workspace).resolve()
+    protected_inodes = toolbox._protected_inodes()
+    protected_paths = toolbox.protected
+    masks = []
+    count = 0
+
+    def fail(error):
+        raise error
+
+    for directory, subdirectories, files in os.walk(workspace, followlinks=False, onerror=fail):
+        for name in subdirectories + files:
+            count += 1
+            if count > MOUNT_SCAN_LIMIT:
+                raise ValueError("Worktree has too many entries to scan safely for verification")
+            path = Path(directory) / name
+            try:
+                info = path.lstat()
+                resolved = path.resolve(strict=False)
+            except (OSError, RuntimeError) as exc:
+                raise OSError(f"Could not inspect verification worktree entry {path}: {exc}") from exc
+
+            relative = path.relative_to(workspace)
+            try:
+                resolved_relative = resolved.relative_to(workspace)
+            except ValueError:
+                resolved_relative = None
+            private = (any(Toolbox._private_part(part) for part in relative.parts)
+                       or resolved_relative is None and stat.S_ISLNK(info.st_mode)
+                       or resolved_relative is not None and any(
+                           Toolbox._private_part(part) for part in resolved_relative.parts))
+            protected = any(
+                not (workspace != item and workspace.is_relative_to(item))
+                and (resolved == item or resolved.is_relative_to(item))
+                for item in protected_paths
+            )
+            if private or protected:
+                if stat.S_ISDIR(info.st_mode):
+                    masks.append(("directory", "/workspace/" + relative.as_posix()))
+                    if name in subdirectories:
+                        subdirectories.remove(name)
+                else:
+                    masks.append(("null", "/workspace/" + relative.as_posix()))
+                continue
+            if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) in protected_inodes:
+                masks.append(("null", "/workspace/" + relative.as_posix()))
+            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                masks.append(("null", "/workspace/" + relative.as_posix()))
+    return masks
+
+
+def _horizon_package_data_mask(package_dir, readonly_roots=("/usr",)):
+    """Return packaged eval data visible through one of the sandbox's read-only mounts."""
+    package = Path(package_dir).resolve(strict=False)
+    evals = package / "evals"
+    roots = (Path(root).resolve(strict=False) for root in readonly_roots)
+    return str(evals) if any(evals.is_relative_to(root) for root in roots) else None
 
 
 def command_args(value):
@@ -233,6 +416,13 @@ class Workspaces:
     def tasks(self):
         return self._rows("SELECT t.*, r.path AS repository FROM coding_tasks t JOIN repositories r "
                           "ON r.id=t.repository_id ORDER BY t.rowid DESC")
+
+    def require_owned(self, task_id):
+        """Refuse operations unless the recorded task is still its owned open worktree."""
+        task = self.task(task_id) if not isinstance(task_id, dict) else task_id
+        if not task or task["status"] != "open" or self._owned_worktree(task) is None:
+            raise ValueError("Coding workspace is not this task's owned open worktree")
+        return task
 
     def create(self, repository_id):
         repos = self._rows("SELECT * FROM repositories WHERE id=?", (repository_id,))
@@ -393,10 +583,16 @@ class Workspaces:
             return
         force = False
         if lines:
-            diff, _ = self._snapshot(task)
+            diff, _ = self._snapshot(task, binary=True)
             archive = self.root / "archive"
             archive.mkdir(exist_ok=True)
-            (archive / f"{task['id']}.patch").write_text(diff, encoding="utf-8")
+            patch = archive / f"{task['id']}.patch"
+            patch.write_bytes(diff)
+            with tempfile.TemporaryDirectory(prefix="horizon-archive-index-") as directory:
+                index = Path(directory) / "index"
+                git(owned, "read-tree", task["base"], index=index)
+                git(owned, "apply", "--cached", "--check", "--binary",
+                    text=patch.read_bytes(), index=index, binary=True)
             report["archived"].append(task["id"])
             force = True
         git(task["repository"], "worktree", "remove", *(["--force"] if force else []), str(owned))
@@ -409,16 +605,48 @@ class Workspaces:
             return git(task["repository"], "diff", "--no-ext-diff", "--binary", task["base"], task["commit_id"], "--")
         return self._snapshot(task)[0]
 
-    def _snapshot(self, task):
+    @contextlib.contextmanager
+    def _snapshot_context(self, task, *, binary=False):
         path = task["path"]
         if git(path, "rev-parse", "--verify", "HEAD").strip() != task["base"]:
             raise ValueError("Workspace HEAD changed outside Horizon")
         with tempfile.TemporaryDirectory(prefix="horizon-index-") as directory:
             index = Path(directory) / "index"
-            git(path, "read-tree", task["base"], index=index)
-            git(path, "add", "--all", "--", ".", index=index)
-            tree = git(path, "write-tree", index=index).strip()
-        return git(path, "diff", "--no-ext-diff", "--binary", task["base"], tree, "--"), tree
+            objects = Path(directory) / "objects"
+            objects.mkdir()
+            source_objects = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip())
+            alternates = (source_objects,)
+            git(path, "read-tree", task["base"], index=index, object_directory=objects,
+                alternate_object_directories=alternates)
+            candidates = git(path, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                             index=index, binary=True).split(b"\0")
+            allowed = [entry for entry in candidates if entry and not any(
+                Toolbox._private_part(os.fsdecode(part)) for part in entry.split(b"/"))]
+            if allowed:
+                git(path, "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul",
+                    text=b"\0".join(allowed) + b"\0", index=index, binary=True, object_directory=objects,
+                    alternate_object_directories=alternates)
+            tree = git(path, "write-tree", index=index, object_directory=objects,
+                       alternate_object_directories=alternates).strip()
+            diff = git(path, "diff", "--no-ext-diff", "--binary", task["base"], tree, "--",
+                       binary=binary, object_directory=objects, alternate_object_directories=alternates)
+            yield diff, tree, objects, source_objects
+
+    def _snapshot(self, task, *, binary=False):
+        with self._snapshot_context(task, binary=binary) as snapshot:
+            return snapshot[0], snapshot[1]
+
+    @staticmethod
+    def _promote_snapshot_objects(objects, destination):
+        """Persist snapshot objects only after the user-approved digest has matched."""
+        destination = Path(destination)
+        for source in Path(objects).rglob("*"):
+            if not source.is_file():
+                continue
+            target = destination / source.relative_to(objects)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                shutil.copyfile(source, target)
 
     def _idle(self, conn, task_id):
         row = conn.execute("SELECT 1 FROM runs r JOIN run_inputs i ON r.id=i.run_id "
@@ -435,6 +663,7 @@ class Workspaces:
 
     def _review(self, task):
         if task["status"] == "open":
+            self.require_owned(task)
             diff, tree = self._snapshot(task)
         else:
             diff = self._diff(task)
@@ -458,25 +687,31 @@ class Workspaces:
                 if task["status"] == decision:
                     return task
                 raise ValueError("Workspace already closed")
+            self.require_owned(task)
             commit = None
             if decision == "accepted":
-                diff, tree = self._snapshot(task)
-                raw = diff.encode("utf-8")
-                if not raw or len(raw) > MAX_DIFF or self._approval_digest(tree, raw) != digest:
-                    raise ValueError("The diff is empty or has changed; review it before accepting")
-                path = task["path"]
-                commit = git(path, "-c", "user.name=Horizon", "-c", "user.email=horizon@localhost",
-                             "commit-tree", tree, "-p", task["base"], "-m", f"Horizon task {task_id}").strip()
-                existing = git(task["repository"], "for-each-ref", "--format=%(objectname)",
-                               f"refs/heads/{task['branch']}").strip()
-                if existing:
-                    prior = git(task["repository"], "rev-parse", f"{existing}^{{tree}}").strip()
-                    parent = git(task["repository"], "rev-parse", f"{existing}^").strip()
-                    if prior != tree or parent != task["base"]:
-                        raise ValueError("Horizon branch already exists with different contents")
-                    commit = existing
-                else:
-                    git(task["repository"], "update-ref", f"refs/heads/{task['branch']}", commit, "0" * len(commit))
+                reviewed_diff, reviewed_tree = self._snapshot(task)
+                with self._snapshot_context(task) as (diff, tree, objects, source_objects):
+                    if (reviewed_diff, reviewed_tree) != (diff, tree):
+                        raise ValueError("Workspace changed while preparing acceptance; review it again")
+                    raw = diff.encode("utf-8")
+                    if not raw or len(raw) > MAX_DIFF or self._approval_digest(tree, raw) != digest:
+                        raise ValueError("The diff is empty or has changed; review it before accepting")
+                    self._promote_snapshot_objects(objects, source_objects)
+                    path = task["path"]
+                    commit = git(path, "-c", "user.name=Horizon", "-c", "user.email=horizon@localhost",
+                                 "commit-tree", tree, "-p", task["base"], "-m", f"Horizon task {task_id}").strip()
+                    existing = git(task["repository"], "for-each-ref", "--format=%(objectname)",
+                                   f"refs/heads/{task['branch']}").strip()
+                    if existing:
+                        prior = git(task["repository"], "rev-parse", f"{existing}^{{tree}}").strip()
+                        parent = git(task["repository"], "rev-parse", f"{existing}^").strip()
+                        if prior != tree or parent != task["base"]:
+                            raise ValueError("Horizon branch already exists with different contents")
+                        commit = existing
+                    else:
+                        git(task["repository"], "update-ref", f"refs/heads/{task['branch']}", commit,
+                            "0" * len(commit))
             conn.execute("UPDATE coding_tasks SET status=?,commit_id=? WHERE id=?", (decision, commit, task_id))
             self._stamp_decided(task)
             return {**task, "status": decision, "commit_id": commit}
@@ -492,14 +727,16 @@ def schema(name, description, properties, required):
 
 class CodingTools(Toolbox):
     def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
-                 private_roots=()):
-        super().__init__(path)
+                 private_roots=(), readonly_binds=(), workspace_guard=None):
+        super().__init__(path, protected=private_roots)
         self.private_roots = tuple(private_roots)
+        self.workspace_guard = workspace_guard
         self.verification = verification
         self.bound_checks = bound_checks
         self.sandbox = sandbox or {}
         self.verification_seconds = verification_seconds
         self.extra_fds: tuple[int, ...] = ()  # inherited by the sandboxed command (e.g. the grade nonce pipe)
+        self.readonly_binds = tuple(readonly_binds)
 
     def schemas(self):
         tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
@@ -517,6 +754,8 @@ class CodingTools(Toolbox):
 
     async def execute(self, name, arguments):
         try:
+            if self.workspace_guard and name in {"replace_text", "apply_patch", "run_verification"}:
+                self.workspace_guard()
             if name == "replace_text":
                 return self._replace(arguments["path"], arguments["before"], arguments["after"])
             if name == "apply_patch":
@@ -531,36 +770,54 @@ class CodingTools(Toolbox):
                 bubblewrap = trusted_executable("bwrap")
                 if not bubblewrap:
                     return {"error": "Bubblewrap is required for repository verification"}
-                # Validate the mounts again just before launch, so a path changed since the run was
-                # requested (or resumed) is refused rather than mounted.
-                if self.sandbox.get("mounts"):
-                    current = sandbox_profile({"mounts": self.sandbox["mounts"]},
-                                              private_roots=self.private_roots).get("mounts", [])
-                    if current != self.sandbox["mounts"]:
-                        return {"error": "A sandbox mount changed since it was approved; nothing was run"}
                 with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
                         tempfile.TemporaryFile() as status_file:
                     if self.sandbox.get("workspace") == "scratch":
-                        await asyncio.to_thread(_scratch_copy, self.workspace, scratch)
+                        await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes())
                         workspace_mount = ["--bind", scratch, "/workspace"]
+                        workspace_masks = []
+                        command_cwd = scratch
                     else:
                         workspace_mount = ["--ro-bind", str(self.workspace), "/workspace"]
+                        workspace_masks = await asyncio.to_thread(_readonly_workspace_masks, self.workspace, self)
+                        command_cwd = self.workspace
                     argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
                             "--ro-bind", "/usr", "/usr",
                             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
-                            "--tmpfs", "/tmp", *workspace_mount, "--chdir", "/workspace",
-                            "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+                            "--tmpfs", "/tmp", *workspace_mount]
+                    for kind, destination in workspace_masks:
+                        if kind == "directory":
+                            argv.extend(["--tmpfs", destination])
+                        else:
+                            argv.extend(["--ro-bind", "/dev/null", destination])
+                    argv.extend(["--chdir", "/workspace", "--setenv", "HOME", "/tmp",
+                                 "--setenv", "TMPDIR", "/tmp"])
+                    for source, destination in self.readonly_binds:
+                        argv.extend(["--dir", destination, "--ro-bind", str(source), destination])
+                    package_mask = _horizon_package_data_mask(
+                        Path(__file__).resolve().parent, ("/usr", *self.sandbox.get("mounts", [])))
+                    if package_mask:
+                        argv.extend(["--tmpfs", package_mask])
                     for mount in self.sandbox.get("mounts", []):
                         argv.extend(["--ro-bind", mount, mount])
                     # Bubblewrap reports a command's exit separately from setup and exec failures.
                     fd = status_file.fileno()
                     argv.extend(["--json-status-fd", str(fd), "--", *command])
                     limits = {name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}
+                    # Recheck immediately before process launch. A concurrent host change after this scan
+                    # remains a TOCTOU risk until Bubblewrap opens each bind source.
+                    if self.sandbox.get("mounts"):
+                        current = sandbox_profile({"mounts": self.sandbox["mounts"]},
+                                                  private_roots=self.private_roots).get("mounts", [])
+                        if current != self.sandbox["mounts"]:
+                            return {"error": "A sandbox mount changed since it was approved; nothing was run"}
+                    if self.workspace_guard:
+                        self.workspace_guard()
                     result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                                 "PYTHONDONTWRITEBYTECODE": "1"},
                                                      timeout=self.verification_seconds, pass_fds=(fd, *self.extra_fds),
-                                                     limits=limits, cwd=scratch)
+                                                     limits=limits, cwd=command_cwd)
                     status_file.seek(0)
                     try:
                         reports = [json.loads(line) for line in status_file.read(8192).splitlines()]
@@ -580,22 +837,54 @@ class CodingTools(Toolbox):
             return {"error": str(exc)}
 
     def _replace(self, path, before, after):
+        if self.workspace_guard:
+            self.workspace_guard()
         target = self._path(path)
         if target != self.workspace / path or not target.is_file():
             raise ValueError("Edit path must point to a regular file")
-        if not before or before == after:
+        if not isinstance(before, str) or not isinstance(after, str) or not before or before == after:
             raise ValueError("Provide a nonempty existing excerpt and different replacement")
         try:
-            content = self._read_bytes(target).decode("utf-8")
+            original, identity = self._read_snapshot(target)
+            content = original.decode("utf-8")
         except ValueError as exc:
             if "byte limit" in str(exc):
                 raise ValueError("File exceeds the allowed size for targeted replacement") from None
             raise
-        if content.count(before) != 1:
+
+        def normalize(value):
+            pieces, offsets = [], []
+            cursor = 0
+            while cursor < len(value):
+                offsets.append(cursor)
+                if value.startswith("\r\n", cursor):
+                    pieces.append("\n")
+                    cursor += 2
+                elif value[cursor] == "\r":
+                    pieces.append("\n")
+                    cursor += 1
+                else:
+                    pieces.append(value[cursor])
+                    cursor += 1
+            offsets.append(len(value))
+            return "".join(pieces), offsets
+
+        normalized, offsets = normalize(content)
+        match, _ = normalize(before)
+        if normalized.count(match) != 1:
             raise ValueError("Read the file again and supply an exact excerpt that occurs once")
-        return self._write_file(path, content.replace(before, after, 1))
+        start = normalized.index(match)
+        raw_start, raw_end = offsets[start], offsets[start + len(match)]
+        ending = next((content[index:index + 2] if content.startswith("\r\n", index) else content[index]
+                       for index, char in enumerate(content) if char == "\r" or char == "\n"), "\n")
+        replacement, _ = normalize(after)
+        replacement = replacement.replace("\n", ending)
+        updated = content[:raw_start] + replacement + content[raw_end:]
+        return self._write_file(path, updated, expected=(original, identity))
 
     def _apply(self, patch):
+        if self.workspace_guard:
+            self.workspace_guard()
         if len(patch.encode("utf-8")) > 65_536 or "\0" in patch:
             raise ValueError("Patch must be a text diff of at most 65536 bytes")
         if any(line.startswith(("old mode ", "new mode ", "rename ", "copy ", "GIT binary patch"))
@@ -617,10 +906,89 @@ class CodingTools(Toolbox):
             paths.append(path)
         if not paths:
             raise ValueError("No patch changes")
-        git(self.workspace, "apply", "--check", "-", text=patch)
-        for path in paths:  # git apply works from paths: look again right before it runs, and after.
-            self._check_chain(path)
-        git(self.workspace, "apply", "-", text=patch)
+        snapshots, modes = {}, {}
         for path in paths:
-            self._check_chain(path)
+            try:
+                target = self._path(path, allow_missing=True)
+                content, identity = self._read_snapshot(target)
+                snapshots[path] = (content, identity)
+                modes[path] = stat.S_IMODE(os.stat(target, follow_symlinks=False).st_mode)
+            except FileNotFoundError:
+                snapshots[path] = (None, None)
+                modes[path] = 0o644
+
+        applied = []
+        try:
+            with tempfile.TemporaryDirectory(prefix="horizon-patch-") as directory:
+                staged = Path(directory)
+                for path, (content, _identity) in snapshots.items():
+                    if content is None:
+                        continue
+                    target = staged / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content)
+                    target.chmod(modes[path])
+                git(staged, "apply", "--check", "-", text=patch)
+                git(staged, "apply", "-", text=patch)
+                outputs = {}
+                for path in paths:
+                    target = staged / path
+                    try:
+                        info = target.lstat()
+                    except FileNotFoundError:
+                        outputs[path] = None
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+                        raise ValueError("Patch output must be a bounded regular text file")
+                    outputs[path] = target.read_bytes().decode("utf-8")
+
+            for path, snapshot in snapshots.items():
+                target = self._path(path, allow_missing=True)
+                if snapshot[0] is None:
+                    if os.path.lexists(target):
+                        raise ValueError("File changed after patch validation; patch was not applied")
+                else:
+                    current = self._read_snapshot(target)
+                    if current != snapshot:
+                        raise ValueError("File changed after patch validation; patch was not applied")
+
+            for path in paths:
+                output = outputs[path]
+                if self.workspace_guard:
+                    self.workspace_guard()
+                target = self._path(path, allow_missing=True)
+                expected = snapshots[path]
+                if output is None:
+                    if expected[0] is not None:
+                        self._unlink_expected(path, expected)
+                        applied.append(path)
+                else:
+                    self._write_file(path, output, expected=expected, create_mode=0o644)
+                    applied.append(path)
+            for path in paths:
+                if outputs[path] is not None:
+                    self._check_chain(path, allow_missing=False)
+        except Exception as exc:
+            if applied:
+                return {"applied": True, "uncertain": True, "paths": applied,
+                        "error": f"Patch writes may have landed, but post-write validation failed: {exc}"}
+            raise
         return {"applied": True, "paths": paths}
+
+    def _unlink_expected(self, path, expected):
+        target = self._path(path)
+        parts = target.relative_to(self.workspace).parts
+        directory = self._walk_dir(parts[:-1])
+        try:
+            info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != expected[1]:
+                raise ValueError("File changed after patch validation; patch was not applied")
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+            with os.fdopen(fd, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if ((opened.st_dev, opened.st_ino) != expected[1]
+                        or self._read_limited(handle, MAX_FILE_BYTES + 1) != expected[0]):
+                    raise ValueError("File changed after patch validation; patch was not applied")
+            os.unlink(parts[-1], dir_fd=directory)
+        finally:
+            os.close(directory)

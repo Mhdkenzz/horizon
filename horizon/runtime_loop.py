@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from typing import Any
@@ -11,12 +12,12 @@ from uuid import uuid4
 from . import webtools
 from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import CodingTools
-from .codex import THREAD_SCOPE
-from .ledger import budgets_for, encode
+from .codex import THREAD_BINDING, THREAD_SCOPE
+from .ledger import MUTATING_TOOLS, budgets_for, encode
 from .providers import Provider, ProviderError, ProviderLimit
 from .runtime_compression import _omit_tool_exchanges, _serialized_size
 from .runtime_prompt import developer_context
-from .runtime_support import _safe_error, _sanitize_json_value
+from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
                             _validate_arguments)
 from .textcalls import parse_text_tool_calls
@@ -123,8 +124,16 @@ class ConversationLoop:
 
         async def run_member(member):
             name, profile = member["name"], member["config"]
-            fallback = config.get("member_fallback") or {}
-            provider_id = profile.get("provider") or fallback.get("provider") or default_provider.provider_id
+            fallback = config.get("member_fallback")
+            if not fallback:
+                workspace_provider = getattr(self, "provider", None)
+                get_workspace_profile = getattr(workspace_provider, "get_profile", None)
+                if isinstance(workspace_provider, Provider) or not callable(get_workspace_profile):
+                    fallback = {"provider": default_provider.provider_id}  # A single provider is the default.
+                else:
+                    workspace_default = get_workspace_profile()
+                    fallback = {"provider": workspace_default.get("id"), "model": workspace_default.get("model")}
+            provider_id = profile.get("provider") or fallback.get("provider")
             model = profile.get("model")
             if not profile.get("provider"):
                 model = model or fallback.get("model")
@@ -137,8 +146,11 @@ class ConversationLoop:
                             if value is not None]
             if explicit_web:  # Either side can turn web off; a member profile cannot re-enable it.
                 member_config["allow_web"] = all(explicit_web)
-            member_config["budgets"] = budgets_for("chat", {**config.get("budgets", {}),
-                                                               **profile.get("budgets", {})})
+            member_budgets = budgets_for("chat", {**config.get("budgets", {}), **profile.get("budgets", {})})
+            run_caps = config.get("run_budget_caps", config["budgets"])
+            member_config["budgets"] = {key: min(value, run_caps[key]) if key in run_caps else value
+                                        for key, value in member_budgets.items()}
+            member_config["run_budget_caps"] = run_caps
             member_config["allow_writes"] = False
             messages = list(history)
             guidance = developer_context([("Agent profile instructions", str(profile.get("instructions", ""))),
@@ -147,10 +159,11 @@ class ConversationLoop:
             if guidance:
                 messages.insert(1, guidance)
             self._event(run_id, "agent_started", {"agent": name})
-            answer = await self._agent_loop(
-                run_id, conversation_id, provider, messages, agent=name, writable=False,
-                max_calls=min(2, member_config["budgets"]["tool_calls"]),
-                config=member_config, toolbox=self.toolbox)
+            async with asyncio.timeout(member_config["budgets"]["seconds"]):
+                answer = await self._agent_loop(
+                    run_id, conversation_id, provider, messages, agent=name, writable=False,
+                    max_calls=min(2, member_config["budgets"]["tool_calls"]),
+                    config=member_config, toolbox=self.toolbox)
             self._event(run_id, "agent_completed", {"agent": name})
             return name, answer
 
@@ -187,12 +200,18 @@ class ConversationLoop:
         profile = getattr(provider, "profile", None)
         policy = config["_policy"]
         self._add_agent_preamble(run_id, messages, profile)
+        instructions = [{"role": item["role"], "content": item.get("content", "")}
+                        for item in messages if item.get("role") in {"system", "developer"}]
+        instructions_hash = hashlib.sha256(json.dumps(
+            instructions, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+        ).encode("utf-8")).hexdigest()
         schemas = self._schemas_for_turn(run_id, toolbox, writable, config, profile)
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         denied_skills = frozenset(config.get("skills_deny", ()))
         skill_responses: dict[str, set[str]] = {}
         first_reply = True
         calls_used = 0
+        member_key = (run_id, agent or "__run__")
         nudges = 0
         auto_checked = False
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
@@ -216,8 +235,8 @@ class ConversationLoop:
                                for item in page["skills"]]})
                 first_reply = False
             response = await self._complete(run_id, provider,
-                                            self._context(run_id, turn_messages, config, provider, schemas),
-                                            schemas or None, config, "act", agent)
+                                            await self._context(run_id, turn_messages, config, provider, schemas),
+                                            schemas or None, config, "act", agent, instructions_hash)
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
             response_content = response.get("content")
@@ -238,7 +257,8 @@ class ConversationLoop:
                 # A call written as text would otherwise end the run as if it were the final answer. It is
                 # parsed from the whole reply, since its arguments may be long; each call's arguments are
                 # checked on their own below, and only the text left over is clipped for display.
-                tool_calls, remaining = parse_text_tool_calls(response_content, definitions)
+                tool_calls, remaining = parse_text_tool_calls(response_content, definitions,
+                                                              mutating_tools=MUTATING_TOOLS)
                 if tool_calls:
                     text_calls = True
                     response_content = remaining
@@ -261,7 +281,7 @@ class ConversationLoop:
                 assistant_message["tool_calls"] = tool_calls
             elif not assistant_message["content"].strip() and not truncated and not refused:
                 raise RuntimeError("Provider returned an empty assistant response")
-            recorded = _sanitize_json_value(assistant_message, 0) if self.ledger else assistant_message
+            recorded = _sanitize_json_value(assistant_message, 0)
             if self.ledger and recorded.get("tool_calls"):
                 for call in recorded["tool_calls"]:
                     name = call["function"]["name"]
@@ -311,12 +331,16 @@ class ConversationLoop:
                 raw_arguments = function.get("arguments") if isinstance(function, dict) else None
                 calls_used += 1
                 used = self._tool_uses.get(run_id, 0)
-                if calls_used > max_calls or self.ledger and used >= config["budgets"]["tool_calls"]:
+                member_used = self._member_tool_uses.get(member_key, 0)
+                run_tool_limit = config.get("run_budget_caps", config["budgets"])["tool_calls"]
+                if (calls_used > max_calls or self.ledger and
+                        (used >= run_tool_limit or member_used >= config["budgets"]["tool_calls"])):
                     result = {"error": "Tool call limit reached"}
                     limit_refused = True
                 else:
                     if self.ledger:
                         self._tool_uses[run_id] = used + 1
+                        self._member_tool_uses[member_key] = member_used + 1
                     args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
@@ -373,12 +397,16 @@ class ConversationLoop:
                 failed = isinstance(result, dict) and (
                     result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0
                 )
-                tool_status = "skipped" if not started else "failed" if failed else "done"
+                tool_status = ("skipped" if not started else
+                               "unknown" if isinstance(result, dict) and result.get("outcome_unknown")
+                               else "failed" if failed else "done")
                 self._tool_result_event(run_id, agent, activity_id, call_id, name, result, output, tool_status,
                                         persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
                 if self.ledger and policy.checklist:
                     self._plan_event(run_id)
-            if calls_used >= max_calls or self.ledger and self._tool_uses.get(run_id, 0) >= config["budgets"]["tool_calls"]:
+            if (calls_used >= max_calls or self.ledger and
+                    (self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
+                     or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"])):
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
                 try:
                     final_messages = messages
@@ -387,8 +415,9 @@ class ConversationLoop:
                         visible_ids = {item["id"] for _, item in visible}
                         final_messages = _omit_tool_exchanges(messages, {
                             call_id for call_id, ids in skill_responses.items() if not ids <= visible_ids})
-                    final = await self._complete(run_id, provider, self._context(run_id, final_messages, config, provider),
-                                                 None, config, "summarize_budget", agent)
+                    final = await self._complete(run_id, provider,
+                                                 await self._context(run_id, final_messages, config, provider),
+                                                 None, config, "summarize_budget", agent, instructions_hash)
                 except ProviderError as exc:
                     if self.ledger:
                         raise IncompleteRun("Tool call budget exhausted before a final answer") from exc
@@ -404,6 +433,7 @@ class ConversationLoop:
                     if self.ledger:
                         raise IncompleteRun("Tool call budget exhausted before a final answer")
                     raise RuntimeError("Provider returned an empty final answer after tool budget exhaustion")
+                final_content = _sanitize_text(final_content)
                 final_message = {"role": "assistant", "content": final_content[:MAX_ASSISTANT_CHARS]}
                 persisted = self._persist_message(conversation_id, final_message, agent)
                 self._event(run_id, "message", {"id": persisted.get("id") if isinstance(persisted, dict) else None,
@@ -420,7 +450,13 @@ class ConversationLoop:
                 return final_message["content"]
 
 
-    async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None):
+    async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
+                        instructions_hash=None):
+        run_record = self.store.get_run(run_id) if hasattr(self.store, "get_run") else None
+        profile_identity = config.get("bound_agent") or config.get("agent_profile") or agent or "default"
+        binding = ((run_record or {}).get("conversation_id"), str(profile_identity), agent)
+        if instructions_hash is not None:
+            binding = (*binding, instructions_hash)
         if not self.ledger:
             step = f"model-{uuid4().hex}"
             self._event(run_id, "model_started", {
@@ -428,6 +464,7 @@ class ConversationLoop:
                 "provider": provider.provider_id, "model": provider.model,
             })
             started = time.monotonic()
+            binding_token = THREAD_BINDING.set(binding)
             try:
                 response = await _provider_reply(provider, messages, tools, agent)
             except Exception as exc:
@@ -436,15 +473,21 @@ class ConversationLoop:
                     "error": _safe_error(exc), "duration_ms": round((time.monotonic() - started) * 1000),
                 })
                 raise
+            finally:
+                THREAD_BINDING.reset(binding_token)
             metadata = {key: response.get(key) for key in ("finish_reason", "usage", "refused")} if isinstance(response, dict) else {}
             metadata.update({"step_id": step, "phase": phase, "agent": agent, "model": provider.model,
                              "duration_ms": round((time.monotonic() - started) * 1000)})
             self._event(run_id, "model_step", metadata)
             return response
         count = self._turns.get(run_id, 0)
-        if count >= config["budgets"]["model_turns"]:
+        member_key = (run_id, agent or "__run__")
+        member_count = self._member_turns.get(member_key, 0)
+        run_turn_limit = config.get("run_budget_caps", config["budgets"])["model_turns"]
+        if count >= run_turn_limit or member_count >= config["budgets"]["model_turns"]:
             raise IncompleteRun("Model turn budget exhausted")
         self._turns[run_id] = count + 1
+        self._member_turns[member_key] = member_count + 1
         step = self.ledger.begin_step(run_id, "model", phase, agent, {
             "model": provider.model, "provider": provider.provider_id, "context_chars": _serialized_size(messages)})
         self._event(run_id, "model_started", {
@@ -452,6 +495,7 @@ class ConversationLoop:
             "provider": provider.provider_id, "model": provider.model,
         })
         started = time.monotonic()
+        binding_token = THREAD_BINDING.set(binding)
         try:
             response = await _provider_reply(provider, messages, tools, agent)
         except Exception as exc:
@@ -463,6 +507,8 @@ class ConversationLoop:
             self._event(run_id, "model_failed", {"step_id": step, "phase": phase, "agent": agent,
                                                  "model": provider.model, "error": error, "duration_ms": duration})
             raise
+        finally:
+            THREAD_BINDING.reset(binding_token)
         metadata = {key: response.get(key) for key in ("finish_reason", "usage", "refused")} if isinstance(response, dict) else {}
         metadata["duration_ms"] = round((time.monotonic() - started) * 1000)
         self._learn_token_ratio(run_id, messages, response)

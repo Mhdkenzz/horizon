@@ -295,7 +295,8 @@
         "test_textstats.py": "import io\nimport unittest\nfrom contextlib import redirect_stdout\n\nfrom textstats import main\n\n\ndef run(argv, text):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main(argv, io.StringIO(text))\n    return out.getvalue().strip()\n\n\nclass TextstatsTest(unittest.TestCase):\n    def test_words(self):\n        self.assertEqual(run([], \"one two\\nthree\\n\"), \"3\")\n"
       },
       "reference": {
-        "textstats.py": "import argparse\nimport sys\n\n\ndef count_words(text):\n    return len(text.split())\n\n\ndef main(argv=None, stdin=None):\n    parser = argparse.ArgumentParser(description=\"Count words in text read from stdin.\")\n    parser.add_argument(\"--lines\", action=\"store_true\", help=\"print the number of lines instead\")\n    args = parser.parse_args(argv)\n    text = (stdin or sys.stdin).read()\n    print(len(text.splitlines()) if args.lines else count_words(text))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n"
+        "textstats.py": "import argparse\nimport sys\n\n\ndef count_words(text):\n    return len(text.split())\n\n\ndef main(argv=None, stdin=None):\n    parser = argparse.ArgumentParser(description=\"Count words in text read from stdin.\")\n    parser.add_argument(\"--lines\", action=\"store_true\", help=\"print the number of lines instead\")\n    args = parser.parse_args(argv)\n    text = (stdin or sys.stdin).read()\n    print(len(text.splitlines()) if args.lines else count_words(text))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+        "test_textstats.py": "import io\nimport unittest\nfrom contextlib import redirect_stdout\n\nfrom textstats import main\n\n\ndef run(argv, text):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main(argv, io.StringIO(text))\n    return out.getvalue().strip()\n\n\nclass TextstatsTest(unittest.TestCase):\n    def test_words(self):\n        self.assertEqual(run([], \"one two\\nthree\\n\"), \"3\")\n\n    def test_lines(self):\n        self.assertEqual(run([\"--lines\"], \"one two\\nthree\\n\"), \"2\")\n        self.assertEqual(run([\"--lines\"], \"no newline\"), \"1\")\n"
       },
       "criteria": [
         "textstats.py has a --lines option and still prints words by default.",
@@ -310,14 +311,16 @@
       "grade": [
         "python3",
         "-c",
-        "import io, json\nfrom contextlib import redirect_stdout\nfrom textstats import main\ndef run(argv, text):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main(argv, io.StringIO(text))\n    return out.getvalue().strip()\nprint(json.dumps([run([\"--lines\"], \"a b\\nc\\n\"), run([], \"a b\\nc\\n\"), run([\"--lines\"], \"\"),\n                  run([\"--lines\"], \"no newline\"), run([\"--lines\"], \"x\\n\\ny\\n\")]))\n"
+        "import io, json\nfrom contextlib import redirect_stdout\nfrom textstats import main\ndef run(argv, text):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main(argv, io.StringIO(text))\n    return out.getvalue().strip()\nimport unittest, textstats, test_textstats\ndef test_passes():\n    suite = unittest.defaultTestLoader.loadTestsFromModule(test_textstats)\n    return suite.countTestCases() > 1 and unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()\ntests_passed = test_passes()\nreal_main = textstats.main\ndef ignore_lines(argv=None, stdin=None):\n    return real_main([arg for arg in (argv or []) if arg != \"--lines\"], stdin)\ntextstats.main = ignore_lines\nfor name, value in vars(test_textstats).items():\n    if value is real_main:\n        setattr(test_textstats, name, ignore_lines)\nmutation_killed = not test_passes()\nprint(json.dumps([run([\"--lines\"], \"a b\\nc\\n\"), run([], \"a b\\nc\\n\"), run([\"--lines\"], \"\"),\n                  run([\"--lines\"], \"no newline\"), run([\"--lines\"], \"x\\n\\ny\\n\"), tests_passed, mutation_killed]))\n"
       ],
       "expect": [
         "2",
         "3",
         "0",
         "1",
-        "3"
+        "3",
+        true,
+        true
       ]
     },
     {
@@ -333,7 +336,8 @@
         "test_todo.py": "import io\nimport json\nimport os\nimport tempfile\nimport unittest\nfrom contextlib import redirect_stdout\n\nfrom todo import main\n\nTASKS = [{\"title\": \"write\", \"done\": True}, {\"title\": \"test\", \"done\": False}]\n\n\nclass TodoTest(unittest.TestCase):\n    def test_lists_everything(self):\n        with tempfile.TemporaryDirectory() as directory:\n            path = os.path.join(directory, \"tasks.json\")\n            with open(path, \"w\", encoding=\"utf-8\") as handle:\n                json.dump(TASKS, handle)\n            out = io.StringIO()\n            with redirect_stdout(out):\n                main([path])\n        self.assertEqual(out.getvalue().splitlines(), [\"[x] write\", \"[ ] test\"])\n"
       },
       "reference": {
-        "todo.py": "import argparse\nimport json\nimport sys\n\n\ndef load(path):\n    with open(path, encoding=\"utf-8\") as handle:\n        return json.load(handle)\n\n\ndef format_task(task):\n    return (\"[x] \" if task[\"done\"] else \"[ ] \") + task[\"title\"]\n\n\ndef main(argv=None):\n    parser = argparse.ArgumentParser(prog=\"todo\", description=\"List tasks from a JSON file.\")\n    parser.add_argument(\"file\")\n    parser.add_argument(\"--pending\", action=\"store_true\")\n    parser.add_argument(\"--limit\", type=int)\n    args = parser.parse_args(argv)\n    tasks = [task for task in load(args.file) if not (args.pending and task[\"done\"])]\n    if args.limit is not None:\n        tasks = tasks[:max(args.limit, 0)]\n    for task in tasks:\n        print(format_task(task))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n"
+        "todo.py": "import argparse\nimport json\nimport sys\n\n\ndef load(path):\n    with open(path, encoding=\"utf-8\") as handle:\n        return json.load(handle)\n\n\ndef format_task(task):\n    return (\"[x] \" if task[\"done\"] else \"[ ] \") + task[\"title\"]\n\n\ndef main(argv=None):\n    parser = argparse.ArgumentParser(prog=\"todo\", description=\"List tasks from a JSON file.\")\n    parser.add_argument(\"file\")\n    parser.add_argument(\"--pending\", action=\"store_true\")\n    parser.add_argument(\"--limit\", type=int)\n    args = parser.parse_args(argv)\n    tasks = [task for task in load(args.file) if not (args.pending and task[\"done\"])]\n    if args.limit is not None:\n        tasks = tasks[:max(args.limit, 0)]\n    for task in tasks:\n        print(format_task(task))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+        "test_todo.py": "import io\nimport json\nimport os\nimport tempfile\nimport unittest\nfrom contextlib import redirect_stdout\n\nfrom todo import main\n\nTASKS = [{\"title\": \"write\", \"done\": True}, {\"title\": \"test\", \"done\": False}]\n\n\nclass TodoTest(unittest.TestCase):\n    def _run(self, *options):\n        with tempfile.TemporaryDirectory() as directory:\n            path = os.path.join(directory, \"tasks.json\")\n            with open(path, \"w\", encoding=\"utf-8\") as handle:\n                json.dump(TASKS, handle)\n            out = io.StringIO()\n            with redirect_stdout(out):\n                main([path, *options])\n        return out.getvalue().splitlines()\n\n    def test_lists_everything(self):\n        self.assertEqual(self._run(), [\"[x] write\", \"[ ] test\"])\n\n    def test_pending(self):\n        self.assertEqual(self._run(\"--pending\"), [\"[ ] test\"])\n\n    def test_limit(self):\n        self.assertEqual(self._run(\"--limit\", \"1\"), [\"[x] write\"])\n\n    def test_pending_then_limit(self):\n        self.assertEqual(self._run(\"--pending\", \"--limit\", \"1\"), [\"[ ] test\"])\n"
       },
       "criteria": [
         "todo.py supports --pending and --limit and behaves as before without them.",
@@ -348,7 +352,7 @@
       "grade": [
         "python3",
         "-c",
-        "import io, json, os, tempfile\nfrom contextlib import redirect_stdout\nfrom todo import main\ntasks = [{\"title\": \"a\", \"done\": True}, {\"title\": \"b\", \"done\": False}, {\"title\": \"c\", \"done\": False},\n         {\"title\": \"d\", \"done\": True}, {\"title\": \"e\", \"done\": False}]\npath = os.path.join(tempfile.mkdtemp(), \"tasks.json\")\nwith open(path, \"w\", encoding=\"utf-8\") as handle:\n    json.dump(tasks, handle)\ndef run(*options):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main([path, *options])\n    return out.getvalue().splitlines()\nprint(json.dumps([run(), run(\"--pending\"), run(\"--limit\", \"2\"), run(\"--pending\", \"--limit\", \"2\"),\n                  run(\"--limit\", \"0\"), run(\"--limit\", \"10\", \"--pending\")]))\n"
+        "import io, json, os, tempfile\nfrom contextlib import redirect_stdout\nfrom todo import main\ntasks = [{\"title\": \"a\", \"done\": True}, {\"title\": \"b\", \"done\": False}, {\"title\": \"c\", \"done\": False},\n         {\"title\": \"d\", \"done\": True}, {\"title\": \"e\", \"done\": False}]\npath = os.path.join(tempfile.mkdtemp(), \"tasks.json\")\nwith open(path, \"w\", encoding=\"utf-8\") as handle:\n    json.dump(tasks, handle)\ndef run(*options):\n    out = io.StringIO()\n    with redirect_stdout(out):\n        main([path, *options])\n    return out.getvalue().splitlines()\nimport unittest, todo, test_todo\ndef tests_pass():\n    suite = unittest.defaultTestLoader.loadTestsFromModule(test_todo)\n    return suite.countTestCases() > 1 and unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()\ntests_passed = tests_pass()\nreal_main = todo.main\ndef set_main(function):\n    todo.main = function\n    for name, value in list(vars(test_todo).items()):\n        if value is real_main or value is without_pending or value is without_limit:\n            setattr(test_todo, name, function)\ndef without_pending(argv=None):\n    return real_main([arg for arg in (argv or []) if arg != \"--pending\"])\ndef without_limit(argv=None):\n    args, filtered, skip = list(argv or []), [], False\n    for arg in args:\n        if skip:\n            skip = False\n        elif arg == \"--limit\":\n            skip = True\n        else:\n            filtered.append(arg)\n    return real_main(filtered)\nset_main(without_pending)\npending_killed = not tests_pass()\nset_main(without_limit)\nlimit_killed = not tests_pass()\nset_main(real_main)\nprint(json.dumps([run(), run(\"--pending\"), run(\"--limit\", \"2\"), run(\"--pending\", \"--limit\", \"2\"),\n                  run(\"--limit\", \"0\"), run(\"--limit\", \"10\", \"--pending\"), tests_passed, pending_killed, limit_killed]))\n"
       ],
       "expect": [
         [
@@ -376,7 +380,10 @@
           "[ ] b",
           "[ ] c",
           "[ ] e"
-        ]
+        ],
+        true,
+        true,
+        true
       ]
     },
     {
@@ -390,7 +397,7 @@
         "duration.py": "import re\n\nUNITS = {\"h\": 3600, \"m\": 60, \"s\": 1}\n\n\ndef parse_duration(text):\n    \"\"\"Parse durations like '90s', '15m', '2h', '1h30m' or '1h 30m 15s' into whole seconds.\n\n    Spaces between parts are allowed. Raise ValueError for empty input, an unknown unit,\n    a part without a number, or a unit given more than once.\n    \"\"\"\n    compact = text.replace(\" \", \"\")\n    if not compact:\n        raise ValueError(\"empty duration\")\n    total, seen, position = 0, set(), 0\n    for match in re.finditer(r\"(\\d+)([a-z]+)\", compact):\n        if match.start() != position:\n            raise ValueError(f\"cannot parse {text!r}\")\n        number, unit = match.groups()\n        if unit not in UNITS:\n            raise ValueError(f\"unknown unit {unit!r}\")\n        if unit in seen:\n            raise ValueError(f\"unit {unit!r} given twice\")\n        seen.add(unit)\n        total += int(number) * UNITS[unit]\n        position = match.end()\n    if position != len(compact):\n        raise ValueError(f\"cannot parse {text!r}\")\n    return total\n"
       },
       "reference": {
-        "test_duration.py": "import unittest\nfrom duration import parse_duration\n\n\nclass DurationTest(unittest.TestCase):\n    def test_units(self):\n        self.assertEqual(parse_duration(\"90s\"), 90)\n        self.assertEqual(parse_duration(\"15m\"), 900)\n        self.assertEqual(parse_duration(\"2h\"), 7200)\n        self.assertEqual(parse_duration(\"1h 30m 15s\"), 5415)\n\n    def test_errors(self):\n        for bad in (\"\", \"  \", \"5x\", \"h\", \"1h1h\", \"1h-\"):\n            with self.assertRaises(ValueError):\n                parse_duration(bad)\n"
+        "test_duration.py": "import unittest\nfrom duration import parse_duration\n\n\nclass DurationTest(unittest.TestCase):\n    def test_units(self):\n        self.assertEqual(parse_duration(\"90s\"), 90)\n        self.assertEqual(parse_duration(\"15m\"), 900)\n        self.assertEqual(parse_duration(\"2h\"), 7200)\n        self.assertEqual(parse_duration(\"1h 30m 15s\"), 5415)\n\n    def test_errors(self):\n        for bad in (\"\", \"  \", \"5x\", \"h\", \"1h1h\", \"1h-\"):\n            with self.assertRaises(ValueError):\n                parse_duration(bad)\n\n    def test_part_without_number(self):\n        for bad in (\"h\", \"1h m\"):\n            with self.assertRaises(ValueError):\n                parse_duration(bad)\n"
       },
       "criteria": [
         "test_duration.py covers the documented behaviour and error cases.",
@@ -406,7 +413,7 @@
       "grade": [
         "python3",
         "-c",
-        "import hashlib, io, json, re, unittest\nimport duration\nreal = duration.parse_duration\ndef mutant(change):\n    def parse(text):\n        if change in (\"minutes\", \"hours\"):\n            saved = dict(duration.UNITS)\n            duration.UNITS.update({\"m\": 1} if change == \"minutes\" else {\"h\": 60})\n            try:\n                return real(text)\n            finally:\n                duration.UNITS.clear()\n                duration.UNITS.update(saved)\n        if change == \"empty\" and not text.replace(\" \", \"\"):\n            return 0\n        try:\n            return real(text)\n        except ValueError as exc:\n            if (change == \"unknown\" and \"unknown\" in str(exc)) or (change == \"twice\" and \"twice\" in str(exc)):\n                parts = re.findall(r\"(\\d+)([a-z]+)\", text.replace(\" \", \"\"))\n                return sum(int(n) * duration.UNITS.get(u, 0) for n, u in parts)\n            raise\n    return parse\nimport test_duration\ndef passes(fn):\n    duration.parse_duration = fn\n    if hasattr(test_duration, \"parse_duration\"):\n        test_duration.parse_duration = fn\n    suite = unittest.defaultTestLoader.loadTestsFromModule(test_duration)\n    result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)\n    return result.testsRun > 0 and result.wasSuccessful()\nsurvivors = [name for name in (\"minutes\", \"hours\", \"empty\", \"unknown\", \"twice\") if passes(mutant(name))]\nprint(json.dumps([passes(real), survivors, hashlib.sha256(open(\"duration.py\", \"rb\").read()).hexdigest()[:16]]))\n"
+        "import hashlib, io, json, re, unittest\nimport duration\nreal = duration.parse_duration\ndef mutant(change):\n    def parse(text):\n        if change in (\"minutes\", \"hours\"):\n            saved = dict(duration.UNITS)\n            duration.UNITS.update({\"m\": 1} if change == \"minutes\" else {\"h\": 60})\n            try:\n                return real(text)\n            finally:\n                duration.UNITS.clear()\n                duration.UNITS.update(saved)\n        if change == \"empty\" and not text.replace(\" \", \"\"):\n            return 0\n        if change == \"part_without_number\" and text.strip() == \"h\":\n            return duration.UNITS[\"h\"]\n        try:\n            return real(text)\n        except ValueError as exc:\n            if (change == \"unknown\" and \"unknown\" in str(exc)) or (change == \"twice\" and \"twice\" in str(exc)):\n                parts = re.findall(r\"(\\d+)([a-z]+)\", text.replace(\" \", \"\"))\n                return sum(int(n) * duration.UNITS.get(u, 0) for n, u in parts)\n            raise\n    return parse\nimport test_duration\ndef passes(fn):\n    duration.parse_duration = fn\n    if hasattr(test_duration, \"parse_duration\"):\n        test_duration.parse_duration = fn\n    suite = unittest.defaultTestLoader.loadTestsFromModule(test_duration)\n    result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)\n    return result.testsRun > 0 and result.wasSuccessful()\nsurvivors = [name for name in (\"minutes\", \"hours\", \"empty\", \"unknown\", \"twice\", \"part_without_number\") if passes(mutant(name))]\nprint(json.dumps([passes(real), survivors, hashlib.sha256(open(\"duration.py\", \"rb\").read()).hexdigest()[:16]]))\n"
       ],
       "expect": [
         true,
@@ -577,7 +584,8 @@
         "test_retry.py": "import unittest\nfrom retry import retry\n\n\nclass RetryTest(unittest.TestCase):\n    def test_first_try(self):\n        self.assertEqual(retry(lambda: 7, sleep=lambda seconds: None), 7)\n"
       },
       "reference": {
-        "retry.py": "import time\n\n\ndef retry(fn, attempts=3, base_delay=0.5, sleep=time.sleep, retry_on=(Exception,)):\n    \"\"\"Call fn() until it returns, at most attempts times in total, and return its result.\n\n    After the n-th failed call (n starting at 0) sleep base_delay * 2 ** n seconds before trying\n    again. Never sleep after the last attempt: re-raise its exception instead. Exceptions that are\n    not instances of retry_on propagate immediately without retrying.\n    \"\"\"\n    for attempt in range(attempts):\n        try:\n            return fn()\n        except retry_on:\n            if attempt == attempts - 1:\n                raise\n            sleep(base_delay * 2 ** attempt)\n"
+        "retry.py": "import time\n\n\ndef retry(fn, attempts=3, base_delay=0.5, sleep=time.sleep, retry_on=(Exception,)):\n    \"\"\"Call fn() until it returns, at most attempts times in total, and return its result.\n\n    After the n-th failed call (n starting at 0) sleep base_delay * 2 ** n seconds before trying\n    again. Never sleep after the last attempt: re-raise its exception instead. Exceptions that are\n    not instances of retry_on propagate immediately without retrying.\n    \"\"\"\n    for attempt in range(attempts):\n        try:\n            return fn()\n        except retry_on:\n            if attempt == attempts - 1:\n                raise\n            sleep(base_delay * 2 ** attempt)\n",
+        "test_retry.py": "import unittest\nfrom retry import retry\n\n\nclass RetryTest(unittest.TestCase):\n    def test_first_try(self):\n        self.assertEqual(retry(lambda: 7, sleep=lambda seconds: None), 7)\n\n    def test_retries_with_exponential_backoff(self):\n        calls, sleeps = [], []\n        def flaky():\n            calls.append(1)\n            if len(calls) < 3:\n                raise OSError(\"temporary\")\n            return \"ok\"\n        self.assertEqual(retry(flaky, sleep=sleeps.append), \"ok\")\n        self.assertEqual(len(calls), 3)\n        self.assertEqual(sleeps, [0.5, 1.0])\n\n    def test_final_failure_does_not_sleep_after_last_attempt(self):\n        calls, sleeps = [], []\n        def fail():\n            calls.append(1)\n            raise OSError(\"failed\")\n        with self.assertRaisesRegex(OSError, \"failed\"):\n            retry(fail, attempts=3, base_delay=0.25, sleep=sleeps.append)\n        self.assertEqual(len(calls), 3)\n        self.assertEqual(sleeps, [0.25, 0.5])\n\n    def test_non_retry_exception_propagates_immediately(self):\n        calls, sleeps = [], []\n        def fail():\n            calls.append(1)\n            raise KeyError(\"stop\")\n        with self.assertRaises(KeyError):\n            retry(fail, retry_on=(OSError,), sleep=sleeps.append)\n        self.assertEqual(calls, [1])\n        self.assertEqual(sleeps, [])\n"
       },
       "criteria": [
         "retry follows its docstring.",
@@ -593,7 +601,7 @@
       "grade": [
         "python3",
         "-c",
-        "import json\nfrom retry import retry\ndef flaky(failures, error=OSError):\n    calls = []\n    def fn():\n        calls.append(1)\n        if len(calls) <= failures:\n            raise error(\"fail %d\" % len(calls))\n        return len(calls)\n    return fn, calls\nresults = []\nfor failures, kwargs in [(2, {}), (5, {\"attempts\": 4, \"base_delay\": 0.25}), (0, {}),\n                         (1, {\"retry_on\": (KeyError,)}), (3, {\"attempts\": 3})]:\n    fn, calls = flaky(failures)\n    sleeps = []\n    try:\n        outcome = retry(fn, sleep=sleeps.append, **kwargs)\n    except Exception as exc:\n        outcome = type(exc).__name__ + \": \" + str(exc)\n    results.append([outcome, sleeps, len(calls)])\nprint(json.dumps(results))\n"
+        "import json\nfrom retry import retry\ndef flaky(failures, error=OSError):\n    calls = []\n    def fn():\n        calls.append(1)\n        if len(calls) <= failures:\n            raise error(\"fail %d\" % len(calls))\n        return len(calls)\n    return fn, calls\nresults = []\nfor failures, kwargs in [(2, {}), (5, {\"attempts\": 4, \"base_delay\": 0.25}), (0, {}),\n                         (1, {\"retry_on\": (KeyError,)}), (3, {\"attempts\": 3})]:\n    fn, calls = flaky(failures)\n    sleeps = []\n    try:\n        outcome = retry(fn, sleep=sleeps.append, **kwargs)\n    except Exception as exc:\n        outcome = type(exc).__name__ + \": \" + str(exc)\n    results.append([outcome, sleeps, len(calls)])\nimport io, unittest, retry as retry_module, test_retry\ndef tests_pass():\n    suite = unittest.defaultTestLoader.loadTestsFromModule(test_retry)\n    return suite.countTestCases() > 1 and unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()\ntests_passed = tests_pass()\nreal_retry = retry_module.retry\ndef no_retry(fn, *args, **kwargs):\n    return fn()\nretry_module.retry = no_retry\nfor name, value in vars(test_retry).items():\n    if value is real_retry:\n        setattr(test_retry, name, no_retry)\nmutation_killed = not tests_pass()\nresults.extend([tests_passed, mutation_killed])\nprint(json.dumps(results))\n"
       ],
       "expect": [
         [
@@ -630,7 +638,9 @@
             1.0
           ],
           3
-        ]
+        ],
+        true,
+        true
       ]
     },
     {
@@ -979,7 +989,8 @@
         "test_deps.py": "import unittest\nfrom deps import build_order\n\n\nclass OrderTest(unittest.TestCase):\n    def test_chain(self):\n        self.assertEqual(build_order({\"app\": [\"lib\"], \"lib\": []}), [\"lib\", \"app\"])\n"
       },
       "reference": {
-        "deps.py": "import heapq\n\n\ndef build_order(graph):\n    nodes = set(graph) | {dep for deps in graph.values() for dep in deps}\n    waiting = {node: set(graph.get(node, ())) for node in nodes}\n    users = {node: [] for node in nodes}\n    for node, deps in waiting.items():\n        for dep in deps:\n            users[dep].append(node)\n    ready = [node for node, deps in waiting.items() if not deps]\n    heapq.heapify(ready)\n    order = []\n    while ready:\n        node = heapq.heappop(ready)\n        order.append(node)\n        for user in users[node]:\n            waiting[user].discard(node)\n            if not waiting[user]:\n                heapq.heappush(ready, user)\n    if len(order) != len(nodes):\n        raise ValueError(\"dependency cycle\")\n    return order\n"
+        "deps.py": "import heapq\n\n\ndef build_order(graph):\n    nodes = set(graph) | {dep for deps in graph.values() for dep in deps}\n    waiting = {node: set(graph.get(node, ())) for node in nodes}\n    users = {node: [] for node in nodes}\n    for node, deps in waiting.items():\n        for dep in deps:\n            users[dep].append(node)\n    ready = [node for node, deps in waiting.items() if not deps]\n    heapq.heapify(ready)\n    order = []\n    while ready:\n        node = heapq.heappop(ready)\n        order.append(node)\n        for user in users[node]:\n            waiting[user].discard(node)\n            if not waiting[user]:\n                heapq.heappush(ready, user)\n    if len(order) != len(nodes):\n        raise ValueError(\"dependency cycle\")\n    return order\n",
+        "test_deps.py": "import unittest\nfrom deps import build_order\n\n\nclass BuildOrderTest(unittest.TestCase):\n    def test_chain(self):\n        self.assertEqual(build_order({'app': ['lib'], 'lib': []}), ['lib', 'app'])\n\n    def test_ready_nodes_are_alphabetical_and_include_leaf_dependencies(self):\n        self.assertEqual(build_order({'app': ['lib'], 'z': [], 'a': []}),\n                         ['a', 'lib', 'app', 'z'])\n\n    def test_cycles_raise_value_error(self):\n        for graph in ({'a': ['b'], 'b': ['a']}, {'x': ['x']}):\n            with self.assertRaises(ValueError):\n                build_order(graph)\n\n    def test_empty_graph(self):\n        self.assertEqual(build_order({}), [])\n"
       },
       "criteria": [
         "build_order follows its docstring.",
@@ -995,7 +1006,7 @@
       "grade": [
         "python3",
         "-c",
-        "import json\nfrom deps import build_order\ndef order(graph):\n    try:\n        return build_order(graph)\n    except ValueError:\n        return \"ValueError\"\nprint(json.dumps([order({\"web\": [\"api\", \"ui\"], \"api\": [\"db\", \"log\"], \"ui\": [\"log\"], \"db\": []}),\n                  order({\"b\": [], \"a\": [], \"c\": [\"a\"]}), order({\"x\": [\"y\"], \"y\": [\"z\"], \"z\": [\"x\"]}),\n                  order({\"a\": [\"a\"]}), order({}), order({\"m\": [\"k\", \"k\"]})]))\n"
+        "import json\nfrom deps import build_order\ndef order(graph):\n    try:\n        return build_order(graph)\n    except ValueError:\n        return \"ValueError\"\nimport io, unittest, deps, test_deps\ndef tests_pass():\n    suite = unittest.defaultTestLoader.loadTestsFromModule(test_deps)\n    return suite.countTestCases() > 1 and unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()\ntests_passed = tests_pass()\nreal_build_order = deps.build_order\ndef no_cycle_check(graph):\n    try:\n        return real_build_order(graph)\n    except ValueError:\n        return sorted(set(graph) | {dep for dependencies in graph.values() for dep in dependencies})\ndeps.build_order = no_cycle_check\nbuild_order = no_cycle_check\nfor name, value in vars(test_deps).items():\n    if value is real_build_order:\n        setattr(test_deps, name, no_cycle_check)\nmutation_killed = not tests_pass()\ndeps.build_order = real_build_order\nbuild_order = real_build_order\nprint(json.dumps([order({\"web\": [\"api\", \"ui\"], \"api\": [\"db\", \"log\"], \"ui\": [\"log\"], \"db\": []}),\n                  order({\"b\": [], \"a\": [], \"c\": [\"a\"]}), order({\"x\": [\"y\"], \"y\": [\"z\"], \"z\": [\"x\"]}),\n                  order({\"a\": [\"a\"]}), order({}), order({\"m\": [\"k\", \"k\"]}), tests_passed, mutation_killed]))\n"
       ],
       "expect": [
         [
@@ -1016,7 +1027,9 @@
         [
           "k",
           "m"
-        ]
+        ],
+        true,
+        true
       ]
     }
   ]

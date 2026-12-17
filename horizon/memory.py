@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -15,6 +16,7 @@ MAX_AUTO_MEMORIES = 5
 MAX_MEMORY_CHARS = 300
 PROFILE_CHARS = 600
 DUPLICATE_SIMILARITY = 0.9
+log = logging.getLogger(__name__)
 
 # Keep in sync with runtime.WEB_TOOLS (defined on PR #13); the two literals are to be unified after merge.
 # Tools whose output is text from outside the conversation; a run that used one saves no automatic memory.
@@ -210,6 +212,30 @@ def _stems(text: str) -> set[str]:
             for word in re.findall(r"[a-z0-9]+", text.casefold()) if len(word) >= 3 and word not in _STOP}
 
 
+def _stem_word(word: str) -> str:
+    return word[:-1] if word.endswith("s") and len(word) > 3 else word
+
+
+def _comparison_pairs(text: str) -> set[tuple[str, str]]:
+    return {(_stem_word(left), _stem_word(right))
+            for left, right in re.findall(r"\b([\w'-]+)\s+over\s+([\w'-]+)\b", text.casefold())}
+
+
+def _opposes_comparison(text: str, existing: list[str]) -> bool:
+    pairs = _comparison_pairs(text)
+    return any((right, left) in pairs for other in existing for left, right in _comparison_pairs(other))
+
+
+_NEGATIONS = {"not", "never", "no", "without", "don't", "dont", "doesn't", "doesnt", "didn't", "didnt",
+              "can't", "cant", "cannot", "won't", "wont", "isn't", "isnt", "aren't", "arent"}
+
+
+def _negated_near(text: str, terms: set[str]) -> bool:
+    words = [word.replace("’", "'") for word in re.findall(r"[\w]+(?:['’][\w]+)?", text.casefold())]
+    return any(_stem_word(word) in terms and any(negation in _NEGATIONS
+               for negation in words[max(0, index - 4):index]) for index, word in enumerate(words))
+
+
 def supported_by(text: str, user_text: str) -> bool:
     """The extracted item must rest on what the user wrote: at least half of its distinctive words
     (and at least one) appear in the user's own messages."""
@@ -218,6 +244,11 @@ def supported_by(text: str, user_text: str) -> bool:
         return False
     given = _stems(user_text)
     overlap = len(claim & given)
+    shared = claim & given
+    if _opposes_comparison(text, [user_text]):
+        return False
+    if _negated_near(text, shared) != _negated_near(user_text, shared):
+        return False
     return overlap >= 1 and overlap / len(claim) >= 0.5
 
 
@@ -231,6 +262,8 @@ def is_near_duplicate(text: str, existing: list[str]) -> bool:
     if not tokens:
         return False
     for other in existing:
+        if _opposes_comparison(text, [other]):
+            continue
         other_tokens = set(_norm(other).split())
         if other_tokens and (tokens == other_tokens
                              or len(tokens & other_tokens) / len(tokens | other_tokens) >= 0.85):
@@ -281,6 +314,9 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
             continue
         kind, scope, repo = resolved
         bucket = existing.setdefault((scope, repo), [])
+        if _opposes_comparison(text, bucket):
+            log.warning("Skipped an ambiguous automatic-memory correction")
+            continue
         if is_near_duplicate(text, bucket):
             continue
         bucket.append(text)

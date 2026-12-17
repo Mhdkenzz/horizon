@@ -278,13 +278,19 @@ def send(client, args, mode=None):
         payload["allow_writes"] = False
     task = None
     if mode == "coding":
-        task = client.call("POST", "coding/tasks", {"repository_id": args.repository})["task"]
-        payload["task_id"] = task["id"]
         if args.verify is not None:
             payload["verification"] = args.verify
         if args.sandbox is not None:
             payload["sandbox"] = args.sandbox
-    result = client.call("POST", f"conversations/{quote(thread, safe='')}/runs", payload)
+        client.call("POST", f"conversations/{quote(thread, safe='')}/runs/validate", payload)
+        task = client.call("POST", "coding/tasks", {"repository_id": args.repository})["task"]
+        payload["task_id"] = task["id"]
+    try:
+        result = client.call("POST", f"conversations/{quote(thread, safe='')}/runs", payload)
+    except Exception as exc:
+        if task:
+            raise ValueError(f"Run launch failed after creating task {task['id']}: {exc}") from None
+        raise
     client.select(thread)
     if task:
         result["task"] = task

@@ -154,7 +154,8 @@ class TaskVerification:
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
                                       {"command_id": command_id, "revision": revision})
         result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
-                                   sandbox=config.get("sandbox"), private_roots=self._private_roots()).execute(
+                                   sandbox=config.get("sandbox"), private_roots=self._private_roots(),
+                                   workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
             "run_verification", {"criteria": []})
         observed_at = datetime.datetime.now(datetime.timezone.utc)
         completed = (isinstance(result, dict) and result.get("command_completed") is True
@@ -199,9 +200,12 @@ class TaskVerification:
         """Run the approved check once for the unverified criteria and record it through the ledger.
 
         Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
+        ledger = self.ledger
+        if ledger is None:
+            return ""
         groups: dict[str, list[dict[str, Any]]] = {}
         for item in unverified:
-            command = self.ledger.criterion_command(run_id, item)
+            command = ledger.criterion_command(run_id, item)
             if command:
                 groups.setdefault(encode(command), []).append(item)
         if not groups:
@@ -235,7 +239,12 @@ class TaskVerification:
                 detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
             return ("The harness ran the verification check for " + ", ".join(ids) +
                     " and it failed" + (": " + detail if detail else "") + ".")
-        verified = [item["id"] for item in group if "verified" in self.ledger.check(
-            run_id, item["id"], result["step_id"], "Harness ran the bound verification check; it passed")]
+        verified = []
+        for item in group:
+            checked = await asyncio.to_thread(
+                ledger.check, run_id, item["id"], result["step_id"],
+                "Harness ran the bound verification check; it passed")
+            if "verified" in checked:
+                verified.append(item["id"])
         return ("The harness ran the verification check and it passed for " + ", ".join(verified) + "."
                 if verified else "")
