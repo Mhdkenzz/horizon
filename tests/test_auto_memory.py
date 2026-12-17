@@ -1,13 +1,22 @@
-import asyncio
 import json
 import sqlite3
 
 from horizon.embeddings import OllamaEmbedder, default_embedder
 from horizon.memory import parse_memory_items, profile_section
-from horizon.runtime import Runtime
 from horizon.store import Store
-from tests.test_runtime import FakeToolbox, MemoryStore, QueueProvider, assistant
+from tests.test_runtime import MemoryStore
 
+
+class AutoStore(MemoryStore):
+    def add_memory(self, content, scope="project", source="user", repository_id=None, kind="note", key=None,
+                   repo_revision=None, run_id=None, run_statuses=None, embedding=None):
+        memory = {"id": f"m{len(self.memories) + 1}", "content": content, "scope": scope, "source": source,
+                  "kind": kind, "key": key}
+        self.memories.append(memory)
+        return memory
+
+    def list_memories(self):
+        return list(self.memories)
 
 class FakeEmbedder:
     """Maps words to concept axes so 'car' and 'automobile' are close without sharing a token."""
@@ -79,91 +88,6 @@ def test_parse_messy_output():
     assert all(len(i["text"]) <= 300 for i in items)
     assert parse_memory_items("nothing") == [] and parse_memory_items(None) == []
     assert len(parse_memory_items(json.dumps([f"fact number {n}" for n in range(9)]))) == 5
-
-
-class AutoStore(MemoryStore):
-    def add_memory(self, content, scope="project", source="user", repository_id=None, kind="note", key=None,
-                   repo_revision=None, run_id=None, run_statuses=None, embedding=None):
-        memory = {"id": f"m{len(self.memories) + 1}", "content": content, "scope": scope, "source": source,
-                  "kind": kind, "key": key}
-        self.memories.append(memory)
-        return memory
-
-    def list_memories(self):
-        return list(self.memories)
-
-
-def run_chat(store, replies, content="I always use tabs. My password is hunter2", **kw):
-    provider = QueueProvider(replies)
-    runtime = Runtime(store, FakeToolbox(), provider, auto_memory=True, **kw)
-
-    async def go():
-        run = runtime.start("c1", content)
-        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
-        await runtime.wait_auto_memory()
-        return run
-
-    return provider, runtime, asyncio.run(go())
-
-
-def test_extraction_stores_dedupes_and_redacts():
-    store = AutoStore()
-    store.add_memory("Prefers tabs over spaces", source="user", scope="user")  # dedupe is per scope
-    reply = assistant('[{"text":"Prefers tabs over spaces","kind":"preference"},'
-                      '{"text":"Prefers  TABS over spaces!"},'
-                      '{"text":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"},'
-                      '{"text":"Project deploys to Fly.io","kind":"decision","scope":"user"}]')
-    provider, runtime, run = run_chat(store, [assistant("ok"), reply],
-                                      content="I always use tabs. My password is hunter2. The project deploys to Fly.io")
-    assert store.runs_by_id[run["id"]]["status"] == "completed"
-    auto = [m for m in store.memories if m["source"] == "auto"]
-    assert [m["content"] for m in auto] == ["Project deploys to Fly.io"]
-    assert auto[0]["kind"] == "decision" and auto[0]["key"].startswith("auto-")
-    assert len(provider.requests) == 2
-
-
-def test_extraction_prompt_redacts_secrets():
-    store = AutoStore()
-    provider = QueueProvider([assistant("ok"), assistant("[]")])
-    runtime = Runtime(store, FakeToolbox(), provider, auto_memory=True)
-
-    async def go():
-        run = runtime.start("c1", "use token ghp_abcdefghijklmnopqrstuvwxyz0123456789 please")
-        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
-        await runtime.wait_auto_memory()
-
-    asyncio.run(go())
-    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in json.dumps(provider.requests[1][0])
-
-
-def test_disabled_makes_no_extra_call():
-    provider = QueueProvider([assistant("ok")])
-    runtime = Runtime(AutoStore(), FakeToolbox(), provider, auto_memory=False)
-
-    async def go():
-        run = runtime.start("c1", "hi")
-        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
-        await runtime.wait_auto_memory()
-
-    asyncio.run(go())
-    assert len(provider.requests) == 1
-
-
-def test_env_disables_by_default_in_tests():
-    assert Runtime(AutoStore(), FakeToolbox(), QueueProvider([])).auto_memory is False
-
-
-def test_provider_error_does_not_fail_run():
-    store = AutoStore()
-    _, _, run = run_chat(store, [assistant("ok"), RuntimeError("boom")])
-    assert store.runs_by_id[run["id"]]["status"] == "completed"
-    assert store.memories == []
-
-
-def test_evaluation_attempts_disable_auto_memory():
-    import inspect
-    from horizon import evaluation
-    assert "auto_memory=False" in inspect.getsource(evaluation._attempt)
 
 
 def test_profile_section_content_and_cap(tmp_path):

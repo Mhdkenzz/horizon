@@ -199,7 +199,7 @@ class TextAgent:
         if tools is None:
             return text("[]")
         self.turn += 1
-        system = messages[0]["content"]
+        system = "\n".join(item["content"] for item in messages if item.get("role") in {"system", "developer"})
         self.systems.append(system)
         criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
         last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
@@ -367,7 +367,8 @@ def test_room_agents_get_the_model_profile_instructions(tmp_path):
         async def complete(self, messages, tools=None):
             if tools is None:
                 return text("[]")
-            systems.append(messages[0]["content"])
+            systems.append("\n".join(item["content"] for item in messages
+                                     if item.get("role") in {"system", "developer"}))
             return text("ok")
 
     class OneRegistry(ProviderRegistry):

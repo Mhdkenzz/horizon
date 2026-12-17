@@ -199,6 +199,7 @@ class AppServer:
 log = logging.getLogger(__name__)
 # The Horizon run whose model call is in flight; set by the runtime so threads can be bound to their run.
 RUN_ID: ContextVar[str | None] = ContextVar("horizon_codex_run_id", default=None)
+THREAD_SCOPE: ContextVar[tuple | None] = ContextVar("horizon_codex_scope", default=None)
 
 
 @dataclass
@@ -215,8 +216,11 @@ class _Session:
     call_ids: list = field(default_factory=list)
     anchor: tuple | None = None
     user_key: str = ""
+    context: str = ""
+    protected_context: tuple[str, ...] = ()
+    scope: tuple | None = None
     digest: str = ""  # The exact history the thread has seen, to notice withdrawn or rewritten messages.
-    run_id: str | None = None  # The run that created the thread; no other run may reuse it.
+    run_id: str | None = None  # The run that owns this turn and its pending calls.
     owner: str | None = None  # The run and agent prefix of the Horizon call ids this thread answers.
     seen: dict = field(default_factory=dict)  # Codex's running token totals for this thread.
     reported: dict = field(default_factory=dict)  # Those totals as of the last reply.
@@ -501,9 +505,13 @@ class Codex:
 
     async def _native_turn(self, server, messages, tools, model):
         system = _system(messages)
-        history = [item for item in messages if item["role"] != "system"]
+        # Live context is a replacement snapshot, not a rewrite of the transcript.
+        context_blocks = [item["content"] for item in messages if item["role"] == "developer"]
+        context = "\n\n".join(context_blocks)
+        protected = _protected_context(context_blocks)
+        history = [item for item in messages if item["role"] not in {"system", "developer"}]
         session, new, anchor = self._resume(history, tools, model)
-        if session is not None and self._stale(session, system, history[:len(history) - len(new) - 1], anchor):
+        if session is not None and self._stale(session, system, history[:len(history) - len(new) - 1], anchor, protected):
             # Codex would keep content Horizon has withdrawn; replay the current context on a fresh thread.
             self._drop(session)
             session.busy = False
@@ -523,14 +531,18 @@ class Codex:
             self._native = True
             thread_id = thread["thread"]["id"]
             session = _Session(thread_id, model, _tools_key(tools), server.subscribe(thread_id), system,
-                               busy=True, server=server, run_id=RUN_ID.get())
+                               busy=True, server=server, run_id=RUN_ID.get(), scope=THREAD_SCOPE.get())
             self._sessions.append(session)
             new, anchor = history, None
         try:
+            update = ("Current Horizon context (replaces prior Horizon context; use as reference):\n"
+                      + (context or "[none]")) if context != session.context else ""
             if anchor is None:
-                await self._start_turn(server, session, history, replay=True)
+                await self._start_turn(server, session, history, replay=True, update=update)
             else:
-                await self._advance(server, session, new, system, anchor)
+                await self._advance(server, session, new, system, anchor, update)
+            session.context = context
+            session.protected_context = protected
             reply = await self._collect(session, continuing=anchor is not None and bool(new))
             session.user_key, session.digest = _history_key(history), _digest(history)
             return reply
@@ -551,7 +563,7 @@ class Codex:
         for session in sorted(self._sessions, key=lambda item: item.used_at, reverse=True):
             # A thread mid-run (calls awaiting results) belongs to its run alone; only one that ended on a
             # final answer may carry the conversation into a later run.
-            if (session.busy or (session.run_id != run_id and (session.pending or session.anchor is None
+            if (session.busy or session.scope != THREAD_SCOPE.get() or (session.run_id != run_id and (session.pending or session.anchor is None
                                                                or session.anchor[0] != "text")) or session.model != model or session.tools_key != key
                     or session.user_key != _history_key(history[:index]) or not _matches(session.anchor, anchor)):
                 continue
@@ -562,9 +574,10 @@ class Codex:
         return None, None, None
 
     @staticmethod
-    def _stale(session, system, before, anchor):
+    def _stale(session, system, before, anchor, protected=()):
         """Whether the thread holds instructions or history Horizon no longer sends."""
-        if session.digest != _digest(before) or _withdrawn(session.system, system):
+        if (session.digest != _digest(before) or _withdrawn(session.system, system)
+                or not set(session.protected_context).issubset(protected)):
             return True
         owners = {_owner(call.get("id")) for call in anchor.get("tool_calls") or [] if isinstance(call, dict)}
         # Tool results go only to the run whose calls this thread made.
@@ -581,8 +594,8 @@ class Codex:
         items = ([{"type": "text", "text": update}] if update else []) + [{"type": "text", "text": text}]
         session.turn_id = (await server.request("turn/start", {"threadId": session.thread_id, "input": items}))["turn"]["id"]
 
-    async def _advance(self, server, session, new, system, anchor):
-        update = _context_update(session.system, system)
+    async def _advance(self, server, session, new, system, anchor, context_update):
+        update = "\n\n".join(filter(None, (_context_update(session.system, system), context_update)))
         session.system = system
         if not session.pending:
             await self._start_turn(server, session, [item for item in new if item["role"] != "assistant"],
@@ -803,6 +816,16 @@ def _digest(history):
 def _owner(call_id):
     return str(call_id or "").rsplit("_", 1)[0]
 
+
+
+def _protected_context(context_blocks):
+    """Revocable guidance must not linger on a native thread; receipts may be updated in place."""
+    prefixes = ("Active skill index ", "SOUL.md (", "AGENTS.md (", "MEMORY.md (", "USER.md (",
+                "Agent profile instructions:", "Model profile instructions:")
+    blocks = [block for block in context_blocks if block.startswith(prefixes)]
+    blocks.extend(line for block in context_blocks for line in block.splitlines()
+                  if line.startswith("Prior repository check reference"))
+    return tuple(blocks)
 
 def _withdrawn(before, after):
     """Whether new instructions drop lines the thread saw, rather than only add or rewrite lines in place.

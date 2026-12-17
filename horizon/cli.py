@@ -11,6 +11,8 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .session_context import DOCUMENTS
+
 
 def _min_gain(text):
     import math
@@ -46,6 +48,8 @@ def message_options(parser, *, new=True):
                         help='Edited checklist as JSON, e.g. \'[{"description":"Adds two numbers","check":["python3","-m","unittest","tests.test_add"]}]\'')
     parser.add_argument("--ignore-memory", dest="memory_overrides", action="append", metavar="KEY",
                         help="Ignore a saved memory topic for this run. Repeat as needed.")
+    parser.add_argument("--past-chat-search", nargs="?", const="conversation", choices=("conversation", "user"),
+                        help="Authorize past-chat search for this turn only (defaults to this conversation)")
     parser.add_argument("--budgets", type=json.loads, help="JSON object overriding execution budgets")
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--wait", action="store_true", help="Stream the run until it stops")
@@ -78,6 +82,8 @@ def parser():
                                     help="What you found when you inspected the workspace")
     actions["resolve"].add_argument("--note", default="")
     actions["resume"].add_argument("--wait", action="store_true")
+    actions["resume"].add_argument("--past-chat-search", nargs="?", const="conversation", choices=("conversation", "user"),
+                                   help="Freshly authorize past-chat search for the resumed turn")
     options(actions["artifact"], "step")
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
     message_options(actions["start"])
@@ -142,18 +148,11 @@ def parser():
     actions["set"].add_argument("--allow-web", dest="allow_web", action=argparse.BooleanOptionalAction, default=None,
                                 help="allow web_search/web_fetch (default: on, but off for --read-only agents; an explicit --allow-web "
                                      "re-enables the web for a read-only agent, which can then leak workspace files via URLs)")
-    actions = subcommands(groups.add_parser("memory"), "list add update delete")
-    actions["list"].add_argument("--query", help="Search all saved notes, including memory history")
-    options(actions["add"], "content")
-    actions["add"].add_argument("--scope", choices=("user", "project"), default="project")
-    actions["add"].add_argument("--repo", help="Scope this memory to a registered repository")
-    actions["add"].add_argument("--kind", choices=("note", "preference", "decision", "fact"))
-    actions["add"].add_argument("--key", help="Stable topic for a preference, decision, or fact")
-    actions["add"].add_argument("--checked-at", help="Fact verification time in ISO 8601")
-    actions["add"].add_argument("--expires-at", help="Fact expiry time in ISO 8601")
-    actions["add"].add_argument("--supersedes", dest="supersedes_id", help="ID of the memory being replaced")
-    options(actions["update"], "id content")
-    options(actions["delete"], "id")
+    actions = subcommands(groups.add_parser("memory"), "list show edit")
+    actions["list"].add_argument("--query", help="Search read-only SQLite memory history")
+    for action in ("show", "edit"):
+        actions[action].add_argument("document", choices=DOCUMENTS)
+    actions["edit"].add_argument("content", help="Complete replacement text or - to read stdin")
     actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause")
     actions["list"].add_argument("--status", choices=("draft", "active", "paused", "rejected"))
     for action in ("show", "edit", "activate", "pause"):
@@ -271,6 +270,8 @@ def send(client, args, mode=None):
         payload["criteria"] = args.plan
     if getattr(args, "memory_overrides", None):
         payload["memory_overrides"] = args.memory_overrides
+    if getattr(args, "past_chat_search", None):
+        payload["past_chat_search"] = {"scope": args.past_chat_search}
     if mode:
         payload["mode"] = mode
     if args.read_only:
@@ -341,7 +342,10 @@ def dispatch(client, args):
         if action == "resolve":
             return client.call("POST", f"runs/{ident}/steps/{quote(args.step, safe='')}/resolution",
                                {"outcome": args.outcome, "note": args.note})
-        result = client.call("POST", f"runs/{ident}/{action}")
+        if action == "resume" and args.past_chat_search:
+            result = client.call("POST", f"runs/{ident}/resume", {"past_chat_search": {"scope": args.past_chat_search}})
+        else:
+            result = client.call("POST", f"runs/{ident}/{action}")
         return follow(client, result, args.wait) if action == "resume" else result
     if group == "plan":
         goal = sys.stdin.read() if args.message == "-" else args.message
@@ -372,14 +376,11 @@ def dispatch(client, args):
     if group == "memory":
         if action == "list":
             return client.call("GET", "memories", **({"q": args.query} if args.query else {}))
-        if action == "add":
-            memory = {"content": args.content, "scope": args.scope,
-                      **fields(args, "kind key checked_at expires_at supersedes_id")}
-            if args.repo:
-                memory["repository_id"] = args.repo
-            return client.call("POST", "memories", memory)
-        return client.call("DELETE" if action == "delete" else "PATCH", f"memories/{ident}",
-                           None if action == "delete" else {"content": args.content})
+        path = f"memory/documents/{args.document}"
+        if action == "show":
+            return client.call("GET", path)
+        content = sys.stdin.read() if args.content == "-" else args.content
+        return client.call("PUT", path, {"content": content})
     if group == "skill":
         if action == "list":
             return client.call("GET", "skills", **({"status": args.status} if args.status else {}))

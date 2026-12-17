@@ -29,7 +29,7 @@ def run_task(tmp_path, repo, respond, nudge_limit=None):
 
 
 def criterion_of(messages):
-    system = messages[0]["content"]
+    system = "\n".join(item["content"] for item in messages if item.get("role") in {"system", "developer"})
     return json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0][0]["id"]
 
 

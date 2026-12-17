@@ -42,21 +42,6 @@ def test_cancelled_run_saves_no_memory(tmp_path):
     assert "error" in result and store.list_memories() == []
 
 
-def test_earlier_web_output_in_the_conversation_blocks_memory_writes(tmp_path):
-    store = Store(tmp_path / "b.sqlite3")
-    conversation, first = _run(store)
-    store.add_event(first["id"], "tool_started", {"tool": "web_fetch", "arguments": {}})
-    store.update_run(first["id"], "completed")
-    second = store.create_run(conversation["id"], "m")
-    runtime = Runtime(store, FakeToolbox(), QueueProvider([]), auto_memory=True)
-    assert runtime._used_untrusted_tools(second["id"]) is True
-    result = asyncio.run(runtime._execute_tool("remember_memory", {"content": "Likes tea", "scope": "user"},
-                                               conversation["id"], FakeToolbox(), run_id=second["id"]))
-    assert "error" in result and store.list_memories() == []
-    other, clean = _run(store)
-    assert runtime._used_untrusted_tools(clean["id"]) is False
-
-
 def test_scoped_search_never_embeds_another_repositorys_memories(tmp_path):
     embedder = Axes()
     store = Store(tmp_path / "c.sqlite3", embedder=None)

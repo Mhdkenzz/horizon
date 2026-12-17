@@ -271,17 +271,12 @@ async def test_sse_wakes_all_subscribers_on_committed_run_events(tmp_path):
     assert not store._run_waiters
 
 
-def test_cancel_memory_and_workspace_files(tmp_path):
+def test_cancel_and_workspace_files(tmp_path):
     client, _ = setup_client(tmp_path)
     conv = client.post("/api/conversations", json={}).json()["conversation"]
     run = client.post(f"/api/conversations/{conv['id']}/runs", json={"content": "pending"}).json()["run"]
     assert client.post(f"/api/runs/{run['id']}/cancel").json() == {"cancelled": True}
 
-    memory = client.post("/api/memories", json={"content": "A useful fact", "scope": "project"}).json()["memory"]
-    assert client.get("/api/memories").json()["memories"][0]["id"] == memory["id"]
-    assert client.patch(f"/api/memories/{memory['id']}", json={"content": "Updated fact"}).json()["memory"]["content"] == "Updated fact"
-    assert client.delete(f"/api/memories/{memory['id']}").json() == {"deleted": True}
-    assert client.delete(f"/api/memories/{memory['id']}").status_code == 404
 
     (tmp_path / "workspace" / "note.txt").write_text("note", encoding="utf-8")
     files = client.get("/api/files").json()["files"]
@@ -290,7 +285,7 @@ def test_cancel_memory_and_workspace_files(tmp_path):
     assert client.get("/api/files/content", params={"path": "../secret"}).status_code == 400
 
 
-def test_typed_memory_api_replacement_and_repo_fact_freshness(tmp_path):
+def test_legacy_memory_history_preserves_replacements_and_repo_fact_freshness(tmp_path):
     client, app = setup_client(tmp_path)
     repo_path = tmp_path / "source"
     repo_path.mkdir()
@@ -303,61 +298,24 @@ def test_typed_memory_api_replacement_and_repo_fact_freshness(tmp_path):
     repository = app.state.workspaces.register(repo_path)
     head = subprocess.check_output(["git", "-C", str(repo_path), "rev-parse", "HEAD"], text=True).strip()
 
-    legacy = client.post("/api/memories", json={"content": "Old client memory"}).json()["memory"]
-    assert legacy["kind"] == "note" and legacy["key"] is None
-    assert client.post("/api/memories", json={"content": "No key", "kind": "preference"}).status_code == 422
-    assert client.post("/api/memories", json={"content": "Bad key", "key": 3}).status_code == 422
-    assert client.post("/api/memories", json={"content": "Overflow", "kind": "fact", "key": "overflow",
-                                               "checked_at": "9999-12-31T23:59:59Z"}).status_code == 422
-
-    (repo_path / "README.md").write_text("dirty\n", encoding="utf-8")
-    dirty_fact = client.post("/api/memories", json={"content": "Dirty source", "kind": "fact", "key": "dirty",
-                                                    "scope": "project", "repository_id": repository["id"]})
-    assert dirty_fact.status_code == 422 and "Commit source repository" in dirty_fact.json()["detail"]
-    (repo_path / "README.md").write_text("initial\n", encoding="utf-8")
-
-    saved = client.post("/api/memories", json={
-        "content": "The route is stable", "kind": "fact", "key": "route",
-        "scope": "project", "repository_id": repository["id"],
-    })
-    assert saved.status_code == 200, saved.text
-    fact = saved.json()["memory"]
-    assert fact["checked_at"].endswith("Z") and fact["repo_revision"] == head
-    fact_edit = client.patch(f"/api/memories/{fact['id']}", json={"content": "Changed without checking"})
-    assert fact_edit.status_code == 200
-    fact_edit = fact_edit.json()["memory"]
-    assert fact_edit["id"] != fact["id"] and fact_edit["checked_at"] is None
+    store = app.state.store
+    legacy = store.add_memory("Old client memory")
+    now = datetime.now(timezone.utc)
+    fact = store.add_memory("The route is stable", kind="fact", key="route", repository_id=repository["id"],
+                            checked_at=now.isoformat(), expires_at=(now + timedelta(hours=1)).isoformat(),
+                            repo_revision=head)
+    fact_edit = store.update_memory(fact["id"], "Changed without checking")
     stale_edit = next(item for item in client.get("/api/memories", params={"q": "Changed"}).json()["memories"]
                       if item["id"] == fact_edit["id"])
     assert stale_edit["stale"] and stale_edit["stale_reason"] == "unknown_timestamp"
-    checked = datetime.fromisoformat(fact["checked_at"].replace("Z", "+00:00"))
-    expires = datetime.fromisoformat(fact["expires_at"].replace("Z", "+00:00"))
-    assert timedelta(minutes=59) < expires - checked <= timedelta(hours=1)
-    custom_expiry = client.post("/api/memories", json={
-        "content": "A manually timed fact", "kind": "fact", "key": "manual-expiry", "scope": "user",
-        "checked_at": "2029-12-31T23:00:00Z", "expires_at": "2030-01-01T00:00:00Z",
-    })
-    assert custom_expiry.json()["memory"]["expires_at"] == "2030-01-01T00:00:00.000Z"
-
-    preference = client.post("/api/memories", json={
-        "content": "Use the new route", "kind": "preference", "key": "route",
-        "scope": "project", "repository_id": repository["id"],
-        "supersedes_id": fact_edit["id"],
-    })
-    assert preference.status_code == 200
-    # A non-fact is not allowed to replace a fact with different metadata.
-    updated = client.patch(f"/api/memories/{fact['id']}", json={"content": "The route moved"})
-    assert updated.status_code == 422
-
-    edited = client.patch(f"/api/memories/{preference.json()['memory']['id']}",
-                          json={"content": "Use the stable route"})
-    assert edited.status_code == 200
-    successor = edited.json()["memory"]
-    assert successor["id"] != preference.json()["memory"]["id"]
+    preference = store.add_memory("Use the new route", kind="preference", key="route", repository_id=repository["id"],
+                                  supersedes_id=fact_edit["id"])
+    successor = store.update_memory(preference["id"], "Use the stable route")
     history = client.get("/api/memories").json()["memories"]
     by_id = {item["id"]: item for item in history}
+    assert by_id[legacy["id"]]["kind"] == "note" and by_id[legacy["id"]]["key"] is None
     assert by_id[fact["id"]]["superseded"] is True
-    assert by_id[preference.json()["memory"]["id"]]["superseded_by"] == successor["id"]
+    assert by_id[preference["id"]]["superseded_by"] == successor["id"]
     scoped_history = client.get("/api/memories", params={"repository_id": repository["id"]}).json()["memories"]
     assert all(item["scope"] == "user" or item.get("repository_id") == repository["id"] for item in scoped_history)
     assert len(client.get("/api/memories", params={"limit": 1}).json()["memories"]) == 1
@@ -385,9 +343,10 @@ def test_json_content_type_is_required(tmp_path):
 
 def test_request_validation_and_payload_limit(tmp_path):
     client, _ = setup_client(tmp_path)
-    assert client.post("/api/memories", json={"content": "x", "scope": "private"}).status_code == 422
-    assert client.post("/api/memories", json={"content": "x", "kind": []}).status_code == 422
-    assert client.post("/api/memories", content=b"x" * 1_000_001, headers={"Content-Type": "application/json"}).status_code == 413
+    path = "/api/memory/documents/MEMORY.md"
+    assert client.put(path, json={"content": "x", "scope": "private"}).status_code == 422
+    assert client.put(path, json={"content": []}).status_code == 422
+    assert client.put(path, content=b"x" * 1_000_001, headers={"Content-Type": "application/json"}).status_code == 413
 
 
 def test_expected_predecessor_requires_idempotency_request_id(tmp_path):

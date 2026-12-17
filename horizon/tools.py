@@ -221,6 +221,10 @@ class Toolbox:
         # Horizon's own state (database and its sidecars, managed worktrees) is never reachable by file tools.
         self.protected = tuple(Path(item).expanduser().resolve() for item in protected)
 
+    def protect(self, path: Path) -> None:
+        """Reserve an owner-managed path from workspace file operations."""
+        self.protected = tuple(dict.fromkeys((*self.protected, path.absolute(), path.resolve())))
+
     def schemas(self) -> list[dict[str, Any]]:
         tools = [
             ("list_files", "List entries in a workspace directory", {"path": {"type": "string", "default": "."}}, []),

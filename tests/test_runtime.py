@@ -112,10 +112,15 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             }, "done_reason": "stop", "done": True})
 
         provider = Provider(env={}, transport=httpx.MockTransport(handler))
-        result = await provider.complete([{"role": "user", "content": "read"}], tools=[])
+        result = await provider.complete([{"role": "system", "content": "stable"},
+                                          {"role": "developer", "content": "live receipt"},
+                                          {"role": "user", "content": "read"}], tools=[])
         self.assertEqual(requests[0].url.path, "/api/chat")
         body = json.loads(requests[0].content)
         self.assertFalse(body["think"])
+        self.assertEqual([item["role"] for item in body["messages"]], ["system", "user"])
+        self.assertEqual(body["messages"][0]["content"], "stable")
+        self.assertIn("live receipt", body["messages"][1]["content"])
         # qwen3:4b-instruct, the default, gets the small local model profile.
         self.assertEqual(body["options"], {"num_ctx": 16384, "num_predict": 2048, "temperature": 0.2})
         self.assertEqual(result["tool_calls"][0]["function"]["arguments"], '{"path": "a.txt"}')
@@ -180,7 +185,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(runtime, run)
         self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "completed")
         self.assertEqual([item["kind"] for item in self.store.events(run["id"])],
-                         ["run_started", "model_started", "model_step", "message", "run_completed"])
+                         ["run_started", "skills_retrieved", "model_started", "model_step", "message", "run_completed"])
         self.assertEqual(self.store.events(run["id"])[0]["data"]["provider"], "ollama")
         message_event = next(event for event in self.store.events(run["id"]) if event["kind"] == "message")
         self.assertEqual(message_event["data"]["id"], "c1-m2")
@@ -233,15 +238,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tool_budget_exhausted", [event["kind"] for event in self.store.events(run["id"])])
         self.assertIn("Summary", [m["content"] for m in self.store.messages("c1") if m["role"] == "assistant"])
 
-    async def test_budget_finalization_context_is_bounded_with_large_tool_arguments(self):
+    async def test_budget_finalization_keeps_result_pairs_with_bounded_argument_previews(self):
         calls = [{"id": f"tc{i}", "function": {"name": "read_file",
                   "arguments": json.dumps({"path": "x" * 10_000})}} for i in range(4)]
         provider = QueueProvider([assistant("", calls), assistant("Summary")])
         runtime = Runtime(self.store, self.toolbox, provider)
         run = runtime.start("c1", "inspect")
         await self.finish(runtime, run)
+        self.assertEqual(len(provider.requests), 2)
         final_messages = provider.requests[-1][0]
         self.assertLessEqual(len(json.dumps(final_messages, ensure_ascii=False)), MAX_CONTEXT_CHARS)
+        self.assertEqual([m["tool_call_id"] for m in final_messages if m["role"] == "tool"],
+                         [call["id"] for call in calls])
+        self.assertIn("omitted from historical arguments", json.dumps(final_messages))
+        self.assertEqual(len(self.toolbox.executed), 4)
         self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "completed")
 
     async def test_empty_fake_provider_response_fails_run_without_empty_message(self):
@@ -256,7 +266,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         class RoomProvider(QueueProvider):
             async def complete(inner, messages, tools=None):
                 inner.requests.append((json.loads(json.dumps(messages)), tools))
-                role = messages[0]["content"]
+                role = "\n".join(item["content"] for item in messages if item["role"] == "developer")
                 if "Analyze the request" in role:
                     return assistant("analysis result")
                 if "Look for risks" in role:
@@ -269,6 +279,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(runtime, run)
         synthesis_messages = provider.requests[-1][0]
         joined = json.dumps(synthesis_messages)
+        self.assertEqual(len({messages[0]["content"] for messages, _ in provider.requests}), 1)
+        self.assertNotIn("analysis result", synthesis_messages[0]["content"])
         self.assertIn("analysis result", joined)
         self.assertIn("critic result", joined)
         self.assertEqual(sum(1 for event in self.store.events(run["id"]) if event["kind"] == "agent_started"), 3)
@@ -280,7 +292,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         class RoomProvider(QueueProvider):
             async def complete(inner, messages, tools=None):
                 inner.requests.append((json.loads(json.dumps(messages)), tools))
-                role = messages[0]["content"]
+                role = "\n".join(item["content"] for item in messages if item["role"] == "developer")
                 if "Analyze the request" in role:
                     return assistant("analysis result")
                 if "Look for risks" in role:
@@ -312,20 +324,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                      if message.get("role") == "assistant")
         self.assertEqual(prior["content"], literal)
         self.assertNotIn("tool_calls", prior)
-
-    async def test_memory_provenance_and_retrieval_across_conversations(self):
-        save_call = {"id": "save1", "function": {"name": "remember_memory",
-                    "arguments": '{"content":"prefers concise answers","conversation_id":"forged"}'}}
-        provider = QueueProvider([assistant("", [save_call]), assistant("saved"), assistant("Hi")])
-        runtime = Runtime(self.store, self.toolbox, provider)
-        first = runtime.start("c1", "Remember this")
-        await self.finish(runtime, first)
-        self.assertEqual(self.store.memories[0]["source"], "conversation:c1")
-        second = runtime.start("c2", "Hello")
-        await self.finish(runtime, second)
-        # Legacy content-only saves remain searchable but never become defaults.
-        self.assertNotIn("prefers concise answers", json.dumps(provider.requests[-1][0]))
-        self.assertNotIn("memory_retrieved", [event["kind"] for event in self.store.events(second["id"])])
 
     async def test_readonly_room_does_not_advertise_memory_or_write_tools(self):
         provider = QueueProvider([assistant("a"), assistant("c"), assistant("s")])

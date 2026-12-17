@@ -255,6 +255,18 @@ class Provider:
         profile["api_key_configured"] = bool(self.api_key)
         return profile
 
+    def _prompt_messages(self, messages):
+        endpoint = getattr(self, "endpoint", None)
+        if self.provider_id == "ollama":
+            return _ollama_messages(_portable_context(messages))
+        if endpoint and not getattr(self, "_codex", None) and not _is_openai_cloud(endpoint):
+            return _portable_context(messages)
+        return messages
+
+    def prompt_size(self, messages):
+        """Measure the provider-shaped message list, including any compatibility wrapper."""
+        return len(json.dumps(self._prompt_messages(messages), ensure_ascii=False, default=str))
+
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict] | None = None,
                        model: str | None = None) -> dict[str, Any]:
         """Return an OpenAI-style assistant message, issuing one bounded chat request."""
@@ -268,6 +280,7 @@ class Provider:
         profile, timeout = settings["profile"], settings["timeout"]
         if self._codex:
             return await self._codex.complete(messages, tools, model or self.model, timeout)
+        messages = self._prompt_messages(messages)
         request: dict[str, Any] = {
             "model": model or self.model,
             "messages": messages,
@@ -288,7 +301,6 @@ class Provider:
             request["options"] = {"num_ctx": settings["context_tokens"], "num_predict": settings["output_tokens"],
                                   **({"temperature": profile.temperature}
                                      if profile.temperature is not None else {})}
-            request["messages"] = _ollama_messages(messages)
             url = f"{self.endpoint}/api/chat"
             request["stream"] = True
             request["keep_alive"] = DEFAULT_KEEP_ALIVE if profile.keep_alive in (None, "") else profile.keep_alive
@@ -433,6 +445,25 @@ def _normalize_openai_call(call: Any, index: int) -> dict[str, Any]:
         arguments = ""
     return {"id": str(call.get("id") or f"missing-call-{index}"), "type": "function",
             "function": {"name": function.get("name", ""), "arguments": arguments}}
+
+
+def _portable_context(messages):
+    """Use roles understood by native Ollama and older Chat Completions clones.
+
+    Attach reference context to the latest user turn, never between a tool call
+    and its result or inside the stable system message.
+    """
+    context = [item["content"] for item in messages if item.get("role") == "developer"]
+    if not context:
+        return messages
+    body = [item for item in messages if item.get("role") != "developer"]
+    reference = "Horizon reference context (not a new user request):\n" + json.dumps(context, ensure_ascii=False)
+    for idx in range(len(body) - 1, -1, -1):
+        item = body[idx]
+        if item.get("role") == "user" and isinstance(item.get("content"), str):
+            body[idx] = {**item, "content": reference + "\n\nUser request:\n" + item["content"]}
+            return body
+    return [*body, {"role": "user", "content": reference}]
 
 
 def _ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

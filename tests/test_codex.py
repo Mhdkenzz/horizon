@@ -606,3 +606,31 @@ def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_thre
     assert provider._resume(history, [], "m")[0] is session and session.run_id == "b"
     session.busy, session.run_id, session.anchor, session.pending = False, "a", ("calls", []), [{"id": 1}]
     assert provider._resume(history, [], "m")[0] is None
+
+def test_codex_does_not_match_the_same_transcript_across_conversations():
+    from horizon.codex import THREAD_SCOPE, Codex, _Session, _history_key
+
+    history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Done"},
+               {"role": "user", "content": "more"}]
+    provider = Codex({})
+    session = _Session("t1", "m", "[]", None, "", anchor=("text", "Done"),
+                       user_key=_history_key(history[:1]), scope=("private-chat",))
+    provider._sessions.append(session)
+    token = THREAD_SCOPE.set(("different-chat",))
+    try:
+        assert provider._resume(history, [], "m")[0] is None
+    finally:
+        THREAD_SCOPE.reset(token)
+
+
+def test_live_receipts_can_change_without_reusing_withdrawn_guidance():
+    from horizon.codex import Codex, _digest, _protected_context, _Session
+
+    documents = "AGENTS.md (project guidance):\nPrivate first paragraph\n\nPrivate second paragraph"
+    receipts = "Recent action receipts: []"
+    protected = _protected_context([documents, receipts])
+    session = _Session("t", "m", "[]", None, "system", digest=_digest([]), protected_context=protected)
+    anchor = {"role": "assistant", "content": "answer"}
+    assert not Codex._stale(session, "system", [], anchor, _protected_context([documents, "Recent action receipts: [1]"]))
+    assert Codex._stale(session, "system", [], anchor, _protected_context([receipts]))
+    assert Codex._stale(session, "system", [], anchor, _protected_context([documents.rsplit("\n", 1)[0], receipts]))

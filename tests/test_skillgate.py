@@ -439,6 +439,32 @@ def test_paused_to_active_requires_a_gate_for_the_current_text(tmp_path):
     assert client.patch(url, json={"status": "active"}).status_code == 200
 
 
+def test_runtime_indexes_every_active_skill_without_loading_instructions(tmp_path):
+    from horizon.builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
+    from horizon.runtime import Runtime
+
+    class IndexedStore:
+        def list_skills(self, status=None):
+            from horizon.store import skill_hash
+            assert status == "active"
+            skills = [{"id": f"s{index}", "title": f"Skill {index}",
+                       "description": f"Short description {index}", "instructions": "x" * 9000,
+                       "status": "active"} for index in range(5)]
+            for skill in skills:
+                skill["gate"] = {"decision": "legacy", "skill_hash": skill_hash(skill)}
+            return skills
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.store = IndexedStore()
+    indexed = runtime._snapshot_skill_index()
+
+    assert len(indexed) == 7
+    assert {item["id"] for item in indexed} == {"s0", "s1", "s2", "s3", "s4",
+                                                 CLI_SKILL["id"], BLOCKER_RECOVERY_SKILL["id"]}
+    assert all("instructions" not in item for item in indexed)
+    assert all(item["description"] for item in indexed)
+
+
 def test_runtime_skips_active_skills_whose_gate_hash_is_stale_but_keeps_legacy_ones(tmp_path):
     from horizon.store import skill_gate_valid
     store, _, _ = make_store(tmp_path)
@@ -466,10 +492,11 @@ def test_runtime_skips_active_skills_whose_gate_hash_is_stale_but_keeps_legacy_o
 
     from horizon.runtime import Runtime
     runtime = Runtime.__new__(Runtime)
-    runtime.store, runtime._run_skills, runtime._event = store, {}, lambda *a, **k: None
+    runtime.store = store
     store.update_skill(stale, status="active")
-    selected = asyncio.run(runtime._retrieve_skills("r1", "text"))
-    assert {item["id"] for item in selected} == {legacy}
+    selected = runtime._snapshot_skill_index()
+    assert {item["id"] for item in selected if item["id"] not in {"horizon-cli", "blocker-recovery"}} == {legacy}
+    assert {"horizon-cli", "blocker-recovery"} <= {item["id"] for item in selected}
 
 
 def test_skills_table_rebuild_keeps_provenance_and_gate(tmp_path):

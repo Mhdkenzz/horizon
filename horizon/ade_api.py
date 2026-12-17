@@ -63,6 +63,7 @@ def run_config(body, store):
         **profile, **({"agent_profile": profile_name} if profile_name is not None else {}), "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
         "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
     }
+    config.update({key: body[key] for key in ("tools_allow", "skills_deny") if key in body})
     if type(body.get("allow_web", True)) is not bool:
         raise ValueError("allow_web must be a boolean")
     explicit = [value for value in (profile.get("allow_web"), body.get("allow_web")) if value is not None]
@@ -300,6 +301,17 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
     @app.post("/api/runs/{run_id}/resume")
     async def resume(run_id: str, request: Request):
         guard(request)
+        search_options = {}
+        if (request.headers.get("content-type") or request.headers.get("content-length") not in (None, "0")
+                or request.headers.get("transfer-encoding")):
+            payload = await body(request)
+            if "past_chat_search" in payload:
+                from .session_context import past_chat_scope
+                try:
+                    scope = past_chat_scope(payload["past_chat_search"])
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from None
+                search_options = {"past_chat_search": {"scope": scope}, "owner_authorized": True}
         try:
             run_id = valid_id(run_id)
             saved = (ledger.inputs(run_id) or {}).get("config") or {}
@@ -318,7 +330,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             return {"run": runtime.resume(
                 run_id, read_only=bool(profile) and profile.get("allow_writes") is False,
                 web_off=bool(profile) and profile.get("allow_web") is False,
-                member_profiles=members)}
+                member_profiles=members, **search_options)}
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
 

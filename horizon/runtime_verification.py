@@ -1,0 +1,241 @@
+"""Plan and verify coding runs using durable receipt-backed evidence."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import hashlib
+import json
+import re
+import subprocess
+from typing import Any
+from uuid import uuid4
+
+from .coding import CodingTools, git
+from .ledger import encode
+from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
+from .runtime_support import _safe_error
+from .runtime_tools import _truncate_result
+
+
+def _fit_criteria_prompt(goal, budget):
+    """The criteria request clipped so its serialized size, escaping included, fits ``budget``."""
+    prompt = _criteria_prompt(goal)
+    if _serialized_size(prompt) > budget:
+        prompt[1]["content"] = _clip_message_content(prompt[1], max(200, budget - _serialized_size(prompt[:1]) - 10))
+    return prompt
+
+
+def _criteria_prompt(goal):
+    return [
+        {"role": "system", "content": "Extract 1 to 6 observable acceptance criteria from the task. "
+         "Copy each requirement or constraint verbatim as a contiguous excerpt from the user message. "
+         "Do not add requirements or paraphrase. Return only a JSON array of strings."},
+        {"role": "user", "content": goal[:8000]},
+    ]
+
+
+def _extract_criteria(goal, raw):
+    raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw or "")
+    values = json.loads(raw)
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(item.strip() for item in values[:6] if isinstance(item, str)
+                              and 6 <= len(item.strip()) <= 350 and item.strip() in goal))
+
+
+def _fallback_criteria(goal):
+    return list(dict.fromkeys(part.strip()[:350] for part in re.split(r"(?<=[.!?])\s+|\n+", goal)
+                              if part.strip()))[:6]
+
+
+class TaskVerification:
+    """Runtime component; shares run state through the lifecycle facade."""
+
+    async def draft_criteria(self, goal, provider_id=None, model=None):
+        """Draft a checklist for a person to edit before any run starts. Nothing is saved."""
+        provider = self._resolve_provider(provider_id, model)
+        try:
+            window = getattr(provider, "prompt_tokens", None)
+            prompt = _fit_criteria_prompt(goal, int(window * 3) if window else MAX_CONTEXT_CHARS)
+            reply = await asyncio.wait_for(provider.complete(prompt, tools=None), 120)
+            drafted = _extract_criteria(goal, reply.get("content") if isinstance(reply, dict) else None)
+        except (RuntimeError, ValueError, AttributeError, TimeoutError):
+            drafted = []
+        return {"criteria": drafted or _fallback_criteria(goal), "source": "model" if drafted else "prompt"}
+
+
+    async def _plan(self, run_id, provider, goal, config):
+        if not self.ledger.criteria(run_id):
+            items = config.get("criteria") or []
+            if not items:
+                try:
+                    prompt = _fit_criteria_prompt(goal, self._context_budget(run_id, config, provider))
+                    reply = await self._complete(run_id, provider, prompt, None, config, "plan")
+                    items = _extract_criteria(goal, reply.get("content"))
+                except (RuntimeError, ValueError, AttributeError):
+                    pass
+            if not items:
+                items = _fallback_criteria(goal)
+            unique = {}
+            for item in items:
+                unique.setdefault(item["description"] if isinstance(item, dict) else item, item)
+            self.ledger.set_plan(run_id, list(unique.values()))
+        self._plan_event(run_id)
+
+
+    def _plan_event(self, run_id):
+        self._event(run_id, "checklist", {"criteria": self.ledger.criteria(run_id),
+                                          "coverage_warnings": self.ledger.coverage(run_id)["warnings"]})
+
+
+    @staticmethod
+    def _verification_identity(repository_id, argv, sandbox=None):
+        # A different sandbox can change a check's outcome, so it is part of the identity. Runs without
+        # one keep the original identity, so facts saved before sandbox profiles stay valid.
+        identity = {"repository_id": repository_id, "argv": argv, **({"sandbox": sandbox} if sandbox else {})}
+        command_id = hashlib.sha256(encode(identity).encode()).hexdigest()
+        key = "repository-verification:" + command_id
+        return command_id, key
+
+
+    async def _verification_snapshot(self, task):
+        try:
+            source_head, task_head, task_status = await asyncio.gather(
+                asyncio.to_thread(git, task["repository"], "rev-parse", "--verify", "HEAD"),
+                asyncio.to_thread(git, task["path"], "rev-parse", "--verify", "HEAD"),
+                asyncio.to_thread(git, task["path"], "status", "--porcelain", "--untracked-files=all", "--ignored"))
+            revision = source_head.strip()
+            clean = (revision == task["base"] == task_head.strip() and not task_status.strip())
+            return revision, clean
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, False
+
+
+    async def _saved_check_facts(self, run_id, task, config):
+        """Reuse fresh saved results for criteria's own checks. These are looked up, never run here."""
+        planned = self.ledger.criteria(run_id) or [item for item in config.get("criteria") or []
+                                                    if isinstance(item, dict)]
+        commands = {encode(item["check"]): item["check"] for item in planned if item.get("check")}
+        if (config.get("sandbox") or {}).get("mounts"):
+            return []  # Mounted dependencies can change in place, so their past results are not reused.
+        commands.pop(encode(config.get("verification")), None)
+        if not commands:
+            return []
+        revision, clean = await self._verification_snapshot(task)
+        if not clean:
+            return []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        facts = []
+        for argv in commands.values():
+            command_id, _ = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
+            saved = self.store.verification_fact(task["repository_id"], command_id, revision)
+            try:
+                if saved and datetime.datetime.fromisoformat(saved["expires_at"].replace("Z", "+00:00")) > now:
+                    facts.append(saved)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return facts
+
+
+    async def _auto_repository_check(self, run_id, task, config):
+        argv = config["verification"]
+        command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
+        revision, clean = await self._verification_snapshot(task)
+        if clean and not (config.get("sandbox") or {}).get("mounts"):
+            saved = self.store.verification_fact(task["repository_id"], command_id, revision)
+            if saved:
+                try:
+                    expiry = datetime.datetime.fromisoformat(saved["expires_at"].replace("Z", "+00:00"))
+                    if expiry > datetime.datetime.now(datetime.timezone.utc):
+                        return saved
+                except (TypeError, ValueError, AttributeError):
+                    pass
+        step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
+                                      {"command_id": command_id, "revision": revision})
+        result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
+                                   sandbox=config.get("sandbox"), private_roots=self._private_roots()).execute(
+            "run_verification", {"criteria": []})
+        observed_at = datetime.datetime.now(datetime.timezone.utc)
+        completed = (isinstance(result, dict) and result.get("command_completed") is True
+                     and type(result.get("returncode")) is int and result["returncode"] < 128
+                     and not result.get("timed_out") and not result.get("error"))
+        passed = completed and result["returncode"] == 0
+        observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        status = "succeeded" if passed else "failed"
+        summary = {"command_id": command_id, "revision": revision,
+                   "outcome": ("passed" if passed else "failed") if completed else
+                       ("timeout" if result.get("timed_out") else "infrastructure_error"),
+                   **({"returncode": result["returncode"]} if completed else
+                      {"timed_out": bool(result.get("timed_out")), "error": "Verification infrastructure unavailable"})}
+        self.ledger.finish_step(step, status, summary)
+        after_revision, after_clean = await self._verification_snapshot(task)
+        stable = clean and after_clean and revision == after_revision
+        if not completed and stable:
+            self.store.invalidate_verification_facts(task["repository_id"], command_id, revision, observed_stamp)
+        elif stable:
+            checked = observed_at
+            expires = checked + datetime.timedelta(hours=1)
+            self.store.record_verification_fact(content=("Approved repository verification completed successfully (exit 0)."
+                if result["returncode"] == 0 else "Approved repository verification completed with a nonzero exit status."),
+                repository_id=task["repository_id"], key=key, command_id=command_id, revision=revision,
+                checked_at=checked.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                expires_at=expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                receipt_step_id=step, passed=result["returncode"] == 0)
+        self._event(run_id, "repository_verification", summary)
+        if completed and stable:
+            return self.store.verification_fact(task["repository_id"], command_id, revision)
+        return None
+
+
+    def _unverified_criteria(self, run_id, policy):
+        """Only coding runs require verified evidence to complete."""
+        if not self.ledger or not policy.verification:
+            return []
+        return [item for item in self.ledger.criteria(run_id) if item["status"] != "verified"]
+
+
+    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:
+        """Run the approved check once for the unverified criteria and record it through the ledger.
+
+        Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in unverified:
+            command = self.ledger.criterion_command(run_id, item)
+            if command:
+                groups.setdefault(encode(command), []).append(item)
+        if not groups:
+            return ""
+        group = max(groups.values(), key=len)
+        ids = [item["id"] for item in group]
+        # The harness check runs once per stop and is not charged to the model's tool-call budget.
+        activity_id, call_id = f"tool-{uuid4().hex}", f"harness-{uuid4().hex}"
+        self._event(run_id, "tool_started", {"activity_id": activity_id, "agent": agent, "tool_call_id": call_id,
+                                             "tool": "run_verification", "arguments": {"criteria": ids},
+                                             "harness": True})
+        try:
+            result = await self._tool(run_id, "run_verification", {"criteria": ids},
+                                      conversation_id, agent, toolbox, harness=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", None,
+                                    {"error": _safe_error(exc)}, "failed")
+            raise
+        failed = isinstance(result, dict) and (
+            result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
+        self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
+                                _truncate_result(result), "failed" if failed else "done")
+        passed = (isinstance(result, dict) and result.get("command_completed") is True
+                  and result.get("returncode") == 0 and not result.get("timed_out") and not result.get("error")
+                  and result.get("step_id"))
+        if not passed:
+            detail = ""
+            if isinstance(result, dict):
+                detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
+            return ("The harness ran the verification check for " + ", ".join(ids) +
+                    " and it failed" + (": " + detail if detail else "") + ".")
+        verified = [item["id"] for item in group if "verified" in self.ledger.check(
+            run_id, item["id"], result["step_id"], "Harness ran the bound verification check; it passed")]
+        return ("The harness ran the verification check and it passed for " + ", ".join(verified) + "."
+                if verified else "")

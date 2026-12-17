@@ -32,7 +32,7 @@ EXTRACTION_PROMPT = (
 
 def auto_memory_enabled(env: dict[str, str] | None = None) -> bool:
     env = os.environ if env is None else env
-    return str(env.get("HORIZON_AUTO_MEMORY", "1")).strip().lower() not in {"0", "false", "off", "no"}
+    return str(env.get("HORIZON_AUTO_MEMORY", "0")).strip().lower() not in {"0", "false", "off", "no"}
 
 
 def _parse_item(entry: Any) -> dict[str, str] | None:

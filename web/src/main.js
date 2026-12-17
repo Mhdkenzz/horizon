@@ -12,11 +12,15 @@ const GOAL_SESSION_KEY = "horizon:goal-workflow";
 const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyPaged: false, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, runRefreshPending: new Set(), feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], memoriesLoaded: false, skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, lastTerminalRun: null, sharedSync: false, goalWorkflow: null, goalPostPending: false, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
+const memoryNames = ["MEMORY.md", "USER.md"];
+let memoryDocuments = [];
+const memoryDrafts = new Map();
+const memorySaving = new Set();
 // Motion bookkeeping: which messages, run steps and tabs were already on screen.
 const messageMotion = { thread: "", seen: new Set(), ready: false, direction: 0 };
 const activityMotion = { status: new Map() };
 const contextMotion = { tab: "" };
-const memoryDraft = { content: "", kind: "note", scope: "project", repositoryId: "", key: "", expires: "" };
+
 let selectionWrites = Promise.resolve();
 function writeSelection(id, navigationToken) {
   state.selectionWriteRevision += 1;
@@ -735,11 +739,12 @@ async function loadMemories(query = memoryQuery, { focusSearch = false } = {}) {
   memoryQuery = query;
   ui.contextBody.replaceChildren(el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading memory…"));
   try {
-    const [memories, repositories] = await Promise.all([
-      api.memories(query), api.repositories().catch(() => null),
+    const [memories, repositories, documents] = await Promise.all([
+      api.memories(query), api.repositories().catch(() => null), Promise.all(memoryNames.map(name => api.memoryDocument(name))),
     ]);
     if (requestId !== state.memoryRequest || state.contextTab !== "memory") return;
     if (repositories) memoryRepositories = repositories.repositories;
+    memoryDocuments = documents;
     state.memories = memories; state.memoriesLoaded = true; renderContext();
     if (focusSearch && !ui.context.inert) {
       const search = ui.contextBody.querySelector('input[type="search"]');
@@ -751,61 +756,47 @@ async function loadMemories(query = memoryQuery, { focusSearch = false } = {}) {
   }
 }
 function renderMemories() {
-  ui.contextBody.append(el("p", { class: "context-intro" }, "Save notes, facts, preferences, and decisions for future runs."));
-  const addForm = el("form", { class: "memory-form", id: "memory-form" });
-  const input = el("textarea", { rows: "2", placeholder: "Add something worth remembering…", "aria-label": "Memory content", required: true });
-  input.value = memoryDraft.content;
-  const kind = segmented("Memory type", ["note", "preference", "decision", "fact"].map(value => [value, value[0].toUpperCase() + value.slice(1)]), memoryDraft.kind);
-  kind.value = memoryDraft.kind;
-  const scope = segmented("Memory scope", [["project", "Project"], ["user", "Personal"]], memoryDraft.scope);
-  scope.value = memoryDraft.scope;
-  const repository = { value: "", disabled: false };  // The repository picker is gone; memories use the workspace default.
-  const key = el("input", { type: "text", maxlength: "160", placeholder: "Stable key (required for structured types)", "aria-label": "Stable memory key" });
-  key.value = memoryDraft.key;
-  const expires = el("input", { type: "datetime-local", "aria-label": "Fact expiry (optional)" });
-  expires.value = memoryDraft.expires;
-  const metadata = el("div", { class: "memory-form-fields" }, kind, scope, key, expires);
-  const syncFields = () => {
-    const structured = kind.value !== "note";
-    key.hidden = !structured;
-    key.required = structured;
-    expires.hidden = kind.value !== "fact";
-    repository.disabled = scope.value !== "project";
-    if (scope.value !== "project") { repository.value = ""; memoryDraft.repositoryId = ""; }
-  };
-  kind.addEventListener("change", syncFields); scope.addEventListener("change", syncFields); syncFields();
-  input.addEventListener("input", () => { memoryDraft.content = input.value; });
-  kind.addEventListener("change", () => { memoryDraft.kind = kind.value; });
-  scope.addEventListener("change", () => { memoryDraft.scope = scope.value; });
-  key.addEventListener("input", () => { memoryDraft.key = key.value; });
-  expires.addEventListener("input", () => { memoryDraft.expires = expires.value; });
-  const save = el("button", { class: "small-primary", type: "submit" }, icon("plus", 14), "Save memory");
-  addForm.append(input, metadata, el("div", { class: "memory-form-actions" }, el("span", { class: "memory-form-hint" }, "Fact check time is user-recorded at save; default expiry is one hour later."), save));
-  addForm.addEventListener("submit", async event => {
-    event.preventDefault(); const content = input.value.trim(); if (!content || save.disabled) return;
-    if (kind.value === "fact" && !window.confirm("Save this as a fact you checked?")) return;
-    const fields = { kind: kind.value };
-    if (kind.value !== "note" && key.value.trim()) fields.key = key.value.trim();
-    if (repository.value && scope.value === "project") fields.repository_id = repository.value;
-    if (kind.value === "fact" && expires.value) fields.expires_at = new Date(expires.value).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const submittedDraft = { ...memoryDraft };
-    save.disabled = true;
-    try {
-      await api.createMemory(content, scope.value, fields);
-      if (Object.entries(submittedDraft).every(([field, value]) => memoryDraft[field] === value)) {
-        Object.assign(memoryDraft, { content: "", kind: "note", scope: "project", repositoryId: "", key: "", expires: "" });
+  ui.contextBody.append(el("p", { class: "context-intro" }, "Edit short owner memory files. Changes apply when a new conversation first runs, not to existing snapshots."));
+  for (const document of memoryDocuments) {
+    const name = document.name;
+    const form = el("form", { class: "memory-form" });
+    const input = el("textarea", { rows: "4", maxlength: document.max_chars, "aria-label": name });
+    input.value = memoryDrafts.get(name) ?? document.content;
+    const save = el("button", { class: "small-primary", type: "submit" }, `Save ${name}`);
+    const sync = () => { save.disabled = memorySaving.has(name) || !memoryDrafts.has(name); };
+    input.addEventListener("input", () => {
+      const current = memoryDocuments.find(doc => doc.name === name);
+      if (input.value === current?.content) memoryDrafts.delete(name);
+      else memoryDrafts.set(name, input.value);
+      sync();
+    });
+    form.append(el("strong", {}, name), input, el("div", { class: "memory-form-actions" },
+      el("span", { class: "memory-form-hint" }, name === "USER.md" ? "Your preferences and background" : "Durable facts and conventions"), save));
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (memorySaving.has(name) || !memoryDrafts.has(name)) return;
+      const content = memoryDrafts.get(name);
+      memorySaving.add(name); sync();
+      try {
+        const updated = await api.saveMemoryDocument(name, content);
+        memoryDocuments = memoryDocuments.map(doc => doc.name === name ? updated : doc);
+        if (memoryDrafts.get(name) === content) memoryDrafts.delete(name);
+        showNotice(`Saved ${name}. Start a new conversation to use it.`);
+      } catch (error) { showNotice(`Could not save ${name}: ${error.message}`); }
+      finally {
+        memorySaving.delete(name);
+        if (state.contextTab === "memory" && !save.isConnected) renderContext();
+        sync();
       }
-      await loadMemories();
-    }
-    catch (error) { showNotice(`Could not save memory: ${error.message}`); }
-    finally { save.disabled = false; }
-  });
+    });
+    sync(); ui.contextBody.append(form);
+  }
   const search = el("form", { class: "memory-search" });
-  const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search current and older memories", "aria-label": "Search memory history" });
+  const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search read-only memory history", "aria-label": "Search memory history" });
   search.append(searchInput, el("button", { class: "text-action", type: "submit" }, "Search"));
   search.addEventListener("submit", event => { event.preventDefault(); void loadMemories(searchInput.value, { focusSearch: true }); });
-  ui.contextBody.append(addForm, search, el("div", { class: "memory-list-heading" }, memoryQuery ? `SEARCH RESULTS · ${state.memories.length}` : "SAVED MEMORIES"));
-  if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, "No memories saved yet.")));
+  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SQLITE HISTORY · READ-ONLY"), search);
+  if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, "No matching history.")));
   state.memories.forEach(memory => {
     const card = el("article", { class: "memory-card" });
     const content = el("p", { class: "memory-content" }, memory.content || "");
@@ -815,42 +806,7 @@ function renderMemories() {
     const source = automatic ? "Automatic verification" : memory.source ? `Source: ${memory.source}` : "";
     const checked = automatic ? "Check ran" : "User check recorded";
     const meta = el("div", { class: "memory-meta" }, el("span", {}, memory.kind || "note"), el("span", {}, memory.scope || "project"), repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null, memory.superseded_by ? el("span", {}, `Replaced by ${String(memory.superseded_by).slice(0, 8)}`) : null);
-    const actions = el("div", { class: "memory-actions" });
-    const edit = el("button", { class: "text-action", type: "button" }, "Edit");
-    const del = el("button", { class: "text-action danger-action", type: "button", "aria-label": "Delete memory" }, icon("trash", 13), "Delete");
-    edit.addEventListener("click", async () => {
-      const replacement = window.prompt("Edit memory", memory.content || "");
-      if (replacement == null || replacement.trim() === "") return;
-      try { await api.updateMemory(memory.id, replacement.trim()); await loadMemories(); } catch (error) { showNotice(`Could not update memory: ${error.message}`); }
-    });
-    del.addEventListener("click", async () => {
-      try { await api.deleteMemory(memory.id); await loadMemories(); } catch (error) { showNotice(`Could not delete memory: ${error.message}`); }
-    });
-    if (!memory.kind || memory.kind === "note") actions.append(edit);
-    if (!automatic && ["preference", "decision", "fact"].includes(memory.kind) && status !== "replaced") {
-      const isFact = memory.kind === "fact";
-      const replace = el("button", { class: "text-action", type: "button" }, isFact ? "Record new check" : "Replace");
-      replace.addEventListener("click", async () => {
-        if (replace.disabled) return;
-        const replacement = isFact
-          ? window.prompt("After rechecking the fact, enter what you confirmed.", memory.content)
-          : window.prompt(`Replace ${memory.kind}`, "");
-        if (replacement == null || !replacement.trim()) return;
-        const stableKey = memory.key || window.prompt(`Stable key for this ${memory.kind}`, "");
-        if (!stableKey?.trim()) return;
-        if (isFact && !window.confirm("Record the result of your new check now?")) return;
-        replace.disabled = true;
-        try {
-          await api.createMemory(replacement.trim(), memory.scope || "project", {
-            kind: memory.kind, key: stableKey.trim(), ...(memory.repository_id ? { repository_id: memory.repository_id } : {}), supersedes_id: memory.id,
-          });
-          await loadMemories();
-        } catch (error) { showNotice(`Could not ${isFact ? "record the check" : "replace memory"}: ${error.message}`); }
-        finally { replace.disabled = false; }
-      });
-      actions.append(replace);
-    }
-    actions.append(del); card.append(content, meta, actions); ui.contextBody.append(card);
+    card.append(content, meta); ui.contextBody.append(card);
   });
 }
 async function submitOutcome(outcome) {
