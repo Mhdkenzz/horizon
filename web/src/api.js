@@ -101,6 +101,10 @@ export const api = {
     const suffix = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
     return listFrom(await request(`/memories${suffix}`), "memories");
   },
+  async suggestions(status = "pending") {
+    return listFrom(await request(`/suggestions?status=${encodeURIComponent(status)}`), "suggestions");
+  },
+  decideSuggestion(id, decision) { return request(`/suggestions/${encodeURIComponent(id)}/${encodeURIComponent(decision)}`, { method: "POST", body: "{}" }); },
   memoryDocument(name) { return request(`/memory/documents/${encodeURIComponent(name)}`); },
   saveMemoryDocument(name, content) { return request(`/memory/documents/${encodeURIComponent(name)}`, {
     method: "PUT", body: JSON.stringify({ content }),

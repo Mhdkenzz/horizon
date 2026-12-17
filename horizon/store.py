@@ -191,6 +191,26 @@ class Store:
                     memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
                     repository_id TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS memory_sightings (
+                    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                    conversation_id TEXT NOT NULL,
+                    run_id TEXT,
+                    seen_at TEXT NOT NULL,
+                    PRIMARY KEY(memory_id, conversation_id)
+                );
+                CREATE TABLE IF NOT EXISTS suggestions (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK(kind IN ('memory_md','improvement')),
+                    text TEXT NOT NULL,
+                    memory_id TEXT,
+                    run_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','accepted','dismissed')),
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS suggestions_memory_once ON suggestions(kind, memory_id)
+                    WHERE memory_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS suggestions_status ON suggestions(status, created_at DESC);
                 CREATE TABLE IF NOT EXISTS episodes (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
@@ -1213,6 +1233,68 @@ class Store:
                              (replacement, previous, id))
             return bool(conn.execute("DELETE FROM memories WHERE id=?", (id,)).rowcount)
         return self._transaction(delete)
+
+    def record_memory_sighting(self, memory_id: str, conversation_id: str, run_id: str | None = None) -> int:
+        """Note that a memory came up again in a conversation; returns how many distinct conversations
+        have produced it (its first save counts as one when that conversation is known)."""
+        now = _now()
+
+        def record(conn):
+            if conn.execute("SELECT 1 FROM memories WHERE id=? AND superseded_by IS NULL", (memory_id,)).fetchone() is None:
+                return 0
+            conn.execute("INSERT OR IGNORE INTO memory_sightings VALUES (?,?,?,?)",
+                         (memory_id, conversation_id, run_id, now))
+            return conn.execute("SELECT COUNT(*) FROM memory_sightings WHERE memory_id=?", (memory_id,)).fetchone()[0]
+        return self._transaction(record)
+
+    def add_suggestion(self, kind: str, text: str, *, memory_id: str | None = None,
+                       run_id: str | None = None) -> dict[str, Any] | None:
+        """Save a pending suggestion for the owner. A memory is suggested for MEMORY.md at most once,
+        whatever the owner decided; returns None when it already was."""
+        if kind not in {"memory_md", "improvement"}:
+            raise ValueError("Invalid suggestion kind")
+        if not isinstance(text, str) or not text.strip() or len(text) > 1_000:
+            raise ValueError("Suggestion text must be 1 to 1000 characters")
+        item = {"id": str(uuid.uuid4()), "kind": kind, "text": text.strip(), "memory_id": memory_id,
+                "run_id": run_id, "status": "pending", "created_at": _now(), "decided_at": None}
+
+        def add(conn):
+            try:
+                conn.execute("INSERT INTO suggestions VALUES (:id,:kind,:text,:memory_id,:run_id,:status,"
+                             ":created_at,:decided_at)", item)
+            except sqlite3.IntegrityError:
+                return None
+            return item
+        return self._transaction(add)
+
+    def suggestions(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        with self._connection() as c:
+            if status:
+                rows = c.execute("SELECT * FROM suggestions WHERE status=? ORDER BY created_at DESC,id LIMIT ?",
+                                 (status, limit))
+            else:
+                rows = c.execute("SELECT * FROM suggestions ORDER BY created_at DESC,id LIMIT ?", (limit,))
+            return [dict(row) for row in rows]
+
+    def suggestion(self, suggestion_id: str) -> dict[str, Any] | None:
+        with self._connection() as c:
+            return self._dict(c.execute("SELECT * FROM suggestions WHERE id=?", (suggestion_id,)).fetchone())
+
+    def decide_suggestion(self, suggestion_id: str, status: str) -> dict[str, Any] | None:
+        """Move a pending suggestion to accepted or dismissed once. Returns the row, or None when it is
+        missing or already decided."""
+        if status not in {"accepted", "dismissed"}:
+            raise ValueError("Invalid suggestion decision")
+        now = _now()
+
+        def decide(conn):
+            changed = conn.execute("UPDATE suggestions SET status=?,decided_at=? WHERE id=? AND status='pending'",
+                                   (status, now, suggestion_id)).rowcount
+            if not changed:
+                return None
+            return dict(conn.execute("SELECT * FROM suggestions WHERE id=?", (suggestion_id,)).fetchone())
+        return self._transaction(decide)
 
     def record_episode(self, run_id: str, conversation_id: str, goal: str, result: str) -> dict[str, Any] | None:
         """Save one completed-run learning record, returning the existing row on retries."""

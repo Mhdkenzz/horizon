@@ -140,8 +140,9 @@ class PromptAssembly:
 
     async def _context(self, run_id, messages, config, provider=None, tools=None):
         measure = getattr(provider, "prompt_size", None)
+        recall = self._run_recall.get(run_id, "") if hasattr(self, "_run_recall") else ""
         if not self.ledger:
-            return _bound_protocol_messages(messages, measure=measure)
+            return _bound_protocol_messages(messages, status=recall.lstrip("\n"), measure=measure)
         policy = config["_policy"]
         inputs = self.ledger.inputs(run_id) or {}
         task = (self.workspaces.task(inputs["task_id"])
@@ -209,6 +210,8 @@ class PromptAssembly:
         if fresh_memories:
             status += ("\nPrior repository check reference (reverify against repository state; never use as "
                        "verification evidence): " + encode(fresh_memories)[:4_000])
+        if recall:
+            status += recall
         reserved = len(encode(tools)) if tools else 0
         return _bound_protocol_messages(messages, self._context_budget(run_id, config, provider, reserved),
                                         status=status, measure=measure)

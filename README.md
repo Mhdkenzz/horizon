@@ -75,7 +75,16 @@ The web and CLI history views still search historical SQLite memory by keyword, 
 
 For coding tasks, Horizon runs the configured verification command automatically when the task lacks a fresh result for that command and Git revision. A completed check on a clean, matching revision saves a project fact with its outcome, expiry, and tool receipt. Timeouts, sandbox startup failures, and checks on modified worktrees are recorded in the task ledger.
 
-A run starts with its conversation context and open commitments. It does not retrieve legacy SQLite memory rows, expose the old `remember_memory` tool, or extract memories after a reply. Fresh repository-check references still come from their verification receipts, not legacy memory search.
+### Automatic memory
+
+`MEMORY.md` and `USER.md` are always loaded and only you edit them. Beside them, Horizon keeps short facts it learns from chats in SQLite:
+
+- **Extraction.** After a completed run, one extra model call reads only your own message and saves up to five one-line preferences, decisions or facts. Each must be supported by your words. Secrets, links and commands are refused. A conversation that ever used a web tool saves nothing.
+- **Recall by search.** A new message searches these facts (keywords, plus embeddings when Ollama serves `nomic-embed-text`). Only clearly related ones are added to that turn as unverified reference data; a short message such as "thanks" recalls nothing. `MEMORY.md` and `USER.md` win on conflict.
+- **Corrections.** A newer fact replaces the one it contradicts in the same scope: the same topic, a reversed "X over Y", or the same statement negated. The old row stays in history as replaced.
+- **Suggestions, never auto-applied.** A fact extracted in three different conversations is suggested for `MEMORY.md`. After a run that used tools, a post-task check may post "Noticed … Suggest …". Both wait under **Workspace → Memory → Suggestions** (or `GET /api/suggestions`) until you accept or dismiss them. Accepting a `MEMORY.md` suggestion appends one line if it fits in the 2,000-character limit.
+
+Set `HORIZON_AUTO_MEMORY=0` to turn off extraction and recall, and `HORIZON_POST_TASK_CHECK=0` to turn off the post-task check. Evaluation runs keep both off. The old `remember_memory` tool stays retired, and the memory write endpoints still return 410. Fresh repository-check references still come from their verification receipts.
 
 Past-chat search is separate from owner memory. Use `horizon send 'Find our umbrella decision' --past-chat-search`, or add `"past_chat_search": {}` to the run request to enable just the current conversation. Only a request that passes the existing local owner gate can opt into `"past_chat_search": {"scope": "user"}` (CLI: `--past-chat-search=user`). This scope is limited to personal chats and excludes archived, coding, and agent-room threads. No scope is granted by the message text; resuming requires the option again. Search returns at most five short user or assistant excerpts from before the invocation, never tool history.
 

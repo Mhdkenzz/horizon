@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import ade_api
 from .coding import Workspaces, git
+from .embeddings import default_embedder
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
@@ -178,7 +179,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
     terminal = os.environ.get("HORIZON_ALLOW_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
-    store = Store(database)
+    store = Store(database, embedder=default_embedder())
     ledger = Ledger(store)
     monitor = AgentMonitor(store)
     worktrees_root = database.resolve().parent / "worktrees"
@@ -945,6 +946,47 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         except OSError:
             raise HTTPException(503, "Could not save owner memory document") from None
         return await asyncio.to_thread(get_memory_document, name)
+
+    suggestion_lock = asyncio.Lock()
+
+    @app.get("/api/suggestions")
+    def list_suggestions(status: str | None = Query(None, pattern="^(pending|accepted|dismissed)$"),
+                         limit: int = Query(100, ge=1, le=500)):
+        return {"suggestions": store.suggestions(status, limit)}
+
+    @app.post("/api/suggestions/{suggestion_id}/{decision}")
+    async def decide_suggestion(suggestion_id: str, decision: str, request: Request):
+        """Accepting a MEMORY.md suggestion appends its line to MEMORY.md; accepting an improvement only
+        records that the owner saw it. Nothing is ever applied without this call."""
+        _write_guard(request)
+        if decision not in {"accept", "dismiss"}:
+            raise HTTPException(404, "Unknown decision")
+        suggestion_id = _valid_id(suggestion_id)
+        async with suggestion_lock:
+            item = await asyncio.to_thread(store.suggestion, suggestion_id)
+            if item is None:
+                raise HTTPException(404, "Suggestion not found")
+            if item["status"] != "pending":
+                raise HTTPException(409, f"Suggestion is already {item['status']}")
+            if decision == "accept" and item["kind"] == "memory_md":
+                if store.owner_root is None:
+                    raise HTTPException(409, "MEMORY.md is unavailable for this store")
+                line = "- " + " ".join(item["text"].split())
+                current = await asyncio.to_thread(read_owner_document, store.owner_root, "MEMORY.md")
+                if line not in current.splitlines():
+                    updated = (current.rstrip("\n") + "\n" if current.strip() else "") + line + "\n"
+                    if len(updated) > DOCUMENT_LIMIT:
+                        raise HTTPException(409, f"MEMORY.md would exceed {DOCUMENT_LIMIT} characters; "
+                                                 "trim it first, then accept again")
+                    try:
+                        await asyncio.to_thread(write_owner_document, store.owner_root, "MEMORY.md", updated)
+                    except (ValueError, OSError):
+                        raise HTTPException(503, "Could not save MEMORY.md") from None
+            decided = await asyncio.to_thread(store.decide_suggestion, suggestion_id,
+                                              "accepted" if decision == "accept" else "dismissed")
+            if decided is None:
+                raise HTTPException(409, "Suggestion was decided meanwhile")
+            return {"suggestion": decided}
 
     @app.get("/api/files")
     async def list_files(path: str = "."):
