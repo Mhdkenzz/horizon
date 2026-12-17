@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import subprocess
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -26,6 +27,7 @@ from .embeddings import default_embedder
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
+from .errors import RunBusyError
 from .store import Store, skill_hash
 from .tools import Toolbox
 
@@ -78,9 +80,10 @@ def _memory_timestamp(value: Any, field: str) -> str:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             raise ValueError
-    except ValueError:
+        parsed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         raise HTTPException(422, f"{field} must be an ISO 8601 timestamp with a timezone") from None
-    return parsed.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return parsed.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 async def _body(request: Request) -> dict[str, Any]:
@@ -100,12 +103,31 @@ async def _body(request: Request) -> dict[str, Any]:
             raise HTTPException(413, "Request body too large")
         chunks.append(chunk)
     data = b"".join(chunks)
+
+    def reject_constant(value):
+        raise ValueError(f"Invalid JSON constant: {value}")
+
     try:
-        result = json.loads(data)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        result = json.loads(data, parse_constant=reject_constant)
+    except RecursionError:
+        raise HTTPException(422, "JSON body is nested too deeply") from None
+    except (ValueError, UnicodeDecodeError):
         raise HTTPException(400, "Invalid JSON") from None
     if not isinstance(result, dict):
         raise HTTPException(400, "JSON body must be an object")
+    pending = [result]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise HTTPException(422, "JSON strings must not contain lone surrogates") from None
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
     return result
 
 
@@ -227,17 +249,19 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if lease_task:
             lease_task.cancel()
         await asyncio.gather(monitor_task, *([lease_task] if lease_task else []), return_exceptions=True)
-        if runtime is not None:
-            tasks = list(getattr(runtime, "tasks", {}).values())
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if hasattr(runtime, "close"):
-                await runtime.close()
-        if codex:
-            await codex.close()
+        try:
+            if runtime is not None:
+                tasks = list(getattr(runtime, "tasks", {}).values())
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if hasattr(runtime, "close"):
+                    await runtime.close()
+        finally:
+            if codex:
+                await codex.close()
 
     app = FastAPI(title="Horizon", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.toolbox = store, toolbox
@@ -443,6 +467,37 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         ledger.set_conversation_model(conversation_id, choice)
         return choice
 
+    @app.post("/api/conversations/{conversation_id}/runs/validate")
+    async def validate_run_inputs(conversation_id: str, request: Request):
+        """Validate a coding-run payload before the CLI reserves a worktree for it."""
+        _write_guard(request)
+        ident = _valid_id(conversation_id)
+        conversation = store.get_conversation(ident)
+        if conversation is None:
+            raise HTTPException(404, "Conversation not found")
+        if conversation.get("agents"):
+            raise HTTPException(422, "Saved agent conversations cannot use coding tasks")
+        if runtime is None:
+            raise HTTPException(503, "Runtime is unavailable")
+        data = await _body(request)
+        content = data.get("content")
+        if not isinstance(content, str) or not content.strip() or len(content) > MAX_TEXT_CHARS:
+            raise HTTPException(422, "content must be non-empty and at most 100000 characters")
+        if data.get("mode", "coding") != "coding":
+            raise HTTPException(422, "Coding run validation requires mode 'coding'")
+        provider_id, model = data.get("provider"), data.get("model")
+        if provider_id is not None and (not isinstance(provider_id, str) or provider_id not in provider_ids):
+            raise HTTPException(422, "Invalid provider")
+        if model is not None and (not isinstance(model, str) or not model or len(model) > 300):
+            raise HTTPException(422, "Invalid model")
+        if data.get("task_id") is not None:
+            raise HTTPException(422, "Do not provide a task_id during preflight validation")
+        try:
+            ade_api.run_config({**data, "mode": "coding"}, store)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(422, str(exc) or "Invalid run request") from None
+        return {"valid": True}
+
     @app.post("/api/conversations/{conversation_id}/runs")
     async def start_run(conversation_id: str, request: Request):
         _write_guard(request)
@@ -524,15 +579,21 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 selected_provider = ((config.get("provider") or provider_id) if members else
                                      (provider_id or config.get("provider"))
                                      or thread_choice.get("provider") or workspace_choice.get("provider"))
-                selected_model = (config.get("model") or None) if members else (model or config.get("model"))
+                selected_model = ((config.get("model") or None) if members else
+                                  (model or (config.get("model") if provider_id is None
+                                             or config.get("provider") == selected_provider else None)))
                 if len(members) > 1:
                     needs_fallback = any(not profile.get("provider") for profile in profiles)
                     if needs_fallback:
-                        fallback_provider = selected_provider or (registry.get_profile().get("id") if registry else None)
-                        fallback_model = model if provider_id in (None, fallback_provider) else None
+                        fallback_provider = provider_id or config.get("provider") or workspace_choice.get("provider")
+                        if not fallback_provider and registry:
+                            fallback_provider = registry.get_profile().get("id")
+                        fallback_model = model if model and provider_id in (None, fallback_provider) else None
+                        if not fallback_model and config.get("provider") == fallback_provider:
+                            fallback_model = config.get("model")
                         if not fallback_model:
-                            fallback_model = next((choice["model"] for choice in (thread_choice, workspace_choice)
-                                                   if choice.get("provider") == fallback_provider and choice.get("model")), None)
+                            fallback_model = (workspace_choice.get("model")
+                                              if workspace_choice.get("provider") == fallback_provider else None)
                         config["member_fallback"] = {"provider": fallback_provider, "model": fallback_model}
                     # Group members keep their own provider/model. Pick an explicitly
                     # configured member for run-level planning so an unrelated global
@@ -568,8 +629,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                                        provider_id=provider_id, **request_options)
             if hasattr(result, "__await__"):
                 result = await result
-        except RuntimeError:
+        except RunBusyError:
             raise HTTPException(409, "A run is already active for this conversation") from None
+        except ProviderError as exc:
+            raise HTTPException(503, str(exc)) from None
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, str(exc) or "Invalid run request") from None
         except HTTPException:
@@ -830,7 +893,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     record = next((repo_row for repo_row in workspaces.repositories() if repo_row["id"] == repo), None)
                     try:
                         revisions[repo] = git(record["path"], "rev-parse", "--verify", "HEAD").strip() if record else None
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
                         revisions[repo] = None
                 if not item.get("repo_revision"):
                     item["stale"], item["stale_reason"] = True, "unknown_revision"
@@ -921,7 +984,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                         raise HTTPException(422, "Commit source repository changes before recording a repository fact")
                 except HTTPException:
                     raise
-                except (OSError, ValueError):
+                except (OSError, ValueError, subprocess.TimeoutExpired):
                     raise HTTPException(422, "Could not resolve repository HEAD for fact") from None
         supersedes_id = _valid_id(body["supersedes_id"]) if body.get("supersedes_id") else None
         try:

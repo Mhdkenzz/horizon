@@ -132,6 +132,28 @@ def test_text_tool_calls_are_recovered(content, expected, rest):
     assert remaining == rest and all(call["type"] == "function" and call["id"] for call in calls)
 
 
+def test_text_tool_call_parser_bounds_and_handles_deep_json():
+    nested = "[" * 5_000 + "0" + "]" * 5_000
+    assert parse_text_tool_calls(nested, TOOLS) == ([], nested)
+    oversized = '{"name":"read_file","arguments":{}}' + " " * 100_000
+    assert parse_text_tool_calls(oversized, TOOLS) == ([], oversized)
+
+
+def test_text_tool_call_parser_keeps_calls_inside_invalid_or_truncated_lists():
+    call = '{"name": "read_file", "arguments": {"path": "a"}}'
+    for content in ("[" + call + ",]", "[" + call):
+        calls, _ = parse_text_tool_calls(content, TOOLS)
+        assert [item["function"]["name"] for item in calls] == ["read_file"]
+
+
+def test_text_tool_call_parser_is_linear_on_malformed_input():
+    import time
+    started = time.monotonic()
+    for content in ("[1," * 33_000 + "x", '[{"a":' * 16_000 + "x", "[" * 99_000, "{" * 99_000):
+        parse_text_tool_calls(content, TOOLS)
+    assert time.monotonic() - started < 5
+
+
 @pytest.mark.parametrize("content", [
     "Done. The fix is in calc.py.",
     'The config looks like {"name": "read_file", "arguments": {"path": "x"}} in the docs.',  # JSON inside prose.
@@ -174,6 +196,18 @@ def test_tagged_array_envelope_recovers_only_call_objects():
     calls, remaining = parse_text_tool_calls(content, TOOLS)
     assert [json.loads(call["function"]["arguments"]) for call in calls] == [{"path": "a"}, {"path": "b"}]
     assert remaining == ""
+
+
+def test_text_mutations_require_one_clean_envelope():
+    tools = {"read_file", "write_file"}
+    mutating = {"write_file"}
+    clean = '<tool_call>{"name":"write_file","arguments":{"path":"x","content":"y"}}</tool_call>'
+    prose = 'I will create the file now.\n' + clean
+    salvaged = '[{"name":"write_file","arguments":{"path":"x","content":"y"}},]'
+    calls, _ = parse_text_tool_calls(clean, tools, mutating_tools=mutating)
+    assert [call["function"]["name"] for call in calls] == ["write_file"]
+    assert parse_text_tool_calls(prose, tools, mutating_tools=mutating) == ([], prose)
+    assert parse_text_tool_calls(salvaged, tools, mutating_tools=mutating) == ([], salvaged)
 
 
 def test_tagged_unexposed_tool_call_is_inert():
@@ -447,6 +481,21 @@ def test_structured_call_after_long_prose_is_kept(tmp_path):
         await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
     asyncio.run(go())
     assert (tmp_path / "chat" / "s.txt").read_text() == "ok"
+
+
+def test_text_tool_calls_mixed_with_prose_never_dispatch_and_salvage_is_read_only():
+    read = '{"name": "read_file", "arguments": {"path": "a"}}'
+    write = '{"name": "write_file", "arguments": {"path": "a", "content": "x"}}'
+    tools = set(TOOLS) | {"write_file"}
+    # Prose between or after objects: an answer, not a call.
+    assert parse_text_tool_calls(read + " then I would run " + write, tools, mutating_tools={"write_file"})[0] == []
+    assert parse_text_tool_calls(read + " and that is all", tools, mutating_tools={"write_file"})[0] == []
+    # One complete envelope may mutate.
+    calls, _ = parse_text_tool_calls(write, tools, mutating_tools={"write_file"})
+    assert [call["function"]["name"] for call in calls] == ["write_file"]
+    # Salvaged (not one complete JSON value) keeps only read-only calls.
+    calls, _ = parse_text_tool_calls("[" + read + ", " + write + ",]", tools, mutating_tools={"write_file"})
+    assert [call["function"]["name"] for call in calls] == ["read_file"]
 
 
 # --- Ollama streaming ---

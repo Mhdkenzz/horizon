@@ -180,8 +180,15 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     return request;
   }
 
-  // Runs always use the chat workspace; there is no repository to choose.
-  async function prepare() {
+  async function prepare(mode, parentRunId = id) {
+    if (mode === "coding") {
+      if (!parentRunId) throw new Error("This coding conversation has no task-bound run to continue.");
+      const current = detail?.run?.id === parentRunId ? detail : await api.run(parentRunId);
+      if (current.run?.mode !== "coding" || !current.inputs?.task_id) {
+        throw new Error("The latest run is not bound to a coding task.");
+      }
+      return { task_id: current.inputs.task_id, parent_id: parentRunId };
+    }
     return draft.agent ? { agent: draft.agent } : {};
   }
 

@@ -6,33 +6,10 @@ import json
 import re
 from typing import Any
 
+from .redaction import is_secret_key as _is_secret_key
+from .redaction import sanitize_json_value as _sanitize_json_value
+from .redaction import sanitize_text as _sanitize_text
 
-_SECRET_KEY = re.compile(
-    r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|"
-    r"authorization|auth|password|passwd|secret|credential|client[_-]?secret|"
-    r"private[_-]?key|session[_-]?token|cookie)(?:$|[_-])"
-)
-_SECRET_PATTERNS = (
-    re.compile(r"(?i)\bAuthorization\s*[:=]\s*Bearer\s+[A-Za-z0-9._~+/-]+=*"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}"),
-    re.compile(r"(?i)(?P<prefix>[\"']?(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
-    re.compile(r"\b(?:sk|pk|rk)[_-](?:live[_-])?[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-)
-
-
-def _is_secret_key(value: str) -> bool:
-    normalized = value.strip("\"'").lower()
-    if _SECRET_KEY.search(normalized):
-        return True
-    for suffix in ("api_key", "apikey", "access_token", "refresh_token", "id_token",
-                   "authorization", "auth", "password", "passwd", "secret", "credential",
-                   "client_secret", "private_key", "session_token", "cookie"):
-        if normalized.endswith("_" + suffix) or normalized.endswith("-" + suffix):
-            return True
-    return False
 _SAFE_PATH = re.compile(
     r"(?:/|\.{1,2}/)?[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*"
 )
@@ -81,9 +58,11 @@ def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
             starts[call_id] = data
         elif kind == "tool_result" and call_id and call_id not in seen:
             seen.add(call_id)
-            start = starts.get(call_id, {})
+            start = starts.get(call_id)
             result = data.get("result")
-            if not isinstance(result, dict) or result.get("error"):
+            if (start is None or data.get("status") != "done" or not isinstance(result, dict)
+                    or result.get("error") or result.get("timed_out") or result.get("outcome_unknown")
+                    or ("returncode" in result and result.get("returncode") != 0)):
                 continue
             arguments = start.get("arguments")
             if _contains_credentials(arguments) or _contains_credentials(result):
@@ -139,64 +118,6 @@ def _contains_credentials(value: Any) -> bool:
     if isinstance(value, str):
         return _sanitize_text(value) != value
     return False
-
-
-def _sanitize_text(value: str, depth: int = 0) -> str:
-    if depth > 20:
-        return "[redacted nested content]"
-    stripped = value.lstrip()
-    if stripped.startswith(("{", "[")):
-        try:
-            parsed = json.loads(value)
-        except (json.JSONDecodeError, TypeError):
-            pass
-        else:
-            return json.dumps(_sanitize_json_value(parsed, depth + 1), ensure_ascii=False)
-    text = value
-    for pattern in _SECRET_PATTERNS:
-        if "prefix" not in pattern.groupindex:
-            text = pattern.sub("[redacted]", text)
-            continue
-
-        def replace(match: re.Match) -> str:
-            prefix, key, raw_value = match.group("prefix", "key", "value")
-            if _is_secret_key(key):
-                return prefix + "\"[redacted]\""
-            if raw_value.startswith('"'):
-                try:
-                    decoded = json.loads(raw_value)
-                except (json.JSONDecodeError, TypeError):
-                    return match.group(0)
-                sanitized = _sanitize_text(decoded, depth + 1)
-                return prefix + (json.dumps(sanitized, ensure_ascii=False)
-                                 if sanitized != decoded else raw_value)
-            if raw_value.startswith("'") and len(raw_value) >= 2:
-                inner = raw_value[1:-1]
-                sanitized = _sanitize_text(inner, depth + 1)
-                if sanitized != inner:
-                    escaped = sanitized.replace("\\", "\\\\").replace("'", "\\'")
-                    return prefix + "'" + escaped + "'"
-                return match.group(0)
-            return prefix + _sanitize_text(raw_value, depth + 1)
-
-        text = pattern.sub(replace, text)
-    return text
-
-
-def _sanitize_json_value(value: Any, depth: int) -> Any:
-    if depth > 20:
-        return "[redacted nested content]"
-    if isinstance(value, dict):
-        return {
-            key: ("[redacted]" if _is_secret_key(str(key))
-                  else _sanitize_json_value(item, depth + 1))
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_sanitize_json_value(item, depth + 1) for item in value]
-    if isinstance(value, str):
-        return _sanitize_text(value, depth + 1)
-    return value
 
 
 def _clean(value: Any, limit: int) -> str:

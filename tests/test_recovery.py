@@ -386,6 +386,30 @@ def test_run_history_and_export_cover_the_whole_lineage(tmp_path):
         assert client.get("/api/conversations/not-a-uuid/runs").status_code == 400
 
 
+def test_run_export_includes_redacted_artifacts_and_flags_size_omissions(tmp_path, monkeypatch):
+    app = application(tmp_path, ScriptedProvider(lambda *_: text("finished")))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        ledger = app.state.ledger
+        run = ledger.start(conversation, "ollama", "test-model", "chat", "inspect", {})["id"]
+        step = ledger.begin_step(run, "tool", "run_command", None, {"command": "diagnose"})
+        ledger.finish_step(step, "succeeded", {"artifact": True}, artifact={
+            "stdout": "full diagnostic output", "api_key": "abcdefghijklmnop1234"})
+        ledger.finish(run, "completed")
+
+        exported = client.get(f"/api/runs/{run}/export").json()["lineage"][0]
+        artifact = exported["artifacts"][step]
+        assert artifact["stdout"] == "full diagnostic output"
+        assert artifact["api_key"] == "[redacted]"
+        assert "artifacts_omitted" not in exported
+
+        monkeypatch.setattr("horizon.ade_api.MAX_EXPORT_ARTIFACT_BYTES", 1)
+        limited = client.get(f"/api/runs/{run}/export").json()["lineage"][0]
+        assert step not in limited["artifacts"]
+        assert limited["artifacts_omitted"] == {
+            "step_ids": [step], "reason": "size_limit", "limit_bytes": 1}
+
+
 def test_a_late_step_result_cannot_overwrite_a_persons_resolution(tmp_path):
     from horizon.ledger import RunInactive
     store, ledger, run, step = interrupted_run_with_unknown_write(tmp_path)
@@ -532,6 +556,53 @@ def test_cleanup_removes_only_old_decided_worktrees_and_keeps_data(tmp_path, rep
     assert workspaces.cleanup(7)["removed"] == []
     with pytest.raises(ValueError):
         workspaces.cleanup(-1)
+
+
+def test_cleanup_archives_raw_diff_bytes_and_checks_against_base(tmp_path, repo):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    task = workspaces.create(repository)
+    worktree = Path(task["path"])
+    (worktree / "calc.py").write_bytes(b"def add(a, b):\r\n    return a + b  # \xff\r\n")
+    (worktree / "untracked.bin").write_bytes(b"untracked\x00\r\n\xff")
+    workspaces.decide(task["id"], "discarded")
+    _age(task, 30)
+
+    report = workspaces.cleanup(7)
+    archive = (tmp_path / "isolated" / "archive" / f"{task['id']}.patch").read_bytes()
+    assert task["id"] in report["archived"] and task["id"] in report["removed"]
+    assert b"\xff" in archive and b"\r\n" in archive
+    assert b"diff --git a/untracked.bin b/untracked.bin" in archive
+    assert not worktree.exists()
+
+
+def test_cleanup_keeps_worktree_and_reports_archive_verification_failure(tmp_path, repo, monkeypatch):
+    import horizon.coding as coding_module
+
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    repository = workspaces.register(repo)["id"]
+    task = workspaces.create(repository)
+    worktree = Path(task["path"])
+    (worktree / "calc.py").write_text("changed\n", encoding="utf-8")
+    workspaces.decide(task["id"], "discarded")
+    _age(task, 30)
+    original_git = coding_module.git
+
+    def fail_verification(path, *args, **kwargs):
+        if args and args[0] == "apply":
+            raise ValueError("archive verification failed")
+        return original_git(path, *args, **kwargs)
+
+    monkeypatch.setattr(coding_module, "git", fail_verification)
+    report = workspaces.cleanup(7)
+    assert task["id"] not in report["removed"]
+    assert any(item["task_id"] == task["id"] and "archive verification failed" in item["error"]
+               for item in report["errors"])
+    assert worktree.exists()
 
 
 def test_discard_requires_confirmation_over_api(tmp_path, repo):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -15,7 +16,8 @@ from .runtime import _sanitize_json_value
 from .monitoring import validate_monitor_config
 
 
-CLEARABLE = ("instructions", "sources", "scan_interval_minutes", "allow_web")
+CLEARABLE = ("instructions", "provider", "model", "sources", "scan_interval_minutes", "allow_web")
+MAX_EXPORT_ARTIFACT_BYTES = 5_000_000
 
 
 def _merge_budgets(saved, new):
@@ -240,9 +242,19 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         from .runtime import AGENT_ROLES
         profiles = rows("SELECT * FROM agent_profiles ORDER BY name")
         statuses = monitor.statuses() if monitor else {}
-        return {"agents": [{**row, "config": json.loads(row["config"]),
-                            **({"monitor": statuses.get(row["name"])} if monitor else {})}
-                           for row in profiles],
+        rendered = []
+        for row in profiles:
+            try:
+                config = json.loads(row["config"])
+            except (ValueError, TypeError):
+                config = {}
+                status = {"status": "error", "last_checked_at": None,
+                          "error": "Invalid stored agent configuration"}
+            else:
+                status = statuses.get(row["name"])
+            rendered.append({**row, "config": config,
+                             **({"monitor": status} if monitor else {})})
+        return {"agents": rendered,
                 "sources": monitor.source_availability() if monitor else {},
                 "room_roles": [{"name": name, "instructions": text} for name, text in AGENT_ROLES]}
 
@@ -267,7 +279,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
                         config[key] = value
                 if isinstance(saved.get("budgets"), dict) and isinstance(config.get("budgets"), dict):
                     config["budgets"] = _merge_budgets(saved["budgets"], config["budgets"])
-                validate_monitor_config(config)
+            validate_monitor_config(config)
             conn.execute("INSERT INTO agent_profiles VALUES (?,?) ON CONFLICT(name) DO UPDATE SET config=excluded.config",
                          (name, encode(config)))
         try:
@@ -284,10 +296,16 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         return {"deleted": True}
 
     @app.get("/api/runs/{run_id}")
-    async def run_detail(run_id: str):
-        detail = ledger.detail(valid_id(run_id))
+    def run_detail(run_id: str):
+        ident = valid_id(run_id)
+        detail = ledger.detail(ident)
         if detail is None:
             raise HTTPException(404, "Run not found")
+        final = next((event["data"] for event in reversed(store.events(ident, kind="message"))
+                      if event["data"].get("role") == "assistant"
+                      and isinstance(event["data"].get("content"), str)), None)
+        detail["final_result"] = ({"role": "assistant", "content": final["content"],
+                                   "has_tool_calls": bool(final.get("tool_calls"))} if final else None)
         return detail
 
     @app.get("/api/runs/{run_id}/artifacts/{step_id}")
@@ -302,6 +320,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         guard(request)
         try:
             run_id = valid_id(run_id)
+            if store.get_run(run_id) is None:
+                raise HTTPException(404, "Run not found")
             saved = (ledger.inputs(run_id) or {}).get("config") or {}
             name = saved.get("agent_profile") or saved.get("bound_agent")
             profile = load_agent(store, name) if name else None
@@ -319,11 +339,13 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
                 run_id, read_only=bool(profile) and profile.get("allow_writes") is False,
                 web_off=bool(profile) and profile.get("allow_web") is False,
                 member_profiles=members)}
+        except HTTPException:
+            raise
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from None
 
     @app.get("/api/conversations/{conversation_id}/runs")
-    async def conversation_runs(conversation_id: str, limit: int = 50):
+    def conversation_runs(conversation_id: str, limit: int = 50):
         conversation_id = valid_id(conversation_id)
         if store.get_conversation(conversation_id) is None:
             raise HTTPException(404, "Conversation not found")
@@ -346,9 +368,29 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(404, "Run not found")
         # Goals and command arguments are stored verbatim; anything shaped like a credential is redacted.
         def build():
-            return json.dumps(_sanitize_json_value({"format": "horizon-run-export/1", "lineage": [
-                {**ledger.detail(origin), "events": store.events(origin)} for origin in ledger.lineage(run_id)]},
-                0), ensure_ascii=False, default=str)
+            remaining = MAX_EXPORT_ARTIFACT_BYTES
+            lineage = []
+            for origin in ledger.lineage(run_id):
+                detail = ledger.detail(origin)
+                artifacts, omitted = {}, []
+                for step in detail["steps"]:
+                    artifact = ledger.artifact(origin, step["id"])
+                    if artifact is None:
+                        continue
+                    safe_artifact = _sanitize_json_value(artifact, 0)
+                    encoded = json.dumps(safe_artifact, ensure_ascii=False, default=str).encode("utf-8")
+                    if len(encoded) > remaining:
+                        omitted.append(step["id"])
+                        continue
+                    artifacts[step["id"]] = safe_artifact
+                    remaining -= len(encoded)
+                entry = {**detail, "events": store.events(origin), "artifacts": artifacts}
+                if omitted:
+                    entry["artifacts_omitted"] = {"step_ids": omitted, "reason": "size_limit",
+                                                  "limit_bytes": MAX_EXPORT_ARTIFACT_BYTES}
+                lineage.append(entry)
+            return json.dumps(_sanitize_json_value({"format": "horizon-run-export/1", "lineage": lineage}, 0),
+                              ensure_ascii=False, default=str)
         # Reading, redacting and encoding a long history happen off the event loop.
         return Response(await asyncio.to_thread(build), media_type="application/json")
 
@@ -359,13 +401,18 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         goal = data.get("content")
         if not isinstance(goal, str) or not goal.strip() or len(goal) > 100_000:
             raise HTTPException(422, "Provide the task text to plan")
+        provider_id, model = data.get("provider"), data.get("model")
+        if provider_id is not None and (not isinstance(provider_id, str) or len(provider_id) > 100):
+            raise HTTPException(422, "Invalid provider")
+        if model is not None and (not isinstance(model, str) or not model or len(model) > 300):
+            raise HTTPException(422, "Invalid model")
         try:
-            return await runtime.draft_criteria(goal, data.get("provider"), data.get("model"))
+            return await runtime.draft_criteria(goal, provider_id, model)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
     @app.get("/api/runs/{run_id}/coverage")
-    async def coverage(run_id: str):
+    def coverage(run_id: str):
         run_id = valid_id(run_id)
         if store.get_run(run_id) is None:
             raise HTTPException(404, "Run not found")
@@ -442,6 +489,12 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
         days = data.get("days", 7)
         if isinstance(days, bool) or not isinstance(days, (int, float)) or days < 0:
             raise HTTPException(422, "days must be a non-negative number")
+        try:
+            finite = math.isfinite(days)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise HTTPException(422, "days must be a finite non-negative number")
         return {"report": await git_action(workspaces.cleanup, days)}
 
     @app.post("/api/coding/tasks/{task_id}/decision")
