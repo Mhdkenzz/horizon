@@ -379,8 +379,8 @@ def test_light_mode_replaces_dark_mode_but_preserves_other_preferences(tmp_path,
     preference = {"kind": "preference", "scope": "user", **({"topic": topic} if topic else {})}
     [dark] = store_auto_memories(store, [{**preference, "text": "Likes dark mode"}],
                                user_text="I like dark mode.")
-    [editor] = store_auto_memories(store, [{**preference, "text": "Likes dark mode in the editor"}],
-                                 user_text="I like dark mode in the editor.")
+    [editor] = store_auto_memories(store, [{**preference, "text": "Likes dark mode for editing"}],
+                                 user_text="I like dark mode for editing.")
     [light] = store_auto_memories(store, [{**preference, "text": "Prefers light mode"}],
                                 user_text="I now prefer light mode.")
     rows = {row["id"]: row for row in store.list_memories()}
