@@ -1138,20 +1138,15 @@ async function openConversation(id, publishSelection = false, preloadedData = nu
     tasks.load(state.latestRun);
     state.mode = members.length > 1 ? "room" : normalizeRunMode(latest?.mode ?? data.conversation?.mode);
     if (state.view === "agents" && !state.agentsLoaded) void loadAgents();
-    if (latest && ["queued", "pending", "running", "started", "in_progress"].includes(String(latest.status ?? "").toLowerCase())) {
+    const latestKind = runStatusKind(latest?.status);
+    if (latest && latestKind === "active") {
       reconnectRun(latest, { messageCursor: data.historyEventCursor });
-    } else if (latest && ["incomplete", "interrupted", "abandoned", "failed", "cancelled", "canceled", "completed", "complete", "succeeded"].includes(String(latest.status ?? "").toLowerCase())) {
+    } else if (latest && latestKind !== "unknown") {
       const status = String(latest.status).toLowerCase();
       const completedRunId = latest.id ?? latest.run_id;
-      state.completedRun = ["completed", "complete", "succeeded"].includes(status) && completedRunId ? { id: completedRunId } : null;
-      if (state.completedRun?.id) api.runEpisode(completedRunId).then(episode => {
-        if (navigationToken === state.navigationToken && state.completedRun?.id === completedRunId && episode.outcome !== "unrated") {
-          state.completedRun.outcome = episode.outcome; renderActivity();
-        }
-      }).catch(() => {});
-      const failed = ["failed", "incomplete", "interrupted", "abandoned"].includes(status);
-      const stopped = status === "cancelled" || status === "canceled";
-      state.activity = { title: failed ? "Run did not complete" : stopped ? "Run stopped" : "Last run completed", detail: failed ? latest.error || "The previous run ended before it completed." : stopped ? "The previous run was cancelled." : "The previous run completed.", status: failed ? "failed" : "done" };
+      state.completedRun = latestKind === "completed" && completedRunId ? { id: completedRunId } : null;
+      if (state.completedRun?.id) loadRunFeedback(completedRunId, () => navigationToken === state.navigationToken);
+      state.activity = terminalActivity(latest, latestKind);
       renderActivity();
       if (state.goalWorkflow?.conversationId === id) {
         const terminalKind = { completed: "run_completed", complete: "run_completed", succeeded: "run_completed",
@@ -1700,33 +1695,41 @@ async function refreshCurrentConversation(item) {
     const members = conversationAgents(data.conversation).length ? conversationAgents(data.conversation) : conversationAgents(item);
     state.currentAgents = members;
     state.mode = members.length > 1 ? "room" : normalizeRunMode(latest?.mode ?? data.conversation?.mode);
-    if (latest && ["queued", "pending", "running", "started", "in_progress"].includes(String(latest.status ?? "").toLowerCase())) {
+    const latestKind = runStatusKind(latest?.status);
+    if (latest && latestKind === "active") {
       state.completedRun = null;
       reconnectRun(latest, { messageCursor: data.historyEventCursor });
     } else {
       if (latest?.id) tasks.load(latest.id, { force: true });
-      const status = String(latest?.status ?? "").toLowerCase();
-      const completed = ["completed", "complete", "succeeded"].includes(status);
-      const failed = ["failed", "incomplete", "interrupted", "abandoned"].includes(status);
-      const stopped = ["cancelled", "canceled"].includes(status);
-      state.completedRun = completed && latest?.id ? { id: latest.id } : null;
-      state.activity = latest ? {
-        title: completed ? "Last run completed" : failed ? "Run did not complete" : stopped ? "Run stopped" : "Run in progress",
-        detail: failed ? latest.error || "The previous run ended before it completed." : stopped ? "The previous run was cancelled." : completed ? "The previous run completed." : "Run status refreshed.",
-        status: failed ? "failed" : completed || stopped ? "done" : "working",
-      } : null;
-      if (state.completedRun) {
-        const runId = state.completedRun.id;
-        api.runEpisode(runId).then(episode => {
-          if (state.currentId === id && state.completedRun?.id === runId && episode.outcome !== "unrated") {
-            state.completedRun.outcome = episode.outcome;
-            renderActivity();
-          }
-        }).catch(() => {});
-      }
+      state.completedRun = latestKind === "completed" && latest?.id ? { id: latest.id } : null;
+      state.activity = !latest ? null : latestKind === "unknown"
+        ? { title: "Run in progress", detail: "Run status refreshed.", status: "working" }
+        : terminalActivity(latest, latestKind);
+      if (state.completedRun) loadRunFeedback(state.completedRun.id, () => state.currentId === id);
       renderActivity();
     }
   } catch { /* Keep the current transcript visible during a temporary sync failure. */ }
+}
+
+const RUN_STATUS_KINDS = {
+  queued: "active", pending: "active", running: "active", started: "active", in_progress: "active",
+  completed: "completed", complete: "completed", succeeded: "completed",
+  failed: "failed", incomplete: "failed", interrupted: "failed", abandoned: "failed",
+  cancelled: "stopped", canceled: "stopped",
+};
+function runStatusKind(status) { return RUN_STATUS_KINDS[String(status ?? "").toLowerCase()] ?? "unknown"; }
+function terminalActivity(run, kind) {
+  if (kind === "failed") return { title: "Run did not complete", detail: run.error || "The previous run ended before it completed.", status: "failed" };
+  if (kind === "stopped") return { title: "Run stopped", detail: "The previous run was cancelled.", status: "done" };
+  return { title: "Last run completed", detail: "The previous run completed.", status: "done" };
+}
+function loadRunFeedback(runId, stillCurrent) {
+  api.runEpisode(runId).then(episode => {
+    if (stillCurrent() && state.completedRun?.id === runId && episode.outcome !== "unrated") {
+      state.completedRun.outcome = episode.outcome;
+      renderActivity();
+    }
+  }).catch(() => {});
 }
 
 async function init() {

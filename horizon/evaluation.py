@@ -250,18 +250,11 @@ def _grade_command_problem(command):
     script path, and interpreter flags such as -u or -I."""
     if not isinstance(command, list) or len(command) < 2 or command[0] not in ("python", "python3"):
         return "grade must be a python3 command"
-    args, index = command[1:], 0
-    while index < len(args):
-        arg = args[index]
-        if arg in ("-c", "-m"):
-            return None if index + 1 < len(args) and args[index + 1] else f"{arg} needs an argument"
-        if arg in ("-W", "-X"):
-            index += 2
-            continue
-        if arg.startswith("-") and arg != "-":
-            index += 1
-            continue
-        return None if arg != "-" else "grade cannot read its program from standard input"
+    kind, target, _ = _grade_target(command)
+    if kind in ("-c", "-m"):
+        return None if target else f"{kind} needs an argument"
+    if kind == "script":
+        return None if target != "-" else "grade cannot read its program from standard input"
     return "grade needs -c code, -m module or a script path"
 
 
@@ -296,7 +289,7 @@ def _grade_target(command):
     while index < len(args):
         arg = args[index]
         if arg in ("-c", "-m"):
-            return arg, args[index + 1], index + 1
+            return arg, args[index + 1] if index + 1 < len(args) else None, index + 1
         if arg in ("-W", "-X"):
             index += 2
         elif arg.startswith("-") and arg != "-":

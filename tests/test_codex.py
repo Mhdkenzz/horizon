@@ -98,17 +98,7 @@ for line in sys.stdin:
                 **event, "callId": "call-1", "namespace": None, "tool": "horizon_read_file",
                 "arguments": {"path": "example.txt"}}})
             continue
-        answer = "Ready"
-        if "outputSchema" in params:
-            if "tool probe" in text and "tool_call_id" not in text:
-                reply = {"content": "", "tool_calls": [
-                    {"name": "read_file", "arguments": json.dumps({"path": "example.txt"})}
-                ]}
-            else:
-                reply = {"content": "Workspace receipt received" if "tool_call_id" in text else "Ready",
-                         "tool_calls": []}
-            answer = json.dumps(reply)
-        finish(event, answer)
+        finish(event, "Ready")
         continue
     emit({"id": message["id"], "result": result})
 """)
@@ -173,24 +163,18 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
     assert "sample" in answer["result"]["contentItems"][0]["text"] and answer["result"]["success"]
 
 
-@pytest.mark.parametrize("setting", [{"HORIZON_CODEX_NATIVE_TOOLS": "0"}, {"CODEX_TEST_NO_DYNAMIC": "1"}])
-def test_codex_falls_back_to_json_tool_replies(tmp_path, setting):
-    registry = _codex_registry(tmp_path, **setting)
+def test_codex_without_dynamic_tools_fails_the_run_clearly(tmp_path):
+    registry = _codex_registry(tmp_path, CODEX_TEST_NO_DYNAMIC="1")
     workspace = tmp_path / "workspace"
     app = create_app(tmp_path / "horizon.sqlite", workspace, registry=registry)
-    (workspace / "example.txt").write_text("sample")
     with TestClient(app, base_url="http://localhost") as client:
         client.get("/api/config")
         conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
         client.put(f"/api/conversations/{conversation}/model", json={"provider": "codex", "model": "gpt-test"})
         run_id = client.post(f"/api/conversations/{conversation}/runs", json={"content": "tool probe"}).json()["run"]["id"]
         client.get(f"/api/runs/{run_id}/events").raise_for_status()
-        run = client.get(f"/api/runs/{run_id}").json()
-        assert run["run"]["status"] == "completed"
-        assert any(s["name"] == "read_file" and s["status"] == "succeeded" for s in run["steps"])
-        assert client.get(f"/api/conversations/{conversation}").json()["messages"][-1]["content"] == (
-            "Workspace receipt received")
-    assert registry.codex._native is False
+        run = client.get(f"/api/runs/{run_id}").json()["run"]
+        assert run["status"] == "failed" and "Update Codex" in (run["error"] or "")
 
 
 def test_codex_reuses_thread_as_recalled_memory_appears_and_clears(tmp_path, codex_registry, monkeypatch):
@@ -323,24 +307,20 @@ async def test_codex_rate_limit_does_not_disable_native_tools():
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
     with pytest.raises(ProviderError, match="usage limit"):
         await codex._native_turn(RateLimited(), [{"role": "user", "content": "hello"}], tools, "model")
-    assert codex._native is None
 
 
-async def test_codex_falls_back_on_explicit_dynamic_tools_unsupported(monkeypatch):
-    from horizon.codex import Codex
+async def test_codex_reports_an_old_cli_without_dynamic_tools():
+    from horizon.codex import Codex, _rpc_error
 
     class Unsupported:
         async def request(self, method, params):
-            raise ProviderError("Dynamic tools are unsupported by this app server")
+            raise _rpc_error({"message": "unknown field dynamicTools"})
 
     codex = Codex({})
-    async def fallback(*args):
-        return {"role": "assistant", "content": "fallback", "tool_calls": []}
-
-    monkeypatch.setattr(codex, "_single_turn", fallback)
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
-    reply = await codex._native_turn(Unsupported(), [{"role": "user", "content": "hello"}], tools, "model")
-    assert reply["content"] == "fallback" and codex._native is False
+    with pytest.raises(ProviderError, match="Update Codex"):
+        await codex._native_turn(Unsupported(), [{"role": "user", "content": "hello"}], tools, "model")
+
 
 
 async def test_codex_reaper_rechecks_idle_state_after_acquiring_lock():

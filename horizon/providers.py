@@ -912,12 +912,3 @@ class ProviderRegistry:
 
     async def list_models(self, provider_id: str | None = None) -> list[str]:
         return await self.discover_models(provider_id)
-
-    def list_profiles(self) -> list[dict[str, Any]]:
-        profiles = []
-        for provider_id in PROVIDER_LABELS:
-            try:
-                profiles.append(self.get_config(provider_id))
-            except ValueError:
-                continue
-        return profiles
