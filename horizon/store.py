@@ -490,6 +490,24 @@ class Store:
         with self._connection() as c:
             return [dict(r) for r in c.execute("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid", (conversation_id,))]
 
+    def recent_auto_memory_messages(self, conversation_id: str, run_id: str, *,
+                                    user_limit: int, assistant_limit: int) -> list[dict[str, str]] | None:
+        """Bounded plain-text history before the current user message; None for an overtaken run."""
+        with self._connection() as c:
+            c.execute("BEGIN")  # Keep the latest-run check and the history window in one read snapshot.
+            latest = self.latest_run(conversation_id, connection=c)
+            if latest is None or latest["id"] != run_id or latest["status"] != "completed":
+                return None
+            anchor = c.execute("SELECT rowid FROM messages WHERE conversation_id=? AND role='user' "
+                               "ORDER BY rowid DESC LIMIT 1", (conversation_id,)).fetchone()
+            if anchor is None:
+                return None
+            rows = [row for role, limit in (("user", user_limit), ("assistant", assistant_limit))
+                    for row in c.execute("SELECT rowid,role,content FROM messages "
+                                         "WHERE conversation_id=? AND rowid<? AND role=? "
+                                         "ORDER BY rowid DESC LIMIT ?", (conversation_id, anchor[0], role, limit))]
+            return [{"role": row["role"], "content": row["content"]} for row in sorted(rows, key=lambda row: row[0])]
+
     def history_summary(self, conversation_id, view):
         with self._connection() as conn:
             row = conn.execute("SELECT through_id, entries FROM conversation_history_summaries "
@@ -725,8 +743,8 @@ class Store:
                    embedding: list[float] | None = None, run_id: str | None = None,
                    run_statuses: tuple[str, ...] = ("running",)) -> dict[str, Any]:
         """Save a memory. With ``run_id`` the write happens only while that run is still in one of
-        ``run_statuses``; the check and the insert share one transaction, so a run cancelled meanwhile
-        saves nothing (MemoryRunInactive)."""
+        ``run_statuses``. Automatic writes also require the run to still be latest in its conversation.
+        The check and insert share one transaction, so a cancelled or overtaken extraction saves nothing."""
         now, ident = _now(), str(uuid.uuid4())
         if not isinstance(kind, str) or kind not in {"note", "preference", "decision", "fact"}:
             raise ValueError("Invalid memory kind")
@@ -761,9 +779,13 @@ class Store:
 
         def add(conn):
             if run_id is not None:
-                run = conn.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
+                run = conn.execute("SELECT status,conversation_id FROM runs WHERE id=?", (run_id,)).fetchone()
                 if run is None or run["status"] not in run_statuses:
                     raise MemoryRunInactive("The run is no longer active; the memory was not saved")
+                if source == "auto":
+                    latest = self.latest_run(run["conversation_id"], connection=conn)
+                    if latest is None or latest["id"] != run_id:
+                        raise MemoryRunInactive("A newer run already started; the memory was not saved")
             previous = None
             if supersedes_id:
                 previous = conn.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
@@ -1257,6 +1279,10 @@ class Store:
 
         def record(conn):
             now = _now()
+            if run_id is not None:
+                latest = self.latest_run(conversation_id, connection=conn)
+                if latest is None or latest["id"] != run_id or latest["status"] not in {"running", "completed"}:
+                    return 0
             if conn.execute("SELECT 1 FROM memories WHERE id=? AND superseded_by IS NULL", (memory_id,)).fetchone() is None:
                 return 0
             conn.execute("INSERT INTO memory_sightings VALUES (?,?,?,?) "

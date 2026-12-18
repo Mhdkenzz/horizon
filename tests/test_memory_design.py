@@ -5,14 +5,18 @@ import json
 import threading
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from horizon.api import create_app
 from horizon.codex import RUN_ID, THREAD_SCOPE
-from horizon.memory import EXTRACTION_PROMPT, RECURRING_CONVERSATIONS, parse_memory_items, recall_memories, store_auto_memories
+from horizon.memory import (EXTRACTION_PROMPT, MAX_AUTO_MEMORIES, RECURRING_CONVERSATIONS, parse_memory_items,
+                            recall_memories, store_auto_memories)
 from horizon.providers import Provider
 from horizon.runtime import Runtime
-from horizon.runtime_after import POST_TASK_CHECK_PROMPT, _parse_check
+from horizon.runtime_after import (EXTRACTION_CURRENT_CHARS, EXTRACTION_HISTORY_ASSISTANTS, EXTRACTION_HISTORY_CHARS,
+                                   EXTRACTION_HISTORY_USERS, EXTRACTION_KNOWN_CHARS, EXTRACTION_KNOWN_LIMIT,
+                                   EXTRACTION_TRANSCRIPT_CHARS, POST_TASK_CHECK_PROMPT, _parse_check)
 from horizon.session_context import read_owner_document, write_owner_document
 from horizon.store import Store
 from horizon.tools import Toolbox
@@ -72,9 +76,11 @@ def test_chat_extracts_short_one_liners_in_a_fresh_context(tmp_path):
     [memory] = store.list_memories()
     assert (memory["content"], memory["source"], memory["key"]) == (TABS["text"], "auto", "topic:indentation-style")
     assert store.events(run_id, kind="memories_saved")[0]["data"]["ids"] == [memory["id"]]
-    # Extraction sees only the user's own message, never the run's Codex thread scope.
+    # The run's own answer and Codex thread scope are not sent to extraction.
     assert provider.side_context == [(None, None)]
-    assert "Format this file" in provider.side_requests[0][1]["content"]
+    brief = json.loads(provider.side_requests[0][1]["content"])
+    assert "Format this file" in brief["current_user_message"]
+    assert brief["recent_messages"] == []
 
 
 def test_opt_out_and_untrusted_conversations_save_nothing(tmp_path):
@@ -86,8 +92,181 @@ def test_opt_out_and_untrusted_conversations_save_nothing(tmp_path):
     conversation = store.create_conversation()["id"]
     first = _turn(store, tmp_path / "ws", ScriptProvider(), "Look something up.", conversation, auto_memory=False)
     store.add_event(first, "tool_started", {"tool": "web_fetch"})
+    for _ in range(EXTRACTION_HISTORY_USERS):
+        _turn(store, tmp_path / "ws", ScriptProvider(), "A later unrelated message.", conversation, auto_memory=False)
     _turn(store, tmp_path / "ws", provider, "I prefer tabs over spaces for indentation.", conversation)
     assert provider.side_requests == [] and store.list_memories() == []
+
+
+def test_missed_fact_two_user_messages_back_is_saved_but_assistant_cannot_supply_evidence(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    conversation = store.create_conversation()["id"]
+    ws = tmp_path / "ws"
+    assistant_fact = {**TABS, "text": "Prefers Alpine Linux", "topic": "operating-system"}
+    _turn(store, ws, ScriptProvider(), "I prefer tabs over spaces for indentation.", conversation)
+    _turn(store, ws, ScriptProvider(turns=[{"role": "assistant", "content": "Prefers Alpine Linux"}]),
+          "I like Linux.", conversation)  # Partial overlap with assistant text does not ground its qualifier.
+    store.add_message(conversation, "tool", "raw-tool-output")
+    store.add_message(conversation, "assistant_tool_call", "private-tool-arguments")
+    provider = ScriptProvider(extraction=json.dumps([TABS, assistant_fact]))
+    _turn(store, ws, provider, "Thanks.", conversation)
+    [memory] = store.list_memories()
+    assert memory["content"] == TABS["text"]
+    request = provider.side_requests[0][1]["content"]
+    assert "Prefers Alpine Linux" in request
+    assert "raw-tool-output" not in request and "private-tool-arguments" not in request
+    assert len([m for m in json.loads(request)["recent_messages"] if m["role"] == "user"]) == 2
+
+
+def test_extraction_budgets_transcript_known_memories_and_items(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    conversation = store.create_conversation()["id"]
+    for i in range(6):
+        store.add_message(conversation, "user", f"prior-{i} " + "irrelevant " * 85)
+        store.add_message(conversation, "assistant", "assistant " * 150)
+    for i in range(9):
+        store.add_memory(f"Known coloring preference {i} " + "known description " * 6, "user", "auto")
+    guesses = [{**TABS, "text": f"Prefers coloring shade {i}", "topic": f"coloring-{i}"} for i in range(9)]
+    provider = ScriptProvider(extraction=json.dumps(guesses))
+    run_id = _turn(store, tmp_path / "ws", provider,
+                   "I prefer coloring shades 0 1 2 3 4 5 6 7 8. " + "filler " * 300, conversation)
+    brief = json.loads(provider.side_requests[0][1]["content"])
+    recent = brief["recent_messages"]
+    assert len(brief["current_user_message"]) == EXTRACTION_CURRENT_CHARS
+    assert sum(len(m["content"]) for m in recent) + len(brief["current_user_message"]) <= EXTRACTION_TRANSCRIPT_CHARS
+    assert all(len(m["content"]) <= EXTRACTION_HISTORY_CHARS for m in recent)
+    assert sum(m["role"] == "user" for m in recent) == EXTRACTION_HISTORY_USERS
+    assert sum(m["role"] == "assistant" for m in recent) <= EXTRACTION_HISTORY_ASSISTANTS
+    assert 0 < len(brief["known_memories"]) <= EXTRACTION_KNOWN_LIMIT
+    assert sum(map(len, brief["known_memories"])) <= EXTRACTION_KNOWN_CHARS
+    [event] = store.events(run_id, kind="memories_saved")
+    assert len(event["data"]["ids"]) == MAX_AUTO_MEMORIES
+
+
+@pytest.mark.parametrize("topic", ["indentation-style", None])
+def test_bare_indentation_change_keeps_unrelated_preferences_and_audits_replacement(tmp_path, topic):
+    store = Store(tmp_path / "db.sqlite3")
+    tabs = {**TABS, "text": "Prefers tabs"}
+    if topic is None:
+        tabs.pop("topic")
+    spaces = {**tabs, "text": "Prefers spaces"}
+    other = {**tabs, "text": "Prefers editor snippets"}  # Even a reused topic slug alone is insufficient.
+    [old] = store_auto_memories(store, [tabs], user_text="I prefer tabs")
+    [unrelated] = store_auto_memories(store, [other], user_text="I prefer editor snippets")
+    [new] = store_auto_memories(store, [spaces], user_text="I now prefer spaces")
+    by_id = {m["id"]: m for m in store.list_memories()}
+    assert by_id[old["id"]]["superseded_by"] == new["id"] and new["supersedes_id"] == old["id"]
+    assert {m["id"] for m in by_id.values() if not m["superseded_by"]} == {new["id"], unrelated["id"]}
+
+
+def test_in_batch_replacement_has_audit_links_to_real_rows(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    earlier = {"text": "Main laptop is a ThinkPad", "kind": "fact", "scope": "user", "topic": "main-laptop"}
+    later = {**earlier, "text": "Main laptop is a MacBook"}
+    report = {}
+    # Both items make it past the lexical evidence gate; the later candidate supersedes the written row.
+    old, new = store_auto_memories(store, [earlier, later], user_text="My main laptop changed from ThinkPad to MacBook.",
+                                   report=report)
+    rows = {m["id"]: m for m in store.list_memories()}
+    assert rows[old["id"]]["superseded_by"] == new["id"] and new["supersedes_id"] == old["id"]
+    assert report["replaced"] == [{"old": old["id"], "new": new["id"]}]
+
+
+def test_negation_is_not_shadowed_by_a_high_overlap_duplicate(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    body = "Docker for daily local development environments across several personal test repositories"
+    positive = {"text": f"Uses {body}", "kind": "fact", "scope": "user"}
+    negative = {**positive, "text": f"Never uses {body}"}
+    report = {}
+    [old] = store_auto_memories(store, [positive], user_text=f"I use {body}.")
+    [new] = store_auto_memories(store, [negative], user_text=f"I never use {body}.", report=report)
+    rows = {m["id"]: m for m in store.list_memories()}
+    assert rows[old["id"]]["superseded_by"] == new["id"]
+    assert new["supersedes_id"] == old["id"]
+    assert report["replaced"] == [{"old": old["id"], "new": new["id"]}]
+
+
+def test_superseded_value_does_not_replay_but_a_fresh_switch_back_does(tmp_path):
+    path = tmp_path / "db.sqlite3"
+    store = Store(path)
+    conversation = store.create_conversation()["id"]
+    ws = tmp_path / "ws"
+    old_provider = ScriptProvider(extraction=json.dumps([TABS]))
+    _turn(store, ws, old_provider, "I prefer tabs over spaces for indentation.", conversation)
+    new_fact = {**TABS, "text": "Prefers spaces over tabs for indentation"}
+    correction = ScriptProvider(extraction=json.dumps([new_fact]))
+    _turn(store, ws, correction, "I now prefer spaces over tabs for indentation.", conversation)
+    store = Store(path)  # Deduplication and supersession survive reopening the database.
+    _turn(store, ws, old_provider, "Why tabs?", conversation)
+    _turn(store, ws, old_provider, "I previously preferred tabs over spaces for indentation.", conversation)
+    assert len(store.list_memories()) == 2
+    assert json.loads(old_provider.side_requests[-1][1]["content"])["known_memories"] == [new_fact["text"]]
+    _turn(store, ws, old_provider, "I used to prefer spaces, but now I prefer tabs over spaces for indentation.", conversation)
+    rows = store.list_memories()
+    [current] = [m for m in rows if not m["superseded_by"]]
+    assert len(rows) == 3 and current["content"] == TABS["text"] and current["supersedes_id"]
+
+
+def test_conflicting_recent_user_turn_blocks_replay_even_when_neither_value_was_saved(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    tabs = {**TABS, "text": "Prefers tabs"}
+    assert not store_auto_memories(store, [tabs], user_text="Thanks.", earlier_user_texts=(
+        "I prefer tabs.", "Switch to spaces for indentation now."))
+    assert store.list_memories() == []
+
+
+def test_a_replayed_duplicate_does_not_refresh_its_sighting(tmp_path, monkeypatch):
+    store = Store(tmp_path / "db.sqlite3")
+    now = "2025-01-01T00:00:00.000Z"
+    monkeypatch.setattr("horizon.store._now", lambda: now)
+    said = "I prefer tabs over spaces for indentation"
+    [old] = store_auto_memories(store, [TABS], user_text=said, conversation_id="c1")
+    now = "2025-04-02T00:00:00.000Z"
+    assert store_auto_memories(store, [TABS], user_text="Continue.", earlier_user_texts=(said,), conversation_id="c1") == []
+    with store._connection() as conn:
+        seen_at, = conn.execute("SELECT seen_at FROM memory_sightings WHERE memory_id=?", (old["id"],)).fetchone()
+    assert seen_at == "2025-01-01T00:00:00.000Z"
+    assert store_auto_memories(store, [TABS], user_text=said, conversation_id="c1") == []
+    with store._connection() as conn:
+        seen_at, = conn.execute("SELECT seen_at FROM memory_sightings WHERE memory_id=?", (old["id"],)).fetchone()
+    assert seen_at == now
+
+
+async def test_an_overtaken_extraction_cannot_overwrite_the_newer_user_statement(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    conversation = store.create_conversation()["id"]
+    started, release = asyncio.Event(), asyncio.Event()
+    spaces = {**TABS, "text": "Prefers spaces over tabs for indentation"}
+
+    class DelayedProvider(ScriptProvider):
+        async def complete(self, messages, tools=None, model=None):
+            if messages[0]["content"] == EXTRACTION_PROMPT:
+                current = json.loads(messages[1]["content"])["current_user_message"]
+                item = spaces
+                if "prefer tabs" in current:
+                    started.set()
+                    await release.wait()
+                    item = TABS
+                return {"role": "assistant", "content": json.dumps([item])}
+            return await super().complete(messages, tools, model)
+
+    runtime = Runtime(store, Toolbox(tmp_path / "ws"), DelayedProvider(), auto_memory=True, post_task_check=False)
+    try:
+        [older, newer] = ["I prefer tabs over spaces for indentation.", "I prefer spaces over tabs for indentation."]
+        first = runtime.start(conversation, older)["id"]
+        async with asyncio.timeout(5):
+            await started.wait()
+            second = runtime.start(conversation, newer)["id"]
+            await runtime.tasks[second]
+            while not store.events(second, kind="memories_saved"):
+                await asyncio.sleep(0.01)
+    finally:
+        release.set()
+        await runtime.wait_background()
+        await runtime.close()
+    [only] = store.list_memories()
+    assert only["content"] == spaces["text"]
+    assert not store.events(first, kind="memories_saved")
 
 
 def test_newer_fact_replaces_the_one_it_contradicts(tmp_path):
@@ -121,13 +300,38 @@ def test_newer_fact_replaces_the_one_it_contradicts(tmp_path):
                        "Main laptop is a MacBook", "Drinks green tea every morning"}
 
 
+def test_light_mode_replaces_dark_mode_without_a_topic_but_preserves_other_preferences(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    preference = {"kind": "preference", "scope": "user"}
+    [dark] = store_auto_memories(store, [{**preference, "text": "Likes dark mode"}],
+                               user_text="I like dark mode.")
+    [editor] = store_auto_memories(store, [{**preference, "text": "Likes dark mode in the editor"}],
+                                 user_text="I like dark mode in the editor.")
+    [light] = store_auto_memories(store, [{**preference, "text": "Prefers light mode"}],
+                                user_text="I now prefer light mode.")
+    rows = {row["id"]: row for row in store.list_memories()}
+    assert rows[dark["id"]]["superseded_by"] == light["id"]
+    assert light["supersedes_id"] == dark["id"]
+    assert rows[editor["id"]]["superseded_by"] is None
+
+
 def test_replacement_stays_within_scope_and_spares_verification_facts(tmp_path):
     store = Store(tmp_path / "db.sqlite3")
     project = store_auto_memories(store, [{**TABS, "scope": "project", "kind": "decision"}], repository_id="repo-a",
                                   user_text="We decided on tabs over spaces for indentation")[0]
     store_auto_memories(store, [{**TABS, "text": "Prefers spaces over tabs for indentation"}],
                         user_text="I prefer spaces over tabs for indentation")
-    assert {row["id"]: row for row in store.list_memories()}[project["id"]]["superseded_by"] is None
+    verified = store.record_verification_fact(
+        content="Uses tabs for indentation", repository_id="repo-b", key="topic:indentation-style",
+        command_id="indent-check", revision="revision-1", checked_at="2025-01-01T00:00:00.000Z",
+        expires_at="2030-01-01T00:00:00.000Z", receipt_step_id="receipt", passed=True)
+    assert verified is not None
+    store_auto_memories(store, [{**TABS, "text": "Never uses tabs for indentation", "scope": "project"}],
+                        user_text="We never use tabs for indentation", repository_id="repo-b")
+    rows = {row["id"]: row for row in store.list_memories()}
+    assert rows[project["id"]]["superseded_by"] is None
+    assert rows[verified["id"]]["superseded_by"] is None
+    assert store.verification_fact("repo-b", "indent-check", "revision-1")["id"] == verified["id"]
 
 
 def test_recurring_fact_is_suggested_for_memory_md_once(tmp_path):

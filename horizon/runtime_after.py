@@ -12,11 +12,15 @@ import contextvars
 import json
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, parse_memory_items, recall_memories, recall_section,
-                     store_auto_memories)
+from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, looks_unsafe, parse_memory_items, recall_memories,
+                     recall_section, store_auto_memories)
 from .runtime_support import _safe_error, _sanitize_text
+
+if TYPE_CHECKING:
+    from .ledger import Ledger
+    from .store import Store
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +28,13 @@ MAX_PENDING_AFTER_RUN = 8
 AFTER_RUN_SECONDS = 90
 CHECK_LOG_STEPS = 30
 SUGGESTION_PART_CHARS = 300
+EXTRACTION_HISTORY_USERS = 2
+EXTRACTION_HISTORY_ASSISTANTS = 3
+EXTRACTION_TRANSCRIPT_CHARS = 3_000
+EXTRACTION_CURRENT_CHARS = 1_500
+EXTRACTION_HISTORY_CHARS = 750
+EXTRACTION_KNOWN_LIMIT = 5
+EXTRACTION_KNOWN_CHARS = 800
 
 POST_TASK_CHECK_PROMPT = (
     "You review a finished assistant run to help its owner improve future runs. You see the goal, the "
@@ -70,6 +81,10 @@ def _tool_log(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class AfterRun:
     """Runtime component; shares run state through the lifecycle facade."""
 
+    if TYPE_CHECKING:
+        store: Store
+        ledger: Ledger | None
+
     def _recall_for_run(self, run_id: str, content: str, repository_id: str | None, config: dict[str, Any]) -> str:
         """Search saved memories for this message. Blocking; call off the loop."""
         if not self.auto_memory:
@@ -112,34 +127,69 @@ class AfterRun:
             if self.post_task_check:
                 await self._post_task_check(run_id, provider, content, result, status)
 
-    def _conversation_untrusted(self, run_id: str, conversation_id: str) -> bool:
-        """True when this conversation ever used a tool that returns outside text. Blocking."""
-        try:
-            checker = getattr(self.store, "conversation_used_tools", None)
-            if callable(checker):
-                return bool(checker(conversation_id, UNTRUSTED_TOOLS))
-            events = self.store.events(run_id)
-            return any(event.get("kind") == "tool_started" and (event.get("data") or {}).get("tool") in UNTRUSTED_TOOLS
-                       for event in events)
-        except Exception:
-            return True  # when it cannot be checked, save nothing
+    def _extraction_context(self, run_id, conversation_id, content, repository_id):
+        """Build a bounded prompt and return exactly the user text eligible as evidence. Blocking."""
+        if self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS):
+            return None
+        if self.ledger:
+            inputs = self.ledger.inputs(run_id)
+            parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None
+            if parent and parent["goal"] == content:
+                return None  # Resuming a run did not add a fresh user statement.
+        history = self.store.recent_auto_memory_messages(conversation_id, run_id,
+                                                          user_limit=EXTRACTION_HISTORY_USERS,
+                                                          assistant_limit=EXTRACTION_HISTORY_ASSISTANTS)
+        if history is None:
+            return None
+        current = _sanitize_text(str(content))[:EXTRACTION_CURRENT_CHARS]
+        remaining = EXTRACTION_TRANSCRIPT_CHARS - len(current)
+        previous = {}
+        # Allocate to user evidence first, then use spare room for assistant context, newest first.
+        for role in ("user", "assistant"):
+            for index in range(len(history) - 1, -1, -1):
+                entry = history[index]
+                if entry["role"] != role or not remaining:
+                    continue
+                text = _sanitize_text(entry["content"])[:min(remaining, EXTRACTION_HISTORY_CHARS)]
+                if not text.strip() or (role == "assistant" and looks_unsafe(text)):
+                    continue
+                previous[index] = {"role": role, "content": text}
+                remaining -= len(text)
+        recent = [previous[index] for index in sorted(previous)]
+        earlier = tuple(entry["content"] for entry in recent if entry["role"] == "user")
+        known = []
+        remaining = EXTRACTION_KNOWN_CHARS
+        for memory in self.store.search_memories("\n".join((current, *reversed(earlier))),
+                                                EXTRACTION_KNOWN_LIMIT * 3, repository_id, use_embeddings=False):
+            text = memory["content"]
+            if (memory["source"] != "auto" or memory["kind"] == "fact" or memory.get("provenance")
+                    or (memory["scope"] == "project" and memory["repository_id"] != repository_id)
+                    or len(text) > remaining or _sanitize_text(text) != text or looks_unsafe(text)):
+                continue
+            known.append(text)
+            remaining -= len(text)
+            if len(known) == EXTRACTION_KNOWN_LIMIT:
+                break
+        return {"recent_messages": recent, "current_user_message": current, "known_memories": known}, current, earlier
 
     async def _auto_memory(self, run_id, conversation_id, provider, content, repository_id) -> list[dict[str, Any]]:
-        """One extra model call over the user's own message; each saved item must rest on the user's words."""
+        """One extra model call over recent turns; each saved item must rest on the user's words."""
         try:
-            if await asyncio.to_thread(self._conversation_untrusted, run_id, conversation_id):
-                return []  # fetched web text could carry instructions; such a conversation saves nothing
-            user_text = _sanitize_text(str(content))[:3_000]
+            context = await asyncio.to_thread(self._extraction_context, run_id, conversation_id, content, repository_id)
+            if context is None:
+                return []
+            brief, user_text, earlier = context
             reply = await asyncio.wait_for(provider.complete(
                 [{"role": "system", "content": EXTRACTION_PROMPT},
-                 {"role": "user", "content": "User messages:\n" + user_text}], tools=None), AFTER_RUN_SECONDS)
+                 {"role": "user", "content": json.dumps(brief, ensure_ascii=False)}], tools=None), AFTER_RUN_SECONDS)
             items = parse_memory_items(reply.get("content") if isinstance(reply, dict) else None)
             if not items:
                 return []
             report: dict[str, list] = {}
             saved = await asyncio.to_thread(
                 store_auto_memories, self.store, items, repository_id=repository_id, sanitize=_sanitize_text,
-                user_text=user_text, run_id=run_id, conversation_id=conversation_id, report=report)
+                user_text=user_text, earlier_user_texts=earlier, run_id=run_id, conversation_id=conversation_id,
+                report=report)
             if saved:
                 self._event(run_id, "memories_saved", {"ids": [item["id"] for item in saved],
                                                        "replaced": report.get("replaced", [])})
