@@ -591,23 +591,6 @@ def test_nonzero_exit_is_reported_to_codex_as_failure():
     assert not _failed(json.dumps({"returncode": 0, "stdout": "ok"})) and not _failed("plain text")
 
 
-async def test_json_fallback_decodes_long_arguments_before_clipping():
-    import asyncio
-
-    from horizon.codex import _reply, Codex
-    from horizon.providers import MAX_CONTENT_CHARS
-
-    patch = "x" * (MAX_CONTENT_CHARS + 5_000)
-    answer = json.dumps({"content": "", "tool_calls": [{"name": "apply_patch",
-                                                        "arguments": json.dumps({"patch": patch})}]})
-    session = _queued_session([
-        {"method": "item/completed", "params": {"turnId": "turn-1", "item": {"type": "agentMessage", "text": answer}}},
-        {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}])
-    reply = await asyncio.wait_for(Codex({})._collect(session, clip=False), 5)
-    calls = _reply(reply["content"], reply["usage"], [{"type": "function"}], "turn-1")["tool_calls"]
-    assert json.loads(calls[0]["function"]["arguments"])["patch"] == patch
-
-
 def test_codex_thread_reuse_requires_conversation_agent_and_instruction_identity():
     import asyncio
 

@@ -346,12 +346,13 @@ def test_member_profile_cannot_override_request_allow_web_false(tmp_path):
 
     rt = Stub()
     rt.store = Store()
-    rt.ledger = None
+    rt.ledger = type("Ledger", (), {"inputs": lambda self, _run_id: {}})()
+    rt._chars_per_token = {}
     rt.toolbox = Toolbox(tmp_path)
     provider = type("P", (), {"provider_id": "x"})()
     members = [{"name": "m1", "config": {"allow_web": True, "provider": "x"}},
                {"name": "m2", "config": {"provider": "x"}}]
-    config = {"allow_web": False, "agent_profiles": members, "budgets": {"tool_calls": 2}}
+    config = {"allow_web": False, "agent_profiles": members, "budgets": {"tool_calls": 2, "context_chars": 24_000}}
     run(rt._run_profile_group("r", "c", "hi", provider, config))
     assert seen == {"m1": False, "m2": False}
     config["allow_web"] = True
