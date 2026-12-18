@@ -57,29 +57,23 @@ def git(path, *args, text=None, allowed=(0,), index=None, binary=False, object_d
         alternate_object_directories=(), timeout=20):
     overrides = _local_git_overrides(path)
     argv = ["git", *(item for override in overrides for item in ("-c", override)), "-C", str(path), *args]
-    env = {**ENV, **( {"GIT_INDEX_FILE": str(index)} if index else {}),
-                     **( {"GIT_OBJECT_DIRECTORY": str(object_directory)} if object_directory else {}),
-                     **( {"GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(map(str, alternate_object_directories))}
-                        if alternate_object_directories else {})}
-    proc = subprocess.Popen(argv, env=env, cwd=path, start_new_session=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            stdin=subprocess.PIPE if text is not None else subprocess.DEVNULL,
-                            encoding=None if binary else "utf-8", errors="replace" if not binary else None)
-    try:
-        stdout, stderr = proc.communicate(input=text, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # Kill the entire process group
+    env = ENV.copy()
+    if index:
+        env["GIT_INDEX_FILE"] = str(index)
+    if object_directory:
+        env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
+    if alternate_object_directories:
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(map(str, alternate_object_directories))
+    with subprocess.Popen(argv, env=env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=subprocess.PIPE if text is not None else None,
+                          encoding=None if binary else "utf-8", errors=None if binary else "replace") as proc:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        # Drain pipes after kill
-        stdout, stderr = proc.communicate()
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", "replace")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", "replace")
-        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+            stdout, stderr = proc.communicate(input=text, timeout=timeout)
+        except BaseException:
+            # Do not drain again: a descendant holding a pipe open could extend the timeout.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
     if proc.returncode not in allowed:
         error = stderr if isinstance(stderr, str) else stderr.decode("utf-8", "replace")
         raise ValueError(error.strip()[:700] or "Git operation failed")

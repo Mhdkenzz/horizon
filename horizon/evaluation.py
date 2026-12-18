@@ -515,15 +515,24 @@ class _EvaluationRuntime(Runtime):
         super().__init__(*args, **kwargs)
         self.seeded = seeded
         self.memory_exposed = set()
+        self.skills_exposed: set[str] = set()
 
     async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
                         instructions_hash=None):
-        if self.seeded:
-            for message in messages:
-                content = message.get("content", "")
-                if message.get("role") == "developer" and "MEMORY.md (" in content:
-                    self.memory_exposed.update(index for index, line in enumerate(self.seeded) if line in content)
-        return await super()._complete(run_id, provider, messages, tools, config, phase, agent, instructions_hash)
+        response = await super()._complete(run_id, provider, messages, tools, config, phase, agent, instructions_hash)
+        for message in messages:
+            content = message.get("content", "")
+            if self.seeded and message.get("role") == "developer" and "MEMORY.md (" in content:
+                self.memory_exposed.update(index for index, line in enumerate(self.seeded) if line in content)
+            if message.get("role") == "tool" and message.get("name") == "load_skill":
+                try:
+                    page = json.loads(content)
+                except (TypeError, ValueError):
+                    continue  # A clipped or non-JSON receipt is not evidence of exposure.
+                if (isinstance(page, dict) and isinstance(page.get("skill_id"), str)
+                        and isinstance(page.get("text"), str) and page["text"].strip()):
+                    self.skills_exposed.add(page["skill_id"])
+        return response
 
 
 async def _attempt(task, provider_id, model, registry, root: Path, memories=True, skills=True,
@@ -543,13 +552,13 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     candidate_ids: set[str] = set()
     task_skills = _skills(task.get("skills", [])) if skills else []
     extra_skills_list = _skills(list(extra_skills), "extra skills") if skills else []
-    for item in task_skills + extra_skills_list:
+    for position, item in enumerate(task_skills + extra_skills_list):
         created = store.create_skill(item["title"], item["description"], item["instructions"])
         if created is not None:
             store.set_skill_gate(created["id"], "draft", {"decision": "activated", "skill_hash": skill_hash(created),
                                                           "reason": "seeded into a throwaway evaluation store"})
             store.update_skill(created["id"], status="active", require_gate=True)
-            if item in extra_skills_list:
+            if position >= len(task_skills):
                 candidate_ids.add(created["id"])
     conversation = store.create_conversation(title=task["name"], mode="coding")["id"]
     config = {"verification": task["verification"], "budgets": task.get("budgets", {}),
@@ -574,8 +583,6 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
     usage = [event["data"].get("usage") for event in events if event["kind"] == "model_step"]
     tokens = sum(int(item.get("total_tokens") or 0) for item in usage if isinstance(item, dict))
 
-    exposed = {item.get("id") for event in events if event["kind"] == "skill_used"
-               for item in event["data"].get("skills", []) if isinstance(item, dict)}
     run_error = detail["run"].get("error")
     infra = detail["run"]["status"] == "failed" and _infrastructure_error(run_error)
     steps = detail["steps"]
@@ -596,7 +603,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "grade_error": ("Infrastructure failure: " + str(run_error)[:200]) if infra else
                        None if grade_ran else (grading.get("error") or "Grading did not run"),
         "infra_failure": bool(infra) or not grade_ran,
-        **({"candidate_exposed": bool(candidate_ids & exposed)} if extra_skills else {}),
+        **({"candidate_exposed": bool(candidate_ids & runtime.skills_exposed)} if extra_skills else {}),
         "grade_returncode": grading.get("returncode"),
         "model_turns": sum(step["kind"] == "model" for step in steps),
         "tool_calls": len(calls),

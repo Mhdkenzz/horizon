@@ -422,8 +422,10 @@ class ToolDispatch:
                         if skill and (skill.get("status") != "active" or not skill_gate_valid(skill)):
                             skill = None
                 if skill and entry and skill_hash(skill) == entry["fingerprint"]:
-                    self._emit_skill_used(run_id, [entry])
-                    result = {"title": entry["title"], **self._page(str(skill.get("instructions", "")), offset)}
+                    result = {"skill_id": skill_id, "title": entry["title"],
+                              **self._page(str(skill.get("instructions", "")), offset)}
+                    if result["text"].strip():
+                        self._emit_skill_used(run_id, [entry])
                 else:
                     result = {"error": "Unknown or unavailable skill"}
         elif name == "read_artifact":

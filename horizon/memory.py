@@ -333,16 +333,18 @@ def _near_duplicate_of(text: str, bucket: list[dict[str, Any]]) -> dict[str, Any
     return None
 
 
-def _note_sighting(store: Any, memory_id: str | None, conversation_id: str | None, run_id: str | None,
-                   content: str, report: dict[str, list] | None) -> None:
-    """Count a recurrence and, at the threshold, suggest the fact for MEMORY.md (never written here)."""
+def _note_sighting(store: Any, memory: dict[str, Any], conversation_id: str | None, run_id: str | None,
+                   report: dict[str, list] | None) -> None:
+    """Count recurrences; only user-scoped automatic memories can be proposed as global owner guidance."""
     recorder = getattr(store, "record_memory_sighting", None)
+    memory_id = memory.get("id")
     if not memory_id or not conversation_id or not callable(recorder):
         return
     try:
         count = recorder(memory_id, conversation_id, run_id)
-        if count >= RECURRING_CONVERSATIONS and callable(getattr(store, "add_suggestion", None)):
-            suggestion = store.add_suggestion("memory_md", content, memory_id=memory_id, run_id=run_id)
+        if (count >= RECURRING_CONVERSATIONS and memory.get("scope") == "user" and memory.get("source") == "auto"
+                and callable(getattr(store, "add_suggestion", None))):
+            suggestion = store.add_suggestion("memory_md", memory["content"], memory_id=memory_id, run_id=run_id)
             if suggestion and report is not None:
                 report.setdefault("suggestions", []).append(suggestion)
     except Exception:
@@ -360,8 +362,9 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
     With ``user_text``, an item is kept only when the user's own words support it, and an item that
     contradicts a current memory in its scope (same topic, a reversed "X over Y", or the same statement
     negated) replaces that memory. Without ``user_text`` such a contradiction is ambiguous and skipped.
-    With ``conversation_id``, a duplicate counts as a sighting of the existing memory; a fact seen in
-    RECURRING_CONVERSATIONS conversations becomes a pending MEMORY.md suggestion (``report["suggestions"]``).
+    With ``conversation_id``, a duplicate counts as a sighting of the existing memory; a user-scoped
+    automatic memory seen in RECURRING_CONVERSATIONS recent conversations becomes a pending MEMORY.md
+    suggestion (``report["suggestions"]``).
     Texts are embedded in one batch; with ``run_id`` each write is refused once that run is no longer active."""
     existing: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
     for memory in store.list_memories():
@@ -382,7 +385,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
         bucket = existing.setdefault((scope, repo), [])
         duplicate = _near_duplicate_of(text, bucket)
         if duplicate is not None:
-            _note_sighting(store, duplicate.get("id"), conversation_id, run_id, duplicate["content"], report)
+            _note_sighting(store, duplicate, conversation_id, run_id, report)
             continue
         replaced = next((other for other in bucket
                          if other.get("source") != "repository_verification"
@@ -413,7 +416,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
                 if score > DUPLICATE_SIMILARITY and found.get("scope") == scope
                 and found.get("repository_id") == repo), None)
             if similar is not None:
-                _note_sighting(store, similar.get("id"), conversation_id, run_id, similar["content"], report)
+                _note_sighting(store, similar, conversation_id, run_id, report)
                 continue
         key = _topic_key(item) or (memory_key(text) if kind != "note" else None)
         kwargs: dict[str, Any] = {"embedding": vector} if vector is not None else {}
@@ -432,7 +435,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
         saved.append(memory)
         if replaced is not None and report is not None:
             report.setdefault("replaced", []).append({"old": replaced["id"], "new": memory["id"]})
-        _note_sighting(store, memory["id"], conversation_id, run_id, text, report)
+        _note_sighting(store, memory, conversation_id, run_id, report)
     return saved
 
 

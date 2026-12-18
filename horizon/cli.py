@@ -153,6 +153,13 @@ def parser():
     for action in ("show", "edit"):
         actions[action].add_argument("document", choices=DOCUMENTS)
     actions["edit"].add_argument("content", help="Complete replacement text or - to read stdin")
+    actions = subcommands(groups.add_parser("suggestions", help="Review automatic memory and improvement suggestions"),
+                          "list accept dismiss")
+    actions["list"].add_argument("--status", choices=("pending", "accepted", "dismissed", "all"), default="pending",
+                                 help="Which suggestions to list (default: pending)")
+    actions["list"].add_argument("--limit", type=int, choices=range(1, 501), metavar="1-500", default=100)
+    for action in ("accept", "dismiss"):
+        options(actions[action], "id")
     actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause")
     actions["list"].add_argument("--status", choices=("draft", "active", "paused", "rejected"))
     for action in ("show", "edit", "activate", "pause"):
@@ -387,6 +394,11 @@ def dispatch(client, args):
             return client.call("GET", path)
         content = sys.stdin.read() if args.content == "-" else args.content
         return client.call("PUT", path, {"content": content})
+    if group == "suggestions":
+        if action == "list":
+            filters = {"status": args.status} if args.status != "all" else {}
+            return client.call("GET", "suggestions", limit=args.limit, **filters)
+        return client.call("POST", f"suggestions/{ident}/{action}")
     if group == "skill":
         if action == "list":
             return client.call("GET", "skills", **({"status": args.status} if args.status else {}))

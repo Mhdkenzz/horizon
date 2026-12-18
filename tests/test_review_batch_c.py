@@ -549,42 +549,40 @@ def test_c1_mixed_case_filter_driver_is_neutralized(tmp_path):
 
 
 def test_git_timeout_kills_process_group(tmp_path, monkeypatch):
-    """A git command that times out kills its entire process group, not just the parent."""
-    import signal
-    from horizon.coding import git
+    fake = tmp_path / "git"
+    fake.write_text(f"#!{sys.executable}\n"
+                    "import os, time\n"
+                    "if os.fork() == 0:\n"
+                    "    print(os.getpid(), flush=True)\n"
+                    "    time.sleep(10)\n"
+                    "else:\n"
+                    "    os.wait()\n")
+    fake.chmod(0o700)
+    monkeypatch.setitem(coding.ENV, "PATH", str(tmp_path))
+    monkeypatch.setattr(coding, "_local_git_overrides", lambda path: [])
+    with pytest.raises(subprocess.TimeoutExpired) as expired:
+        git(tmp_path, "probe", binary=True, timeout=1)
+    assert isinstance(expired.value.output, bytes)
+    child = int(expired.value.output)
 
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    git(repo, "config", "user.name", "t")
-    git(repo, "config", "user.email", "t@localhost")
-    (repo / "file.txt").write_text("x\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-qm", "init")
+    def alive():
+        try:
+            return Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            return False  # The child may exit before /proc is opened or during the read.
 
-    # A git command that spawns a child and hangs; the child should be killed too.
-    # We use a short timeout and a command that sleeps in a subprocess.
-    script = (
-        "import os, signal, sys, time\n"
-        "pid = os.fork()\n"
-        "if pid == 0:\n"
-        "    # Child: ignore SIGTERM, only die on SIGKILL\n"
-        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "    time.sleep(10)\n"
-        "    sys.exit(0)\n"
-        "else:\n"
-        "    # Parent: wait for child\n"
-        "    os.waitpid(pid, 0)\n"
-    )
-    # Use a shell that runs the python script which forks
-    # The git wrapper should kill the whole process group on timeout
     try:
-        git(repo, "config", "core.askpass", f"python3 -c \"{script}\"", timeout=0.5)
-    except subprocess.TimeoutExpired:
-        pass  # Expected
-    # Verify the child process was killed (no orphan sleep processes)
-    time.sleep(0.2)  # Give the OS a moment to reap
-    import psutil
-    children = [p for p in psutil.process_iter(['cmdline']) if p.info['cmdline'] and 'sleep' in ' '.join(p.info['cmdline'] or [])]
-    # The test passes if no stray sleep processes are left
-    assert len(children) == 0
+        deadline = time.monotonic() + 2
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not alive(), "Git's timed-out child is still alive"
+    finally:
+        if alive():
+            with coding.contextlib.suppress(ProcessLookupError):
+                os.kill(child, coding.signal.SIGKILL)
+
+
+def test_git_resolves_relative_repository_path_once(tmp_path, monkeypatch):
+    repo = _repository(tmp_path / "repo")
+    monkeypatch.chdir(tmp_path)
+    assert git(repo.name, "rev-parse", "--show-toplevel").strip() == str(repo)
