@@ -45,9 +45,6 @@ def mock_net(monkeypatch):
             raise ValueError("Local, private, and non-public hosts are not allowed")
     monkeypatch.setattr(tools_module, "_validate_public_url", ok)
 
-    async def no_curl(query):
-        return None
-    monkeypatch.setattr(webtools, "_curl_ddg", no_curl)
     state["install"] = install
     return state
 
@@ -189,17 +186,6 @@ def test_web_tools_can_be_disabled(tmp_path, monkeypatch):
     box = Toolbox(tmp_path)
     assert not {"web_search", "web_fetch"} & {item["function"]["name"] for item in box.schemas()}
     assert "disabled" in run(box.execute("web_fetch", {"url": "https://example.com/"}))["error"]
-
-
-def test_web_search_uses_curl_when_python_client_is_challenged(mock_net, tmp_path, monkeypatch):
-    mock_net["install"](lambda request: httpx.Response(202, text=""))
-
-    async def curl(query):
-        assert query == "python asyncio"
-        return DDG_HTML
-    monkeypatch.setattr(webtools, "_curl_ddg", curl)
-    result = run(Toolbox(tmp_path).execute("web_search", {"query": "python asyncio"}))
-    assert result["results"][0]["url"] == "https://docs.python.org/3/library/asyncio.html"
 
 
 def test_html_to_text_drops_empty_list_and_heading_markers():
@@ -448,108 +434,6 @@ def test_transport_fails_loudly_if_httpcore_internals_change(monkeypatch):
         webtools._pinned_transport()
 
 
-def test_curl_fallback_is_hardened(monkeypatch):
-    import os
-    captured = {}
-
-    class Proc:
-        returncode = 0
-
-        class stdout:
-            chunks = [b"<html>x</html>\n200"]
-
-            @classmethod
-            async def read(cls, n):
-                return cls.chunks.pop(0) if cls.chunks else b""
-
-        async def wait(self):
-            return 0
-
-    async def fake_exec(*argv, **kw):
-        captured["argv"], captured["kw"] = argv, kw
-        return Proc()
-
-    async def getaddrinfo(self, host, port, **kw):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
-    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
-    assert run(webtools._curl_ddg("q")) == "<html>x</html>"
-    argv = captured["argv"]
-    assert argv[0] == "/usr/bin/curl" and "-q" in argv
-    assert argv[argv.index("--noproxy") + 1] == "*"
-    assert argv[argv.index("--resolve") + 1] == "html.duckduckgo.com:443:93.184.216.34"
-    assert set(captured["kw"]["env"]) <= {"PATH", "LANG"}
-    # A private resolution is refused without spawning curl.
-    captured.clear()
-
-    async def private(self, host, port, **kw):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", port))]
-    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", private)
-    assert run(webtools._curl_ddg("q")) is None and not captured
-    assert os.path.isabs(webtools.trusted_executable("curl") or "/")
-
-
-def test_curl_output_is_capped(monkeypatch):
-    killed = []
-
-    class Proc:
-        returncode = None
-
-        class stdout:
-            @staticmethod
-            async def read(n):
-                return b"x" * n
-
-        def kill(self):
-            killed.append(1)
-            Proc.returncode = -9
-
-        async def wait(self):
-            return 0
-
-    async def fake_exec(*argv, **kw):
-        return Proc()
-
-    async def getaddrinfo(self, host, port, **kw):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
-    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
-    assert run(webtools._curl_ddg("q")) is None and killed
-
-
-def test_curl_is_not_killed_after_a_normal_eof(monkeypatch):
-    killed = []
-
-    class Proc:
-        returncode = None  # still unreaped when stdout reaches EOF, as in real life
-
-        class stdout:
-            chunks = [b"<html>ok</html>\n200"]
-
-            @classmethod
-            async def read(cls, n):
-                return cls.chunks.pop(0) if cls.chunks else b""
-
-        def kill(self):
-            killed.append(1)
-
-        async def wait(self):
-            Proc.returncode = 0
-            return 0
-
-    async def fake_exec(*argv, **kw):
-        return Proc()
-
-    async def getaddrinfo(self, host, port, **kw):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
-    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
-    assert run(webtools._curl_ddg("q")) == "<html>ok</html>" and not killed
-
-
 def test_explicit_allow_web_on_a_read_only_agent_is_allowed_with_a_warning(caplog, monkeypatch):
     import logging
     import horizon.runtime_tools as runtime_module
@@ -574,7 +458,6 @@ def test_trusted_executable_refuses_writable_files_including_the_env_override(tm
     assert tools.trusted_executable("fakecurl") is None
     monkeypatch.setenv("HORIZON_FAKECURL_PATH", "relative/curl")
     assert tools.trusted_executable("fakecurl") is None
-    assert webtools.trusted_executable is tools.trusted_executable
 
 
 def _stream_response(body: bytes, encoding: str | None, chunk: int = 4096):

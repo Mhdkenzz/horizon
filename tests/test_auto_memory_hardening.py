@@ -162,16 +162,6 @@ def test_database_from_main_schema_migrates_and_backfills(tmp_path):
 
 
 
-def test_profile_tags_everything_not_saved_by_the_user_as_unverified():
-    from horizon.memory import profile_section
-    store = AutoStore()
-    store.profile_memories = lambda limit: [
-        {"content": "a", "source": "user"}, {"content": "b", "source": "manual"},
-        {"content": "c", "source": "conversation:c1"}, {"content": "d", "source": "auto"}]
-    lines = profile_section(store).splitlines()
-    assert [("unverified" in line) for line in lines if line.startswith("- ")] == [False, False, True, True]
-
-
 def test_ordinary_tech_words_are_kept_and_pii_is_rejected():
     for fine in ("The secret santa group uses C++", "The password manager runs on Python3",
                  "The token docs recommend Python3"):

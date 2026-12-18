@@ -353,13 +353,15 @@ def test_legacy_memory_history_preserves_replacements_and_repo_fact_freshness(tm
     fact = store.add_memory("The route is stable", kind="fact", key="route", repository_id=repository["id"],
                             checked_at=now.isoformat(), expires_at=(now + timedelta(hours=1)).isoformat(),
                             repo_revision=head)
-    fact_edit = store.update_memory(fact["id"], "Changed without checking")
+    fact_edit = store.add_memory("Changed without checking", kind="fact", key="route", repository_id=repository["id"],
+                                 expires_at=(now + timedelta(hours=1)).isoformat(), supersedes_id=fact["id"])
     stale_edit = next(item for item in client.get("/api/memories", params={"q": "Changed"}).json()["memories"]
                       if item["id"] == fact_edit["id"])
     assert stale_edit["stale"] and stale_edit["stale_reason"] == "unknown_timestamp"
     preference = store.add_memory("Use the new route", kind="preference", key="route", repository_id=repository["id"],
                                   supersedes_id=fact_edit["id"])
-    successor = store.update_memory(preference["id"], "Use the stable route")
+    successor = store.add_memory("Use the stable route", kind="preference", key="route",
+                                 repository_id=repository["id"], supersedes_id=preference["id"])
     history = client.get("/api/memories").json()["memories"]
     by_id = {item["id"]: item for item in history}
     assert by_id[legacy["id"]]["kind"] == "note" and by_id[legacy["id"]]["key"] is None

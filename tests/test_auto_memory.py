@@ -2,7 +2,7 @@ import json
 import sqlite3
 
 from horizon.embeddings import OllamaEmbedder, default_embedder
-from horizon.memory import parse_memory_items, profile_section
+from horizon.memory import parse_memory_items
 from horizon.store import Store
 from tests.test_runtime import MemoryStore
 
@@ -88,19 +88,3 @@ def test_parse_messy_output():
     assert all(len(i["text"]) <= 300 for i in items)
     assert parse_memory_items("nothing") == [] and parse_memory_items(None) == []
     assert len(parse_memory_items(json.dumps([f"fact number {n}" for n in range(9)]))) == 5
-
-
-def test_profile_section_content_and_cap(tmp_path):
-    store = Store(tmp_path / "p.sqlite3")
-    assert profile_section(store) == ""
-    store.add_memory("Name is Sam", scope="user")
-    store.add_memory("Prefers tabs", scope="user", kind="preference", key="tabs")
-    store.add_memory("Project only", scope="project")
-    text = profile_section(store)
-    assert "About the user" in text and "- Prefers tabs" in text and "- Name is Sam" in text
-    assert "Project only" not in text
-    assert text.index("Prefers tabs") < text.index("Name is Sam")  # newest first
-    for n in range(40):
-        store.add_memory(f"Long preference number {n} " + "word " * 30, scope="user")
-    capped = profile_section(store)
-    assert len(capped.split("\n", 2)[2]) <= 600
