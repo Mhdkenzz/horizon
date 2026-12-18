@@ -71,7 +71,7 @@ def test_resolution_api_and_cli_unblock_resume(tmp_path):
     provider = ScriptedProvider(lambda *_: text("finished"))
     app = application(tmp_path, provider)
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        ledger, store = app.state.ledger, app.state.store
+        ledger = app.state.ledger
         thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
         run = ledger.start(thread, "ollama", "test-model", "chat", "do task", {"budgets": {
             "tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,

@@ -252,7 +252,6 @@ class ConversationLoop:
             tool_calls = [] if stopped or refused else response.get("tool_calls") or []
             if not isinstance(tool_calls, list):
                 tool_calls = []
-            text_calls = False
             profile = getattr(provider, "profile", None)
             if not tool_calls and not stopped and not refused and profile is not None and profile.text_tool_calls:
                 # A call written as text would otherwise end the run as if it were the final answer. It is
@@ -261,7 +260,6 @@ class ConversationLoop:
                 tool_calls, remaining = parse_text_tool_calls(response_content, definitions,
                                                               mutating_tools=MUTATING_TOOLS)
                 if tool_calls:
-                    text_calls = True
                     response_content = remaining
                     self._event(run_id, "text_tool_calls", {
                         "agent": agent, "tools": [call["function"]["name"] for call in tool_calls]})

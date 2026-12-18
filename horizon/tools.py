@@ -8,11 +8,10 @@ import os
 import signal
 import socket
 import stat
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote_plus, urlsplit, urlunsplit
 
 import httpx
 

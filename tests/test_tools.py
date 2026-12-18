@@ -169,7 +169,6 @@ def test_browser_proxy_forwards_plain_http_requests_and_responses(monkeypatch):
 
 
 def test_file_tools_refuse_path_swapped_to_symlink_after_check(tmp_path):
-    import pytest
     root = tmp_path / "ws"
     (root / "sub").mkdir(parents=True)
     (root / "sub" / "f.txt").write_text("inside", encoding="utf-8")

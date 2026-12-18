@@ -32,16 +32,6 @@ def developer_context(sections: Iterable[tuple[str, str]]) -> dict[str, str] | N
     return {"role": "developer", "content": body}
 
 
-def _skills_prompt(skills: list[dict[str, str]]) -> str:
-    if not skills:
-        return ""
-    # The index is always small metadata; instructions are fetched only through load_skill.
-    hints = [{"id": item["id"], "name": item.get("name", item.get("title", ""))[:160],
-              "description": item["description"][:500]} for item in skills]
-    return ("\nAvailable active skills (load only the selected skill): "
-            + json.dumps(hints, ensure_ascii=False))
-
-
 def _reference_context(history, budget, *, agent=None, shared=False):
     """Monitor references as bounded, untrusted developer context, newest first within an eighth of the budget."""
     references = []

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from horizon.api import create_app
 from horizon.embeddings import OllamaEmbedder
-from horizon.memory import looks_unsafe, store_auto_memories, supported_by
+from horizon.memory import looks_unsafe, store_auto_memories
 from horizon.store import Store
 from tests.test_auto_memory import AutoStore, FakeEmbedder
 
