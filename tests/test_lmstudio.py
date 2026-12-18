@@ -269,12 +269,13 @@ async def test_discovery_uses_valid_v0_model_types_without_falling_back(rows, ex
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("detail,listing,window,num_requests", [
-    ({"loaded_context_length": 4096, "max_context_length": 32768}, None, 4096, 1),
-    ({"loaded_context_length": True, "max_context_length": 32768}, None, 32768, 1),
-    ({"id": "other-model", "loaded_context_length": 4096}, {"loaded_context_length": 12288}, 12288, 2),
-    (None, {"loaded_context_length": 0, "max_context_length": 16384}, 16384, 2),
-    ({"loaded_context_length": 1000.5, "max_context_length": "16000"}, {"max_context_length": -1}, 8192, 2),
-    ({"loaded_context_length": 10**400, "max_context_length": 4096}, None, 4096, 1),
+    ({"state": "loaded", "loaded_context_length": 4096, "max_context_length": 32768}, None, 4096, 1),
+    ({"state": "loaded", "loaded_context_length": True, "max_context_length": 32768}, None, 8192, 2),
+    ({"id": "other-model", "loaded_context_length": 4096}, {"state": "loaded", "loaded_context_length": 12288}, 12288, 2),
+    (None, {"state": "not-loaded", "max_context_length": 16384}, 8192, 2),
+    ({"loaded_context_length": 16000, "max_context_length": "16000"}, {"max_context_length": -1}, 8192, 2),
+    ({"state": "loaded", "loaded_context_length": 10**400, "max_context_length": 4096}, None, 4096, 2),
+    ({"state": "loaded", "loaded_context_length": 32768, "max_context_length": 4096}, None, 4096, 1),
     (None, None, 8192, 2),
 ])
 async def test_context_metadata_preference_and_fallback(detail, listing, window, num_requests):
@@ -302,6 +303,54 @@ async def test_context_metadata_preference_and_fallback(detail, listing, window,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cold_env,maximum,cold_window", [(None, 262144, 8192), ("4096", 262144, 4096),
+                                                         ("8192", 4096, 4096)])
+async def test_context_rechecks_cold_model_after_jit_load(monkeypatch, cold_env, maximum, cold_window):
+    model = "qwen3.5-4b-neo"
+    now, loaded = 0, False
+    monkeypatch.setattr("horizon.providers.monotonic", lambda: now)
+
+    async def respond(writer, request):
+        nonlocal loaded
+        if request[1] == "/v1/chat/completions":
+            loaded = True
+            await begin(writer)
+            await send(writer, delta({"content": "Ready."}, "stop") + DONE)
+            return
+        assert request[1] == f"/api/v0/models/{model}"
+        metadata = {"id": model, "state": "loaded" if loaded else "not-loaded",
+                    "max_context_length": 262144 if loaded else maximum}
+        if loaded:
+            metadata["loaded_context_length"] = 3072
+        elif cold_env is not None:
+            metadata["loaded_context_length"] = 131072  # Stale metadata must not override the cold budget.
+        await send_json(writer, metadata)
+
+    async with serve(respond) as (address, requests):
+        env = {"LMSTUDIO_ENDPOINT": address + "/v1"}
+        if cold_env is not None:
+            env["LMSTUDIO_CONTEXT_TOKENS"] = cold_env
+        registry = ProviderRegistry(env)
+
+        async def context():
+            provider = registry.resolve("lmstudio", model)
+            await provider.prepare()
+            return provider.context_tokens, provider.prompt_tokens
+
+        assert await context() == (cold_window, cold_window - 1024)
+        reply = await registry.resolve("lmstudio", model).complete(USER)
+        assert reply["content"] == "Ready."
+        now = 9
+        assert await context() == (cold_window, cold_window - 1024)
+        assert [method for method, _, _, _ in requests] == ["GET", "POST"]
+        now = 10
+        assert await context() == (3072, 2048)
+        now = 21
+        assert await context() == (3072, 2048)
+        assert [method for method, _, _, _ in requests] == ["GET", "POST", "GET"]
+
+
+@pytest.mark.asyncio
 async def test_explicit_context_profile_skips_metadata(tmp_path):
     path = tmp_path / "profiles.json"
     path.write_text(json.dumps([{"provider": "lmstudio", "context_tokens": 4096, "output_tokens": 768}]))
@@ -310,7 +359,7 @@ async def test_explicit_context_profile_skips_metadata(tmp_path):
         await send_json(writer, {"id": "test-model", "loaded_context_length": 32768})
 
     async with serve(respond) as (address, requests):
-        provider = local(address, HORIZON_MODEL_PROFILES=str(path))
+        provider = local(address, HORIZON_MODEL_PROFILES=str(path), LMSTUDIO_CONTEXT_TOKENS="2048")
         await provider.prepare()
         assert (provider.context_tokens, provider.output_tokens, provider.prompt_tokens) == (4096, 768, 3328)
     assert requests == []
@@ -323,7 +372,7 @@ async def test_context_cache_is_shared_per_model_and_used_by_eval_profile():
     async def respond(writer, request):
         model = request[1].rsplit("/", 1)[-1]
         await asyncio.sleep(0.02)  # Let concurrent prepares overlap.
-        await send_json(writer, {"id": model, "loaded_context_length": windows[model]})
+        await send_json(writer, {"id": model, "state": "loaded", "loaded_context_length": windows[model]})
 
     async with serve(respond) as (address, requests):
         registry = ProviderRegistry({"LMSTUDIO_ENDPOINT": address + "/v1/chat/completions"})
@@ -348,7 +397,8 @@ async def test_first_runtime_turn_uses_detected_window_and_small_model_profile(t
 
     async def respond(writer, request):
         if request[0] == "GET":
-            await send_json(writer, {"id": model, "loaded_context_length": 4096, "max_context_length": 32768})
+            await send_json(writer, {"id": model, "state": "loaded", "loaded_context_length": 4096,
+                                     "max_context_length": 32768})
         else:
             await begin(writer)
             await send(writer, delta({"content": "Finished."}, "stop") + DONE)
@@ -386,7 +436,7 @@ async def test_first_runtime_turn_uses_detected_window_and_small_model_profile(t
 async def test_draft_criteria_uses_model_context_before_its_first_request(tmp_path):
     async def respond(writer, request):
         if request[0] == "GET":
-            await send_json(writer, {"id": "test-model", "loaded_context_length": 1024})
+            await send_json(writer, {"id": "test-model", "state": "loaded", "loaded_context_length": 1024})
         else:
             await begin(writer)
             await send(writer, delta({"content": '["Draft this."]'}, "stop") + DONE)
@@ -436,6 +486,7 @@ def test_invalid_model_profile(tmp_path, entry, name):
 @pytest.mark.parametrize(("key", "value"), [
     ("LMSTUDIO_TTL", "0"), ("LMSTUDIO_TTL", "-1"), ("LMSTUDIO_TTL", "5m"), ("LMSTUDIO_TIMEOUT", "not an integer"),
     ("LMSTUDIO_FIRST_TOKEN_TIMEOUT", "0.5"), ("LMSTUDIO_IDLE_TIMEOUT", "0"),
+    ("LMSTUDIO_CONTEXT_TOKENS", "1"), ("LMSTUDIO_CONTEXT_TOKENS", "auto"),
 ])
 def test_invalid_environment(key, value):
     with pytest.raises(ValueError, match=key):

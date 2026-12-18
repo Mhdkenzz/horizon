@@ -67,7 +67,7 @@ With just-in-time (JIT) loading enabled, manual loading is optional. LM Studio c
 
 Streaming has three limits: `LMSTUDIO_FIRST_TOKEN_TIMEOUT` (default 180 seconds, including loading and prompt processing), `LMSTUDIO_IDLE_TIMEOUT` (60 seconds between generated deltas, only after generation starts), and `LMSTUDIO_TIMEOUT` (300 seconds overall). The overall limit caps both phases. For slow cold loads or long prompts, raise the first-token limit and, if needed, the overall limit; raising the idle limit is not necessary.
 
-Horizon uses `/api/v0/models` to list only chat (`llm`) and vision-language (`vlm`) models when that API is available, and falls back to `/v1/models` otherwise. Before trimming a prompt, Horizon uses the model's loaded context length, falling back to its reported maximum or 8,192 tokens. The model profile can override that budget.
+Horizon uses `/api/v0/models` to list only chat (`llm`) and vision-language (`vlm`) models when that API is available, and falls back to `/v1/models` otherwise. Before trimming a prompt, Horizon uses the reported context length only for a loaded model. For a cold model or missing load metadata, Horizon budgets 8,192 tokens and retries the metadata lookup on a later turn after 10 seconds. Set `LMSTUDIO_CONTEXT_TOKENS` to match your LM Studio JIT load setting (for example, `4096`) if it differs. The advertised maximum can lower that budget but never raise it. This setting does not change how LM Studio loads the model, and a model profile's explicit `context_tokens` still takes precedence.
 
 ### Ollama and other API models
 

@@ -77,31 +77,49 @@ def _lmstudio_chat_model(row: dict, *, typed: bool) -> bool:
     return not typed and not _EMBEDDING_ID.search(row["id"])
 
 
-def _lmstudio_context(row: dict) -> int | None:
-    for key in ("loaded_context_length", "max_context_length"):
-        value = row.get(key)
-        # Leave room for prompt/output and reject sizes that can't be safely budgeted.
-        if type(value) is int and 2 <= value <= sys.maxsize:
+def _lmstudio_context_size(value: Any) -> int | None:
+    # Leave room for prompt/output and reject sizes that can't be safely budgeted.
+    return value if type(value) is int and 2 <= value <= sys.maxsize else None
+
+
+def _lmstudio_context(row: dict, fallback: int) -> tuple[int, bool]:
+    loaded = _lmstudio_context_size(row.get("loaded_context_length")) if row.get("state") == "loaded" else None
+    window = loaded or fallback
+    maximum = _lmstudio_context_size(row.get("max_context_length"))
+    if maximum is not None:
+        window = min(window, maximum)
+    return window, loaded is not None
+
+
+def _lmstudio_cold_context(env: Mapping[str, str]) -> int:
+    raw = env.get("LMSTUDIO_CONTEXT_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_LMSTUDIO_CONTEXT
+    try:
+        value = _lmstudio_context_size(int(raw)) if raw.isascii() and raw.isdecimal() else None
+        if value is not None:
             return value
-    return None
+    except ValueError:
+        pass
+    raise ValueError("LMSTUDIO_CONTEXT_TOKENS must be an integer window of at least 2 tokens")
 
 
 class _LMStudioContexts:
     """Cache per registry/model, coalescing concurrent lookups without blocking other model IDs."""
 
     def __init__(self):
-        self._values: OrderedDict[str, tuple[float, int | None]] = OrderedDict()
+        self._values: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
-    async def get(self, model: str, fetch: Callable[[], Awaitable[int | None]]) -> int | None:
+    async def get(self, model: str, fetch: Callable[[], Awaitable[tuple[int, bool]]]) -> int:
         async with self._locks.setdefault(model, asyncio.Lock()):
             cached = self._values.get(model)
             if cached is not None and monotonic() < cached[0]:
                 self._values.move_to_end(model)
                 return cached[1]
-            window = await fetch()
-            # Allow for changed load settings and retry transient failures sooner.
-            self._values[model] = (monotonic() + (60 if window is not None else 10), window)
+            window, confirmed_loaded = await fetch()
+            # Recheck cold and unknown contexts sooner so the next turn can see a JIT load.
+            self._values[model] = (monotonic() + (60 if confirmed_loaded else 10), window)
             self._values.move_to_end(model)
             if len(self._values) > 256:
                 self._values.popitem(last=False)
@@ -448,6 +466,7 @@ class Provider:
             self.model = model or self._env.get("LMSTUDIO_MODEL", "").strip()
             self.api_key = self._env.get("LMSTUDIO_API_KEY", "").strip()
             self._lmstudio_ttl = _positive_seconds(self._env, "LMSTUDIO_TTL")
+            self._lmstudio_cold_context = _lmstudio_cold_context(self._env)
             self._lmstudio_contexts = lmstudio_contexts if lmstudio_contexts is not None else _LMStudioContexts()
         elif self.provider_id == "codex":
             from .codex import Codex
@@ -511,9 +530,8 @@ class Provider:
                 settings.update(context_tokens=window, prompt_tokens=window - output)
         return settings
 
-    @staticmethod
-    def _lmstudio_token_settings(profile: ModelProfile, detected: int | None = None) -> dict[str, int]:
-        window = profile.context_tokens or detected or DEFAULT_LMSTUDIO_CONTEXT
+    def _lmstudio_token_settings(self, profile: ModelProfile, detected: int | None = None) -> dict[str, int]:
+        window = profile.context_tokens or detected or self._lmstudio_cold_context
         output = min(profile.output_tokens or 1024, 8192)
         if profile.context_tokens is not None:
             if window - output < 1024:
@@ -533,24 +551,23 @@ class Provider:
         except (ProviderError, httpx.InvalidURL, RecursionError):
             return None
 
-    async def _detect_lmstudio_context(self) -> int | None:
+    async def _detect_lmstudio_context(self) -> tuple[int, bool]:
+        fallback = self._lmstudio_cold_context
         try:
             url = _lmstudio_metadata_url(self.endpoint)
             model_path = quote(self.model, safe="")
         except ValueError:
-            return None
+            return fallback, False
         row = await self._lmstudio_metadata(f"{url}/{model_path}")
         if isinstance(row, dict) and row.get("id") == self.model:
-            window = _lmstudio_context(row)
-            if window is not None:
-                return window
+            fallback, confirmed_loaded = _lmstudio_context(row, fallback)
+            if confirmed_loaded or row.get("state") == "not-loaded":
+                return fallback, confirmed_loaded
         rows = _model_rows(await self._lmstudio_metadata(url)) or []
         for row in rows:
             if row["id"] == self.model:
-                window = _lmstudio_context(row)
-                if window is not None:
-                    return window
-        return None
+                return _lmstudio_context(row, fallback)
+        return fallback, False
 
     async def prepare(self) -> None:
         """Resolve optional metadata before the runtime builds or trims this model's prompt."""
