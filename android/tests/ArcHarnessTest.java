@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
@@ -18,6 +19,8 @@ public final class ArcHarnessTest {
         doesNotActOnQuotedOrNegatedRequests();
         replansAfterFailureWithoutRepeating();
         failureLogAndConsent();
+        cancellationBlocksRemainingCalls();
+        executorFailureIsNotSuccess();
         System.out.println("Arc harness tests passed");
     }
 
@@ -139,6 +142,39 @@ public final class ArcHarnessTest {
         check(reply.contains("uncertain") && attempts.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP))
                         && observed.size() == 2 && observed.get(1).update.cause == ArcOrchestrator.Cause.TOOL_POLICY,
                 "An uncertain Boris lookup must not be retried by rephrasing");
+    }
+
+    private static void cancellationBlocksRemainingCalls() {
+        AtomicBoolean cancel = new AtomicBoolean();
+        List<ArcHarness.Tool> calls = new ArrayList<>();
+        String reply = ArcHarness.run("What's the best 1B model and can I make one on my laptop?",
+                EnumSet.allOf(ArcHarness.Tool.class), results -> ArcHarness.Step.call(
+                        new ArcHarness.Call("1", "boris_lookup", "the best 1B model"),
+                        new ArcHarness.Call("2", "hermes_specs", "")),
+                (tool, input) -> {
+                    calls.add(tool);
+                    cancel.set(true);
+                    return Update.of(State.CANCELLED, "Stopped by Boris.");
+                }, cancel::get);
+        check(calls.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP)), "Queued calls must not dispatch after cancellation");
+        check(reply.startsWith("Arc stopped.") && reply.contains("Stopped by Boris"), "Report the real stop outcome");
+    }
+
+    private static void executorFailureIsNotSuccess() {
+        List<ArcHarness.Result> observed = new ArrayList<>();
+        ArcHarness.run("Look up current weather in Chicago", Set.of(ArcHarness.Tool.BORIS_LOOKUP), results -> {
+            if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", "weather in Chicago"));
+            return ArcHarness.Step.answer("done");
+        }, (tool, input) -> { throw new java.io.IOException("connection reset"); }, () -> false, observed::add);
+        check(observed.size() == 1 && observed.get(0).update.state == State.FAILED,
+                "A connection failure is reported as failed, never as completed");
+        List<ArcHarness.Result> unfinished = new ArrayList<>();
+        ArcHarness.run("Look up current weather in Chicago", Set.of(ArcHarness.Tool.BORIS_LOOKUP), results -> {
+            if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", "weather in Chicago"));
+            return ArcHarness.Step.answer("done");
+        }, (tool, input) -> Update.of(State.RUNNING, "still going"), () -> false, unfinished::add);
+        check(unfinished.size() == 1 && unfinished.get(0).update.state == State.FAILED,
+                "A non-terminal tool status is not treated as a result");
     }
 
     private static void check(boolean ok, String message) {

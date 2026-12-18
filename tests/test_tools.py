@@ -2,7 +2,6 @@ import asyncio
 import sys
 
 from horizon.tools import MAX_OUTPUT_BYTES, Toolbox
-from test_recovery import repo  # noqa: F401  (fixture)
 
 
 def call(toolbox, name, args):

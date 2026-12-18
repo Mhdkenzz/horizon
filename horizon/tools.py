@@ -365,25 +365,7 @@ class Toolbox:
 
     def _read_bytes(self, path: Path, limit: int = MAX_FILE_BYTES) -> bytes:
         """Read a regular file beneath the workspace through descriptors; fail if it exceeds the limit."""
-        parts = path.relative_to(self.workspace).parts
-        if not parts:
-            raise ValueError("path is not a file")
-        directory = self._walk_dir(parts[:-1])
-        try:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
-        finally:
-            os.close(directory)
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("path is not a file")
-            self._refuse_aliased(info)
-            if info.st_size > limit:
-                raise ValueError(f"file exceeds {limit} byte limit")
-            data = handle.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError(f"file exceeds {limit} byte limit")
-        return data
+        return self._read_snapshot(path, limit)[0]
 
     def _read_snapshot(self, path: Path, limit: int = MAX_FILE_BYTES):
         """Read a file and capture the opened inode identity used by conditional atomic edits."""

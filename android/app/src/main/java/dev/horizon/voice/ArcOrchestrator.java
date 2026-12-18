@@ -8,8 +8,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -119,10 +117,6 @@ final class ArcOrchestrator {
             this.privateTurn = privateTurn;
             this.lookupFallback = lookupFallback;
         }
-    }
-
-    interface Delegate {
-        Update run(Job job, Consumer<Update> progress, BooleanSupplier cancelled) throws Exception;
     }
 
     private static final String LEAD = "(?:(?:please|arc,?|(?:can|could|would) you)\\s+)*";
@@ -269,26 +263,6 @@ final class ArcOrchestrator {
     private static boolean publicLookup(String action) {
         return PUBLIC_LOOKUP.matcher(action).find() && !DEPENDENT_LOOKUP.matcher(action).find()
                 && !action.matches("(?s).*\\b(?:my|our|private|account|password|token|credentials|inbox|dms?|slack)\\b.*");
-    }
-
-    static String execute(Plan plan, Delegate delegate, java.util.function.BiConsumer<Job, Update> event,
-                          BooleanSupplier cancelled) {
-        List<String> results = new ArrayList<>();
-        for (Job job : plan.jobs) {
-            Update result;
-            try {
-                result = cancelled.getAsBoolean() ? Update.of(State.CANCELLED, "Cancelled before dispatch.")
-                        : delegate.run(job, update -> {
-                            if (!update.terminal()) event.accept(job, update);
-                        }, cancelled);
-                if (!result.terminal()) result = Update.of(State.FAILED, "No final result was confirmed.");
-            } catch (Exception failure) {
-                result = Update.of(State.FAILED, "The connection failed; the result could not be confirmed.");
-            }
-            event.accept(job, result);
-            results.add(report(job, result));
-        }
-        return String.join("\n\n", results);
     }
 
     static String report(Job job, Update result) {

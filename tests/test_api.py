@@ -158,7 +158,7 @@ def test_deep_json_and_lone_surrogate_bodies_are_rejected(tmp_path):
     surrogate = client.post(conversation_url, content=b'{"title":"' + b"\\ud800" + b'"}',
                             headers={"content-type": "application/json"})
     assert too_deep.status_code == 422
-    assert surrogate.status_code == 422
+    assert surrogate.status_code == 422 and "lone surrogates" in surrogate.json()["detail"]
     assert app.state.store.list_conversations() == []
 
 
@@ -535,13 +535,3 @@ def test_coding_run_preflight_rejects_invalid_inputs_before_task_creation(tmp_pa
         "content": "Make a code change", "mode": "coding", "verification": {"invalid": True}})
     assert response.status_code == 422
     assert client.get("/api/coding/tasks").json()["tasks"] == []
-
-
-def test_malformed_deep_or_lone_surrogate_json_is_a_client_error(tmp_path):
-    client, _ = setup_client(tmp_path)
-    nested = b'{"value":' + b"[" * 10000 + b"0" + b"]" * 10000 + b"}"
-    deep = client.post("/api/conversations", content=nested, headers={"Content-Type": "application/json"})
-    surrogate = client.post("/api/conversations", content=b'{"title":"\\ud800"}',
-                            headers={"Content-Type": "application/json"})
-    assert deep.status_code == 422
-    assert surrogate.status_code == 422 and "lone surrogates" in surrogate.json()["detail"]
