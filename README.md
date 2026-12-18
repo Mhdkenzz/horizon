@@ -67,6 +67,8 @@ With just-in-time (JIT) loading enabled, manual loading is optional. LM Studio c
 
 Streaming has three limits: `LMSTUDIO_FIRST_TOKEN_TIMEOUT` (default 180 seconds, including loading and prompt processing), `LMSTUDIO_IDLE_TIMEOUT` (60 seconds between generated deltas, only after generation starts), and `LMSTUDIO_TIMEOUT` (300 seconds overall). The overall limit caps both phases. For slow cold loads or long prompts, raise the first-token limit and, if needed, the overall limit; raising the idle limit is not necessary.
 
+Horizon uses `/api/v0/models` to list only chat (`llm`) and vision-language (`vlm`) models when that API is available, and falls back to `/v1/models` otherwise. Before trimming a prompt, Horizon uses the model's loaded context length, falling back to its reported maximum or 8,192 tokens. The model profile can override that budget.
+
 ### Ollama and other API models
 
 ```bash
@@ -193,7 +195,7 @@ horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
 
 ### Model profiles
 
-Each model gets settings that suit it, matched by provider and model name. Small Ollama models (9B or fewer, read from the tag such as `qwen3:4b-instruct`) get a 300 second reply timeout, a 16k window, temperature 0.2, extra step-by-step guidance and longer coding budgets. Other Ollama models get the same timeout and window without the guidance. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
+Each model gets settings matched by provider and model name. Small Ollama and LM Studio models (9B or fewer, read from the model ID) get temperature 0.2, extra step-by-step guidance, and a smaller coding tool set. Ollama models get a 300 second reply timeout, a 16k window, and longer coding budgets. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
 
 To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry matching the provider and `model` glob is applied over the built-in profile:
 

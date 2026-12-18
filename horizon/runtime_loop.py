@@ -14,7 +14,7 @@ from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
 from .ledger import MUTATING_TOOLS, budgets_for, encode
-from .providers import Provider, ProviderError, ProviderLimit
+from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
 from .runtime_compression import _omit_tool_exchanges, _serialized_size
 from .runtime_prompt import developer_context
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -160,6 +160,7 @@ class ConversationLoop:
                 messages.insert(1, guidance)
             self._event(run_id, "agent_started", {"agent": name})
             async with asyncio.timeout(member_config["budgets"]["seconds"]):
+                await prepare_provider(provider)
                 answer = await self._agent_loop(
                     run_id, conversation_id, provider, messages, agent=name, writable=False,
                     max_calls=min(2, member_config["budgets"]["tool_calls"]),

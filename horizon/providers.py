@@ -6,13 +6,17 @@ import asyncio
 import json
 import os
 import re
+import sys
+from collections import OrderedDict
 from dataclasses import replace
-from typing import Any, Iterator, Mapping
-from urllib.parse import urlsplit, urlunsplit
+from time import monotonic
+from typing import Any, Awaitable, Callable, Iterator, Mapping
+from urllib.parse import quote, urlsplit, urlunsplit
+from weakref import WeakValueDictionary
 
 import httpx
 
-from .profiles import resolve_profile
+from .profiles import ModelProfile, resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
@@ -20,6 +24,8 @@ DEFAULT_LMSTUDIO_ENDPOINT = "http://127.0.0.1:1234/v1"
 DEFAULT_LMSTUDIO_TIMEOUT = 300
 DEFAULT_LMSTUDIO_FIRST_TOKEN_TIMEOUT = 180
 DEFAULT_LMSTUDIO_IDLE_TIMEOUT = 60
+DEFAULT_LMSTUDIO_CONTEXT = 8192
+LMSTUDIO_METADATA_TIMEOUT = 2
 DEFAULT_TIMEOUT = 90
 DEFAULT_IDLE_TIMEOUT = 120
 DEFAULT_KEEP_ALIVE = "30m"
@@ -46,6 +52,60 @@ def _clean_base_url(value: str) -> str:
 def _openai_api_base(value: str) -> str:
     suffix = "/chat/completions"
     return value[:-len(suffix)] if value.endswith(suffix) else value
+
+
+def _lmstudio_metadata_url(endpoint: str) -> str:
+    parsed = urlsplit(endpoint)
+    path = _openai_api_base(parsed.path).removesuffix("/v1")
+    return urlunsplit((parsed.scheme, parsed.netloc, f"{path}/api/v0/models", "", ""))
+
+
+def _model_rows(payload: Any) -> list[dict] | None:
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return [row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()]
+
+
+_EMBEDDING_ID = re.compile(r"(?<![a-z0-9])embed(?:dings?|der)?(?![a-z0-9])", re.IGNORECASE)
+
+
+def _lmstudio_chat_model(row: dict, *, typed: bool) -> bool:
+    kind = row.get("type")
+    if isinstance(kind, str) and kind.strip():
+        return kind.strip().lower() in ("llm", "vlm")
+    return not typed and not _EMBEDDING_ID.search(row["id"])
+
+
+def _lmstudio_context(row: dict) -> int | None:
+    for key in ("loaded_context_length", "max_context_length"):
+        value = row.get(key)
+        # Leave room for prompt/output and reject sizes that can't be safely budgeted.
+        if type(value) is int and 2 <= value <= sys.maxsize:
+            return value
+    return None
+
+
+class _LMStudioContexts:
+    """Cache per registry/model, coalescing concurrent lookups without blocking other model IDs."""
+
+    def __init__(self):
+        self._values: OrderedDict[str, tuple[float, int | None]] = OrderedDict()
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    async def get(self, model: str, fetch: Callable[[], Awaitable[int | None]]) -> int | None:
+        async with self._locks.setdefault(model, asyncio.Lock()):
+            cached = self._values.get(model)
+            if cached is not None and monotonic() < cached[0]:
+                self._values.move_to_end(model)
+                return cached[1]
+            window = await fetch()
+            # Allow for changed load settings and retry transient failures sooner.
+            self._values[model] = (monotonic() + (60 if window is not None else 10), window)
+            self._values.move_to_end(model)
+            if len(self._values) > 256:
+                self._values.popitem(last=False)
+            return window
 
 
 def _diagnostic_endpoint(value: str) -> str:
@@ -370,7 +430,8 @@ class Provider:
 
     def __init__(self, provider_id: str | None = None, *, model: str | None = None,
                  env: Mapping[str, str] | None = None, timeout: int | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None, codex=None):
+                 transport: httpx.AsyncBaseTransport | None = None, codex=None,
+                 lmstudio_contexts: _LMStudioContexts | None = None):
         self._env = dict(os.environ if env is None else env)
         self.provider_id = provider_id or _default_provider_id(self._env)
         self._transport = transport
@@ -387,6 +448,7 @@ class Provider:
             self.model = model or self._env.get("LMSTUDIO_MODEL", "").strip()
             self.api_key = self._env.get("LMSTUDIO_API_KEY", "").strip()
             self._lmstudio_ttl = _positive_seconds(self._env, "LMSTUDIO_TTL")
+            self._lmstudio_contexts = lmstudio_contexts if lmstudio_contexts is not None else _LMStudioContexts()
         elif self.provider_id == "codex":
             from .codex import Codex
 
@@ -422,8 +484,8 @@ class Provider:
                 self._env, "LMSTUDIO_FIRST_TOKEN_TIMEOUT", DEFAULT_LMSTUDIO_FIRST_TOKEN_TIMEOUT)
             idle = profile.idle_timeout or _positive_seconds(self._env, "LMSTUDIO_IDLE_TIMEOUT", DEFAULT_LMSTUDIO_IDLE_TIMEOUT)
             profile = replace(profile, timeout=timeout, first_token_timeout=first_token, idle_timeout=idle)
-            settings.update(profile=profile, timeout=timeout)
-        if self.provider_id == "ollama":
+            settings.update(profile=profile, timeout=timeout, **self._lmstudio_token_settings(profile))
+        elif self.provider_id == "ollama":
             if profile.idle_timeout and profile.idle_timeout > settings["timeout"]:
                 # Surfaces once when the provider is configured, not on every request.
                 raise ValueError(f"Model profile: idle_timeout ({profile.idle_timeout}s) must not be longer than "
@@ -431,25 +493,79 @@ class Provider:
             context = profile.context_tokens or OLLAMA_CONTEXT
             output = min(profile.output_tokens or OLLAMA_OUTPUT, context // 2)
             settings.update(context_tokens=context, output_tokens=output, prompt_tokens=context - output)
-        elif self.provider_id in {"openai", "lmstudio"}:
-            openai_env = self._env if self.provider_id == "openai" else {}
+        elif self.provider_id == "openai":
             try:
-                window = profile.context_tokens or int(openai_env.get("OPENAI_CONTEXT_TOKENS", "0"))
+                window = profile.context_tokens or int(self._env.get("OPENAI_CONTEXT_TOKENS", "0"))
             except ValueError:
                 window = 0
             try:
-                output = profile.output_tokens or int(openai_env.get("OPENAI_MAX_TOKENS", "1024"))
+                output = profile.output_tokens or int(self._env.get("OPENAI_MAX_TOKENS", "1024"))
             except ValueError:
                 output = 1024
             output = max(1, min(output, 8192))  # As requests clamp it.
             settings["output_tokens"] = output
             if window > 0:
                 if window - output < 1024:
-                    source = ("OPENAI_CONTEXT_TOKENS, OPENAI_MAX_TOKENS or the model profile"
-                              if self.provider_id == "openai" else "model profile")
+                    source = "OPENAI_CONTEXT_TOKENS, OPENAI_MAX_TOKENS or the model profile"
                     raise ValueError(f"The context window must leave room for the prompt after the output tokens ({source})")
                 settings.update(context_tokens=window, prompt_tokens=window - output)
         return settings
+
+    @staticmethod
+    def _lmstudio_token_settings(profile: ModelProfile, detected: int | None = None) -> dict[str, int]:
+        window = profile.context_tokens or detected or DEFAULT_LMSTUDIO_CONTEXT
+        output = min(profile.output_tokens or 1024, 8192)
+        if profile.context_tokens is not None:
+            if window - output < 1024:
+                raise ValueError("The context window must leave room for the prompt after the output tokens (model profile)")
+        else:
+            # As with Ollama, a small detected window must not be spent entirely on output.
+            output = min(output, window // 2)
+        return {"context_tokens": window, "output_tokens": output, "prompt_tokens": window - output}
+
+    async def _lmstudio_json(self, url: str, *, timeout: int) -> Any:
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        return await _json_request(url, headers=headers, timeout=timeout, transport=self._transport, trust_env=False)
+
+    async def _lmstudio_metadata(self, url: str) -> Any:
+        try:
+            return await self._lmstudio_json(url, timeout=min(self.timeout, LMSTUDIO_METADATA_TIMEOUT))
+        except (ProviderError, httpx.InvalidURL, RecursionError):
+            return None
+
+    async def _detect_lmstudio_context(self) -> int | None:
+        try:
+            url = _lmstudio_metadata_url(self.endpoint)
+            model_path = quote(self.model, safe="")
+        except ValueError:
+            return None
+        row = await self._lmstudio_metadata(f"{url}/{model_path}")
+        if isinstance(row, dict) and row.get("id") == self.model:
+            window = _lmstudio_context(row)
+            if window is not None:
+                return window
+        rows = _model_rows(await self._lmstudio_metadata(url)) or []
+        for row in rows:
+            if row["id"] == self.model:
+                window = _lmstudio_context(row)
+                if window is not None:
+                    return window
+        return None
+
+    async def prepare(self) -> None:
+        """Resolve optional metadata before the runtime builds or trims this model's prompt."""
+        if self.provider_id != "lmstudio" or not self.model or self.profile.context_tokens is not None:
+            return
+        detected = await self._lmstudio_contexts.get(self.model, self._detect_lmstudio_context)
+        settings = self._lmstudio_token_settings(self.profile, detected)
+        self.context_tokens = settings["context_tokens"]
+        self.output_tokens = settings["output_tokens"]
+        self.prompt_tokens = settings["prompt_tokens"]
+
+    def for_model(self, model: str) -> Provider:
+        return Provider(self.provider_id, model=model, env=self._env, timeout=self._timeout_override,
+                        transport=self._transport, codex=self._codex,
+                        lmstudio_contexts=getattr(self, "_lmstudio_contexts", None))
 
     def _apply(self, settings: dict[str, Any]) -> None:
         self.profile = settings["profile"]
@@ -493,8 +609,8 @@ class Provider:
     async def complete(self, messages: list[dict[str, Any]], tools: list[dict] | None = None,
                        model: str | None = None) -> dict[str, Any]:
         """Return an OpenAI-style assistant message, issuing one bounded chat request."""
-        settings = {"profile": self.profile, "timeout": self.timeout, "context_tokens": self.context_tokens,
-                    "output_tokens": self.output_tokens}
+        settings: dict[str, Any] = {"profile": self.profile, "timeout": self.timeout,
+                                    "context_tokens": self.context_tokens, "output_tokens": self.output_tokens}
         if model and model != self.model:
             try:
                 settings = self._settings(model)  # Another model's own limits, not this one's.
@@ -566,18 +682,20 @@ class Provider:
                 data = await _json_request(f"{self.endpoint}/api/tags", timeout=min(self.timeout, 10),
                                            transport=self._transport)
                 return sorted({item["name"] for item in data.get("models", []) if item.get("name")})
-            headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
             base = _openai_api_base(self.endpoint)
             endpoint = base if base.endswith("/models") else f"{base}/models"
-            data = await _json_request(endpoint, headers=headers, timeout=min(self.timeout, 10),
-                                       transport=self._transport, trust_env=self.provider_id != "lmstudio")
             if self.provider_id == "lmstudio":
-                return sorted({item["id"] for item in data.get("data", []) if isinstance(item, dict)
-                               and isinstance(item.get("id"), str) and item["id"].strip()})
+                rows = _model_rows(await self._lmstudio_metadata(_lmstudio_metadata_url(self.endpoint)))
+                if rows is not None:
+                    return sorted({row["id"] for row in rows if _lmstudio_chat_model(row, typed=True)})
+                rows = _model_rows(await self._lmstudio_json(endpoint, timeout=min(self.timeout, 10))) or []
+                return sorted({row["id"] for row in rows if _lmstudio_chat_model(row, typed=False)})
+            headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+            data = await _json_request(endpoint, headers=headers, timeout=min(self.timeout, 10), transport=self._transport)
             return sorted({item["id"] for item in data.get("data", []) if item.get("id")})
         except (ProviderError, AttributeError, TypeError):
             return []
-        except httpx.InvalidURL:
+        except (httpx.InvalidURL, ValueError, RecursionError):
             if self.provider_id == "lmstudio":
                 return []
             raise
@@ -585,6 +703,12 @@ class Provider:
     # Convenient aliases for callers that prefer explicit operation names.
     async def list_models(self) -> list[str]:
         return await self.discover_models()
+
+
+async def prepare_provider(provider: Provider) -> None:
+    """Run the provider preflight without requiring scripted providers to implement it."""
+    if isinstance(provider, Provider):
+        await provider.prepare()
 
 
 def _normalize_openai(result: Any) -> dict[str, Any]:
@@ -753,10 +877,12 @@ class ProviderRegistry:
 
         self._env = dict(os.environ if env is None else env)
         self.timeout = timeout
+        self._lmstudio_contexts = _LMStudioContexts()
         self.codex = Codex(_codex_env(self._env))
 
     def resolve(self, provider_id: str | None = None, model: str | None = None) -> Provider:
-        return Provider(provider_id, model=model, env=self._env, timeout=self.timeout, codex=self.codex)
+        return Provider(provider_id, model=model, env=self._env, timeout=self.timeout, codex=self.codex,
+                        lmstudio_contexts=self._lmstudio_contexts)
 
     def get_profile(self, provider_id: str | None = None) -> dict[str, Any]:
         return self.resolve(provider_id).get_profile()

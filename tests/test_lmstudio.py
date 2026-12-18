@@ -9,8 +9,12 @@ import pytest
 
 from horizon import providers
 from horizon.api import create_app
-from horizon.profiles import resolve_profile
+from horizon.evaluation import _profile
+from horizon.profiles import SMALL_MODEL_GUIDANCE, SMALL_MODEL_TOOLS, resolve_profile
 from horizon.providers import Provider, ProviderError, ProviderLimit, ProviderRegistry
+from horizon.runtime import Runtime
+from horizon.store import Store
+from horizon.tools import Toolbox
 
 
 @asynccontextmanager
@@ -54,6 +58,11 @@ async def send(writer, data):
 
 async def begin(writer, media="text/event-stream; charset=utf-8", status="200 OK"):
     await send(writer, f"HTTP/1.1 {status}\r\nContent-Type: {media}\r\nConnection: close\r\n\r\n".encode())
+
+
+async def send_json(writer, data, status="200 OK"):
+    await begin(writer, "application/json", status)
+    await send(writer, json.dumps(data).encode())
 
 
 def sse(data, sep=b"\n"):
@@ -203,9 +212,9 @@ async def test_bounded_stream_failures(monkeypatch, frames, media, status, error
 async def test_settings_api_discovers_and_saves_lmstudio_default_without_env_model(tmp_path):
     async def respond(writer, request):
         _, path, _, _ = request
-        await begin(writer, "application/json")
-        data = {"data": [{"id": "zed"}, {"id": "lab/alpha"}, {}, None, {"id": "zed"}]} if path == "/v1/models" else {}
-        await send(writer, json.dumps(data).encode())
+        data = {"data": [{"id": "zed"}, {"id": "lab/alpha"}, {}, None, {"id": "zed"},
+                         {"id": "lab/text-embedding-nomic"}]} if path == "/v1/models" else {}
+        await send_json(writer, data)
 
     profile = tmp_path / "profiles.json"
     profile.write_text(json.dumps([{"provider": "lmstudio", "model": "lab/*", "first_token_timeout": 40,
@@ -235,6 +244,160 @@ async def test_settings_api_discovers_and_saves_lmstudio_default_without_env_mod
     model_requests = [(method, headers) for method, path, headers, _ in requests if path == "/v1/models"]
     assert len(model_requests) == 2
     assert all(method == "GET" and headers["authorization"] == "Bearer private-key" for method, headers in model_requests)
+    assert [path for _, path, _, _ in requests if path != "/api/tags"] == ["/api/v0/models", "/v1/models"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows,expected", [
+    ([{"id": "z-text", "type": "llm"}, {"id": "vision", "type": "vlm"}, {"id": "z-text", "type": "llm"},
+      {"id": "text-embedding-local", "type": "embeddings"}, {"id": "laya", "type": "decision"},
+      {"id": "custom-text"}, {}, None], ["vision", "z-text"]),
+    ([], []),
+])
+async def test_discovery_uses_valid_v0_model_types_without_falling_back(rows, expected):
+    async def respond(writer, request):
+        if request[1] == "/api/v0/models":
+            await send_json(writer, {"data": rows})
+        else:
+            await send_json(writer, {"data": [{"id": "should-not-fall-back"}]})
+
+    async with serve(respond) as (address, requests):
+        assert await local(address, LMSTUDIO_API_KEY="model-key").discover_models() == expected
+    [(method, path, headers, _)] = requests
+    assert (method, path, headers["authorization"]) == ("GET", "/api/v0/models", "Bearer model-key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail,listing,window,num_requests", [
+    ({"loaded_context_length": 4096, "max_context_length": 32768}, None, 4096, 1),
+    ({"loaded_context_length": True, "max_context_length": 32768}, None, 32768, 1),
+    ({"id": "other-model", "loaded_context_length": 4096}, {"loaded_context_length": 12288}, 12288, 2),
+    (None, {"loaded_context_length": 0, "max_context_length": 16384}, 16384, 2),
+    ({"loaded_context_length": 1000.5, "max_context_length": "16000"}, {"max_context_length": -1}, 8192, 2),
+    ({"loaded_context_length": 10**400, "max_context_length": 4096}, None, 4096, 1),
+    (None, None, 8192, 2),
+])
+async def test_context_metadata_preference_and_fallback(detail, listing, window, num_requests):
+    model = "lab/test-model"
+    detail_path = "/api/v0/models/lab%2Ftest-model"
+
+    async def respond(writer, request):
+        if request[1] == detail_path and detail is not None:
+            await send_json(writer, {"id": model, **detail})
+        elif request[1] == "/api/v0/models" and listing is not None:
+            await send_json(writer, {"data": [{"id": "other-model", "loaded_context_length": 65536},
+                                              {"id": model, **listing}]})
+        else:
+            await send_json(writer, {}, "404 Not Found")
+
+    async with serve(respond) as (address, requests):
+        provider = local(address, LMSTUDIO_MODEL=model, LMSTUDIO_API_KEY="test-key")
+        assert provider.context_tokens == 8192 and requests == []  # Construction stays synchronous and offline.
+        await provider.prepare()
+        await provider.prepare()  # Cache unavailable/invalid metadata too.
+        assert (provider.context_tokens, provider.output_tokens, provider.prompt_tokens) == (window, 1024, window - 1024)
+    assert [(method, path) for method, path, _, _ in requests] == [
+        ("GET", path) for path in [detail_path, "/api/v0/models"][:num_requests]]
+    assert all(headers["authorization"] == "Bearer test-key" for _, _, headers, _ in requests)
+
+
+@pytest.mark.asyncio
+async def test_explicit_context_profile_skips_metadata(tmp_path):
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "lmstudio", "context_tokens": 4096, "output_tokens": 768}]))
+
+    async def respond(writer, _):
+        await send_json(writer, {"id": "test-model", "loaded_context_length": 32768})
+
+    async with serve(respond) as (address, requests):
+        provider = local(address, HORIZON_MODEL_PROFILES=str(path))
+        await provider.prepare()
+        assert (provider.context_tokens, provider.output_tokens, provider.prompt_tokens) == (4096, 768, 3328)
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_context_cache_is_shared_per_model_and_used_by_eval_profile():
+    windows = {"first": 4096, "second": 16384}
+
+    async def respond(writer, request):
+        model = request[1].rsplit("/", 1)[-1]
+        await asyncio.sleep(0.02)  # Let concurrent prepares overlap.
+        await send_json(writer, {"id": model, "loaded_context_length": windows[model]})
+
+    async with serve(respond) as (address, requests):
+        registry = ProviderRegistry({"LMSTUDIO_ENDPOINT": address + "/v1/chat/completions"})
+        first, second = (registry.resolve("lmstudio", model) for model in windows)
+        _, first_report, _ = await asyncio.gather(first.prepare(), _profile(registry, "lmstudio", "first"), second.prepare())
+        assert (first.context_tokens, second.context_tokens) == (4096, 16384)
+        assert first_report["context_tokens"] == 4096 and first_report["output_tokens"] == 1024
+        second_report = await _profile(registry, "lmstudio", "second")
+        assert second_report["context_tokens"] == 16384
+    assert sorted(path for _, path, _, _ in requests) == ["/api/v0/models/first", "/api/v0/models/second"]
+
+
+@pytest.mark.asyncio
+async def test_first_runtime_turn_uses_detected_window_and_small_model_profile(tmp_path):
+    model = "qwen/qwen3-4b-instruct-2507"
+    small = resolve_profile("lmstudio", model)
+    assert small.name == "lmstudio-small" and small.instructions == SMALL_MODEL_GUIDANCE
+    assert small.temperature == 0.2 and small.tools_allow == SMALL_MODEL_TOOLS
+    assert small.keep_alive is None and not small.text_tool_calls and not small.budgets
+    assert small.context_tokens is None and small.output_tokens is None
+    assert resolve_profile("lmstudio", "qwen/qwen3-32b").name == "lmstudio"
+
+    async def respond(writer, request):
+        if request[0] == "GET":
+            await send_json(writer, {"id": model, "loaded_context_length": 4096, "max_context_length": 32768})
+        else:
+            await begin(writer)
+            await send(writer, delta({"content": "Finished."}, "stop") + DONE)
+
+    store = Store(":memory:")
+    conversation = store.create_conversation()["id"]
+    for i in range(6):
+        store.add_message(conversation, "user", f"History marker {i}. " + "u" * 1400)
+        store.add_message(conversation, "assistant", "a" * 1400)
+    async with serve(respond) as (address, requests):
+        registry = ProviderRegistry({"LMSTUDIO_ENDPOINT": address + "/v1", "LMSTUDIO_MODEL": model})
+        runtime = Runtime(store, Toolbox(tmp_path), registry, auto_memory=False, post_task_check=False)
+        try:
+            run = runtime.start(conversation, "Current request", provider_id="lmstudio")
+            assert requests == []  # The metadata request belongs to the background run.
+            await runtime.tasks[run["id"]]
+            finished = store.get_run(run["id"])
+            assert finished is not None and finished["status"] == "completed", finished
+        finally:
+            await runtime.close()
+    assert [(method, path) for method, path, _, _ in requests] == [
+        ("GET", "/api/v0/models/qwen%2Fqwen3-4b-instruct-2507"), ("POST", "/v1/chat/completions")]
+    body = requests[1][3]
+    prompt = json.dumps(body["messages"])
+    assert len(prompt) <= (4096 - 1024) * 3
+    assert SMALL_MODEL_GUIDANCE in prompt and "Current request" in prompt
+    assert "History marker 0. " + "u" * 1400 not in prompt
+    tools = {item["function"]["name"] for item in body["tools"]}
+    assert {"read_file", "list_files"} <= tools <= set(SMALL_MODEL_TOOLS)
+    assert body["temperature"] == 0.2 and body["max_tokens"] == 1024
+    assert not ({"keep_alive", "think", "options"} & body.keys())
+
+
+@pytest.mark.asyncio
+async def test_draft_criteria_uses_model_context_before_its_first_request(tmp_path):
+    async def respond(writer, request):
+        if request[0] == "GET":
+            await send_json(writer, {"id": "test-model", "loaded_context_length": 1024})
+        else:
+            await begin(writer)
+            await send(writer, delta({"content": '["Draft this."]'}, "stop") + DONE)
+
+    async with serve(respond) as (address, requests):
+        runtime = Runtime(Store(":memory:"), Toolbox(tmp_path), local(address))
+        result = await runtime.draft_criteria("Draft this. " + "x" * 6000)
+    assert result == {"criteria": ["Draft this."], "source": "model"}
+    assert [method for method, _, _, _ in requests] == ["GET", "POST"]
+    body = requests[1][3]
+    assert body["max_tokens"] == 512 and len(json.dumps(body["messages"])) <= 512 * 3
 
 
 def test_profile_limits_and_default_provider_precedence(tmp_path):
@@ -256,7 +419,7 @@ def test_profile_limits_and_default_provider_precedence(tmp_path):
     assert provider.prompt_tokens == 3096 and provider.output_tokens == 1000
     other = Provider("lmstudio", env=env, model="other")
     assert (other.timeout, other.profile.first_token_timeout, other.profile.idle_timeout) == (200, 120, 11)
-    assert other.context_tokens is None and other.output_tokens == 1024
+    assert (other.context_tokens, other.output_tokens, other.prompt_tokens) == (8192, 1024, 7168)
 
 
 @pytest.mark.parametrize(("entry", "name"), [

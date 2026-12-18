@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from .coding import CodingTools, git
 from .ledger import encode
+from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
 from .runtime_tools import _truncate_result
@@ -56,6 +57,7 @@ class TaskVerification:
         """Draft a checklist for a person to edit before any run starts. Nothing is saved."""
         provider = self._resolve_provider(provider_id, model)
         try:
+            await prepare_provider(provider)
             window = getattr(provider, "prompt_tokens", None)
             prompt = _fit_criteria_prompt(goal, int(window * 3) if window else MAX_CONTEXT_CHARS)
             reply = await asyncio.wait_for(provider.complete(prompt, tools=None), 120)

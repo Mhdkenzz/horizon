@@ -67,7 +67,7 @@ class ModelProfile:
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
 
-# Parameter counts in Ollama tags, such as qwen3:4b-instruct, llama3.2:3b or phi4-mini:3.8b.
+# Parameter counts in local model IDs, such as qwen3:4b-instruct or qwen/qwen3-4b.
 _SIZE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)b(?![a-z])", re.IGNORECASE)
 SMALL_MODEL_BILLIONS = 9
 
@@ -79,20 +79,22 @@ def model_billions(model: str) -> float | None:
 
 def _builtin(provider: str, model: str) -> ModelProfile:
     if provider == "ollama":
-        size = model_billions(model)
-        local = dict(timeout=300, keep_alive="30m", context_tokens=16384, output_tokens=2048, text_tool_calls=True,
-                     budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
-        if size is not None and size <= SMALL_MODEL_BILLIONS:
-            return ModelProfile("ollama-small", **local, temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
-                                tools_allow=SMALL_MODEL_TOOLS)
-        return ModelProfile("ollama", **local)
-    if provider == "lmstudio":
-        return ModelProfile("lmstudio")
-    if provider == "codex":
+        profile = ModelProfile("ollama", timeout=300, keep_alive="30m", context_tokens=16384, output_tokens=2048,
+                               text_tool_calls=True,
+                               budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
+    elif provider == "lmstudio":
+        profile = ModelProfile("lmstudio")
+    elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,
                             budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
-    return ModelProfile("default")
+    else:
+        return ModelProfile("default")
+    size = model_billions(model)
+    if size is not None and size <= SMALL_MODEL_BILLIONS:
+        return replace(profile, name=f"{provider}-small", temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
+                       tools_allow=SMALL_MODEL_TOOLS)
+    return profile
 
 
 _DURATION = re.compile(r"(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+|\d+")
