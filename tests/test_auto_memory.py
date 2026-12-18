@@ -4,10 +4,17 @@ import sqlite3
 from horizon.embeddings import OllamaEmbedder, default_embedder
 from horizon.memory import parse_memory_items
 from horizon.store import Store
-from tests.test_runtime import MemoryStore
 
 
-class AutoStore(MemoryStore):
+class AutoStore:
+    """A list-backed memory store for extraction tests that need no database."""
+
+    def __init__(self):
+        self.memories = []
+
+    def search_memories(self, query, limit=5):
+        return self.memories[:limit]
+
     def add_memory(self, content, scope="project", source="user", repository_id=None, kind="note", key=None,
                    repo_revision=None, run_id=None, run_statuses=None, embedding=None):
         memory = {"id": f"m{len(self.memories) + 1}", "content": content, "scope": scope, "source": source,
