@@ -29,7 +29,7 @@ from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
 from .errors import RunBusyError
 from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, write_owner_document
-from .store import Store, skill_hash
+from .store import MemoryPromotionUnavailable, Store, skill_hash
 from .tools import Toolbox
 
 MAX_JSON_BYTES = 1_000_000
@@ -39,6 +39,7 @@ EPISODE_OUTCOMES = {"succeeded", "failed"}
 SKILL_STATUSES = {"draft", "active", "paused", "rejected"}
 SKILL_FIELDS = {"title": 200, "description": 2000, "instructions": 20_000}
 REWRITE_SECONDS = 120
+MEMORY_PRUNE_INTERVAL = 24 * 60 * 60
 SOURCE_WEB = Path(__file__).resolve().parent.parent / "web"
 
 
@@ -218,14 +219,27 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         background.add(task)
         task.add_done_callback(background.discard)
 
+    async def prune_memory_history():
+        try:
+            await asyncio.to_thread(store.prune_memory_history)
+        except Exception:
+            logging.getLogger("horizon.api").warning("Memory history cleanup failed", exc_info=True)
+
+    async def maintain_memory_history():
+        while True:
+            await asyncio.sleep(MEMORY_PRUNE_INTERVAL)
+            await prune_memory_history()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ledger.recover()
+        await prune_memory_history()
         try:
             app.state.reconcile_report = workspaces.reconcile()
         except Exception as exc:  # Startup must not fail because a worktree is in a bad state.
             app.state.reconcile_report = {"errors": [{"error": type(exc).__name__}]}
         monitor_task = asyncio.create_task(monitor.run())
+        memory_task = asyncio.create_task(maintain_memory_history())
         lease_task = (asyncio.create_task(runtime.watch_leases())
                       if runtime is not None and hasattr(runtime, "watch_leases") and getattr(runtime, "ledger", None)
                       else None)
@@ -234,9 +248,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             task.cancel()
         await asyncio.gather(*background, return_exceptions=True)
         monitor_task.cancel()
+        memory_task.cancel()
         if lease_task:
             lease_task.cancel()
-        await asyncio.gather(monitor_task, *([lease_task] if lease_task else []), return_exceptions=True)
+        await asyncio.gather(monitor_task, memory_task, *([lease_task] if lease_task else []), return_exceptions=True)
         try:
             if runtime is not None:
                 tasks = list(getattr(runtime, "tasks", {}).values())
@@ -931,6 +946,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(404, "Unknown owner memory document")
         return {"name": name, "content": read_owner_document(store.owner_root, name), "max_chars": DOCUMENT_LIMIT}
 
+    owner_memory_lock = asyncio.Lock()
+
     @app.put("/api/memory/documents/{name}")
     async def put_memory_document(name: str, request: Request):
         _write_guard(request)
@@ -939,20 +956,35 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         payload = await _body(request)
         if payload.keys() != {"content"}:
             raise HTTPException(422, "Only content can be edited")
-        try:
-            await asyncio.to_thread(write_owner_document, store.owner_root, name, payload["content"])
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
-        except OSError:
-            raise HTTPException(503, "Could not save owner memory document") from None
-        return await asyncio.to_thread(get_memory_document, name)
-
-    suggestion_lock = asyncio.Lock()
+        async with owner_memory_lock:
+            try:
+                await asyncio.to_thread(write_owner_document, store.owner_root, name, payload["content"])
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            except OSError:
+                raise HTTPException(503, "Could not save owner memory document") from None
+            return await asyncio.to_thread(get_memory_document, name)
 
     @app.get("/api/suggestions")
     def list_suggestions(status: str | None = Query(None, pattern="^(pending|accepted|dismissed)$"),
                          limit: int = Query(100, ge=1, le=500)):
         return {"suggestions": store.suggestions(status, limit)}
+
+    def append_owner_memory(text: str) -> None:
+        root = store.owner_root
+        if root is None:
+            raise HTTPException(409, "MEMORY.md is unavailable for this store")
+        line = "- " + " ".join(text.split())
+        current = read_owner_document(root, "MEMORY.md")
+        if line in current.splitlines():
+            return  # An interrupted write may already have added the line; retry without duplicating it.
+        updated = (current.rstrip("\n") + "\n" if current.strip() else "") + line + "\n"
+        if len(updated) > DOCUMENT_LIMIT:
+            raise HTTPException(409, f"MEMORY.md would exceed {DOCUMENT_LIMIT} characters; trim it first, then accept again")
+        try:
+            write_owner_document(root, "MEMORY.md", updated)
+        except (ValueError, OSError):
+            raise HTTPException(503, "Could not save MEMORY.md") from None
 
     @app.post("/api/suggestions/{suggestion_id}/{decision}")
     async def decide_suggestion(suggestion_id: str, decision: str, request: Request):
@@ -962,28 +994,18 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if decision not in {"accept", "dismiss"}:
             raise HTTPException(404, "Unknown decision")
         suggestion_id = _valid_id(suggestion_id)
-        async with suggestion_lock:
+        async with owner_memory_lock:
             item = await asyncio.to_thread(store.suggestion, suggestion_id)
             if item is None:
                 raise HTTPException(404, "Suggestion not found")
             if item["status"] != "pending":
                 raise HTTPException(409, f"Suggestion is already {item['status']}")
-            if decision == "accept" and item["kind"] == "memory_md":
-                if store.owner_root is None:
-                    raise HTTPException(409, "MEMORY.md is unavailable for this store")
-                line = "- " + " ".join(item["text"].split())
-                current = await asyncio.to_thread(read_owner_document, store.owner_root, "MEMORY.md")
-                if line not in current.splitlines():
-                    updated = (current.rstrip("\n") + "\n" if current.strip() else "") + line + "\n"
-                    if len(updated) > DOCUMENT_LIMIT:
-                        raise HTTPException(409, f"MEMORY.md would exceed {DOCUMENT_LIMIT} characters; "
-                                                 "trim it first, then accept again")
-                    try:
-                        await asyncio.to_thread(write_owner_document, store.owner_root, "MEMORY.md", updated)
-                    except (ValueError, OSError):
-                        raise HTTPException(503, "Could not save MEMORY.md") from None
-            decided = await asyncio.to_thread(store.decide_suggestion, suggestion_id,
-                                              "accepted" if decision == "accept" else "dismissed")
+            try:
+                decided = await asyncio.to_thread(store.decide_suggestion, suggestion_id,
+                                                  "accepted" if decision == "accept" else "dismissed",
+                                                  append_memory=append_owner_memory)
+            except MemoryPromotionUnavailable:
+                raise HTTPException(409, "This suggestion is no longer current or is not eligible for MEMORY.md; dismiss it") from None
             if decided is None:
                 raise HTTPException(409, "Suggestion was decided meanwhile")
             return {"suggestion": decided}

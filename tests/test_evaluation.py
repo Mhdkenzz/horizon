@@ -418,6 +418,48 @@ def test_skills_are_seeded_unless_switched_off(tmp_path, bubblewrap, monkeypatch
     assert report["extra_skills"] == ["candidate"]
 
 
+@pytest.mark.parametrize("load_candidate,offset,exposed", [(False, 0, False), (True, 0, True), (True, 1000, False)])
+def test_only_receiving_extra_skill_instructions_counts_as_exposure(tmp_path, bubblewrap, monkeypatch,
+                                                                   load_candidate, offset, exposed):
+    from horizon.store import Store
+
+    skill_ids = []
+    seen_pages = []
+    original = Store.create_skill
+
+    def record_skill(store, *args, **kwargs):
+        skill = original(store, *args, **kwargs)
+        assert skill is not None
+        skill_ids.append(skill["id"])
+        return skill
+
+    class SkillReader(Agent):
+        async def complete(self, messages, tools=None):
+            if tools is None:
+                return text("[]")
+            self.turn += 1
+            if self.turn == 1:
+                return use("load_skill", skill_id=skill_ids[int(load_candidate)], offset=offset)
+            if self.turn == 2:
+                seen_pages.extend(json.loads(message["content"]) for message in messages
+                                  if message["role"] == "tool" and message.get("name") == "load_skill")
+            return text("I read the skill.")
+
+    class SkillRegistry(Registry):
+        def resolve(self, provider_id=None, model=None):
+            return SkillReader(model)
+
+    monkeypatch.setattr(Store, "create_skill", record_skill)
+    suite = select_tasks(load_suite(), ["fix-operator"])
+    skill = {"name": "same name and text", "description": "d", "instructions": "i"}
+    suite["tasks"][0]["skills"] = [skill]
+    report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=SkillRegistry(), workdir=tmp_path,
+                                  extra_skills=[skill]))
+    [attempt] = report["attempts"]
+    assert [page["text"] for page in seen_pages] == ["i" if offset == 0 else ""]
+    assert attempt["candidate_exposed"] is exposed
+
+
 def test_bad_skills_are_rejected():
     from horizon.evaluation import validate_suite
     task = {"name": "x", "files": {"a.py": ""}, "prompt": "p", "verification": ["true"],

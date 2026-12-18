@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import threading
 
+import httpx
 from fastapi.testclient import TestClient
 
 from horizon.api import create_app
@@ -228,8 +230,181 @@ def test_accept_refuses_to_overflow_memory_md(tmp_path):
     database = tmp_path / "state" / "db.sqlite3"
     store = Store(database)
     write_owner_document(store.owner_root, "MEMORY.md", "x" * 1_990)
-    suggestion = store.add_suggestion("memory_md", TABS["text"], memory_id="m1")
+    memory = store.add_memory(TABS["text"], scope="user", source="auto", kind="preference", key="topic:x")
+    suggestion = store.add_suggestion("memory_md", TABS["text"], memory_id=memory["id"])
+    assert suggestion is not None
     with TestClient(create_app(database, tmp_path / "ws"), base_url="http://localhost") as client:
-        assert client.post(f"/api/suggestions/{suggestion['id']}/accept").status_code == 409
+        response = client.post(f"/api/suggestions/{suggestion['id']}/accept")
+        assert response.status_code == 409 and "would exceed" in response.json()["detail"]
     assert store.suggestion(suggestion["id"])["status"] == "pending"
     assert read_owner_document(store.owner_root, "MEMORY.md") == "x" * 1_990
+
+
+def test_startup_prunes_old_dismissals_without_resuggesting_the_same_memory(tmp_path, monkeypatch):
+    database = tmp_path / "state" / "db.sqlite3"
+    store = Store(database)
+    memory = store.add_memory(TABS["text"], scope="user", source="auto", kind="preference", key="topic:x")
+    monkeypatch.setattr("horizon.store._now", lambda: "2025-01-01T00:00:00.000Z")
+    old = store.add_suggestion("memory_md", memory["content"], memory_id=memory["id"])
+    assert old is not None
+    store.decide_suggestion(old["id"], "dismissed")
+    accepted = store.add_suggestion("improvement", "An old accepted suggestion")
+    assert accepted is not None
+    store.decide_suggestion(accepted["id"], "accepted")
+    pending = store.add_suggestion("improvement", "An old pending suggestion")
+    recent = store.add_suggestion("improvement", "Old creation date, recent dismissal")
+    assert pending is not None and recent is not None
+    store.record_memory_sighting(memory["id"], "old")
+
+    monkeypatch.setattr("horizon.store._now", lambda: "2025-01-02T00:00:00.000Z")
+    store.decide_suggestion(recent["id"], "dismissed")
+    store.record_memory_sighting(memory["id"], "boundary")
+    monkeypatch.setattr("horizon.store._now", lambda: "2025-04-02T00:00:00.000Z")
+
+    with TestClient(create_app(database, tmp_path / "ws"), base_url="http://localhost") as client:
+        listed = client.get("/api/suggestions").raise_for_status().json()["suggestions"]
+        assert {row["id"] for row in listed} == {accepted["id"], pending["id"], recent["id"]}
+    with store._connection() as conn:
+        assert [row[0] for row in conn.execute("SELECT conversation_id FROM memory_sightings")] == ["boundary"]
+    assert store.list_memories()[0]["id"] == memory["id"]
+    assert store.add_suggestion("memory_md", memory["content"], memory_id=memory["id"]) is None
+
+
+def test_only_recent_distinct_conversations_count_toward_recurrence(tmp_path, monkeypatch):
+    store = Store(tmp_path / "state" / "db.sqlite3")
+    monkeypatch.setattr("horizon.store._now", lambda: "2025-01-01T00:00:00.000Z")
+    memory = store.add_memory(TABS["text"], scope="user", source="auto", kind="preference", key="topic:x")
+    assert store.record_memory_sighting(memory["id"], "old-1") == 1
+    assert store.record_memory_sighting(memory["id"], "old-2") == 2
+
+    monkeypatch.setattr("horizon.store._now", lambda: "2025-04-02T00:00:00.000Z")
+    assert store.record_memory_sighting(memory["id"], "old-1") == 1  # A fresh sighting refreshes the row.
+    assert store.record_memory_sighting(memory["id"], "old-1") == 1
+    assert store.record_memory_sighting(memory["id"], "new-1") == 2
+    assert store.record_memory_sighting(memory["id"], "new-2") == 3
+
+
+def test_project_recurrence_does_not_offer_global_memory(tmp_path):
+    store = Store(tmp_path / "state" / "db.sqlite3")
+    item = {**TABS, "scope": "project", "kind": "decision"}
+    for index in range(RECURRING_CONVERSATIONS):
+        store_auto_memories(store, [item], user_text="We prefer tabs over spaces for indentation",
+                            repository_id="repo-a", conversation_id=f"c{index}")
+    [memory] = store.list_memories()
+    assert memory["repository_id"] == "repo-a"
+    assert store.suggestions() == []
+
+
+def test_accept_does_not_promote_a_superseded_memory(tmp_path):
+    database = tmp_path / "state" / "db.sqlite3"
+    store = Store(database)
+    old = store_auto_memories(store, [TABS], user_text="I prefer tabs over spaces for indentation")[0]
+    suggestion = store.add_suggestion("memory_md", old["content"], memory_id=old["id"])
+    assert suggestion is not None
+    store_auto_memories(store, [{**TABS, "text": "Prefers spaces over tabs for indentation"}],
+                        user_text="I now prefer spaces over tabs for indentation")
+    with TestClient(create_app(database, tmp_path / "ws"), base_url="http://localhost") as client:
+        response = client.post(f"/api/suggestions/{suggestion['id']}/accept")
+        assert response.status_code == 409 and "no longer current" in response.json()["detail"]
+        assert client.post(f"/api/suggestions/{suggestion['id']}/dismiss").status_code == 200
+    assert read_owner_document(database.parent, "MEMORY.md") == ""
+
+
+async def test_suggestion_acceptance_does_not_clobber_a_concurrent_owner_edit(tmp_path, monkeypatch):
+    database = tmp_path / "state" / "db.sqlite3"
+    app = create_app(database, tmp_path / "ws")
+    store = app.state.store
+    memory = store.add_memory(TABS["text"], scope="user", source="auto", kind="preference", key="topic:x")
+    suggestion = store.add_suggestion("memory_md", TABS["text"], memory_id=memory["id"])
+    assert suggestion is not None
+    read_started = asyncio.Event()
+    editor_arrived = asyncio.Event()
+    release_read = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def pause_first_read(root, name):
+        content = read_owner_document(root, name)
+        if not release_read.is_set():
+            loop.call_soon_threadsafe(read_started.set)
+            assert release_read.wait(timeout=5)
+        return content
+
+    @app.middleware("http")
+    async def track_edit(request, call_next):
+        if request.method == "PUT":
+            editor_arrived.set()
+        return await call_next(request)
+
+    monkeypatch.setattr("horizon.api.read_owner_document", pause_first_read)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        accept = asyncio.create_task(client.post(f"/api/suggestions/{suggestion['id']}/accept"))
+        await asyncio.wait_for(read_started.wait(), timeout=5)
+        edit = asyncio.create_task(client.put("/api/memory/documents/MEMORY.md", json={"content": "- Owner edit\n"}))
+        try:
+            await asyncio.wait_for(editor_arrived.wait(), timeout=5)
+            done, _ = await asyncio.wait([edit], timeout=0.25)
+            assert not done  # The PUT must wait for the in-flight read/append to finish.
+        finally:
+            release_read.set()
+            responses = await asyncio.gather(accept, edit)
+        assert [response.status_code for response in responses] == [200, 200]
+    assert read_owner_document(database.parent, "MEMORY.md") == "- Owner edit\n"
+
+
+async def test_suggestion_retention_runs_again_without_restarting(tmp_path, monkeypatch):
+    now = "2025-01-01T00:00:00.000Z"
+    monkeypatch.setattr("horizon.store._now", lambda: now)
+    monkeypatch.setattr("horizon.api.MEMORY_PRUNE_INTERVAL", 0.05)
+    app = create_app(tmp_path / "state" / "db.sqlite3", tmp_path / "ws")
+    store = app.state.store
+    suggestion = store.add_suggestion("improvement", "A suggestion that will age out")
+    assert suggestion is not None
+    store.decide_suggestion(suggestion["id"], "dismissed")
+
+    async with app.router.lifespan_context(app):
+        assert store.suggestion(suggestion["id"]) is not None
+        now = "2025-04-02T00:00:00.000Z"
+        async with asyncio.timeout(5):
+            while store.suggestion(suggestion["id"]) is not None:
+                await asyncio.sleep(0.05)
+
+
+async def test_promotion_and_automatic_correction_are_serialized(tmp_path, monkeypatch):
+    database = tmp_path / "state" / "db.sqlite3"
+    app = create_app(database, tmp_path / "ws")
+    store = app.state.store
+    old = store_auto_memories(store, [TABS], user_text="I prefer tabs over spaces for indentation")[0]
+    suggestion = store.add_suggestion("memory_md", old["content"], memory_id=old["id"])
+    assert suggestion is not None
+    another_writer = Store(database)
+    loop = asyncio.get_running_loop()
+    append_started = asyncio.Event()
+    correction_started = asyncio.Event()
+    release_append = threading.Event()
+
+    def pause_before_append(root, name, content):
+        loop.call_soon_threadsafe(append_started.set)
+        assert release_append.wait(timeout=5)
+        write_owner_document(root, name, content)
+
+    def correct():
+        loop.call_soon_threadsafe(correction_started.set)
+        return store_auto_memories(another_writer, [{**TABS, "text": "Prefers spaces over tabs for indentation"}],
+                                   user_text="I now prefer spaces over tabs for indentation")
+
+    monkeypatch.setattr("horizon.api.write_owner_document", pause_before_append)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        accept = asyncio.create_task(client.post(f"/api/suggestions/{suggestion['id']}/accept"))
+        await asyncio.wait_for(append_started.wait(), timeout=5)
+        correction = asyncio.create_task(asyncio.to_thread(correct))
+        try:
+            await asyncio.wait_for(correction_started.wait(), timeout=5)
+            done, _ = await asyncio.wait([correction], timeout=0.25)
+            assert not done  # A different DB connection cannot change eligibility mid-promotion.
+        finally:
+            release_append.set()
+            response, replacements = await asyncio.gather(accept, correction)
+    assert response.status_code == 200
+    [new] = replacements
+    assert {row["id"]: row for row in store.list_memories()}[old["id"]]["superseded_by"] == new["id"]
+    assert read_owner_document(database.parent, "MEMORY.md") == f"- {old['content']}\n"

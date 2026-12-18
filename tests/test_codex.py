@@ -193,6 +193,46 @@ def test_codex_falls_back_to_json_tool_replies(tmp_path, setting):
     assert registry.codex._native is False
 
 
+def test_codex_reuses_thread_as_recalled_memory_appears_and_clears(tmp_path, codex_registry, monkeypatch):
+    monkeypatch.setenv("HORIZON_AUTO_MEMORY", "1")
+    workspace = tmp_path / "workspace"
+    app = create_app(tmp_path / "horizon.sqlite", workspace, registry=codex_registry)
+    (workspace / "example.txt").write_text("sample receipt")
+    store = app.state.store
+    memory = store.add_memory("Prefers tabs over spaces for indentation", scope="user", source="auto",
+                              kind="preference", key="topic:indentation-style")
+    with TestClient(app, base_url="http://localhost") as client:
+        conversation = client.post("/api/conversations", json={}).raise_for_status().json()["conversation"]["id"]
+        path = f"/api/conversations/{conversation}"
+        client.put(f"{path}/model", json={"provider": "codex", "model": "gpt-test"}).raise_for_status()
+        goals = ["Say hello", "Use tabs for indentation on this tool probe", "thanks"]
+        runs = []
+        for goal in goals:
+            run_id = client.post(f"{path}/runs", json={"content": goal}).raise_for_status().json()["run"]["id"]
+            client.get(f"/api/runs/{run_id}/events").raise_for_status()
+            run = client.get(f"/api/runs/{run_id}").raise_for_status().json()
+            assert run["run"]["status"] == "completed"
+            runs.append(run_id)
+    assert not store.events(runs[0], kind="memories_recalled")
+    assert store.events(runs[1], kind="memories_recalled")[0]["data"]["ids"] == [memory["id"]]
+    assert not store.events(runs[2], kind="memories_recalled")
+
+    log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
+    starts = [item for item in log if item.get("method") == "thread/start"]
+    [native] = [item for item in starts if "dynamicTools" in item["params"]]
+    thread = f"thread-{starts.index(native)}"
+    assert memory["content"] not in native["params"]["developerInstructions"]
+    turns = [item for item in log if item.get("method") == "turn/start" and item["params"]["threadId"] == thread]
+    inputs = [[part["text"] for part in turn["params"]["input"]] for turn in turns]
+    assert [parts[-1] for parts in inputs] == goals  # No replay or new native thread.
+    assert any(memory["content"] in part for part in inputs[1][:-1])
+    assert all(memory["content"] not in part for part in inputs[0] + inputs[2])
+    # The replacement snapshot is back to the original context, without the recalled block.
+    assert inputs[2][:-1] == inputs[0][:-1] and inputs[2][0].startswith("Current Horizon context (replaces")
+    [receipt] = [item for item in log if "contentItems" in (item.get("result") or {})]
+    assert receipt["result"]["success"] and "sample receipt" in receipt["result"]["contentItems"][0]["text"]
+
+
 def test_context_update_sends_only_the_changed_tail():
     from horizon.codex import _context_update, _matches
 

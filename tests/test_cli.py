@@ -1,8 +1,15 @@
+import json
 from types import SimpleNamespace
+from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from horizon import cli
+from horizon.api import create_app
 from horizon.cli import send
+from horizon.session_context import read_owner_document
 
 
 class BoundConversationClient:
@@ -106,3 +113,45 @@ def test_cli_coding_preflights_before_worktree_and_reports_task_after_launch_fai
         send(client, _coding_args(), "coding")
     paths = [call[1] for call in client.calls]
     assert paths.index("conversations/conversation-id/runs/validate") < paths.index("coding/tasks")
+
+
+def test_suggestions_cli_uses_the_owner_api(tmp_path, monkeypatch, capsys):
+    app = create_app(tmp_path / "state" / "test.sqlite", tmp_path / "ws")
+    store = app.state.store
+    memory = store.add_memory("Prefer tabs for indentation", "user", "auto", kind="preference", key="indentation")
+    promotion = store.add_suggestion("memory_md", memory["content"], memory_id=memory["id"])
+    declined = store.add_suggestion("improvement", "Check one more detail")
+    acknowledged = store.add_suggestion("improvement", "Read the whole file")
+    original_client = cli.Client
+    with TestClient(app, base_url="http://localhost") as api:
+        def local_client(url):
+            client = original_client(url)
+            client.http.close()
+            def request(req):
+                response = api.request(req.method, str(req.url), headers=dict(req.headers), content=req.content)
+                return httpx.Response(response.status_code, headers=dict(response.headers), content=response.content)
+
+            client.http = httpx.Client(base_url=client.http.base_url, transport=httpx.MockTransport(request))
+            return client
+
+        monkeypatch.setattr(cli, "Client", local_client)
+
+        def run(*args):
+            assert cli.main(["--url", "http://localhost", "suggestions", *args]) == 0
+            return json.loads(capsys.readouterr().out)
+
+        assert len(run("list", "--limit", "1")["suggestions"]) == 1
+        assert {row["id"] for row in run("list")["suggestions"]} == {
+            promotion["id"], declined["id"], acknowledged["id"]}
+        assert run("dismiss", declined["id"])["suggestion"]["status"] == "dismissed"
+        assert run("accept", acknowledged["id"])["suggestion"]["status"] == "accepted"
+        assert read_owner_document(store.owner_root, "MEMORY.md") == ""
+        assert run("accept", promotion["id"])["suggestion"]["status"] == "accepted"
+        assert read_owner_document(store.owner_root, "MEMORY.md") == f"- {memory['content']}\n"
+        assert run("list")["suggestions"] == []
+        assert [row["id"] for row in run("list", "--status", "dismissed")["suggestions"]] == [declined["id"]]
+        assert len(run("list", "--status", "all")["suggestions"]) == 3
+        assert cli.main(["--url", "http://localhost", "suggestions", "accept", promotion["id"]]) == 2
+        assert "already accepted" in capsys.readouterr().err
+        assert cli.main(["--url", "http://localhost", "suggestions", "dismiss", str(uuid4())]) == 2
+        assert "Suggestion not found" in capsys.readouterr().err

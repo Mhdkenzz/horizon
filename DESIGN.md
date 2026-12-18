@@ -88,3 +88,12 @@ Anchor the composer above the system bars and keyboard. Chat follows new message
 
 - Preserve chat history, permissions, task routing, and encrypted connection settings.
 - Don't animate restored history, add fake buttons, or animate the layout every frame.
+
+## Memory
+
+- **Owner memory is explicit.** Horizon freezes `MEMORY.md` (durable facts and conventions) and `USER.md` (preferences and background) when a conversation first runs. Both are editable under **Workspace → Memory** and limited to 2,000 characters each. New conversations pick up edits; existing snapshots do not change.
+- **Automatic memory is separate.** After a completed run, Horizon can extract short observations from the current user message into SQLite. Recall searches for relevant entries for the current turn and treats them as unverified reference, not instructions. Project entries stay in their own project. Recalled entries don't change Codex's stable instructions, so the same native thread can continue as recall changes.
+- **Suggestions require a decision.** A user-scoped automatic memory seen in three distinct conversations in 90 days can be suggested once for `MEMORY.md`. A post-task check can separately suggest an improvement after tool use. Review them in **Workspace → Memory → Suggestions** or with `horizon suggestions list` (pending by default; `--status all` includes retained decisions). Use `horizon suggestions accept ID` or `horizon suggestions dismiss ID`. Only accepting a current, eligible memory suggestion appends to `MEMORY.md`; accepting an improvement only acknowledges it.
+- **Retention is specific.** At startup and daily while the server runs, Horizon prunes suggestions dismissed more than 90 days ago and sightings older than 90 days. It retains pending and accepted suggestions, memories and verification receipts. For a pruned memory suggestion, only the memory ID remains to prevent the same suggestion from returning.
+
+See [Auto-Memory Trust Boundary](docs/auto-memory-trust-boundary.md) for the model inputs and their limits.

@@ -11,9 +11,9 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .embeddings import cosine, normalize, pack, unpack
@@ -58,12 +58,24 @@ def skill_gate_valid(skill: dict[str, Any]) -> bool:
 MEMORY_STOP_WORDS = set("a an and are can could did do does for from how i in is it me of on or please should that the to was what when where which who will with would you your".split())
 
 
+MEMORY_RETENTION = timedelta(days=90)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _memory_cutoff(now: str) -> str:
+    cutoff = datetime.fromisoformat(now.replace("Z", "+00:00")) - MEMORY_RETENTION
+    return cutoff.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 class MemoryRunInactive(Exception):
     """A memory write was refused because its run is no longer active."""
+
+
+class MemoryPromotionUnavailable(Exception):
+    """The memory behind a suggestion is no longer eligible for promotion."""
 
 
 class Store:
@@ -198,6 +210,7 @@ class Store:
                     seen_at TEXT NOT NULL,
                     PRIMARY KEY(memory_id, conversation_id)
                 );
+                CREATE INDEX IF NOT EXISTS memory_sightings_age ON memory_sightings(seen_at);
                 CREATE TABLE IF NOT EXISTS suggestions (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL CHECK(kind IN ('memory_md','improvement')),
@@ -211,6 +224,11 @@ class Store:
                 CREATE UNIQUE INDEX IF NOT EXISTS suggestions_memory_once ON suggestions(kind, memory_id)
                     WHERE memory_id IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS suggestions_status ON suggestions(status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS suggestions_dismissed_age ON suggestions(decided_at)
+                    WHERE status='dismissed';
+                CREATE TABLE IF NOT EXISTS pruned_memory_suggestions (
+                    memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS episodes (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
@@ -1235,17 +1253,31 @@ class Store:
         return self._transaction(delete)
 
     def record_memory_sighting(self, memory_id: str, conversation_id: str, run_id: str | None = None) -> int:
-        """Note that a memory came up again in a conversation; returns how many distinct conversations
-        have produced it (its first save counts as one when that conversation is known)."""
-        now = _now()
+        """Record the latest sighting per conversation and count distinct conversations in the last 90 days."""
 
         def record(conn):
+            now = _now()
             if conn.execute("SELECT 1 FROM memories WHERE id=? AND superseded_by IS NULL", (memory_id,)).fetchone() is None:
                 return 0
-            conn.execute("INSERT OR IGNORE INTO memory_sightings VALUES (?,?,?,?)",
+            conn.execute("INSERT INTO memory_sightings VALUES (?,?,?,?) "
+                         "ON CONFLICT(memory_id, conversation_id) DO UPDATE SET "
+                         "seen_at=excluded.seen_at,run_id=excluded.run_id WHERE excluded.seen_at > memory_sightings.seen_at",
                          (memory_id, conversation_id, run_id, now))
-            return conn.execute("SELECT COUNT(*) FROM memory_sightings WHERE memory_id=?", (memory_id,)).fetchone()[0]
+            return conn.execute("SELECT COUNT(*) FROM memory_sightings WHERE memory_id=? AND seen_at>=?",
+                                (memory_id, _memory_cutoff(now))).fetchone()[0]
         return self._transaction(record)
+
+    def prune_memory_history(self) -> None:
+        """Remove old dismissed suggestions and sightings, preserving the one-suggestion-per-memory rule."""
+        cutoff = _memory_cutoff(_now())
+
+        def prune(conn):
+            conn.execute("INSERT OR IGNORE INTO pruned_memory_suggestions(memory_id) "
+                         "SELECT m.id FROM suggestions s JOIN memories m ON m.id=s.memory_id "
+                         "WHERE s.status='dismissed' AND s.decided_at<? AND s.kind='memory_md'", (cutoff,))
+            conn.execute("DELETE FROM suggestions WHERE status='dismissed' AND decided_at<?", (cutoff,))
+            conn.execute("DELETE FROM memory_sightings WHERE seen_at<?", (cutoff,))
+        self._transaction(prune)
 
     def add_suggestion(self, kind: str, text: str, *, memory_id: str | None = None,
                        run_id: str | None = None) -> dict[str, Any] | None:
@@ -1259,6 +1291,9 @@ class Store:
                 "run_id": run_id, "status": "pending", "created_at": _now(), "decided_at": None}
 
         def add(conn):
+            if kind == "memory_md" and memory_id is not None and conn.execute(
+                    "SELECT 1 FROM pruned_memory_suggestions WHERE memory_id=?", (memory_id,)).fetchone():
+                return None
             try:
                 conn.execute("INSERT INTO suggestions VALUES (:id,:kind,:text,:memory_id,:run_id,:status,"
                              ":created_at,:decided_at)", item)
@@ -1281,19 +1316,29 @@ class Store:
         with self._connection() as c:
             return self._dict(c.execute("SELECT * FROM suggestions WHERE id=?", (suggestion_id,)).fetchone())
 
-    def decide_suggestion(self, suggestion_id: str, status: str) -> dict[str, Any] | None:
-        """Move a pending suggestion to accepted or dismissed once. Returns the row, or None when it is
-        missing or already decided."""
+    def decide_suggestion(self, suggestion_id: str, status: str, *,
+                          append_memory: Callable[[str], None] | None = None) -> dict[str, Any] | None:
+        """Decide a pending suggestion once. A memory append holds the writer lock so corrections cannot
+        supersede the source between validation and promotion. The callback must not write to this store."""
         if status not in {"accepted", "dismissed"}:
             raise ValueError("Invalid suggestion decision")
         now = _now()
 
         def decide(conn):
-            changed = conn.execute("UPDATE suggestions SET status=?,decided_at=? WHERE id=? AND status='pending'",
-                                   (status, now, suggestion_id)).rowcount
-            if not changed:
+            item = self._dict(conn.execute("SELECT * FROM suggestions WHERE id=? AND status='pending'",
+                                           (suggestion_id,)).fetchone())
+            if item is None:
                 return None
-            return dict(conn.execute("SELECT * FROM suggestions WHERE id=?", (suggestion_id,)).fetchone())
+            promote = status == "accepted" and item["kind"] == "memory_md"
+            text = item["text"]
+            if promote and (append_memory is None or not conn.execute(
+                    "SELECT 1 FROM memories WHERE id=? AND content=? AND source='auto' "
+                    "AND scope='user' AND superseded_by IS NULL", (item["memory_id"], text)).fetchone()):
+                raise MemoryPromotionUnavailable
+            conn.execute("UPDATE suggestions SET status=?,decided_at=? WHERE id=?", (status, now, suggestion_id))
+            if promote and append_memory is not None:
+                append_memory(text)
+            return {**item, "status": status, "decided_at": now}
         return self._transaction(decide)
 
     def record_episode(self, run_id: str, conversation_id: str, goal: str, result: str) -> dict[str, Any] | None:

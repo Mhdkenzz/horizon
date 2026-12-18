@@ -546,3 +546,43 @@ def test_c1_mixed_case_filter_driver_is_neutralized(tmp_path):
     git(repo, "checkout", "--", "a.txt")
     assert (repo / "a.txt").read_text() == "x\n"
     assert not marker.exists()
+
+
+def test_git_timeout_kills_process_group(tmp_path, monkeypatch):
+    fake = tmp_path / "git"
+    fake.write_text(f"#!{sys.executable}\n"
+                    "import os, time\n"
+                    "if os.fork() == 0:\n"
+                    "    print(os.getpid(), flush=True)\n"
+                    "    time.sleep(10)\n"
+                    "else:\n"
+                    "    os.wait()\n")
+    fake.chmod(0o700)
+    monkeypatch.setitem(coding.ENV, "PATH", str(tmp_path))
+    monkeypatch.setattr(coding, "_local_git_overrides", lambda path: [])
+    with pytest.raises(subprocess.TimeoutExpired) as expired:
+        git(tmp_path, "probe", binary=True, timeout=1)
+    assert isinstance(expired.value.output, bytes)
+    child = int(expired.value.output)
+
+    def alive():
+        try:
+            return Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            return False  # The child may exit before /proc is opened or during the read.
+
+    try:
+        deadline = time.monotonic() + 2
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not alive(), "Git's timed-out child is still alive"
+    finally:
+        if alive():
+            with coding.contextlib.suppress(ProcessLookupError):
+                os.kill(child, coding.signal.SIGKILL)
+
+
+def test_git_resolves_relative_repository_path_once(tmp_path, monkeypatch):
+    repo = _repository(tmp_path / "repo")
+    monkeypatch.chdir(tmp_path)
+    assert git(repo.name, "rev-parse", "--show-toplevel").strip() == str(repo)
