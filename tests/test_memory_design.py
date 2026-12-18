@@ -150,13 +150,86 @@ def test_bare_indentation_change_keeps_unrelated_preferences_and_audits_replacem
     if topic is None:
         tabs.pop("topic")
     spaces = {**tabs, "text": "Prefers spaces"}
-    other = {**tabs, "text": "Prefers editor snippets"}  # Even a reused topic slug alone is insufficient.
+    other = {**tabs, "text": "Likes editor snippets"}  # Even a reused topic slug alone is insufficient.
     [old] = store_auto_memories(store, [tabs], user_text="I prefer tabs")
-    [unrelated] = store_auto_memories(store, [other], user_text="I prefer editor snippets")
+    [unrelated] = store_auto_memories(store, [other], user_text="I like editor snippets")
     [new] = store_auto_memories(store, [spaces], user_text="I now prefer spaces")
     by_id = {m["id"]: m for m in store.list_memories()}
     assert by_id[old["id"]]["superseded_by"] == new["id"] and new["supersedes_id"] == old["id"]
     assert {m["id"] for m in by_id.values() if not m["superseded_by"]} == {new["id"], unrelated["id"]}
+
+
+@pytest.mark.parametrize("topic,kind,old_text,old_message,new_text,new_message", [
+    ("answer-length", "preference", "Prefers detailed answers", "I prefer detailed answers.",
+     "Prefers concise answers", "I now prefer concise answers."),
+    ("programming-language", "preference", "Prefers Python", "I prefer Python.",
+     "Prefers Rust", "I now prefer Rust."),
+    ("editor", "preference", "Uses VS Code as editor", "I use VS Code as editor.",
+     "Uses Neovim as editor", "I now use Neovim as editor."),
+    ("language", "preference", "Likes Python", "I like Python.", "Likes Rust", "I now like Rust."),
+    ("test-runner", "decision", "Decided on pytest for testing", "We decided on pytest for testing.",
+     "Decided on unittest for testing", "We decided on unittest for testing."),
+    ("service-language", "preference", "Uses Python for services", "I use Python for services.",
+     "Uses Go for services", "I now use Go for services."),
+], ids=["answer-length", "language", "editor", "likes", "decision", "short-object"])
+def test_fresh_same_topic_choice_supersedes_with_audit_links(
+    tmp_path, topic, kind, old_text, old_message, new_text, new_message,
+):
+    store = Store(tmp_path / "db.sqlite3")
+    item = {"text": old_text, "scope": "user", "kind": kind, "topic": topic}
+    [old] = store_auto_memories(store, [item], user_text=old_message)
+    change = {**item, "text": new_text}
+    assert store_auto_memories(store, [change], user_text=old_message) == []
+    assert store_auto_memories(store, [change], user_text="Thanks.", earlier_user_texts=(new_message,)) == []
+    report = {}
+    [new] = store_auto_memories(store, [change], user_text=new_message, report=report)
+    assert store_auto_memories(store, [change], user_text=new_message) == []  # A restatement is still a duplicate.
+    rows = {row["id"]: row for row in store.list_memories()}
+    assert len(rows) == 2 and new["key"] == f"topic:{topic}"
+    assert rows[old["id"]]["superseded_by"] == new["id"] and new["supersedes_id"] == old["id"]
+    assert report["replaced"] == [{"old": old["id"], "new": new["id"]}]
+
+
+@pytest.mark.parametrize("old_kind,new_kind,old_topic,new_topic,old_text,old_message,new_text,new_message", [
+    ("preference", "preference", "language", "language", "Uses Python for scripts", "I use Python for scripts.",
+     "Uses Go for services", "I use Go for services."),
+    ("preference", "preference", "language", "language", "Uses Python as shell for scripts",
+     "I use Python as shell for scripts.", "Uses Go as runner for scripts", "I use Go as runner for scripts."),
+    ("preference", "preference", "language", "language", "Uses Python", "I use Python.",
+     "Likes Rust", "I like Rust."),
+    ("preference", "preference", "scripting", "services", "Prefers Python", "I prefer Python.",
+     "Prefers Rust", "I prefer Rust."),
+    ("preference", "preference", None, None, "Prefers Python", "I prefer Python.",
+     "Prefers Rust", "I prefer Rust."),
+    ("fact", "preference", "language", "language", "Uses Python", "I use Python.",
+     "Uses Rust", "I use Rust."),
+    ("preference", "fact", "language", "language", "Uses Python", "I use Python.",
+     "Uses Rust", "I use Rust."),
+], ids=["different-for", "different-as", "different-verb", "different-topic", "no-topic", "old-fact", "new-fact"])
+def test_distinct_choice_frames_coexist(
+    tmp_path, old_kind, new_kind, old_topic, new_topic, old_text, old_message, new_text, new_message,
+):
+    store = Store(tmp_path / "db.sqlite3")
+    [old] = store_auto_memories(store, [{"text": old_text, "scope": "user", "kind": old_kind, "topic": old_topic}],
+                              user_text=old_message)
+    [new] = store_auto_memories(store, [{"text": new_text, "scope": "user", "kind": new_kind, "topic": new_topic}],
+                              user_text=new_message)
+    rows = store.list_memories()
+    assert len(rows) == 2 and {row["id"] for row in rows if not row["superseded_by"]} == {old["id"], new["id"]}
+
+
+def test_same_topic_choice_replacement_is_not_shadowed_by_high_overlap(tmp_path):
+    store = Store(tmp_path / "db.sqlite3")
+    context = "for daily local development environments across several personal test repositories"
+    option = {"text": f"Uses Python beta {context}", "kind": "preference", "scope": "user", "topic": "runtime"}
+    [old] = store_auto_memories(store, [option], user_text=f"I use Python beta {context}.")
+    nearby = store.add_memory(f"Uses Python stable {context} on Windows", scope="user", source="auto",
+                              kind="preference", key="topic:runtime")
+    [new] = store_auto_memories(store, [{**option, "text": f"Uses Python stable {context}"}],
+                              user_text=f"I now use Python stable {context}.")
+    rows = {row["id"]: row for row in store.list_memories()}
+    assert rows[old["id"]]["superseded_by"] == new["id"] and new["supersedes_id"] == old["id"]
+    assert rows[nearby["id"]]["superseded_by"] is None
 
 
 def test_in_batch_replacement_has_audit_links_to_real_rows(tmp_path):
@@ -300,9 +373,10 @@ def test_newer_fact_replaces_the_one_it_contradicts(tmp_path):
                        "Main laptop is a MacBook", "Drinks green tea every morning"}
 
 
-def test_light_mode_replaces_dark_mode_without_a_topic_but_preserves_other_preferences(tmp_path):
+@pytest.mark.parametrize("topic", [None, "theme"])
+def test_light_mode_replaces_dark_mode_but_preserves_other_preferences(tmp_path, topic):
     store = Store(tmp_path / "db.sqlite3")
-    preference = {"kind": "preference", "scope": "user"}
+    preference = {"kind": "preference", "scope": "user", **({"topic": topic} if topic else {})}
     [dark] = store_auto_memories(store, [{**preference, "text": "Likes dark mode"}],
                                user_text="I like dark mode.")
     [editor] = store_auto_memories(store, [{**preference, "text": "Likes dark mode in the editor"}],

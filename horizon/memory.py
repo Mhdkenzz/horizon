@@ -310,6 +310,7 @@ def _resolve_scope(item: dict[str, str], repository_id: str | None) -> tuple[str
 
 RECURRING_CONVERSATIONS = 3  # a fact extracted in this many conversations is suggested for MEMORY.md
 _TOPIC_PREFIX = "topic:"
+_CHOICE_KINDS = {"preference", "decision"}
 
 
 def _topic_key(item: dict[str, str]) -> str | None:
@@ -328,20 +329,24 @@ _PAST_VALUE = re.compile(r"\b(?:used to|previously|formerly|in the past)\b", re.
 _CLAUSE_BREAK = re.compile(r"(?<=[.!?])\s+|[;\n]+|\s+but\s+", re.I)
 _CHANGE_CUE = re.compile(r"\b(?:switch(?:ed|ing)?|back to|from now on|going forward|anymore)\b", re.I)
 _SUBJECT = re.compile(r"^(?:(?:actually|now|currently|i|we|my|our|the) )+")
+_CHOICE_FRAME = re.compile(r"(prefer|use|like|decided on) (.+?)(?: ((?:as|for) .+))?")
 
 
 def _claim_frame(text: str) -> str:
     frame = _SUBJECT.sub("", _norm(text)).removesuffix(" now")
-    return re.sub(r"^(prefer|use)s\b", r"\1", frame)
+    return re.sub(r"^(prefer|use|like)s\b", r"\1", frame)
 
 
 def _opposes_value(text: str, other: str, *keys: str | None) -> bool:
     if _opposes_comparison(text, [other]):
         return True
-    # Recognize conventional short forms even if the extractor omitted the topic. Do not use
-    # this fallback for an explicitly different topic (e.g. browser tabs or an app-specific theme).
+    # Keep no-topic and cross-verb opposites ("likes dark mode" vs "prefers light mode").
+    # Do not override distinct explicit topics or unrelated uses of tabs, spaces, or themes.
+    topics_given = {key for key in keys if key and key.startswith(_TOPIC_PREFIX)}
+    if len(topics_given) > 1:
+        return False
     for pattern, topics in ((_INDENTATION, _INDENT_TOPICS), (_COLOR_MODE, _COLOR_MODE_TOPICS)):
-        if any(key and key.startswith(_TOPIC_PREFIX) and key not in topics for key in keys):
+        if any(key not in topics for key in topics_given):
             continue
         left, right = pattern.search(text), pattern.search(other)
         if (left and right and left[1].casefold() != right[1].casefold()
@@ -362,17 +367,23 @@ def _opposes_statement(text: str, other: str, *keys: str | None) -> bool:
             and _negated_near(text, shared) != _negated_near(other, shared))
 
 
-def _contradicts(text: str, other: dict[str, Any], key: str | None) -> bool:
+def _contradicts(text: str, other: dict[str, Any], key: str | None, *, kind: str | None = None) -> bool:
     """Detect explicit opposites or a different value in the same topic and statement frame."""
     previous = other["content"]
-    if _opposes_statement(text, previous, key, other.get("key")):
+    other_key = other.get("key")
+    # The grounding clause is raw user text, not a second extraction with its own topic.
+    if _opposes_statement(text, previous, key, other_key if kind is not None else None):
         return True
-    if not key or str(other.get("key") or "").strip().casefold() != key.casefold():
+    if not key or not key.startswith(_TOPIC_PREFIX) or other_key != key:
         return False
-    # A model-generated slug and a shared word alone aren't evidence that two claims are exclusive.
-    # Compare a copular subject ("main laptop is …") or a preference with the same qualifier.
+    frames = (_claim_frame(text), _claim_frame(previous))
+    if kind in _CHOICE_KINDS and other.get("kind") in _CHOICE_KINDS:
+        left, right = (_CHOICE_FRAME.fullmatch(frame) for frame in frames)
+        if left and right:
+            return left[1] == right[1] and left[3] == right[3] and left[2] != right[2]
+    # Keep the existing copular and qualified fact checks, including against raw evidence.
     for pattern in (r"(.+) (?:is|are) (.+)", r"(prefer|use|decided on) (.+) (for .+)"):
-        left, right = (re.fullmatch(pattern, _claim_frame(value)) for value in (text, previous))
+        left, right = (re.fullmatch(pattern, frame) for frame in frames)
         if left and right and left[1] == right[1] and left.groups()[2:] == right.groups()[2:]:
             mine, theirs = _stems(left[2]), _stems(right[2])
             if mine and theirs and mine.isdisjoint(theirs):
@@ -385,16 +396,23 @@ def _verification_memory(memory: dict[str, Any]) -> bool:
             or (memory.get("provenance") or {}).get("kind") == "repository_verification")
 
 
-def _near_duplicate_of(text: str, bucket: list[dict[str, Any]], topic: str | None) -> dict[str, Any] | None:
+def _near_duplicate_of(text: str, bucket: list[dict[str, Any]], topic: str | None, kind: str, *,
+                       exact: bool = False) -> dict[str, Any] | None:
     for other in bucket:
-        if is_near_duplicate(text, [other["content"]]) and not _contradicts(text, other, topic):
+        same = (_norm(text) == _norm(other["content"]) if exact else is_near_duplicate(text, [other["content"]]))
+        if same and not _contradicts(text, other, topic, kind=kind):
             return other
     return None
 
 
-def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...]) -> tuple[bool, bool]:
+def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...], *, kind: str) -> tuple[bool, bool]:
     """Return supported and freshly asserted. Never pool words from different user messages."""
     terms = _stems(text)
+    choice = _CHOICE_FRAME.fullmatch(_claim_frame(text)) if key and kind in _CHOICE_KINDS else None
+    # Distinctive-word matching ignores short tokens, but they can distinguish choices (Go, R, version numbers).
+    short_values = {word for word in choice[2].split() if len(word) < 3} - _FILLER if choice else set()
+    if not terms and not short_values:
+        return False, False
     for index, message in enumerate((current, *reversed(earlier))):
         for clause in reversed(_CLAUSE_BREAK.split(message)):
             clause = clause.strip(" ,")
@@ -402,7 +420,10 @@ def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...
                 continue
             if _contradicts(text, {"content": clause, "key": key}, key):
                 return False, False  # A more recent user assertion rules out older evidence.
-            if not terms <= _stems(clause) or not supported_by(text, clause):
+            if not terms <= _stems(clause) or (terms and not supported_by(text, clause)):
+                continue
+            if (not short_values <= set(_norm(clause).split())
+                    or _negated_near(text, short_values) != _negated_near(clause, short_values)):
                 continue
             if (re.match(r"^(?:(?:actually|now) )?(?:i|we|my|our)\b", _norm(clause))
                     or _claim_frame(text) == _claim_frame(clause) or _CHANGE_CUE.search(clause)):
@@ -460,7 +481,8 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
         topic = _topic_key(item)
         fresh = False
         if user_text is not None:
-            supported, fresh = _grounding(text, topic, user_text, earlier_user_texts if scope == "user" else ())
+            supported, fresh = _grounding(text, topic, user_text, earlier_user_texts if scope == "user" else (),
+                                           kind=kind)
             if not supported:
                 continue
         candidates.append((text, kind, scope, repo, topic, fresh))
@@ -472,18 +494,19 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
     sightings: dict[str, dict[str, Any]] = {}
     for index, (text, kind, scope, repo, topic, fresh) in enumerate(candidates):
         bucket = existing.setdefault((scope, repo), [])
-        duplicate = _near_duplicate_of(text, bucket, topic)
+        replaced = next((other for other in reversed(bucket)
+                         if not _verification_memory(other) and _contradicts(text, other, topic, kind=kind)), None)
+        # A similar but independent memory must not hide a fresh correction with an audit target.
+        duplicate = _near_duplicate_of(text, bucket, topic, kind, exact=fresh and replaced is not None)
         if duplicate is not None:
             if fresh or user_text is None:
                 sightings[duplicate["id"]] = duplicate
             continue
-        replaced = next((other for other in reversed(bucket)
-                         if not _verification_memory(other) and _contradicts(text, other, topic)), None)
         if not fresh:
             if replaced is not None:
                 log.warning("Skipped an ambiguous automatic-memory correction")
                 continue
-            if _near_duplicate_of(text, history.get((scope, repo), []), topic) is not None:
+            if _near_duplicate_of(text, history.get((scope, repo), []), topic, kind) is not None:
                 continue
         if callable(embed):
             vectors = embed([candidate[0] for candidate in candidates])
@@ -499,7 +522,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
                 text, 8, repository_id, min_score=DUPLICATE_SIMILARITY, vector=vector, backfill=False)
                 if score > DUPLICATE_SIMILARITY and found.get("scope") == scope
                 and found.get("repository_id") == repo
-                and not _contradicts(text, found, topic)), None)
+                and not _contradicts(text, found, topic, kind=kind)), None)
             if similar is not None:
                 if fresh or user_text is None:
                     sightings[similar["id"]] = similar
