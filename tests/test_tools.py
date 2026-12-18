@@ -274,3 +274,49 @@ def test_apply_patch_refuses_hard_links_symlinks_and_protected_inodes(tmp_path, 
     assert "error" in asyncio.run(guarded.execute("apply_patch", {"patch": PATCH}))
     assert "return a - b" in (repo / "calc.py").read_text()
     assert "applied" in asyncio.run(box.execute("apply_patch", {"patch": PATCH}))
+
+
+def test_browser_open_loads_plain_http_page_end_to_end(tmp_path, monkeypatch):
+    """Real Chromium through the pinning proxy: an http:// page must load (Dec 17 review, High)."""
+    import pytest
+    pytest.importorskip("playwright.async_api")
+    import horizon.tools as tools_module
+
+    async def check():
+        async def upstream(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            body = b"<html><head><title>Plain HTTP</title></head><body>hello over http</body></html>"
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        upstream_port = server.sockets[0].getsockname()[1]
+
+        async def open_public(host, port):
+            if port != 80:  # refuse any HTTPS upgrade attempt so only plain HTTP can succeed
+                raise OSError("no https in this test")
+            return await asyncio.open_connection("127.0.0.1", upstream_port)
+
+        async def allow(_url):
+            return None
+
+        monkeypatch.setattr(tools_module, "_open_public_connection", open_public)
+        monkeypatch.setattr(tools_module, "_validate_public_url", allow)
+        try:
+            return await Toolbox(tmp_path)._browser_open("http://example.com/")
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    try:
+        result = asyncio.run(check())
+    except RuntimeError as exc:
+        if "sandbox" in str(exc) or "Executable doesn't exist" in str(exc):
+            pytest.skip(f"Chromium unavailable here: {exc}")
+        raise
+    assert "error" not in result, result
+    assert result["url"] == "http://example.com/"
+    assert result["title"] == "Plain HTTP"
+    assert "hello over http" in result["text"]
