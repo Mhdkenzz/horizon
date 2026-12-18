@@ -17,7 +17,7 @@ from .ledger import Ledger, RunInactive, budgets_for
 from .learning import improve_draft, propose_skill
 from .memory import auto_memory_enabled, post_task_check_enabled
 from .profiles import KNOWN_TOOLS
-from .providers import Provider, ProviderLimit, ProviderRegistry
+from .providers import Provider, ProviderLimit, ProviderRegistry, prepare_provider
 from .run_policy import RunPolicy
 from .runtime_after import AfterRun
 from .runtime_compression import MAX_CONTEXT_CHARS as MAX_CONTEXT_CHARS, _bound_protocol_messages as _bound_protocol_messages
@@ -266,6 +266,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         if provider_id and provider_id != self.provider.provider_id:
             raise ValueError(f"Runtime is configured for provider {self.provider.provider_id}")
         if model and model != self.provider.model:
+            if isinstance(self.provider, Provider) and self.provider.provider_id == "lmstudio":
+                return self.provider.for_model(model)
             return Provider(self.provider.provider_id, model=model,
                             env=self.provider._env, timeout=getattr(self.provider, "_timeout_override", None))
         return self.provider
@@ -287,6 +289,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
         try:
             async with asyncio.timeout(config["budgets"]["seconds"]):
+                await prepare_provider(provider)
                 task = self._require_task_owned(task_id) if policy.verification and task_id else None
                 project_path = task.get("path") if task else None
                 snapshot = await asyncio.to_thread(self._session_snapshot, conversation_id, project_path)

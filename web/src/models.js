@@ -1,9 +1,9 @@
 import { api } from "./api.js";
 import { el, icon } from "./components.js";
 
-const providerOrder = ["codex", "ollama", "openai"];
-const providerKinds = { codex: "Subscription", ollama: "Local", openai: "Compatible API" };
-const providerIcons = { codex: "spark", ollama: "command", openai: "arrow" };
+const providerOrder = ["codex", "ollama", "lmstudio", "openai"];
+const providerKinds = { codex: "Subscription", ollama: "Local", lmstudio: "Local", openai: "Compatible API" };
+const providerIcons = { codex: "spark", ollama: "command", lmstudio: "command", openai: "arrow" };
 const orderedProviders = providers => providerOrder.map(id => providers.find(p => p.id === id)).filter(Boolean);
 const providerIcon = p => el("span", { class: `provider-symbol provider-symbol-${p?.id ?? "codex"}` }, icon(providerIcons[p?.id] ?? "spark", 15));
 const modelLabel = (provider, id) => provider?.modelDetails[id]?.label || (id === "default" ? "Codex default" : id);
@@ -152,8 +152,10 @@ export function createProviderSettings({ getConfig, refreshConfig }) {
     const providers = orderedProviders(getConfig()?.providers ?? []);
     cards.replaceChildren(...providers.map(provider => {
       const codex = provider.id === "codex";
-      const status = provider.detail || (provider.configured ? (provider.id === "ollama" ? "Local model server" : "Endpoint configured")
-        : "Configure an OpenAI-compatible endpoint on the Horizon server.");
+      const status = provider.detail || (provider.configured
+        ? (providerKinds[provider.id] === "Local" ? "Local model server" : "Endpoint configured")
+        : provider.id === "lmstudio" ? "Start the LM Studio server, then refresh."
+          : "Configure an OpenAI-compatible endpoint on the Horizon server.");
       const action = codex && provider.connection !== "missing"
         ? loginURL
           ? el("a", { class: "small-primary", href: loginURL, target: "_blank", rel: "noopener noreferrer" }, "Open ChatGPT")

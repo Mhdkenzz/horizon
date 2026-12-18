@@ -54,6 +54,7 @@ from typing import Any
 
 from .coding import CodingTools, Workspaces, command_args, git, sandbox_profile
 from .ledger import Ledger, budgets_for
+from .providers import prepare_provider
 from .runtime import Runtime
 from .session_context import DOCUMENT_LIMIT, write_owner_document
 from .store import Store, skill_hash
@@ -538,7 +539,7 @@ class _EvaluationRuntime(Runtime):
 async def _attempt(task, provider_id, model, registry, root: Path, memories=True, skills=True,
                    extra_skills=()) -> dict[str, Any]:
     started = time.monotonic()
-    profile = _profile(registry, provider_id, model)
+    profile = await _profile(registry, provider_id, model)
     store = Store(root / "eval.sqlite3")
     ledger = Ledger(store)
     workspaces = Workspaces(store, root / "worktrees")
@@ -653,10 +654,11 @@ def _revision() -> str | None:
         return None
 
 
-def _profile(registry, provider_id, model):
+async def _profile(registry, provider_id, model):
     """The settings the target runs with, taken when an attempt starts, so a report shows what produced it."""
     try:
         provider = registry.resolve(provider_id, model)
+        await prepare_provider(provider)
     except Exception:  # A target that cannot be configured is reported by its attempt.
         return None
     profile = getattr(provider, "profile", None)

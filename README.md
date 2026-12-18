@@ -41,7 +41,7 @@ Set provider configuration in the server's environment before launching. Provide
 
 Run Horizon under the same OS account as a recent Codex CLI. Open **Providers** to see whether Horizon picked up the CLI's ChatGPT login. If you are signed out, use **Connect**, open the official ChatGPT link, and finish signing in. Running `codex login` on the same machine also works. Codex stores and refreshes the login. Horizon calls its local app server and surfaces the available usage windows.
 
-Use the model picker in the conversation header to choose a Codex model or a local Ollama model. Horizon saves the choice per conversation. Codex works with chat, Agent Room, saved agent profiles, and Horizon's workspace tools. The picker reflects the Codex model catalog. Account access to a particular model is confirmed when a turn runs.
+Use the model picker in the conversation header to choose a provider and model. Horizon saves the choice per conversation. Codex works with chat, Agent Room, saved agent profiles, and Horizon's workspace tools. The picker reflects the Codex model catalog. Account access to a particular model is confirmed when a turn runs.
 
 ```bash
 horizon model list
@@ -52,7 +52,24 @@ horizon agent set reviewer --provider codex --model MODEL_ID
 
 Set `HORIZON_PROVIDER=codex` to use Codex as the workspace default and `HORIZON_CODEX_MODEL` to override its default model. If the server's PATH does not include Codex, set `HORIZON_CODEX_BIN` to the executable path.
 
-### Local and API models
+### LM Studio
+
+Start the local server and, for a model you want to keep resident, load it without `--ttl`:
+
+```bash
+lms server start --port 1234
+lms load qwen3.5-4b-neo
+```
+
+Open **Providers**, refresh, and select an LM Studio model in the conversation picker. To make it the server default, set `HORIZON_PROVIDER=lmstudio` and `LMSTUDIO_MODEL` to the ID listed by `/v1/models`. `LMSTUDIO_ENDPOINT` defaults to `http://127.0.0.1:1234/v1`; set `LMSTUDIO_API_KEY` only if your LM Studio server requires a token.
+
+With just-in-time (JIT) loading enabled, manual loading is optional. LM Studio controls [idle TTL and auto-eviction](https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict): `LMSTUDIO_TTL` optionally sets the idle lifetime in seconds for JIT-loaded models; otherwise Horizon leaves the server's setting alone. Manual loads without a TTL avoid JIT expiry and auto-eviction. Horizon does not start, unload, or stop the server.
+
+Streaming has three limits: `LMSTUDIO_FIRST_TOKEN_TIMEOUT` (default 180 seconds, including loading and prompt processing), `LMSTUDIO_IDLE_TIMEOUT` (60 seconds between generated deltas, only after generation starts), and `LMSTUDIO_TIMEOUT` (300 seconds overall). The overall limit caps both phases. For slow cold loads or long prompts, raise the first-token limit and, if needed, the overall limit; raising the idle limit is not necessary.
+
+Horizon uses `/api/v0/models` to list only chat (`llm`) and vision-language (`vlm`) models when that API is available, and falls back to `/v1/models` otherwise. Before trimming a prompt, Horizon uses the reported context length only for a loaded model. For a cold model or missing load metadata, Horizon budgets 8,192 tokens and retries the metadata lookup on a later turn after 10 seconds. Set `LMSTUDIO_CONTEXT_TOKENS` to match your LM Studio JIT load setting (for example, `4096`) if it differs. The advertised maximum can lower that budget but never raise it. This setting does not change how LM Studio loads the model, and a model profile's explicit `context_tokens` still takes precedence.
+
+### Ollama and other API models
 
 ```bash
 # Existing local Ollama server
@@ -79,9 +96,9 @@ For coding tasks, Horizon runs the configured verification command automatically
 
 `MEMORY.md` and `USER.md` are always loaded and only you edit them. Beside them, Horizon keeps short facts it learns from chats in SQLite:
 
-- **Extraction.** After a completed run, one extra model call reads only your own message and saves up to five one-line preferences, decisions or facts. Each must be supported by your words. Secrets, links and commands are refused. A conversation that ever used a web tool saves nothing.
+- **Extraction.** After a completed run, one extra model call reads a bounded window of up to three of your messages, with intervening assistant replies for context only. It can save up to five new one-line preferences, decisions or facts, each supported by your words. Secrets, links and commands are refused. A conversation that ever used a web tool saves nothing.
 - **Recall by search.** A new message searches these facts (keywords, plus embeddings when Ollama serves `nomic-embed-text`). Only clearly related ones are added to that turn as unverified reference data; a short message such as "thanks" recalls nothing. `MEMORY.md` and `USER.md` win on conflict.
-- **Corrections.** A newer fact replaces the one it contradicts in the same scope: the same topic, a reversed "X over Y", or the same statement negated. The old row stays in history as replaced.
+- **Corrections.** A newly stated preference can replace a conflicting one in the same scope (for example, switching from tabs to spaces). The old row stays in history as replaced. Earlier turns can supply a missed fact but cannot undo a saved correction.
 - **Suggestions, never auto-applied.** A user-scoped automatic memory seen in three different conversations within 90 days can be suggested for `MEMORY.md`. After a run that used tools, a post-task check may post "Noticed … Suggest …". Review these under **Workspace → Memory → Suggestions**, or use `horizon suggestions list`, `horizon suggestions accept ID` and `horizon suggestions dismiss ID`. Only accepting a current memory suggestion appends one line, if it fits in the 2,000-character limit. Dismissed suggestions and sightings older than 90 days are pruned; pending and accepted suggestions are retained.
 
 Set `HORIZON_AUTO_MEMORY=0` to turn off extraction and recall, and `HORIZON_POST_TASK_CHECK=0` to turn off the post-task check. Evaluation runs keep both off. The old `remember_memory` tool stays retired, and the memory write endpoints still return 410. Fresh repository-check references still come from their verification receipts.
@@ -178,7 +195,7 @@ horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
 
 ### Model profiles
 
-Each model gets settings that suit it, matched by provider and model name. Small Ollama models (9B or fewer, read from the tag such as `qwen3:4b-instruct`) get a 300 second reply timeout, a 16k window, temperature 0.2, extra step-by-step guidance and longer coding budgets. Other Ollama models get the same timeout and window without the guidance. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
+Each model gets settings matched by provider and model name. Small Ollama and LM Studio models (9B or fewer, read from the model ID) get temperature 0.2, extra step-by-step guidance, and a smaller coding tool set. Ollama models get a 300 second reply timeout, a 16k window, and longer coding budgets. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
 
 To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry matching the provider and `model` glob is applied over the built-in profile:
 
@@ -187,7 +204,7 @@ To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry m
   "budgets": {"coding": {"seconds": 1200}, "chat": {"tool_calls": 8}}}]
 ```
 
-Settings are `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run) and `instructions`. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
+Settings include `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run) and `instructions`. LM Studio profiles (`"provider": "lmstudio"`) can also set `first_token_timeout` and `idle_timeout`. If a profile sets `context_tokens` for LM Studio, it tells Horizon how much of the window to budget; set the actual load context in LM Studio. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
 
 ### Comparing models
 

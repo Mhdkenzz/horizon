@@ -33,7 +33,7 @@ KNOWN_TOOLS = frozenset({
     "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
     "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
 
-FIELDS = {"timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
+FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
           "instructions", "stop_nudges", "idle_timeout", "keep_alive", "tools_allow"}
 MODES = {"chat", "coding"}
 
@@ -42,7 +42,7 @@ MODES = {"chat", "coding"}
 class ModelProfile:
     name: str
     timeout: int | None = None  # Seconds to wait for one model reply: the overall cap.
-    idle_timeout: int | None = None  # Ollama streaming: seconds without any bytes before giving up.
+    idle_timeout: int | None = None  # Ollama: between bytes; LM Studio: between generated deltas.
     keep_alive: str | int | None = None  # Ollama keep_alive: how long the model stays loaded, such as "30m".
     context_tokens: int | None = None  # Ollama num_ctx: the whole window, prompt plus output.
     output_tokens: int | None = None  # Ollama num_predict.
@@ -52,12 +52,14 @@ class ModelProfile:
     instructions: str = ""  # Extra system-prompt guidance.
     stop_nudges: int = 2  # Times a coding run may be sent back to work when it stops with criteria unverified.
     tools_allow: tuple[str, ...] | None = None  # None keeps every tool permitted by the run.
+    first_token_timeout: int | None = None  # LM Studio: cold load and wait for the first generated delta.
 
     def budgets_for(self, mode: str) -> dict[str, int]:
         return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))
 
     def describe(self) -> dict[str, Any]:
         return {"name": self.name, "timeout": self.timeout, "idle_timeout": self.idle_timeout,
+                **({"first_token_timeout": self.first_token_timeout} if self.first_token_timeout is not None else {}),
                 "keep_alive": self.keep_alive, "context_tokens": self.context_tokens,
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
@@ -65,7 +67,7 @@ class ModelProfile:
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
 
-# Parameter counts in Ollama tags, such as qwen3:4b-instruct, llama3.2:3b or phi4-mini:3.8b.
+# Parameter counts in local model IDs, such as qwen3:4b-instruct or qwen/qwen3-4b.
 _SIZE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)b(?![a-z])", re.IGNORECASE)
 SMALL_MODEL_BILLIONS = 9
 
@@ -77,18 +79,22 @@ def model_billions(model: str) -> float | None:
 
 def _builtin(provider: str, model: str) -> ModelProfile:
     if provider == "ollama":
-        size = model_billions(model)
-        local = dict(timeout=300, keep_alive="30m", context_tokens=16384, output_tokens=2048, text_tool_calls=True,
-                     budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
-        if size is not None and size <= SMALL_MODEL_BILLIONS:
-            return ModelProfile("ollama-small", **local, temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
-                                tools_allow=SMALL_MODEL_TOOLS)
-        return ModelProfile("ollama", **local)
-    if provider == "codex":
+        profile = ModelProfile("ollama", timeout=300, keep_alive="30m", context_tokens=16384, output_tokens=2048,
+                               text_tool_calls=True,
+                               budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
+    elif provider == "lmstudio":
+        profile = ModelProfile("lmstudio")
+    elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,
                             budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
-    return ModelProfile("default")
+    else:
+        return ModelProfile("default")
+    size = model_billions(model)
+    if size is not None and size <= SMALL_MODEL_BILLIONS:
+        return replace(profile, name=f"{provider}-small", temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
+                       tools_allow=SMALL_MODEL_TOOLS)
+    return profile
 
 
 _DURATION = re.compile(r"(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+|\d+")
@@ -108,7 +114,7 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
     unknown = set(entry) - FIELDS - {"provider", "model", "name"}
     if unknown:
         raise ValueError(f"{where} has unknown settings: {', '.join(sorted(unknown))}")
-    for key in ("timeout", "idle_timeout", "context_tokens", "output_tokens"):
+    for key in ("timeout", "first_token_timeout", "idle_timeout", "context_tokens", "output_tokens"):
         if key in entry and (type(entry[key]) is not int or entry[key] < 1):
             raise ValueError(f"{where}: {key} must be a positive integer")
     if "temperature" in entry and (type(entry["temperature"]) not in (int, float) or not 0 <= entry["temperature"] <= 2):
@@ -117,6 +123,8 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: keep_alive must be a duration such as \"30m\" or a non-negative number of seconds")
     if "idle_timeout" in entry and "timeout" in entry and entry["idle_timeout"] > entry["timeout"]:
         raise ValueError(f"{where}: idle_timeout must not be longer than timeout")
+    if "first_token_timeout" in entry and "timeout" in entry and entry["first_token_timeout"] > entry["timeout"]:
+        raise ValueError(f"{where}: first_token_timeout must not be longer than timeout")
     if "text_tool_calls" in entry and type(entry["text_tool_calls"]) is not bool:
         raise ValueError(f"{where}: text_tool_calls must be true or false")
     if "stop_nudges" in entry and (type(entry["stop_nudges"]) is not int or entry["stop_nudges"] < 0):
