@@ -134,7 +134,7 @@ kbd { font-family: inherit; color: #77746d; font-size: 10px; border: 1px solid #
   background: #2c2a26; color: #c8bbac;
 }
 .provider-symbol-codex { background: #35271f; color: #efa371; }
-.provider-symbol-ollama { background: #252f27; color: #9ac3a0; }
+.provider-symbol-ollama,.provider-symbol-lmstudio { background: #252f27; color: #9ac3a0; }
 .model-picker-panel {
   position: fixed; inset: auto; margin: 0; padding: 0; overflow: hidden; width: min(458px, calc(100vw - 20px));
   color: var(--text); background: var(--panel-raised); border: 1px solid #40372f; border-radius: 13px;

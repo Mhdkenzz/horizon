@@ -41,7 +41,7 @@ Set provider configuration in the server's environment before launching. Provide
 
 Run Horizon under the same OS account as a recent Codex CLI. Open **Providers** to see whether Horizon picked up the CLI's ChatGPT login. If you are signed out, use **Connect**, open the official ChatGPT link, and finish signing in. Running `codex login` on the same machine also works. Codex stores and refreshes the login. Horizon calls its local app server and surfaces the available usage windows.
 
-Use the model picker in the conversation header to choose a Codex model or a local Ollama model. Horizon saves the choice per conversation. Codex works with chat, Agent Room, saved agent profiles, and Horizon's workspace tools. The picker reflects the Codex model catalog. Account access to a particular model is confirmed when a turn runs.
+Use the model picker in the conversation header to choose a provider and model. Horizon saves the choice per conversation. Codex works with chat, Agent Room, saved agent profiles, and Horizon's workspace tools. The picker reflects the Codex model catalog. Account access to a particular model is confirmed when a turn runs.
 
 ```bash
 horizon model list
@@ -52,7 +52,22 @@ horizon agent set reviewer --provider codex --model MODEL_ID
 
 Set `HORIZON_PROVIDER=codex` to use Codex as the workspace default and `HORIZON_CODEX_MODEL` to override its default model. If the server's PATH does not include Codex, set `HORIZON_CODEX_BIN` to the executable path.
 
-### Local and API models
+### LM Studio
+
+Start the local server and, for a model you want to keep resident, load it without `--ttl`:
+
+```bash
+lms server start --port 1234
+lms load qwen3.5-4b-neo
+```
+
+Open **Providers**, refresh, and select an LM Studio model in the conversation picker. To make it the server default, set `HORIZON_PROVIDER=lmstudio` and `LMSTUDIO_MODEL` to the ID listed by `/v1/models`. `LMSTUDIO_ENDPOINT` defaults to `http://127.0.0.1:1234/v1`; set `LMSTUDIO_API_KEY` only if your LM Studio server requires a token.
+
+With just-in-time (JIT) loading enabled, manual loading is optional. LM Studio controls [idle TTL and auto-eviction](https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict): `LMSTUDIO_TTL` optionally sets the idle lifetime in seconds for JIT-loaded models; otherwise Horizon leaves the server's setting alone. Manual loads without a TTL avoid JIT expiry and auto-eviction. Horizon does not start, unload, or stop the server.
+
+Streaming has three limits: `LMSTUDIO_FIRST_TOKEN_TIMEOUT` (default 180 seconds, including loading and prompt processing), `LMSTUDIO_IDLE_TIMEOUT` (60 seconds between generated deltas, only after generation starts), and `LMSTUDIO_TIMEOUT` (300 seconds overall). The overall limit caps both phases. For slow cold loads or long prompts, raise the first-token limit and, if needed, the overall limit; raising the idle limit is not necessary.
+
+### Ollama and other API models
 
 ```bash
 # Existing local Ollama server
@@ -187,7 +202,7 @@ To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry m
   "budgets": {"coding": {"seconds": 1200}, "chat": {"tool_calls": 8}}}]
 ```
 
-Settings are `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run) and `instructions`. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
+Settings include `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run) and `instructions`. LM Studio profiles (`"provider": "lmstudio"`) can also set `first_token_timeout` and `idle_timeout`. If a profile sets `context_tokens` for LM Studio, it tells Horizon how much of the window to budget; set the actual load context in LM Studio. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
 
 ### Comparing models
 

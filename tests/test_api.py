@@ -52,7 +52,7 @@ def setup_client(tmp_path):
 def test_config_and_conversation_round_trip(tmp_path):
     client, _ = setup_client(tmp_path)
     config = client.get("/api/config").json()
-    assert [p["id"] for p in config["providers"]] == ["ollama", "openai"]
+    assert [p["id"] for p in config["providers"]] == ["ollama", "openai", "lmstudio"]
     assert config["providers"][0]["default_model"] == "fake-model"
     assert config["providers"][0]["models"] == ["fake-model"]
     assert config["default_provider"] == "openai"

@@ -201,7 +201,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     if runtime is None and registry is not None:
         runtime = _runtime_instance(store, toolbox, registry, workspaces)
     codex = getattr(registry, "codex", None)
-    provider_ids = PROVIDER_LABELS.keys() if codex is not None else ("ollama", "openai")
+    provider_ids = tuple(provider_id for provider_id in PROVIDER_LABELS if provider_id != "codex" or codex is not None)
 
     background: set[asyncio.Task] = set()
 
@@ -314,6 +314,13 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     models = await registry.discover_models(provider_id)
                 except Exception:
                     profile, models = {}, []
+            resolve = getattr(registry, "resolve", None)
+            if (provider_id == "lmstudio" and resolve and profile.get("configured")
+                    and preferred.get("provider") == provider_id):
+                try:
+                    profile = resolve(provider_id, preferred["model"]).get_profile()
+                except ValueError:
+                    pass
             default_model = profile.get("model", "")
             if preferred.get("provider") == provider_id and profile.get("configured"):
                 default_model = preferred["model"]
@@ -321,6 +328,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 models = [default_model, *models]
             return {"id": provider_id, "label": PROVIDER_LABELS[provider_id], "models": models,
                     "default_model": default_model, "configured": bool(profile.get("configured")),
+                    **({"model_profile": profile["model_profile"]}
+                       if provider_id == "lmstudio" and "model_profile" in profile else {}),
                     **{key: profile[key] for key in ("connection", "detail", "model_details", "usage")
                        if key in profile}}
 
@@ -351,7 +360,14 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if not isinstance(provider_id, str) or provider_id not in provider_ids or not isinstance(model, str) or not 1 <= len(model.strip()) <= 300:
             raise HTTPException(422, "Provide a supported provider and model ID")
         try:
-            profile = await codex.describe() if provider_id == "codex" else registry.get_profile(provider_id)
+            if provider_id == "codex" and codex is not None:
+                profile = await codex.describe()
+            elif registry is not None:
+                resolve = getattr(registry, "resolve", None)
+                profile = (resolve(provider_id, model.strip()).get_profile() if provider_id == "lmstudio" and resolve
+                           else registry.get_profile(provider_id))
+            else:
+                raise ValueError("Provider is unavailable")
             if not profile.get("configured"):
                 raise ValueError(profile.get("detail") or "Provider is unavailable")
         except (AttributeError, ValueError) as exc:
