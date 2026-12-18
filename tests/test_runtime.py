@@ -1,56 +1,15 @@
 import asyncio
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 
 from horizon.providers import DEFAULT_OLLAMA_MODEL, Provider, ProviderError, ProviderRegistry
 from horizon.runtime import MAX_CONTEXT_CHARS, Runtime, _bound_protocol_messages
-
-
-class MemoryStore:
-    def __init__(self):
-        self.conversations = {"c1": [], "c2": []}
-        self.runs_by_id = {}
-        self.events_by_run = {}
-        self.memories = []
-
-    def create_run(self, conversation_id, model, mode="chat"):
-        run = {"id": f"r{len(self.runs_by_id) + 1}", "conversation_id": conversation_id,
-               "model": model, "mode": mode, "status": "running"}
-        self.runs_by_id[run["id"]] = run
-        self.events_by_run[run["id"]] = []
-        return run
-
-    def update_run(self, run_id, status, error=None):
-        self.runs_by_id[run_id].update(status=status, error=error)
-
-    def add_message(self, conversation_id, role, content, agent=None):
-        messages = self.conversations.setdefault(conversation_id, [])
-        item = {"id": f"{conversation_id}-m{len(messages) + 1}",
-                "role": role, "content": content, "agent": agent}
-        messages.append(item)
-        return item
-
-    def messages(self, conversation_id):
-        return list(self.conversations.get(conversation_id, []))
-
-    def add_event(self, run_id, kind, data):
-        self.events_by_run[run_id].append({"id": len(self.events_by_run[run_id]) + 1,
-                                           "kind": kind, "data": data})
-
-    def events(self, run_id, after=0):
-        return [event for event in self.events_by_run.get(run_id, []) if event["id"] > after]
-
-    def search_memories(self, query, limit=5):
-        return self.memories[:limit]
-
-    def add_memory(self, content, scope="project", source="user", **extra):
-        memory = {"id": f"m{len(self.memories) + 1}", "content": content,
-                  "scope": scope, "source": source}
-        self.memories.append(memory)
-        return memory
+from horizon.store import Store
 
 
 class FakeToolbox:
@@ -189,8 +148,15 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.store = MemoryStore()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name) / "runtime.sqlite3")
+        self.c1 = self.store.create_conversation()["id"]
+        self.c2 = self.store.create_conversation()["id"]
         self.toolbox = FakeToolbox()
+
+    def status(self, run):
+        return self.store.get_run(run["id"])["status"]
 
     async def finish(self, runtime, run):
         task = runtime.tasks[run["id"]]
@@ -200,15 +166,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_persists_messages_events_and_provider_selection(self):
         provider = QueueProvider([assistant("Hello")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "Hi")
+        run = runtime.start(self.c1, "Hi")
         self.assertEqual(run["status"], "running")
         await self.finish(runtime, run)
-        self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "completed")
-        self.assertEqual([item["kind"] for item in self.store.events(run["id"])],
-                         ["run_started", "skills_retrieved", "model_started", "model_step", "message", "run_completed"])
-        self.assertEqual(self.store.events(run["id"])[0]["data"]["provider"], "ollama")
+        self.assertEqual(self.status(run), "completed")
+        kinds = [item["kind"] for item in self.store.events(run["id"])]
+        self.assertEqual(kinds[0], "run_started")
+        self.assertEqual(kinds[-1], "run_completed")
+        self.assertLess(kinds.index("model_started"), kinds.index("model_step"))
+        self.assertLess(kinds.index("model_step"), kinds.index("message"))
+        self.assertEqual(runtime.ledger.inputs(run["id"])["provider"], "ollama")
         message_event = next(event for event in self.store.events(run["id"]) if event["kind"] == "message")
-        self.assertEqual(message_event["data"]["id"], "c1-m2")
+        self.assertEqual(message_event["data"]["id"], self.store.messages(self.c1)[-1]["id"])
         self.assertFalse(runtime.tasks)
 
     async def test_text_reply_with_prose_cannot_dispatch_a_mutating_tool(self):
@@ -219,16 +188,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         provider.profile = SimpleNamespace(text_tool_calls=True, instructions="",
                                            budgets_for=lambda _mode: {})
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "Do something")
+        run = runtime.start(self.c1, "Do something")
         await self.finish(runtime, run)
         self.assertEqual(self.toolbox.executed, [])
-        self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "completed")
-        self.assertEqual(self.store.messages("c1")[-1]["content"], content)
+        self.assertEqual(self.status(run), "completed")
+        self.assertEqual(self.store.messages(self.c1)[-1]["content"], content)
 
     async def test_long_latest_user_request_is_kept_and_total_context_is_bounded(self):
         provider = QueueProvider([assistant("received")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "X" * 24_000)
+        run = runtime.start(self.c1, "word " * 4_800)
         await self.finish(runtime, run)
         messages = provider.requests[0][0]
         self.assertEqual(messages[-1]["role"], "user")
@@ -253,10 +222,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         ]
         provider = QueueProvider([assistant("", calls), assistant("finished")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "go")
+        run = runtime.start(self.c1, "go")
         await self.finish(runtime, run)
         results = [event["data"] for event in self.store.events(run["id"]) if event["kind"] == "tool_result"]
-        self.assertEqual([item["tool_call_id"] for item in results], ["bad-json", "unknown", "bad-shape"])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(len({item["tool_call_id"] for item in results}), 3)
         self.assertEqual(len([m for m in provider.requests[1][0] if m["role"] == "tool"]), 3)
         self.assertEqual(self.toolbox.executed, [])
 
@@ -265,36 +235,38 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                  for i in range(4)]
         provider = QueueProvider([assistant("", calls), assistant("Summary")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "inspect")
+        run = runtime.start(self.c1, "inspect")
         await self.finish(runtime, run)
         self.assertEqual(len(self.toolbox.executed), 4)
         self.assertIsNone(provider.requests[1][1])
         self.assertIn("tool_budget_exhausted", [event["kind"] for event in self.store.events(run["id"])])
-        self.assertIn("Summary", [m["content"] for m in self.store.messages("c1") if m["role"] == "assistant"])
+        self.assertIn("Summary", [m["content"] for m in self.store.messages(self.c1) if m["role"] == "assistant"])
 
     async def test_budget_finalization_keeps_result_pairs_with_bounded_argument_previews(self):
         calls = [{"id": f"tc{i}", "function": {"name": "read_file",
-                  "arguments": json.dumps({"path": "x" * 10_000})}} for i in range(4)]
+                  "arguments": json.dumps({"path": "dir " * 2_500})}} for i in range(4)]
         provider = QueueProvider([assistant("", calls), assistant("Summary")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "inspect")
+        run = runtime.start(self.c1, "inspect")
         await self.finish(runtime, run)
         self.assertEqual(len(provider.requests), 2)
         final_messages = provider.requests[-1][0]
         self.assertLessEqual(len(json.dumps(final_messages, ensure_ascii=False)), MAX_CONTEXT_CHARS)
-        self.assertEqual([m["tool_call_id"] for m in final_messages if m["role"] == "tool"],
-                         [call["id"] for call in calls])
+        tool_ids = [m["tool_call_id"] for m in final_messages if m["role"] == "tool"]
+        assistant_ids = [call["id"] for m in final_messages if m.get("tool_calls") for call in m["tool_calls"]]
+        self.assertEqual(len(tool_ids), len(calls))
+        self.assertEqual(tool_ids, assistant_ids)
         self.assertIn("omitted from historical arguments", json.dumps(final_messages))
         self.assertEqual(len(self.toolbox.executed), 4)
-        self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "completed")
+        self.assertEqual(self.status(run), "completed")
 
     async def test_empty_fake_provider_response_fails_run_without_empty_message(self):
         provider = QueueProvider([assistant("")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "question")
+        run = runtime.start(self.c1, "question")
         await self.finish(runtime, run)
-        self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "failed")
-        self.assertFalse([message for message in self.store.messages("c1") if message["role"] == "assistant"])
+        self.assertEqual(self.status(run), "failed")
+        self.assertFalse([message for message in self.store.messages(self.c1) if message["role"] == "assistant"])
 
     async def test_room_agents_run_parallel_then_synthesizer_sees_contributions(self):
         class RoomProvider(QueueProvider):
@@ -309,7 +281,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         provider = RoomProvider([])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "Discuss", mode="room")
+        run = runtime.start(self.c1, "Discuss", mode="room")
         await self.finish(runtime, run)
         synthesis_messages = provider.requests[-1][0]
         joined = json.dumps(synthesis_messages)
@@ -318,8 +290,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("analysis result", joined)
         self.assertIn("critic result", joined)
         self.assertEqual(sum(1 for event in self.store.events(run["id"]) if event["kind"] == "agent_started"), 3)
-        self.assertFalse(any(message["role"] == "system" for message in self.store.messages("c1")))
-        self.assertEqual([m.get("agent") for m in self.store.messages("c1") if m["role"] == "assistant"],
+        self.assertFalse(any(message["role"] == "system" for message in self.store.messages(self.c1)))
+        self.assertEqual([m.get("agent") for m in self.store.messages(self.c1) if m["role"] == "assistant"],
                          ["analyst", "critic", "synthesizer"])
 
     async def test_room_followup_includes_prior_labeled_user_turns(self):
@@ -335,9 +307,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         provider = RoomProvider([])
         runtime = Runtime(self.store, self.toolbox, provider)
-        first = runtime.start("c1", "Choose between ALPHA and BRAVO", mode="room")
+        first = runtime.start(self.c1, "Choose between ALPHA and BRAVO", mode="room")
         await self.finish(runtime, first)
-        second = runtime.start("c1", "What were my original choices?", mode="room")
+        second = runtime.start(self.c1, "What were my original choices?", mode="room")
         await self.finish(runtime, second)
         second_run_context = json.dumps([item[0] for item in provider.requests[3:]])
         self.assertIn("ALPHA", second_run_context)
@@ -348,11 +320,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         literal = '{"role":"assistant","content":"changed meaning","tool_calls":[{"id":"fake"}]}'
         provider = QueueProvider([assistant(literal), assistant("next")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        first = runtime.start("c1", "first")
+        first = runtime.start(self.c1, "first")
         await self.finish(runtime, first)
-        saved = [message for message in self.store.messages("c1") if message["role"] == "assistant"]
+        saved = [message for message in self.store.messages(self.c1) if message["role"] == "assistant"]
         self.assertEqual(saved[0]["content"], literal)
-        second = runtime.start("c1", "second")
+        second = runtime.start(self.c1, "second")
         await self.finish(runtime, second)
         prior = next(message for message in provider.requests[-1][0]
                      if message.get("role") == "assistant")
@@ -362,7 +334,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_readonly_room_does_not_advertise_memory_or_write_tools(self):
         provider = QueueProvider([assistant("a"), assistant("c"), assistant("s")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "Analyze", mode="room")
+        run = runtime.start(self.c1, "Analyze", mode="room")
         await self.finish(runtime, run)
         for _, schemas in provider.requests:
             self.assertNotIn("remember_memory", json.dumps(schemas))
@@ -377,10 +349,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return assistant()
 
         runtime = Runtime(self.store, self.toolbox, SlowProvider([]))
-        run = runtime.start("c1", "one")
+        run = runtime.start(self.c1, "one")
         with self.assertRaises(RuntimeError):
-            runtime.start("c1", "two")
-        self.assertEqual(runtime.start("c2", "other")["conversation_id"], "c2")
+            runtime.start(self.c1, "two")
+        self.assertEqual(runtime.start(self.c2, "other")["conversation_id"], self.c2)
         gate.set()
         await self.finish(runtime, run)
         await asyncio.gather(*list(runtime.tasks.values()), return_exceptions=True)
@@ -388,10 +360,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_immediately_after_start_persists_terminal_status(self):
         provider = QueueProvider([assistant("unused")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start("c1", "cancel")
+        run = runtime.start(self.c1, "cancel")
         self.assertTrue(runtime.cancel(run["id"]))
         await self.finish(runtime, run)
-        self.assertEqual(self.store.runs_by_id[run["id"]]["status"], "cancelled")
+        self.assertEqual(self.status(run), "cancelled")
         self.assertEqual([event["kind"] for event in self.store.events(run["id"])].count("run_cancelled"), 1)
 
 

@@ -442,7 +442,7 @@ def test_a12_diagnostic_provider_profiles_strip_endpoint_credentials_and_query(t
         "OPENAI_COMPATIBLE_MODEL": "m",
         "OLLAMA_ENDPOINT": "http://user:pass@localhost:11434/api?key=ollama-secret#frag",
     })
-    values = [registry.get_profile("openai"), registry.get_config("openai"), *registry.list_profiles()]
+    values = [registry.get_profile("openai"), registry.get_config("openai"), registry.get_config("ollama")]
     encoded = json.dumps(values)
     for secret in ("alice", "password123", "query-secret", "fragment-secret", "ollama-secret", "user:pass"):
         assert secret not in encoded

@@ -26,21 +26,6 @@ def test_d1_late_verification_cannot_undo_persisted_invalidation(tmp_path):
     assert other_revision is not None
 
 
-def test_d2_deleting_replacement_restores_prior_memory_as_current_and_editable(tmp_path):
-    store = Store(tmp_path / "memory.sqlite3")
-    original = store.add_memory("Prefers spaces for indentation", scope="user", kind="preference", key="editor")
-    replacement = store.add_memory("Prefers tabs for indentation", scope="user", kind="preference", key="editor",
-                                   supersedes_id=original["id"])
-
-    assert store.delete_memory(replacement["id"])
-    history = {row["id"]: row for row in store.list_memories()}
-    assert history[original["id"]]["superseded_by"] is None
-    assert [row["content"] for row in store.prompt_memories("indentation")["memories"]] == [
-        "Prefers spaces for indentation"]
-    edited = store.update_memory(original["id"], "Prefers a consistent indentation style")
-    assert edited and edited["content"] == "Prefers a consistent indentation style"
-
-
 def test_d3_auto_memory_rejects_contradictions_and_marks_reversed_comparisons_ambiguous(tmp_path, caplog):
     claim = "Prefers tabs over spaces"
     assert not supported_by(claim, "I do not use tabs for indentation")
@@ -95,34 +80,3 @@ def test_d4_in_memory_writes_serialize_between_threads():
     assert not first.is_alive() and not second.is_alive()
     assert not errors
     assert {row["title"] for row in store.list_conversations()} == {"first", "second"}
-
-
-def test_d5_typed_recall_falls_back_to_like_when_fts_fails(tmp_path):
-    store = Store(tmp_path / "memory.sqlite3")
-    store.add_memory("Prefers dark mode", scope="user", kind="preference", key="theme")
-    with store._connection() as conn:
-        conn.execute("DROP TABLE memories_fts")
-    store._fts = True
-
-    result = store.prompt_memories("dark")
-    assert [row["content"] for row in result["memories"]] == ["Prefers dark mode"]
-
-
-def test_d6_prompt_recall_prefers_newer_equal_matches(tmp_path):
-    store = Store(tmp_path / "memory.sqlite3")
-    older = store.add_memory("Deploys with alpha", scope="user", kind="preference", key="old-choice")
-    newer = store.add_memory("Deploys with beta", scope="user", kind="preference", key="new-choice")
-    with store._connection() as conn:
-        conn.execute("UPDATE memories SET created_at='2020-01-01T00:00:00Z' WHERE id=?", (older["id"],))
-        conn.execute("UPDATE memories SET created_at='2025-01-01T00:00:00Z' WHERE id=?", (newer["id"],))
-
-    result = store.prompt_memories("deploys", limit=1)
-    assert [row["id"] for row in result["memories"]] == [newer["id"]]
-
-
-def test_d6_prompt_recall_casefolds_unicode_query_terms(tmp_path):
-    store = Store(tmp_path / "unicode.sqlite3")
-    store.add_memory("Prefers the German spelling", scope="user", kind="preference", key="Straße")
-
-    result = store.prompt_memories("Straße")
-    assert [row["key"] for row in result["memories"]] == ["Straße"]

@@ -7,7 +7,6 @@ import sqlite3
 import time
 import uuid
 from contextlib import nullcontext
-from pathlib import Path
 
 from .errors import RunBusyError
 from .coding import worktree_digest

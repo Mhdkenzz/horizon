@@ -2,7 +2,6 @@ package dev.horizon.voice;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -14,13 +13,6 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
 
 /** Direct Slack Web API client using Arc's validated bot token. */
 final class SlackClient {
@@ -92,111 +84,6 @@ final class SlackClient {
                     && ARC_BOT_ID.equals(prefs.getString("slack_bot_id", ""));
         }
         catch (Exception ignored) { return false; }
-    }
-
-    Map<String, String> resolveMemberIds(Set<String> targets) throws Exception {
-        Map<String, String> idsByTarget = new LinkedHashMap<>();
-        if (targets == null || targets.isEmpty()) return idsByTarget;
-
-        List<JSONObject> members = new ArrayList<>();
-        String cursor = "";
-        do {
-            String address = "https://slack.com/api/users.list?limit=200";
-            if (!cursor.isEmpty()) address += "&cursor=" + enc(cursor);
-            JSONObject page = slackGet(address);
-            if (!page.optBoolean("ok", false) && "missing_scope".equals(page.optString("error"))) {
-                throw new IllegalStateException("Slack needs the users:read permission. Tap Connect Slack and authorize again.");
-            }
-            requireOk(page);
-            JSONArray pageMembers = page.optJSONArray("members");
-            if (pageMembers != null) {
-                for (int i = 0; i < pageMembers.length(); i++) {
-                    JSONObject member = pageMembers.optJSONObject(i);
-                    if (member != null && !member.optBoolean("deleted", false)) members.add(member);
-                }
-            }
-            JSONObject metadata = page.optJSONObject("response_metadata");
-            cursor = metadata == null ? "" : metadata.optString("next_cursor", "").trim();
-        } while (!cursor.isEmpty());
-
-        for (String target : targets) {
-            String normalized = normalizeTarget(target);
-            if (normalized.isEmpty()) throw new IllegalStateException("A Slack target name is blank.");
-            String matchedId = "";
-            for (JSONObject member : members) {
-                if (!matchesTarget(member, normalized)) continue;
-                String id = member.optString("id", "").trim();
-                if (id.isEmpty()) continue;
-                if (!matchedId.isEmpty() && !matchedId.equals(id)) {
-                    throw new IllegalStateException("More than one Slack member matches @" + target
-                            + ". Enter a unique Slack username in Settings.");
-                }
-                matchedId = id;
-            }
-            if (matchedId.isEmpty()) {
-                throw new IllegalStateException("No Slack member matches @" + target
-                        + ". Check the exact username or display name in Settings.");
-            }
-            idsByTarget.put(target, matchedId);
-        }
-        return idsByTarget;
-    }
-
-    private static boolean matchesTarget(JSONObject member, String normalizedTarget) {
-        if (normalizedTarget.equals(normalizeTarget(member.optString("name", "")))
-                || normalizedTarget.equals(normalizeTarget(member.optString("real_name", "")))) return true;
-        JSONObject profile = member.optJSONObject("profile");
-        return profile != null && (normalizedTarget.equals(normalizeTarget(profile.optString("display_name", "")))
-                || normalizedTarget.equals(normalizeTarget(profile.optString("real_name", "")))
-                || normalizedTarget.equals(normalizeTarget(profile.optString("display_name_normalized", ""))));
-    }
-
-    private static String normalizeTarget(String target) {
-        String value = target == null ? "" : target.trim();
-        if (value.startsWith("@")) value = value.substring(1).trim();
-        return value.toLowerCase(Locale.ROOT);
-    }
-
-    String postQuestion(String channel, Set<String> targetUserIds, String question) throws Exception {
-        StringBuilder text = new StringBuilder();
-        for (String userId : targetUserIds) {
-            if (text.length() > 0) text.append(' ');
-            text.append("<@").append(userId.trim()).append('>');
-        }
-        text.append(' ').append(question.trim());
-        JSONObject data = slackPost("https://slack.com/api/chat.postMessage", new JSONObject()
-                .put("channel", channel)
-                .put("text", text.toString())
-                .put("unfurl_links", false)
-                .put("unfurl_media", false));
-        requireOk(data);
-        return data.getJSONObject("message").getString("ts");
-    }
-
-    List<String> waitForReplies(String channel, String rootTs, Set<String> expectedUsers, long timeoutMs,
-                                Runnable onWaiting) throws Exception {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            JSONObject data = slackGet("https://slack.com/api/conversations.replies?channel=" + enc(channel)
-                    + "&ts=" + enc(rootTs) + "&limit=100");
-            requireOk(data);
-            JSONArray messages = data.optJSONArray("messages");
-            if (messages != null) {
-                List<String> answers = new ArrayList<>();
-                Set<String> seen = new LinkedHashSet<>();
-                for (int i = 1; i < messages.length(); i++) {
-                    JSONObject message = messages.optJSONObject(i);
-                    if (message == null) continue;
-                    String user = message.optString("user", "");
-                    String text = message.optString("text", "").trim();
-                    if (expectedUsers.contains(user) && !text.isEmpty() && seen.add(user)) answers.add(text);
-                }
-                if (!answers.isEmpty() && (expectedUsers.size() == 1 || seen.size() >= expectedUsers.size())) return answers;
-            }
-            if (onWaiting != null) onWaiting.run();
-            Thread.sleep(1800);
-        }
-        throw new IllegalStateException("Slack agents did not reply before the 90-second wait ended.");
     }
 
     JSONObject slackGet(String address) throws Exception {

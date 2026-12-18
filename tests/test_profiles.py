@@ -554,14 +554,6 @@ def test_keep_alive_and_idle_timeout_are_profile_settings(tmp_path):
     assert bodies[0]["keep_alive"] == "2h" and provider.profile.idle_timeout == 5
 
 
-@pytest.mark.parametrize("entry", [{"keep_alive": ""}, {"keep_alive": 1.5}, {"idle_timeout": 0}])
-def test_bad_streaming_settings_are_rejected(tmp_path, entry):
-    path = tmp_path / "p.json"
-    path.write_text(json.dumps([{"provider": "ollama", **entry}]))
-    with pytest.raises(ValueError):
-        resolve_profile("ollama", "x", {"HORIZON_MODEL_PROFILES": str(path)})
-
-
 def test_stalled_stream_hits_the_idle_timeout(tmp_path):
     env = _profile_env(tmp_path, idle_timeout=1, timeout=30)
     first = _ndjson({"message": {"content": "part"}, "done": False})
@@ -624,10 +616,11 @@ def test_keep_alive_zero_is_sent_as_zero(tmp_path):
     assert bodies[0]["keep_alive"] == 0
 
 
-@pytest.mark.parametrize("entry", [{"keep_alive": -1}, {"keep_alive": "-1"}, {"keep_alive": "soon"},
+@pytest.mark.parametrize("entry", [{"keep_alive": ""}, {"keep_alive": 1.5}, {"idle_timeout": 0},
+                                   {"keep_alive": -1}, {"keep_alive": "-1"}, {"keep_alive": "soon"},
                                    {"keep_alive": "10 minutes"}, {"idle_timeout": 60, "timeout": 30},
                                    {"idle_timeout": 400}])
-def test_negative_malformed_and_inverted_settings_are_rejected(tmp_path, entry):
+def test_bad_streaming_settings_are_rejected(tmp_path, entry):
     path = tmp_path / "p.json"
     path.write_text(json.dumps([{"provider": "ollama", **entry}]))
     with pytest.raises(ValueError):

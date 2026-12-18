@@ -285,17 +285,6 @@ def git(repository, *args):
     return subprocess.check_output(["git", "-C", str(repository), *args], env=ENV, text=True).strip()
 
 
-@pytest.fixture
-def repo(tmp_path):
-    repository = tmp_path / "repo"
-    repository.mkdir()
-    git(repository, "init", "-q")
-    (repository / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    git(repository, "add", "calc.py")
-    git(repository, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "initial")
-    return repository
-
-
 PATCH = """diff --git a/calc.py b/calc.py
 --- a/calc.py
 +++ b/calc.py

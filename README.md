@@ -132,8 +132,6 @@ Run activity is persisted and can be replayed when the browser reconnects. Inter
 
 Each run holds a lease that its server renews every 10 seconds. At startup, and every 30 seconds while serving, Horizon interrupts runs whose lease lapsed, so a crashed worker never blocks a thread. Several servers may share one database. Cancelling a run owned by another server queues a request that its owner carries out. Startup also reconciles coding worktrees: it removes only checkouts it can prove are its own and reports anything else (`horizon code reconcile`).
 
-See [BUILD_PLAN.md](BUILD_PLAN.md) for module contracts and scope.
-
 ## Horizon CLI
 
 The CLI uses the same loopback FastAPI service as the browser. Run it from a checkout with `.venv/bin/python -m horizon`; installed environments also provide `horizon`.

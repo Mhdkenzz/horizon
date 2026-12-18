@@ -7,7 +7,6 @@ from horizon.profiles import resolve_profile
 
 from test_ade import PATCH, ScriptedProvider, application, finish, start, text, use
 from test_ade import bubblewrap  # noqa: F401,F811  (fixture)
-from test_recovery import repo  # noqa: F401,F811  (fixture)
 
 ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
 

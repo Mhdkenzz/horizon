@@ -24,65 +24,6 @@ MAX_TEXT_CALLS = 8
 MAX_TEXT_CALL_INPUT = 100_000
 
 
-def _container_end(text: str, start: int) -> tuple[int | None, list[int]]:
-    """End of the balanced container at start (None if it never closes), and where its direct children open."""
-    stack, children = [text[start]], []
-    quoted = escaped = False
-    for index in range(start + 1, len(text)):
-        character = text[index]
-        if quoted:
-            if escaped:
-                escaped = False
-            elif character == "\\":
-                escaped = True
-            elif character == '"':
-                quoted = False
-        elif character == '"':
-            quoted = True
-        elif character in "[{":
-            if len(stack) == 1:
-                children.append(index)
-            stack.append(character)
-        elif character in "]}":
-            if not stack or (stack[-1], character) not in (("[", "]"), ("{", "}")):
-                return None, children
-            stack.pop()
-            if not stack:
-                return index + 1, children
-    return None, children
-
-
-def _objects(text: str) -> list[Any]:
-    """Every JSON value that starts at a top-level { or [ in text, in order."""
-    decoder, found, index = json.JSONDecoder(), [], 0
-    while index < len(text):
-        start = min((position for position in (text.find("{", index), text.find("[", index)) if position >= 0),
-                    default=-1)
-        if start < 0:
-            break
-        try:
-            value, end = decoder.raw_decode(text, start)
-        except (ValueError, RecursionError) as exc:
-            # One linear pass: skip the bad container, keeping any valid direct children
-            # (e.g. a call inside a list with a trailing comma). Rescanning every inner
-            # bracket is quadratic.
-            end, children = _container_end(text, start)
-            if not isinstance(exc, RecursionError):
-                for child in children:
-                    try:
-                        value, _ = decoder.raw_decode(text, child)
-                    except (ValueError, RecursionError):
-                        continue
-                    found.append(value)
-            if end is None:
-                break
-            index = end
-            continue
-        found.append(value)
-        index = end
-    return found
-
-
 def _call(value: Any) -> tuple[str, dict[str, Any]] | None:
     if not isinstance(value, dict):
         return None

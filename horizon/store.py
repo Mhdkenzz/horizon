@@ -93,7 +93,6 @@ class Store:
         if self.path != ":memory:" and not self.path.startswith("file:"):
             self._secure_storage()
         self._fts = False
-        self._skills_fts = False
         self._run_waiters_lock = threading.Lock()
         self._run_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
         self._initialize()
@@ -329,29 +328,15 @@ class Store:
                 # Keep storage usable on SQLite builds without FTS5.
                 self._fts = False
             try:
-                conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(title, description, instructions, content='skills', content_rowid='rowid')")
+                # Skill search was retired; drop the index and its triggers from older databases.
                 conn.executescript("""
-                    CREATE TRIGGER IF NOT EXISTS skills_ai AFTER INSERT ON skills BEGIN
-                        INSERT INTO skills_fts(rowid, title, description, instructions)
-                        VALUES (new.rowid, new.title, new.description, new.instructions);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS skills_ad AFTER DELETE ON skills BEGIN
-                        INSERT INTO skills_fts(skills_fts, rowid, title, description, instructions)
-                        VALUES ('delete', old.rowid, old.title, old.description, old.instructions);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS skills_au AFTER UPDATE OF title, description, instructions ON skills BEGIN
-                        INSERT INTO skills_fts(skills_fts, rowid, title, description, instructions)
-                        VALUES ('delete', old.rowid, old.title, old.description, old.instructions);
-                        INSERT INTO skills_fts(rowid, title, description, instructions)
-                        VALUES (new.rowid, new.title, new.description, new.instructions);
-                    END;
+                    DROP TRIGGER IF EXISTS skills_ai;
+                    DROP TRIGGER IF EXISTS skills_ad;
+                    DROP TRIGGER IF EXISTS skills_au;
+                    DROP TABLE IF EXISTS skills_fts;
                 """)
-                # External-content FTS tables need an initial index if a prior
-                # partial migration left skill rows behind.
-                conn.execute("INSERT INTO skills_fts(skills_fts) VALUES ('rebuild')")
-                self._skills_fts = True
             except sqlite3.OperationalError:
-                self._skills_fts = False
+                pass
         finally:
             conn.close()
 
@@ -664,29 +649,6 @@ class Store:
     def get_run(self, id: str) -> dict[str, Any] | None:
         with self._connection() as c:
             return self._dict(c.execute("SELECT * FROM runs WHERE id = ?", (id,)).fetchone())
-
-    def interrupt_running_runs(self) -> int:
-        """Interrupt orphan runs and append their terminal events atomically."""
-        now = _now()
-
-        def interrupt(conn):
-            run_ids = [row["id"] for row in conn.execute("SELECT id FROM runs WHERE status = 'running'")]
-            data = json.dumps({"status": "interrupted", "error": "Process restarted"}, separators=(",", ":"))
-            for run_id in run_ids:
-                conn.execute(
-                    "UPDATE runs SET status = 'interrupted', error = 'Process restarted', updated_at = ? WHERE id = ? AND status = 'running'",
-                    (now, run_id),
-                )
-                conn.execute(
-                    "INSERT INTO events(run_id, kind, data, created_at) VALUES (?, 'run_failed', ?, ?)",
-                    (run_id, data, now),
-                )
-            return run_ids
-
-        interrupted = self._transaction(interrupt)
-        for run_id in interrupted:
-            self._notify_run(run_id)
-        return len(interrupted)
 
     def add_event(self, run_id: str, kind: str, data: Any) -> dict[str, Any] | None:
         now, encoded = _now(), json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -1079,201 +1041,6 @@ class Store:
                         + "(" + matches + ") ORDER BY m.created_at DESC LIMIT ?",
                         ((*scope_params, *needles, limit)))]
 
-    def prompt_memories(self, query: str, *, repository_id: str | None = None,
-                        repo_revision: str | None = None, limit: int = 4) -> dict[str, list[dict[str, Any]]]:
-        """Return fresh, applicable typed memories and value-free conflict keys."""
-        limit = max(0, min(int(limit), 100))
-        if limit == 0:
-            return {"memories": [], "conflicts": []}
-        terms = list(dict.fromkeys(term.casefold() for term in re.findall(r"[\w]+", query)
-                                   if len(term) > 1 and term.casefold() not in MEMORY_STOP_WORDS))[:24]
-        if not terms:
-            return {"memories": [], "conflicts": []}
-        if repository_id:
-            scope_clause = " AND (m.scope='user' OR (m.scope='project' AND p.repository_id=?))"
-            scope_args = (repository_id,)
-        else:
-            scope_clause = " AND (m.scope='user' OR (m.scope='project' AND p.repository_id IS NULL))"
-            scope_args = ()
-        with self._connection() as conn:
-            if self._fts:
-                expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-                fts_failed = False
-                try:
-                    relevant = [dict(row) for row in conn.execute(
-                        "SELECT m.*,p.repository_id FROM memories_fts f JOIN memories m ON m.rowid=f.rowid "
-                        "LEFT JOIN memory_projects p ON p.memory_id=m.id WHERE memories_fts MATCH ? "
-                        "AND m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
-                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) "
-                        + scope_clause + " ORDER BY bm25(memories_fts),m.created_at DESC LIMIT 500",
-                        (expression, *scope_args))]
-                    if terms:
-                        key_hits = conn.execute(
-                            "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
-                            "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
-                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) "
-                            "AND (" + " OR ".join("m.memory_key_norm LIKE ?" for _ in terms) + ") "
-                            + scope_clause + " ORDER BY m.created_at DESC,m.id LIMIT 500",
-                            (*tuple(f"%{term}%" for term in terms), *scope_args))
-                        relevant.extend(dict(row) for row in key_hits)
-                except sqlite3.OperationalError:
-                    fts_failed = True
-            else:
-                fts_failed = True
-            if fts_failed:
-                token_conditions = " OR ".join("m.content LIKE ? OR m.memory_key LIKE ?" for _ in terms)
-                like_params = tuple(value for term in terms for value in (f"%{term}%", f"%{term}%"))
-                relevant = [dict(row) for row in conn.execute(
-                    "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
-                    "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
-                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) AND (" +
-                    token_conditions + ")" + scope_clause + " ORDER BY m.created_at DESC,m.id LIMIT 500",
-                    (*like_params, *scope_args))]
-            # Expand each bounded search hit to every active sibling key before
-            # applying freshness, scope, relevance, or output-limit checks.
-            keys = list(dict.fromkeys(row["memory_key"].strip().casefold() for row in relevant
-                                      if row.get("memory_key") and row["memory_key"].strip()))
-            if keys:
-                placeholders = ",".join("?" for _ in keys)
-                siblings = [dict(row) for row in conn.execute(
-                    "SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
-                    "WHERE m.kind IN ('preference','decision','fact') AND m.source!='repository_verification' AND m.superseded_by IS NULL "
-                        "AND (m.kind!='fact' OR julianday(m.expires_at) > julianday('now')) "
-                    f"AND m.memory_key_norm IN ({placeholders})" + scope_clause,
-                    (*keys, *scope_args))]
-                # The same row can be selected both as a hit and as a sibling.
-                rows_by_id = {row["id"]: row for row in relevant}
-                rows_by_id.update({row["id"]: row for row in siblings})
-                rows = list(rows_by_id.values())
-            else:
-                rows = []
-
-        now = datetime.now(timezone.utc)
-        candidates = []
-        for row in rows:
-            if row["kind"] not in {"preference", "decision", "fact"} or not row.get("memory_key"):
-                continue
-            if row["scope"] == "user":
-                if row.get("repository_id"):
-                    continue
-            elif repository_id:
-                # Generic project memories and memories from every other repo
-                # are ambiguous once the active repository is known.
-                if row.get("repository_id") != repository_id:
-                    continue
-            elif row.get("repository_id"):
-                continue
-            if row["kind"] == "fact":
-                if not row.get("checked_at") or not row.get("expires_at"):
-                    continue
-                try:
-                    checked = datetime.fromisoformat(row["checked_at"].replace("Z", "+00:00"))
-                    expires = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
-                    if checked.tzinfo is None or expires.tzinfo is None or checked > now or expires <= now:
-                        continue
-                except (TypeError, ValueError):
-                    continue
-                if row.get("repository_id") and (not row.get("repo_revision")
-                                                  or not repo_revision
-                                                  or row["repo_revision"] != repo_revision):
-                    continue
-            row["key"] = row.pop("memory_key")
-            row.pop("memory_key_norm", None)
-            row.pop("embedding", None)
-            row.pop("embedding_model", None)
-            row["status"] = "current"
-            candidates.append(row)
-
-        # Group before search filtering so an unranked sibling value cannot
-        # leak into the prompt merely because it fell beyond a result cutoff.
-        ranked: dict[str, list[dict[str, Any]]] = {}
-        for row in candidates:
-            ranked.setdefault(row["key"].strip().casefold(), []).append(row)
-        selected, conflicts = [], []
-        for normalized_key, group in ranked.items():
-            project_rows = [row for row in group if row["scope"] == "project"]
-            chosen = project_rows or [row for row in group if row["scope"] == "user"]
-            haystack = set(re.findall(r"[\w]+", " ".join(
-                f"{row['key']} {row['content']}" for row in group).casefold()))
-            if not any(term in haystack for term in terms):
-                continue
-            values: dict[str, dict[str, Any]] = {}
-            for row in chosen:
-                values.setdefault(row["content"].strip(), row)
-            if len(values) > 1:
-                conflicts.append(normalized_key)
-                continue
-            # Equivalent values collapse to the most recent single record.
-            selected.append(max(values.values(), key=lambda row: (row["created_at"], row["id"])))
-
-        # Prefer exact term coverage, then recency; deterministic IDs break ties.
-        def relevance(row):
-            value = set(re.findall(r"[\w]+", f"{row['key']} {row['content']}".casefold()))
-            created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp()
-            return (-sum(term in value for term in terms), -created, row["id"])
-        selected.sort(key=relevance)
-        conflicts.sort()
-        return {"memories": selected[:limit], "conflicts": conflicts}
-
-    def update_memory(self, id: str, content: str) -> dict[str, Any] | None:
-        now = _now()
-        def update(c):
-            previous = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
-                                 "ON p.memory_id=m.id WHERE m.id=?", (id,)).fetchone()
-            if previous is None:
-                return None
-            if previous["superseded_by"]:
-                raise ValueError("Memory has already been replaced")
-            if c.execute("SELECT 1 FROM verification_provenance WHERE memory_id=?", (id,)).fetchone():
-                raise ValueError("Repository verification facts are managed from verification receipts")
-            if previous["kind"] == "note":
-                c.execute("UPDATE memories SET content=?,updated_at=?,embedding=NULL,embedding_model=NULL WHERE id=?", (content, now, id))
-                row = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
-                                "ON p.memory_id=m.id WHERE m.id=?", (id,)).fetchone()
-                return self._memory_dict(row)
-            ident = str(uuid.uuid4())
-            checked_at = None if previous["kind"] == "fact" else previous["checked_at"]
-            c.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,memory_key_norm,"
-                      "checked_at,expires_at,repo_revision,supersedes_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (ident, content, previous["scope"], previous["source"], now, now, previous["kind"],
-                       previous["memory_key"], previous["memory_key_norm"], checked_at, previous["expires_at"],
-                       previous["repo_revision"], id))
-            if previous["repository_id"]:
-                c.execute("INSERT INTO memory_projects VALUES (?,?)", (ident, previous["repository_id"]))
-            c.execute("UPDATE memories SET superseded_by=? WHERE id=?", (ident, id))
-            row = c.execute("SELECT m.*,p.repository_id FROM memories m LEFT JOIN memory_projects p "
-                            "ON p.memory_id=m.id WHERE m.id=?", (ident,)).fetchone()
-            return self._memory_dict(row)
-        return self._transaction(update)
-
-    def profile_memories(self, limit: int = 20, exclude_keys: Any = ()) -> list[dict[str, Any]]:
-        """Current user-scope preferences and notes, most recently updated first. Memories whose key is
-        in ``exclude_keys`` (a run's ignored memories) are left out before the limit applies."""
-        excluded = sorted({key.strip().casefold() for key in exclude_keys or () if isinstance(key, str) and key.strip()})
-        skip = ("AND (m.memory_key_norm IS NULL OR m.memory_key_norm NOT IN (" + ",".join("?" for _ in excluded) + ")) "
-                if excluded else "")
-        with self._connection() as c:
-            rows = c.execute("SELECT m.* FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
-                             "WHERE m.scope='user' AND p.repository_id IS NULL AND m.kind IN ('preference','note') "
-                             "AND m.superseded_by IS NULL AND m.source!='repository_verification' " + skip
-                             + "ORDER BY m.updated_at DESC,m.id LIMIT ?", (*excluded, max(0, min(int(limit), 100))))
-            return [self._memory_dict(r) for r in rows]
-
-    def delete_memory(self, id: str) -> bool:
-        def delete(conn):
-            memory = conn.execute("SELECT supersedes_id,superseded_by FROM memories WHERE id=?", (id,)).fetchone()
-            if memory is None:
-                return False
-            previous, replacement = memory["supersedes_id"], memory["superseded_by"]
-            if replacement:
-                conn.execute("UPDATE memories SET supersedes_id=? WHERE id=? AND supersedes_id=?",
-                             (previous, replacement, id))
-            if previous:
-                conn.execute("UPDATE memories SET superseded_by=? WHERE id=? AND superseded_by=?",
-                             (replacement, previous, id))
-            return bool(conn.execute("DELETE FROM memories WHERE id=?", (id,)).rowcount)
-        return self._transaction(delete)
-
     def record_memory_sighting(self, memory_id: str, conversation_id: str, run_id: str | None = None) -> int:
         """Record the latest sighting per conversation and count distinct conversations in the last 90 days."""
 
@@ -1595,57 +1362,3 @@ class Store:
 
         return self._transaction(update)
 
-    def search_skills(self, query: str, status: str | None = "active", limit: int = 3) -> list[dict[str, Any]]:
-        if status is not None and status not in SKILL_STATUSES:
-            raise ValueError("status must be 'draft', 'active', 'paused', or 'rejected'")
-        limit = max(0, min(int(limit), 100))
-        terms = re.findall(r"[\w]+", query, flags=re.UNICODE)
-        if not terms or limit == 0:
-            return []
-        expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms[:32])
-        with self._connection() as conn:
-            if self._skills_fts:
-                try:
-                    sql = (
-                        "SELECT s.* FROM skills_fts f JOIN skills s ON s.rowid = f.rowid "
-                        "WHERE skills_fts MATCH ?"
-                    )
-                    params: list[Any] = [expression]
-                    if status is not None:
-                        sql += " AND s.status = ?"
-                        params.append(status)
-                    sql += " ORDER BY bm25(skills_fts), s.created_at DESC, s.id LIMIT ?"
-                    params.append(limit)
-                    return [dict(row) for row in conn.execute(sql, params)]
-                except sqlite3.OperationalError:
-                    pass
-            # Fallback for SQLite builds without FTS5. Terms are still treated
-            # literally and values remain bound parameters.
-            where = []
-            params = []
-            if status is not None:
-                where.append("status = ?")
-                params.append(status)
-            text_match = " OR ".join("(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR instructions LIKE ? ESCAPE '\\')" for _ in terms[:32])
-            for term in terms[:32]:
-                needle = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-                params.extend((needle, needle, needle))
-            where.append("(" + text_match + ")")
-            sql = "SELECT * FROM skills WHERE " + " AND ".join(where) + " ORDER BY created_at DESC, id LIMIT ?"
-            params.append(limit)
-            return [dict(row) for row in conn.execute(sql, params)]
-
-    def record_skill_use(self, skill_id: str, outcome: str) -> dict[str, Any] | None:
-        if outcome not in ("succeeded", "failed"):
-            raise ValueError("outcome must be 'succeeded' or 'failed'")
-        now = _now()
-        counter = "success_count" if outcome == "succeeded" else "failure_count"
-
-        def record(conn):
-            cur = conn.execute(
-                f"UPDATE skills SET {counter} = {counter} + 1, last_used_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, skill_id),
-            )
-            return self._dict(conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()) if cur.rowcount else None
-
-        return self._transaction(record)

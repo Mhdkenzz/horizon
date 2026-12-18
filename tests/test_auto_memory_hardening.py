@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from horizon.api import create_app
 from horizon.embeddings import OllamaEmbedder
-from horizon.memory import looks_unsafe, store_auto_memories, supported_by
+from horizon.memory import looks_unsafe, store_auto_memories
 from horizon.store import Store
 from tests.test_auto_memory import AutoStore, FakeEmbedder
 
@@ -160,16 +160,6 @@ def test_database_from_main_schema_migrates_and_backfills(tmp_path):
     assert [m["id"] for m in store.search_memories("tea", 5, "repo-1")] == ["m2"]
     assert {row[0] for row in sqlite3.connect(path).execute("SELECT embedding_model FROM memories")} == {"fake-a|4"}
 
-
-
-def test_profile_tags_everything_not_saved_by_the_user_as_unverified():
-    from horizon.memory import profile_section
-    store = AutoStore()
-    store.profile_memories = lambda limit: [
-        {"content": "a", "source": "user"}, {"content": "b", "source": "manual"},
-        {"content": "c", "source": "conversation:c1"}, {"content": "d", "source": "auto"}]
-    lines = profile_section(store).splitlines()
-    assert [("unverified" in line) for line in lines if line.startswith("- ")] == [False, False, True, True]
 
 
 def test_ordinary_tech_words_are_kept_and_pii_is_rejected():

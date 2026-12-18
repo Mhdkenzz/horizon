@@ -469,7 +469,7 @@ def test_c13_search_runs_off_loop_is_bounded_and_skips_per_file_os_errors(tmp_pa
     assert capped["truncated"] is True
 
 
-def test_c14_malformed_search_link_is_skipped_and_curl_parse_error_falls_through(monkeypatch, tmp_path):
+def test_c14_malformed_search_link_is_skipped_and_parse_error_is_reported(monkeypatch, tmp_path):
     markup = ('<a class="result__a" href="http://[broken">bad</a>'
               '<a class="result__a" href="https://good.example/">good</a>')
     parsed = webtools.parse_search_results(markup, 5)
@@ -502,16 +502,12 @@ def test_c14_malformed_search_link_is_skipped_and_curl_parse_error_falls_through
             raise ValueError("malformed first provider result")
         return [{"title": "ok", "url": "https://curl.example/", "snippet": ""}]
 
-    async def curl(_query):
-        return "curl markup"
-
     monkeypatch.setattr(webtools, "_client", Client)
     monkeypatch.setattr(webtools, "_request", request)
     monkeypatch.setattr(webtools, "_read_capped", lambda _response: asyncio.sleep(0, result=(b"body", False)))
     monkeypatch.setattr(webtools, "parse_search_results", parse_provider)
-    monkeypatch.setattr(webtools, "_curl_ddg", curl)
     result = asyncio.run(webtools.web_search("test"))
-    assert result["results"][0]["url"] == "https://curl.example/" and calls == 2
+    assert result["results"] == [] and "malformed first provider result" in result["error"] and calls == 1
 
 
 def test_c15_replace_matches_lf_excerpt_in_crlf_file_and_preserves_endings(tmp_path):

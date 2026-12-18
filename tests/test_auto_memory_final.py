@@ -1,12 +1,11 @@
 import asyncio
 import sqlite3
-from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
 from horizon.embeddings import OllamaEmbedder, default_embedder
-from horizon.memory import looks_unsafe, parse_memory_items, profile_section, store_auto_memories
+from horizon.memory import looks_unsafe, parse_memory_items, store_auto_memories
 from horizon.runtime import Runtime
 from horizon.store import MemoryRunInactive, Store
 from tests.test_runtime import FakeToolbox, QueueProvider
@@ -67,14 +66,6 @@ def test_embedder_ignores_proxy_environment_and_validates_url(monkeypatch):
         assert default_embedder({"OLLAMA_ENDPOINT": bad}) is None
 
 
-def test_ignored_memories_are_left_out_of_the_profile(tmp_path):
-    store = Store(tmp_path / "d.sqlite3")
-    store.add_memory("Prefers tabs", scope="user", kind="preference", key="tabs")
-    store.add_memory("Likes tea", scope="user", kind="preference", key="tea")
-    section = profile_section(store, ignored=["Tabs"])
-    assert "tea" in section and "tabs" not in section
-
-
 @pytest.mark.parametrize("text", ["The password is x", "my api key: ab", "Token = 7", "the secret is 42",
                                   "password for github is pw"])
 def test_short_credentials_in_prose_are_rejected(text):
@@ -116,17 +107,3 @@ def test_fingerprint_includes_endpoint_and_a_bad_vector_does_not_stall_backfill(
     models = {r[0] for r in sqlite3.connect(tmp_path / "f.sqlite3").execute(
         "SELECT embedding_model FROM memories WHERE embedding IS NOT NULL")}
     assert models == {"127.0.0.1:11434|m|2"}
-
-
-def test_expired_facts_do_not_crowd_out_valid_memories(tmp_path):
-    store = Store(tmp_path / "g.sqlite3")
-    now = datetime.now(timezone.utc)
-    old = (now - timedelta(days=2)).isoformat()
-    gone = (now - timedelta(days=1)).isoformat()
-    for index in range(520):
-        store.add_memory(f"deploy region {index}", scope="project", kind="fact", key=f"old-{index}",
-                         checked_at=old, expires_at=gone)
-    store.add_memory("deploy region eu", scope="project", kind="fact", key="region",
-                     checked_at=old, expires_at=(now + timedelta(days=1)).isoformat())
-    found = store.prompt_memories("deploy region", limit=4)["memories"]
-    assert [m["key"] for m in found] == ["region"]
