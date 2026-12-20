@@ -25,7 +25,7 @@ from .runtime_loop import AGENT_ROLES as AGENT_ROLES, MAX_ASSISTANT_CHARS as MAX
 from .runtime_loop import ConversationLoop, IncompleteRun
 from .runtime_prompt import PromptAssembly
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_json_value as _sanitize_json_value, _sanitize_text
-from .runtime_tools import ToolDispatch, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
+from .runtime_tools import ToolDispatch, _normalize_allow_web, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
 from .runtime_verification import TaskVerification
 from .session_context import past_chat_scope
 from .store import Store
@@ -83,6 +83,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             raise RunBusyError("A run is already active for this conversation")
         selected = self._resolve_provider(provider_id, model)
         config = dict(config or {})
+        if "allow_web" in config:  # runtime entry: only an explicit True enables web (0, "false", ... are off)
+            config["allow_web"] = _normalize_allow_web(config["allow_web"])
         grant = None
         if past_chat_search is not None:
             scope = past_chat_scope(past_chat_search)

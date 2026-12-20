@@ -19,7 +19,7 @@ from .runtime_compression import _omit_tool_exchanges, _serialized_size
 from .runtime_prompt import developer_context
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
-                            _validate_arguments)
+                            _validate_arguments, _web_allowed)
 from .textcalls import parse_text_tool_calls
 
 
@@ -145,7 +145,7 @@ class ConversationLoop:
             explicit_web = [value for value in (config.get("allow_web"), profile.get("allow_web"))
                             if value is not None]
             if explicit_web:  # Either side can turn web off; a member profile cannot re-enable it.
-                member_config["allow_web"] = all(explicit_web)
+                member_config["allow_web"] = all(value is True for value in explicit_web)
             member_budgets = budgets_for("chat", {**config.get("budgets", {}), **profile.get("budgets", {})})
             run_caps = config.get("run_budget_caps", config["budgets"])
             member_config["budgets"] = {key: min(value, run_caps[key]) if key in run_caps else value
@@ -347,7 +347,8 @@ class ConversationLoop:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
                         result = {"error": "Tool arguments must be a JSON object"}
-                    elif name in WEB_TOOLS and name not in definitions and webtools.web_tools_enabled():
+                    elif (name in WEB_TOOLS and name not in definitions and webtools.web_tools_enabled()
+                          and not _web_allowed(writable, config.get("allow_web"), config.get("allow_writes", True))):
                         result = {"error": "Web tools are disabled for this agent (allow_web is false, or the agent is read-only)"}
                     elif not isinstance(name, str) or name not in definitions:
                         available = ", ".join(sorted(definitions)) or "none"

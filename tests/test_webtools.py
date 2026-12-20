@@ -299,6 +299,28 @@ def test_allow_web_defaults_in_schemas(tmp_path):
     assert not {"web_search", "web_fetch"} & _names(_tool_schemas(box, writable=True, allow_web=False))
 
 
+@pytest.mark.parametrize("value", [0, 0.0, "0", "false", "", "no", 1, "yes"])
+def test_allow_web_values_other_than_true_leave_web_off(tmp_path, value):
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(Toolbox(tmp_path), writable=True, allow_web=value))
+
+
+def test_allow_web_zero_at_runtime_entry_leaves_web_tools_off(tmp_path):
+    from horizon.runtime import Runtime
+    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+
+    provider = QueueProvider([assistant("done")])
+    runtime = Runtime(MemoryStore(), Toolbox(tmp_path), provider)
+
+    async def go():
+        record = runtime.start("c1", "summarize the notes", config={"allow_web": 0})
+        await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
+
+    run(go())
+    exposed = {item["function"]["name"] for item in provider.requests[0][1] or []}
+    assert not exposed & {"web_search", "web_fetch", "browser_search", "browser_open"}
+    assert {"list_files", "read_file"} <= exposed  # the writable agent is otherwise unaffected
+
+
 def test_allow_web_kill_switch_still_wins(tmp_path, monkeypatch):
     monkeypatch.setenv("HORIZON_WEB_TOOLS", "0")
     assert not {"web_search", "web_fetch"} & _names(_tool_schemas(Toolbox(tmp_path), writable=True, allow_web=True))
@@ -734,9 +756,20 @@ def test_redirect_hop_rebind_is_not_looked_up_again(monkeypatch):
 
 @pytest.mark.parametrize("address", [
     "224.0.0.1", "239.255.255.250", "ff02::1", "fe80::1", "240.0.0.1", "0.0.0.0", "::", "::7f00:1",
-    "::ffff:10.0.0.1", "64:ff9b::a00:5", "10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1"])
+    "::ffff:10.0.0.1", "64:ff9b::a00:5", "10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1",
+    # Cloud platform endpoints (Azure WireServer, Alibaba and AWS IPv6 metadata) and IPv6 documentation prefixes.
+    "168.63.129.16", "::ffff:168.63.129.16", "100.100.100.200", "fd00:ec2::254",
+    "2001:db8::1", "3fff::1", "3fff:fff::1"])
 def test_non_public_addresses_are_refused(address):
     assert not tools_module.is_public_address(ipaddress.ip_address(address))
+
+
+@pytest.mark.parametrize("url", ["http://168.63.129.16/", "https://168.63.129.16/machine?comp=goalstate",
+                                 "http://[2001:db8::1]/", "http://[3fff::1]/"])
+def test_platform_and_documentation_targets_rejected(url):
+    assert not tools_module._is_public_url_shape(url)
+    with pytest.raises(ValueError):
+        run(tools_module._validate_public_url(url))
 
 
 @pytest.mark.parametrize("address", ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"])
@@ -752,6 +785,30 @@ def test_multicast_answer_is_refused_by_the_pinned_backend(monkeypatch, pin):
 
 
 # ---- read-only agents cannot send data out through the web ----
+
+def test_web_call_outside_tools_allow_reports_not_exposed(tmp_path, monkeypatch):
+    from horizon.runtime import Runtime
+    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("a web tool outside tools_allow reached the network")
+    monkeypatch.setattr(webtools, "web_fetch", boom)
+    call = {"id": "fetch", "type": "function", "function": {
+        "name": "web_fetch", "arguments": json.dumps({"url": "https://example.org/"})}}
+    store = MemoryStore()
+    provider = QueueProvider([assistant("", [call]), assistant("done")])
+    runtime = Runtime(store, Toolbox(tmp_path), provider)
+
+    async def go():
+        record = runtime.start("c1", "list the notes", config={"allow_web": True, "tools_allow": ["list_files"]})
+        await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
+        return record
+
+    record = run(go())
+    results = json.dumps([event["data"] for event in store.events(record["id"]) if event["kind"] == "tool_result"])
+    assert "not exposed in this run" in results
+    assert "Web tools are disabled" not in results
+
 
 def test_read_only_agent_gets_no_web_tool_and_a_web_call_never_reaches_the_network(tmp_path, monkeypatch):
     from horizon.runtime import Runtime

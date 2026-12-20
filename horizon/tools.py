@@ -48,11 +48,23 @@ _NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1:
 
 _IPV4_COMPATIBLE = ipaddress.ip_network("::/96")  # deprecated ::a.b.c.d form; never a public target
 
+# Platform endpoints that are "global" to Python but belong to the cloud host, not the internet. Azure's
+# WireServer/host agent at 168.63.129.16 serves guest configuration and must never be a fetch target.
+# The metadata services (169.254.169.254, Alibaba 100.100.100.200, AWS IPv6 fd00:ec2::254) are listed
+# explicitly so the rule does not depend on how a given Python version classifies them. The documentation
+# prefixes (RFC 3849 2001:db8::/32, RFC 9637 3fff::/20) are not routable and are denied as well.
+_DENIED_NETS = tuple(ipaddress.ip_network(net) for net in (
+    "168.63.129.16/32", "169.254.169.254/32", "100.100.100.200/32", "fd00:ec2::254/128",
+    "2001:db8::/32", "3fff::/20"))
+
 
 def is_public_address(address: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
     """is_global, minus multicast/link-local/loopback/private/reserved/unspecified (Python's is_global still
     accepts multicast such as 224.0.0.1 and ff02::1), NAT64 prefixes (which can translate to internal IPv4
-    hosts), IPv4-compatible ::/96 addresses and mapped-IPv4 checks."""
+    hosts), IPv4-compatible ::/96 addresses, cloud platform endpoints, documentation prefixes and mapped-IPv4
+    checks."""
+    if any(address in net for net in _DENIED_NETS):
+        return False
     if address.version == 6:
         if address.ipv4_mapped is not None:
             return is_public_address(address.ipv4_mapped)

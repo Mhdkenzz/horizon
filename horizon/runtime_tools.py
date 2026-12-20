@@ -65,17 +65,25 @@ def _web_allowed(writable: bool, allow_web: bool | None, allow_writes: bool = Tr
     puts it in the URL (path, query, even the host name via DNS), web_search and browser_search in a POST
     body or query. Filtering those fields cannot stop a fetch of an arbitrary URL, so no web tool is exposed
     to a read-only agent. An explicit allow_web=true on one is ignored, with a warning logged once.
+    Only None (unset) or True leave web on; any other value, such as 0 or "false", turns it off.
     """
     global _READ_ONLY_WEB_WARNED
     if not (writable and allow_writes is not False):
-        if allow_web:
+        if allow_web is True:
             if not _READ_ONLY_WEB_WARNED:  # schemas are rebuilt on every turn; warn once per process
                 _READ_ONLY_WEB_WARNED = True
                 logging.getLogger(__name__).warning(
                     "allow_web=true is ignored for a read-only agent: web tools could send workspace file "
                     "contents out through request URLs, bodies or DNS names")
         return False
-    return allow_web is not False
+    return allow_web is None or allow_web is True
+
+
+def _normalize_allow_web(value: Any) -> bool | None:
+    """Unset stays None (writable runs only); True enables web; every other value is off."""
+    if value is None:
+        return None
+    return value is True
 
 
 def _tool_schemas(toolbox: Any, writable: bool, allow_web: bool | None = None,
