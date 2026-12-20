@@ -348,7 +348,7 @@ class ConversationLoop:
                     if args is None:
                         result = {"error": "Tool arguments must be a JSON object"}
                     elif name in WEB_TOOLS and name not in definitions and webtools.web_tools_enabled():
-                        result = {"error": "Web tools are disabled for this agent (allow_web is false)"}
+                        result = {"error": "Web tools are disabled for this agent (allow_web is false, or the agent is read-only)"}
                     elif not isinstance(name, str) or name not in definitions:
                         available = ", ".join(sorted(definitions)) or "none"
                         requested = name[:100] if isinstance(name, str) else "invalid name"

@@ -59,22 +59,23 @@ WEB_TOOLS = ("web_search", "web_fetch", "browser_search", "browser_open")
 
 
 def _web_allowed(writable: bool, allow_web: bool | None, allow_writes: bool = True) -> bool:
-    """Per-agent web access: explicit setting wins; unset means on for writable runs, off for read-only.
+    """Per-agent web access: on for writable runs unless allow_web=false; never for read-only agents.
 
-    Read-only agents can read workspace files, so letting them reach the web would allow a hostile page
-    to make them leak file contents through request URLs. An explicit allow_web=true still enables the web
-    for a read-only agent (a deliberate opt-in); that combination is logged as a warning.
+    Read-only agents can read workspace files, and every web tool sends agent-written text out: web_fetch
+    puts it in the URL (path, query, even the host name via DNS), web_search and browser_search in a POST
+    body or query. Filtering those fields cannot stop a fetch of an arbitrary URL, so no web tool is exposed
+    to a read-only agent. An explicit allow_web=true on one is ignored, with a warning logged once.
     """
-    if allow_web is None:
-        return writable and allow_writes is not False
-    if allow_web and not (writable and allow_writes is not False):
-        global _READ_ONLY_WEB_WARNED
-        if not _READ_ONLY_WEB_WARNED:  # schemas are rebuilt on every turn; warn once per process
-            _READ_ONLY_WEB_WARNED = True
-            logging.getLogger(__name__).warning(
-                "allow_web=true enables web tools for a read-only agent; page content could steer it to leak "
-                "workspace files through request URLs")
-    return bool(allow_web)
+    global _READ_ONLY_WEB_WARNED
+    if not (writable and allow_writes is not False):
+        if allow_web:
+            if not _READ_ONLY_WEB_WARNED:  # schemas are rebuilt on every turn; warn once per process
+                _READ_ONLY_WEB_WARNED = True
+                logging.getLogger(__name__).warning(
+                    "allow_web=true is ignored for a read-only agent: web tools could send workspace file "
+                    "contents out through request URLs, bodies or DNS names")
+        return False
+    return allow_web is not False
 
 
 def _tool_schemas(toolbox: Any, writable: bool, allow_web: bool | None = None,

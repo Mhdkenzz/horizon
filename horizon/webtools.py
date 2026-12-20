@@ -42,23 +42,33 @@ def web_tools_enabled() -> bool:
     return os.environ.get("HORIZON_WEB_TOOLS", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+async def _resolve_public(host: str, port: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve host with one lookup and return every address, all of which must be public.
+
+    Callers connect only to the returned addresses, so no second lookup can substitute an internal one.
+    """
+    try:
+        addresses = [ipaddress.ip_address(host.strip("[]"))]
+    except ValueError:
+        loop = asyncio.get_running_loop()
+        records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
+        addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+    if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+        raise ValueError("Host resolves to a private or reserved IP address")
+    return addresses
+
+
 class _PinnedBackend(httpcore.AnyIOBackend):
-    """Network backend that resolves, validates and connects to the exact checked address.
+    """Network backend that resolves once, validates every answer and connects only to those checked addresses.
 
     httpcore connects to whatever host it is given, then sets TLS SNI / certificate checks and the Host
     header from the request origin, so pinning the TCP address here leaves hostname verification intact
-    and closes the DNS-rebinding gap between validation and connect. Applies to every redirect hop.
+    and closes the DNS-rebinding gap. The lookup happens here, at connect time, so there is no earlier
+    lookup whose answer could differ. Applies to every redirect hop and to every pooled connection.
     """
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        try:
-            addresses = [ipaddress.ip_address(host.strip("[]"))]
-        except ValueError:
-            loop = asyncio.get_running_loop()
-            records = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=3)
-            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
-        if not addresses or any(not _tools.is_public_address(address) for address in addresses):
-            raise ValueError("Host resolves to a private or reserved IP address")
+        addresses = await _resolve_public(host, port)
         error: Exception | None = None
         for address in addresses:
             try:
@@ -90,7 +100,9 @@ def _client() -> httpx.AsyncClient:
 async def _request(client: httpx.AsyncClient, method: str, url: str, *, data=None, accept: str = "*/*"):
     """Yield the final streamed response after manually validated redirects."""
     for _hop in range(MAX_REDIRECTS + 1):
-        await _tools._validate_public_url(url)
+        # Shape only (no DNS here): the pinned connection performs the one lookup for this hop.
+        if not _tools._is_public_url_shape(url):
+            raise ValueError("Local, private, and non-public hosts are not allowed")
         request = client.build_request(method, url, data=data, headers={"Accept": accept})
         response = await client.send(request, stream=True)
         if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
@@ -276,12 +288,8 @@ async def _curl_ddg(query: str) -> str | None:
         return None
     parsed = urlsplit(DDG_URL)
     try:
-        loop = asyncio.get_running_loop()
-        records = await asyncio.wait_for(loop.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM), timeout=3)
-        addresses = [ipaddress.ip_address(record[4][0]) for record in records]
-    except (OSError, ValueError, asyncio.TimeoutError):
-        return None
-    if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+        addresses = await _resolve_public(parsed.hostname, 443)
+    except (OSError, ValueError, TimeoutError):
         return None
     pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
     proc = await asyncio.create_subprocess_exec(

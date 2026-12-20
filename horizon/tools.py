@@ -46,13 +46,21 @@ def _normalize_public_url(raw_url: Any) -> str:
 _NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 
 
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")  # deprecated ::a.b.c.d form; never a public target
+
+
 def is_public_address(address: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
-    """is_global plus NAT64 prefixes (which can translate to internal IPv4 hosts) and mapped-IPv4 checks."""
+    """is_global, minus multicast/link-local/loopback/private/reserved/unspecified (Python's is_global still
+    accepts multicast such as 224.0.0.1 and ff02::1), NAT64 prefixes (which can translate to internal IPv4
+    hosts), IPv4-compatible ::/96 addresses and mapped-IPv4 checks."""
     if address.version == 6:
         if address.ipv4_mapped is not None:
             return is_public_address(address.ipv4_mapped)
-        if any(address in net for net in _NAT64):
+        if any(address in net for net in _NAT64) or address in _IPV4_COMPATIBLE:
             return False
+    if (address.is_multicast or address.is_loopback or address.is_link_local or address.is_private
+            or address.is_reserved or address.is_unspecified):
+        return False
     return address.is_global
 
 
