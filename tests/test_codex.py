@@ -77,10 +77,15 @@ for line in sys.stdin:
         result = {"authUrl": "https://auth.openai.com/example", "loginId": "login"}
         emit({"method": "account/login/completed", "params": {"loginId": "login", "success": True}})
     elif method == "thread/start":
-        assert params["model"] == "gpt-test"
+        assert params.get("model", "gpt-test") == "gpt-test"
         assert params["ephemeral"] and params["environments"] == [] and params["approvalPolicy"] == "never"
         if os.environ.get("CODEX_TEST_NO_DYNAMIC") and "dynamicTools" in params:
             emit({"id": message["id"], "error": {"code": -32600, "message": "unknown field dynamicTools"}})
+            continue
+        if params.get("dynamicTools") == []:
+            # Horizon's status probe for dynamic-tool support: no thread is kept.
+            result = {"thread": {"id": "probe"}}
+            emit({"id": message["id"], "result": result})
             continue
         thread = f"thread-{len(threads)}"
         threads[thread] = params
@@ -145,7 +150,7 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
         assert client.get(f"/api/runs/{follow_up}").json()["run"]["status"] == "completed"
 
     log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
-    starts = [item for item in log if item.get("method") == "thread/start"]
+    starts = [item for item in log if item.get("method") == "thread/start" and item["params"].get("dynamicTools")]
     native = [item for item in starts if "dynamicTools" in item["params"]]
     assert len(native) == 1
     turns = [item for item in log if item.get("method") == "turn/start"
@@ -163,18 +168,18 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
     assert "sample" in answer["result"]["contentItems"][0]["text"] and answer["result"]["success"]
 
 
-def test_codex_without_dynamic_tools_fails_the_run_clearly(tmp_path):
+def test_codex_without_dynamic_tools_is_not_advertised_as_connected(tmp_path):
     registry = _codex_registry(tmp_path, CODEX_TEST_NO_DYNAMIC="1")
     workspace = tmp_path / "workspace"
     app = create_app(tmp_path / "horizon.sqlite", workspace, registry=registry)
     with TestClient(app, base_url="http://localhost") as client:
-        client.get("/api/config")
+        config = client.get("/api/config").json()
+        codex = next(provider for provider in config["providers"] if provider["id"] == "codex")
+        assert codex["connection"] == "upgrade_required" and not codex["configured"]
+        assert codex["models"] == [] and "Update Codex" in codex["detail"]
         conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
-        client.put(f"/api/conversations/{conversation}/model", json={"provider": "codex", "model": "gpt-test"})
-        run_id = client.post(f"/api/conversations/{conversation}/runs", json={"content": "tool probe"}).json()["run"]["id"]
-        client.get(f"/api/runs/{run_id}/events").raise_for_status()
-        run = client.get(f"/api/runs/{run_id}").json()["run"]
-        assert run["status"] == "failed" and "Update Codex" in (run["error"] or "")
+        response = client.put(f"/api/conversations/{conversation}/model", json={"provider": "codex", "model": "gpt-test"})
+        assert response.status_code == 422 and "Update Codex" in response.text
 
 
 def test_codex_reuses_thread_as_recalled_memory_appears_and_clears(tmp_path, codex_registry, monkeypatch):
@@ -202,7 +207,7 @@ def test_codex_reuses_thread_as_recalled_memory_appears_and_clears(tmp_path, cod
     assert not store.events(runs[2], kind="memories_recalled")
 
     log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
-    starts = [item for item in log if item.get("method") == "thread/start"]
+    starts = [item for item in log if item.get("method") == "thread/start" and item["params"].get("dynamicTools")]
     [native] = [item for item in starts if "dynamicTools" in item["params"]]
     thread = f"thread-{starts.index(native)}"
     assert memory["content"] not in native["params"]["developerInstructions"]

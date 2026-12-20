@@ -327,16 +327,23 @@ class Store:
             except sqlite3.OperationalError:
                 # Keep storage usable on SQLite builds without FTS5.
                 self._fts = False
-            try:
-                # Skill search was retired; drop the index and its triggers from older databases.
-                conn.executescript("""
-                    DROP TRIGGER IF EXISTS skills_ai;
-                    DROP TRIGGER IF EXISTS skills_ad;
-                    DROP TRIGGER IF EXISTS skills_au;
-                    DROP TABLE IF EXISTS skills_fts;
-                """)
-            except sqlite3.OperationalError:
-                pass
+        finally:
+            conn.close()
+
+    def retire_legacy_skill_search(self) -> None:
+        """Explicit migration: drop the retired skill search index and its triggers.
+
+        Normal startup never calls this. An older server sharing the database may still write skills
+        through those triggers, so dropping them on open could leave a trigger pointing at a missing table.
+        """
+        conn = self._connect()
+        try:
+            conn.executescript("""
+                DROP TRIGGER IF EXISTS skills_ai;
+                DROP TRIGGER IF EXISTS skills_ad;
+                DROP TRIGGER IF EXISTS skills_au;
+                DROP TABLE IF EXISTS skills_fts;
+            """)
         finally:
             conn.close()
 

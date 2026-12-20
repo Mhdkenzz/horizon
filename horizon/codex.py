@@ -56,12 +56,15 @@ CODEX_CONFIG = (
     'mcp_servers={}',
     'plugins={}',
 )
+CODEX_UPGRADE_DETAIL = "This Codex CLI does not support Horizon's tools. Update Codex."
+
+
 def _rpc_error(error):
     # Provider errors can contain backend URLs, paths, and account details.
     message = str(error.get("message", "")).lower() if isinstance(error, dict) else ""
     if ("dynamictools" in message or "dynamic tools" in message) and any(
             term in message for term in ("unknown field", "unsupported", "not supported", "does not support")):
-        return ProviderError("This Codex CLI does not support Horizon's tools. Update Codex.")
+        return ProviderError(CODEX_UPGRADE_DETAIL)
     if any(term in message for term in ("usage limit", "rate limit", "429", "quota")):
         return ProviderError("Codex usage limit reached. Check your allowance in Providers.")
     if any(term in message for term in ("unauthorized", "401", "refresh token", "sign in", "log in")):
@@ -380,18 +383,22 @@ class Codex:
                         async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
                             account = await server.request("account/read", {"refreshToken": False})
                             if (account.get("account") or {}).get("type") == "chatgpt":
-                                status = self._profile(connected=True)
-                                try:
-                                    async with asyncio.timeout(12):
-                                        await self._catalog(server, status)
-                                except (ProviderError, TimeoutError):
-                                    pass
-                                try:
-                                    async with asyncio.timeout(8):
-                                        limits = await server.request("account/rateLimits/read")
-                                    status["usage"] = _rate_windows(limits)
-                                except (ProviderError, TimeoutError):
-                                    pass
+                                # An old CLI would show as connected but fail every chat, so check before advertising it.
+                                if not await self._dynamic_tools_supported(server):
+                                    status = self._profile(upgrade_required=True)
+                                else:
+                                    status = self._profile(connected=True)
+                                    try:
+                                        async with asyncio.timeout(12):
+                                            await self._catalog(server, status)
+                                    except (ProviderError, TimeoutError):
+                                        pass
+                                    try:
+                                        async with asyncio.timeout(8):
+                                            limits = await server.request("account/rateLimits/read")
+                                        status["usage"] = _rate_windows(limits)
+                                    except (ProviderError, TimeoutError):
+                                        pass
                             else:
                                 status.update(connection="sign_in", detail="Connect your ChatGPT account to use Codex.")
                     except (ProviderError, TimeoutError):
@@ -408,10 +415,26 @@ class Codex:
                 self._save_status(status)
             return self.status
 
-    def _profile(self, *, connected=False):
+    async def _dynamic_tools_supported(self, server):
+        """An empty dynamicTools list is enough: an old CLI rejects the field itself, not its contents."""
+        try:
+            async with asyncio.timeout(8):
+                await server.request("thread/start", {
+                    "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only",
+                    "environments": [], "dynamicTools": []})
+        except ProviderError as exc:
+            # Other failures (limits, sign-in) are not about tool support, so they keep the account connected.
+            return str(exc) != CODEX_UPGRADE_DETAIL
+        except TimeoutError:
+            return True
+        return True
+
+    def _profile(self, *, connected=False, upgrade_required=False):
         status = {"configured": connected, "models": [], "model": "", "model_details": {}}
         if connected:
             status.update(connection="connected", model=self.model, detail="Connected to ChatGPT")
+        elif upgrade_required:
+            status.update(connection="upgrade_required", detail=CODEX_UPGRADE_DETAIL)
         return status
 
     def _save_status(self, status):

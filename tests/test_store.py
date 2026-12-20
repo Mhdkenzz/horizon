@@ -2,6 +2,8 @@ import threading
 import sqlite3
 from datetime import datetime, timezone
 
+import pytest
+
 from horizon.store import Store
 
 
@@ -133,7 +135,7 @@ def test_state_directory_and_database_are_private(tmp_path):
             assert stat.S_IMODE(os.stat(candidate).st_mode) & 0o077 == 0
 
 
-def test_retired_skill_search_index_is_dropped_on_open(tmp_path):
+def test_retired_skill_search_index_survives_startup_and_explicit_migration_drops_it(tmp_path):
     path = tmp_path / "skills.sqlite3"
     Store(path)
     conn = sqlite3.connect(path)
@@ -147,6 +149,14 @@ def test_retired_skill_search_index_is_dropped_on_open(tmp_path):
                  "VALUES (new.rowid, new.title, new.description, new.instructions); END")
     conn.commit()
     conn.close()
-    Store(path)
-    names = {row[0] for row in sqlite3.connect(path).execute("SELECT name FROM sqlite_master")}
-    assert "skills_fts" not in names and "skills_ai" not in names
+
+    def object_names():
+        with sqlite3.connect(path) as check:
+            return {row[0] for row in check.execute("SELECT name FROM sqlite_master")}
+
+    # Normal startup leaves the legacy index and trigger alone, so an older server sharing the database still works.
+    store = Store(path)
+    assert {"skills_fts", "skills_ai"} <= object_names()
+    assert store.create_skill("Legacy write", "d", "text") is not None
+    store.retire_legacy_skill_search()
+    assert "skills_fts" not in object_names() and "skills_ai" not in object_names()
