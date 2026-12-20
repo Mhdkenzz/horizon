@@ -258,6 +258,77 @@ def _decode_ddg(href: str) -> str:
         return ""
 
 
+# The single implementation lives in tools.py (fixed directories, HORIZON_<NAME>_PATH override, and a
+# refusal of group/world-writable files for every caller); webtools only re-exports it under this name.
+trusted_executable = _tools.trusted_executable
+
+
+async def _curl_ddg(query: str) -> str | None:
+    """Fetch DuckDuckGo results with the system curl.
+
+    DuckDuckGo answers Python HTTP clients with an HTTP 202 bot challenge but serves curl normally,
+    so this is the fallback when httpx gets no results. The URL is fixed, redirects are not followed,
+    proxies and curlrc are ignored, the connection is pinned (--resolve) to an address validated as
+    public here, and the response read is capped.
+    """
+    curl = trusted_executable("curl")
+    if not curl:
+        return None
+    parsed = urlsplit(DDG_URL)
+    try:
+        loop = asyncio.get_running_loop()
+        records = await asyncio.wait_for(loop.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM), timeout=3)
+        addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+    except (OSError, ValueError, asyncio.TimeoutError):
+        return None
+    if not addresses or any(not _tools.is_public_address(address) for address in addresses):
+        return None
+    pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
+    proc = await asyncio.create_subprocess_exec(
+        curl, "-q", "-sS", "--noproxy", "*", "--proto", "=https", "--max-time", "12",
+        "--max-filesize", str(MAX_DOWNLOAD_BYTES), "--resolve", f"{parsed.hostname}:443:{pinned}",
+        "-A", USER_AGENT, "-H", "Accept: text/html", "--data-urlencode", f"q={query}",
+        "--data-urlencode", "kl=wt-wt", "-w", "\n%{http_code}", DDG_URL,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+
+    async def read_capped() -> bytes:
+        data = b""
+        while len(data) <= MAX_DOWNLOAD_BYTES + 16:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    timed_out = False
+    try:
+        try:
+            out = await asyncio.wait_for(read_capped(), timeout=15)
+        except asyncio.TimeoutError:
+            out, timed_out = b"", True
+        over = len(out) > MAX_DOWNLOAD_BYTES + 16
+        if over or timed_out:  # kill only a curl that is still running past the cap or the deadline
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await proc.wait()
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        transport = getattr(proc.stdout, "_transport", None)
+        if transport is not None:
+            transport.close()
+    if over or timed_out:
+        return None
+    body, _, status = out.decode("utf-8", "replace").rpartition("\n")
+    return body if proc.returncode == 0 and status.strip() == "200" else None
+
+
 def parse_search_results(markup: str, limit: int) -> list[dict[str, str]]:
     parser = _SearchParser()
     parser.feed(markup)
@@ -360,6 +431,16 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
                 failure = f"search endpoint returned HTTP {response.status_code}"
     except (httpx.HTTPError, OSError, ValueError, TimeoutError) as exc:
         failure = str(exc).strip() or type(exc).__name__
+    if not results:
+        try:
+            markup = await _curl_ddg(query)
+        except OSError:
+            markup = None
+        if markup:
+            try:
+                results = parse_search_results(markup, max_results)
+            except (TypeError, ValueError, UnicodeError) as exc:
+                failure = str(exc).strip() or type(exc).__name__
     if results:
         return {"query": query, "results": results, "untrusted_web_content": True, "notice": NOTICE}
     if toolbox is not None:
