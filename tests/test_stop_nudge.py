@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 import threading
@@ -9,9 +10,12 @@ from fastapi.testclient import TestClient
 
 from horizon.coding import CodingTools
 from horizon.profiles import resolve_profile
+from horizon.run_policy import RunPolicy
 from horizon.runtime import Runtime
 from horizon.runtime_loop import _check_groups
 from horizon.runtime_verification import TaskVerification
+from horizon.store import Store
+from horizon.tools import Toolbox
 
 from test_ade import PATCH, ScriptedProvider, application, finish, start, text, use
 from test_ade import bubblewrap  # noqa: F401,F811  (fixture)
@@ -407,3 +411,35 @@ def test_nudge_asks_for_one_verification_call_per_check(tmp_path, repo, bubblewr
     [nudge, *_] = nudges(provider)
     assert f"[{first}]; [{second}]" in nudge
     assert f"[{first}, {second}]" not in nudge
+
+
+def test_coding_run_with_agent_profiles_resolves_to_coding():
+    profiles = {"agent_profiles": [{"name": "reader", "config": {}}]}
+    assert RunPolicy.for_run("coding", None, profiles) is RunPolicy.CODING
+    assert RunPolicy.for_run("coding", "task-1", profiles) is RunPolicy.CODING
+    assert RunPolicy.for_run("chat", "task-1", profiles) is RunPolicy.CODING
+    assert RunPolicy.for_run("agent_room", None, profiles) is RunPolicy.CONVERSATION
+    assert RunPolicy.for_run("room", "task-1", profiles) is RunPolicy.CONVERSATION
+    assert RunPolicy.for_run("chat", None, profiles) is RunPolicy.CONVERSATION
+
+
+def test_coding_run_with_agent_profiles_is_held_to_the_no_criteria_gate(tmp_path, monkeypatch):
+    async def no_criteria(self, run_id, provider, goal, config):
+        return None
+
+    monkeypatch.setattr(Runtime, "_plan", no_criteria)
+    provider = ScriptedProvider(lambda *_: text("All done."))
+
+    async def turn():
+        store = Store(tmp_path / "horizon.sqlite")
+        runtime = Runtime(store, Toolbox(tmp_path), provider, auto_memory=False)
+        conversation = store.create_conversation()["id"]
+        config = {"agent_profiles": [{"name": "reader", "config": {}}]}
+        run_id = runtime.start(conversation, "Fix the parser.", mode="coding", config=config)["id"]
+        await runtime.tasks[run_id]
+        await runtime.close()
+        return store.get_run(run_id)
+
+    saved = asyncio.run(turn())
+    assert saved["status"] == "incomplete", saved
+    assert "No acceptance criteria" in saved["error"]
