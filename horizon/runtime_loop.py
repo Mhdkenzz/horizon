@@ -200,6 +200,7 @@ class ConversationLoop:
                           writable: bool, max_calls: int, config, toolbox) -> str:
         profile = getattr(provider, "profile", None)
         policy = config["_policy"]
+        coding_run = isinstance(toolbox, CodingTools)  # Only a coding task may change files from a text-form call.
         self._add_agent_preamble(run_id, messages, profile)
         instructions = [{"role": item["role"], "content": item.get("content", "")}
                         for item in messages if item.get("role") in {"system", "developer"}]
@@ -253,13 +254,18 @@ class ConversationLoop:
             if not isinstance(tool_calls, list):
                 tool_calls = []
             text_calls = False
+            rejected_text: list[tuple[str, str]] = []  # Text-form calls that will not run, with the reason.
             profile = getattr(provider, "profile", None)
             if not tool_calls and not stopped and not refused and profile is not None and profile.text_tool_calls:
                 # A call written as text would otherwise end the run as if it were the final answer. It is
                 # parsed from the whole reply, since its arguments may be long; each call's arguments are
                 # checked on their own below, and only the text left over is clipped for display.
                 tool_calls, remaining = parse_text_tool_calls(response_content, definitions,
-                                                              mutating_tools=MUTATING_TOOLS)
+                                                              mutating_tools=MUTATING_TOOLS,
+                                                              coding_run=coding_run, rejected=rejected_text)
+                if rejected_text:
+                    self._event(run_id, "text_tool_calls_ignored", {
+                        "agent": agent, "tools": [name for name, _ in rejected_text]})
                 if tool_calls:
                     text_calls = True
                     response_content = remaining
@@ -405,6 +411,10 @@ class ConversationLoop:
                                         persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
                 if self.ledger and policy.checklist:
                     self._plan_event(run_id)
+            if rejected_text:
+                # The model is told which text-form calls were not run, so it does not wait for their results.
+                messages.append({"role": "user", "content": "These calls written as text were not run: " + "; ".join(
+                    f"{name} ({reason})" for name, reason in rejected_text) + "."})
             if (calls_used >= max_calls or self.ledger and
                     (self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
                      or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"])):
@@ -434,6 +444,15 @@ class ConversationLoop:
                     if self.ledger:
                         raise IncompleteRun("Tool call budget exhausted before a final answer")
                     raise RuntimeError("Provider returned an empty final answer after tool budget exhaustion")
+                if profile is not None and profile.text_tool_calls:
+                    # No tool runs on this turn, so a reply that still asks for one is not a final answer.
+                    summary_rejected: list[tuple[str, str]] = []
+                    asked, _ = parse_text_tool_calls(final_content, definitions, mutating_tools=MUTATING_TOOLS,
+                                                     coding_run=coding_run, rejected=summary_rejected)
+                    if asked or summary_rejected:
+                        if self.ledger:
+                            raise IncompleteRun("Tool call budget exhausted before a final answer")
+                        raise RuntimeError("Provider requested a tool after tool budget exhaustion")
                 final_content = _sanitize_text(final_content)
                 final_message = {"role": "assistant", "content": final_content[:MAX_ASSISTANT_CHARS]}
                 persisted = self._persist_message(conversation_id, final_message, agent)
