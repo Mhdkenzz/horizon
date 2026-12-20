@@ -447,6 +447,8 @@ class ToolDispatch:
                     raise
                 result = {"error": _safe_error(exc)}
         result = _sanitize_json_value(result, 0)
+        if name == "run_verification" and not isinstance(result, dict):
+            result = {"error": "Verification returned no usable result"}  # Empty or malformed never counts as a pass.
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
         unknown_command_outcome = False
         if command_workspace is not None and failed:

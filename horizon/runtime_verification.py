@@ -159,6 +159,8 @@ class TaskVerification:
                                    sandbox=config.get("sandbox"), private_roots=self._private_roots(),
                                    workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
             "run_verification", {"criteria": []})
+        if not isinstance(result, dict):
+            result = {}  # No usable result: recorded as an infrastructure error, never as a pass.
         observed_at = datetime.datetime.now(datetime.timezone.utc)
         completed = (isinstance(result, dict) and result.get("command_completed") is True
                      and type(result.get("returncode")) is int and result["returncode"] < 128
@@ -228,25 +230,28 @@ class TaskVerification:
             self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", None,
                                     {"error": _safe_error(exc)}, "failed")
             raise
-        failed = isinstance(result, dict) and (
-            result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
-        self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
-                                _truncate_result(result), "failed" if failed else "done")
+        # Only a clean, well-formed pass counts. An empty, malformed or failed result leaves the criteria unverified.
         passed = (isinstance(result, dict) and result.get("command_completed") is True
-                  and result.get("returncode") == 0 and not result.get("timed_out") and not result.get("error")
-                  and result.get("step_id"))
+                  and type(result.get("returncode")) is int and result["returncode"] == 0
+                  and not result.get("timed_out") and not result.get("error") and bool(result.get("step_id")))
+        self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
+                                _truncate_result(result), "done" if passed else "failed")
         if not passed:
             detail = ""
             if isinstance(result, dict):
                 detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
             return ("The harness ran the verification check for " + ", ".join(ids) +
                     " and it failed" + (": " + detail if detail else "") + ".")
-        verified = []
+        verified, rejected = [], []
         for item in group:
             checked = await asyncio.to_thread(
                 ledger.check, run_id, item["id"], result["step_id"],
                 "Harness ran the bound verification check; it passed")
             if "verified" in checked:
                 verified.append(item["id"])
-        return ("The harness ran the verification check and it passed for " + ", ".join(verified) + "."
-                if verified else "")
+            else:
+                rejected.append(str(checked.get("error") or "unknown error"))
+        if verified:
+            return "The harness ran the verification check and it passed for " + ", ".join(verified) + "."
+        return ("The harness ran the verification check for " + ", ".join(ids) +
+                " and it passed, but the result could not be recorded: " + rejected[0] + ".")

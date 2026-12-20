@@ -317,7 +317,9 @@ class ConversationLoop:
                             "You stopped, but these acceptance criteria are not verified yet: " + listing +
                             ". Do not finish yet. Finish the fix if needed, call run_verification with these "
                             "criterion ids" + (", then call check_criterion for each with the step_id of the "
-                            "successful run_verification result" if "check_criterion" in definitions else "") + ".")}
+                            "successful run_verification result" if "check_criterion" in definitions else "") +
+                            ". If you cannot get them verified, do not say the task is done: state plainly "
+                            "what failed and that the task is not complete.")}
                         messages.append(nudge)
                         self._event(run_id, "stop_nudge", {"agent": agent, "attempt": nudges,
                                                            "criteria": [item["id"] for item in unverified]})

@@ -1,9 +1,14 @@
+import copy
 import json
 from dataclasses import replace
 
+import pytest
 from fastapi.testclient import TestClient
 
+from horizon.coding import CodingTools
 from horizon.profiles import resolve_profile
+from horizon.runtime import Runtime
+from horizon.runtime_verification import TaskVerification
 
 from test_ade import PATCH, ScriptedProvider, application, finish, start, text, use
 from test_ade import bubblewrap  # noqa: F401,F811  (fixture)
@@ -159,3 +164,112 @@ def test_harness_check_does_not_use_the_model_tool_budget(tmp_path, repo, bubble
     detail, _ = run_with_events(tmp_path, repo, respond, budgets={"tool_calls": 2})
     own = [s for s in detail["steps"] if s["name"] == "run_verification" and not (s.get("input") or {}).get("harness")]
     assert [s["status"] for s in own] == ["succeeded"]
+
+
+class FakeLedger:
+    """Records which criteria the harness tries to mark verified; ``reject`` simulates a refused check."""
+
+    def __init__(self, reject=None):
+        self.checked, self.reject = [], reject
+
+    def criterion_command(self, run_id, criterion):
+        return ADD
+
+    def check(self, run_id, criterion_id, step_id, note):
+        self.checked.append(criterion_id)
+        if self.reject:
+            return {"error": self.reject}
+        return {"verified": criterion_id, "evidence": step_id}
+
+
+class StubStop(TaskVerification):
+    """Only the parts of the runtime that the stop-time check touches; ``result`` is the fake grader's answer."""
+
+    def __init__(self, ledger, result):
+        self.ledger, self.result = ledger, result
+
+    def _event(self, *args, **kwargs):
+        pass
+
+    def _tool_result_event(self, *args, **kwargs):
+        pass
+
+    async def _tool(self, *args, **kwargs):
+        return copy.deepcopy(self.result)
+
+
+PENDING = [{"id": "c1", "description": "Add works", "check": None, "status": "pending"}]
+UNUSABLE_GRADER_RESULTS = [
+    pytest.param(None, id="no-result"),
+    pytest.param("ok", id="text"),
+    pytest.param({}, id="empty-dict"),
+    pytest.param({"command_completed": True, "returncode": 1, "step_id": "s1", "stderr": "boom"}, id="failed"),
+    pytest.param({"command_completed": True, "returncode": 0, "step_id": "s1", "timed_out": True}, id="timeout"),
+    pytest.param({"command_completed": True, "returncode": False, "step_id": "s1"}, id="bool-as-returncode"),
+    pytest.param({"command_completed": "yes", "returncode": "0", "step_id": "s1"}, id="string-fields"),
+    pytest.param({"command_completed": True, "returncode": 0}, id="no-receipt"),
+    pytest.param({"error": "Verification infrastructure unavailable"}, id="infrastructure-error"),
+]
+
+
+@pytest.mark.parametrize("result", UNUSABLE_GRADER_RESULTS)
+async def test_stop_check_with_failed_or_unusable_grader_result_verifies_nothing(result):
+    ledger = FakeLedger()
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    assert ledger.checked == [] and "failed" in note
+
+
+async def test_stop_check_clean_pass_verifies_the_criteria():
+    ledger = FakeLedger()
+    result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    assert ledger.checked == ["c1"] and "passed" in note
+
+
+async def test_stop_check_pass_that_ledger_refuses_is_reported_not_verified():
+    ledger = FakeLedger(reject="Workspace changed since verification; run it again")
+    result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    assert ledger.checked == ["c1"] and "could not be recorded" in note and "Workspace changed" in note
+
+
+def fake_grader(monkeypatch, result):
+    """Replace only the grader's run_verification; every other tool keeps its real behaviour."""
+    original = CodingTools.execute
+
+    async def execute(self, name, arguments):
+        if name == "run_verification":
+            return copy.deepcopy(result)
+        return await original(self, name, arguments)
+
+    monkeypatch.setattr(CodingTools, "execute", execute)
+
+
+@pytest.mark.parametrize("result", [
+    pytest.param({"command_completed": True, "returncode": 1, "step_id": "s1", "stderr": "boom"}, id="failed"),
+    pytest.param({}, id="empty-dict"),
+    pytest.param({"command_completed": True, "returncode": False}, id="garbage"),
+    pytest.param(None, id="no-result"),
+])
+def test_failed_or_unusable_grader_never_completes_the_run(tmp_path, repo, monkeypatch, result):  # noqa: F811
+    fake_grader(monkeypatch, result)
+
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("apply_patch", patch=PATCH)
+        return text("Fixed it.")
+
+    provider, detail = run_task(tmp_path, repo, respond)
+    assert detail["run"]["status"] == "incomplete", detail
+    assert detail["criteria"][0]["status"] != "verified"
+    assert nudges(provider) and all("not complete" in item for item in nudges(provider))
+
+
+def test_run_with_no_recorded_criteria_never_completes(tmp_path, repo, monkeypatch):  # noqa: F811
+    async def no_criteria(self, run_id, provider, goal, config):
+        return None
+
+    monkeypatch.setattr(Runtime, "_plan", no_criteria)
+    provider, detail = run_task(tmp_path, repo, lambda *_: text("All done."))
+    assert detail["run"]["status"] == "incomplete", detail
+    assert "No acceptance criteria" in detail["run"]["error"]
