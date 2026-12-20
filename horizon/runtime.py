@@ -321,10 +321,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                         workspace_guard=lambda: self._require_task_owned(task["id"]))
                     result = await self._run_chat(run_id, conversation_id, content, provider, config, toolbox,
                                                  agent=config.get("bound_agent"))
-                if self.ledger and policy.verification and not self.ledger.criteria(run_id):
-                    raise IncompleteRun("No acceptance criteria were recorded, so nothing was verified")
-                if self._unverified_criteria(run_id, policy):
-                    raise IncompleteRun("One or more acceptance criteria lack successful verification")
+                reason, _ = await self._criteria_gap(run_id, policy)  # One snapshot, read off the event loop.
+                if reason:
+                    raise IncompleteRun(reason)
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
             self._schedule_after_run(run_id, conversation_id, provider, content, result,

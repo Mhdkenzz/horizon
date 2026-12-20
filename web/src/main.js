@@ -582,10 +582,14 @@ function finishRoomAgents(status) {
   state.roomAgents = state.roomAgents.map(agent => agent.state === "Finished"
     ? agent : { ...agent, state });
 }
-function commandOutcomeFrom(result) {
+function commandOutcomeFrom(result, tool) {
   if (result && typeof result === "object") {
     if (result.error || result.timed_out === true) return "failed";
-    if (typeof result.returncode === "number") return result.returncode === 0 ? "done" : "failed";
+    if (typeof result.returncode === "number") {
+      if (result.returncode !== 0) return "failed";
+      // A verification exit status counts as done only when the harness confirmed the command completed.
+      return tool === "run_verification" && result.command_completed !== true ? "unknown" : "done";
+    }
   }
   return "unknown";
 }
@@ -1310,7 +1314,7 @@ function handleRunEvent(event) {
       const activityId = `tool:${d.activity_id ?? `${d.agent ?? "chat"}:${d.tool_call_id ?? event.id ?? tool}`}`;
       const commandTool = ["run_command", "run_verification"].includes(tool);
       const status = d.status === "skipped" ? "skipped" : legacyFailure ? "failed" :
-        commandTool && (d.status === "done" || d.status == null) ? commandOutcomeFrom(cleanResult) : (d.status ?? "done");
+        commandTool && (d.status === "done" || d.status == null) ? commandOutcomeFrom(cleanResult, tool) : (d.status ?? "done");
       const title = status === "skipped" ? `${tool || "Tool"} skipped` : status === "failed" ? `${tool || "Tool"} failed` :
         status === "unknown" ? `${tool || "Tool"} outcome unknown` : `${tool || "Tool"} complete`;
       const detail = status === "skipped" ? "Tool was not started" : status === "failed" ? "Tool finished with an error" :

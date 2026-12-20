@@ -1,6 +1,8 @@
 import copy
 import json
+import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +10,7 @@ from fastapi.testclient import TestClient
 from horizon.coding import CodingTools
 from horizon.profiles import resolve_profile
 from horizon.runtime import Runtime
+from horizon.runtime_loop import _check_groups
 from horizon.runtime_verification import TaskVerification
 
 from test_ade import PATCH, ScriptedProvider, application, finish, start, text, use
@@ -167,19 +170,27 @@ def test_harness_check_does_not_use_the_model_tool_budget(tmp_path, repo, bubble
 
 
 class FakeLedger:
-    """Records which criteria the harness tries to mark verified; ``reject`` simulates a refused check."""
+    """Records which criteria the harness tries to mark verified. ``reject`` refuses a check: a reason for every
+    criterion, or a dict of reasons by criterion id. ``stale`` lists criteria whose saved status went stale."""
 
-    def __init__(self, reject=None):
-        self.checked, self.reject = [], reject
+    def __init__(self, reject=None, ids=("c1",), stale=()):
+        self.checked, self.reject, self.ids, self.stale = [], reject, ids, set(stale)
+        self.verified = set()
 
     def criterion_command(self, run_id, criterion):
         return ADD
 
     def check(self, run_id, criterion_id, step_id, note):
         self.checked.append(criterion_id)
-        if self.reject:
-            return {"error": self.reject}
+        reason = self.reject.get(criterion_id) if isinstance(self.reject, dict) else self.reject
+        if reason:
+            return {"error": reason}
+        self.verified.add(criterion_id)
         return {"verified": criterion_id, "evidence": step_id}
+
+    def criteria(self, run_id):
+        return [{"id": item, "status": "verified" if item in self.verified and item not in self.stale
+                 else "stale" if item in self.stale else "pending"} for item in self.ids]
 
 
 class StubStop(TaskVerification):
@@ -233,6 +244,56 @@ async def test_stop_check_pass_that_ledger_refuses_is_reported_not_verified():
     assert ledger.checked == ["c1"] and "could not be recorded" in note and "Workspace changed" in note
 
 
+async def test_stop_check_reports_each_accepted_and_refused_criterion_with_its_reason():
+    pending = [{"id": "c1", "description": "Add works", "check": None, "status": "pending"},
+               {"id": "c2", "description": "Sub works", "check": None, "status": "pending"}]
+    ledger = FakeLedger(reject={"c2": "Workspace changed since verification; run it again"}, ids=("c1", "c2"))
+    result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, pending, {})
+    assert ledger.checked == ["c1", "c2"]
+    assert "passed for c1" in note
+    assert "c2 (Workspace changed since verification; run it again)" in note
+    assert "c1 (" not in note
+
+
+async def test_stop_check_judges_the_saved_status_not_the_check_reply():
+    # The check accepted c1, but the saved checklist no longer shows it verified, so it is not claimed.
+    ledger = FakeLedger(stale=("c1",))
+    result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    assert note.endswith("but the result could not be recorded for c1 (the ledger did not record it).")
+
+
+async def test_criteria_snapshot_is_read_once_per_check_and_off_the_event_loop():
+    class CountingLedger(FakeLedger):
+        def __init__(self):
+            super().__init__()
+            self.threads = []
+
+        def criteria(self, run_id):
+            self.threads.append(threading.get_ident())
+            return super().criteria(run_id)
+
+    ledger = CountingLedger()
+    stub = StubStop(ledger, None)
+    policy = SimpleNamespace(verification=True)
+    reason, unverified = await stub._criteria_gap("run", policy)
+    assert reason == "One or more acceptance criteria lack successful verification"
+    assert [item["id"] for item in unverified] == ["c1"]
+    assert len(ledger.threads) == 1 and ledger.threads[0] != threading.get_ident()
+    assert await stub._criteria_gap("run", SimpleNamespace(verification=False)) == (None, [])
+
+
+def test_nudge_groups_criteria_that_share_a_check_into_one_call_each():
+    class Ledger:
+        def criterion_command(self, run_id, item):
+            return item["check"] or ["shared"]
+
+    unverified = [{"id": "a", "check": ["x"]}, {"id": "b", "check": None},
+                  {"id": "c", "check": ["y"]}, {"id": "d", "check": ["x"]}]
+    assert _check_groups(Ledger(), "run", unverified) == [["a", "d"], ["b"], ["c"]]
+
+
 def fake_grader(monkeypatch, result):
     """Replace only the grader's run_verification; every other tool keeps its real behaviour."""
     original = CodingTools.execute
@@ -273,3 +334,76 @@ def test_run_with_no_recorded_criteria_never_completes(tmp_path, repo, monkeypat
     provider, detail = run_task(tmp_path, repo, lambda *_: text("All done."))
     assert detail["run"]["status"] == "incomplete", detail
     assert "No acceptance criteria" in detail["run"]["error"]
+
+
+def conversation_replies(client, run):
+    conversation = client.get(f"/api/runs/{run}").json()["run"]["conversation_id"]
+    messages = client.get(f"/api/conversations/{conversation}").json()["messages"]
+    return [item["content"] for item in messages if item["role"] == "assistant"]
+
+
+def test_incomplete_run_publishes_a_summary_instead_of_the_models_claim(tmp_path, repo, bubblewrap):  # noqa: F811
+    provider = ScriptedProvider(lambda *_: text("Fixed it."))  # Never changes the code, so the check fails.
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        run = start(client, mode="coding", task_id=task["id"], verification=ADD)
+        detail = finish(client, run)
+        replies = conversation_replies(client, run)
+    assert detail["run"]["status"] == "incomplete" and len(provider.requests) == 3
+    assert "Fixed it." not in replies
+    assert replies[-1] == f"This run is not complete: {detail['run']['error']}. The task is not done."
+
+
+def test_budget_cut_run_does_not_publish_its_final_claim(tmp_path, repo, bubblewrap):  # noqa: F811
+    provider = ScriptedProvider(lambda turn, *_: use("list_files") if turn == 1 else text("Fixed it."))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        run = start(client, mode="coding", task_id=task["id"], verification=ADD, budgets={"tool_calls": 1})
+        detail = finish(client, run)
+        replies = conversation_replies(client, run)
+    assert detail["run"]["status"] == "incomplete" and "lack successful verification" in detail["run"]["error"]
+    assert "Fixed it." not in replies and replies[-1].startswith("This run is not complete:")
+
+
+def test_unconfirmed_zero_exit_is_not_done_for_the_model_or_the_live_event(tmp_path, repo, monkeypatch,  # noqa: F811
+                                                                           bubblewrap):
+    fake_grader(monkeypatch, {"returncode": 0, "stdout": "ok"})  # Exit status 0, but completion is not confirmed.
+    seen = []
+
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("apply_patch", patch=PATCH)
+        if turn == 2:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 3:
+            seen.append(last_tool(messages))
+        return text("Fixed it.")
+
+    detail, events = run_with_events(tmp_path, repo, respond)
+    assert detail["run"]["status"] == "incomplete"
+    [model_view] = seen
+    assert "did not confirm" in model_view["error"]
+    [started] = [e["data"] for e in events if e["kind"] == "tool_started"
+                 and e["data"]["tool"] == "run_verification" and not e["data"].get("harness")]
+    [result] = [e["data"] for e in events if e["kind"] == "tool_result"
+                and e["data"]["activity_id"] == started["activity_id"]]
+    assert result["status"] == "failed"
+    [receipt] = [step for step in detail["steps"] if step["id"] == result["step_id"]]
+    assert receipt["status"] == "failed"
+
+
+def test_nudge_asks_for_one_verification_call_per_check(tmp_path, repo, bubblewrap):  # noqa: F811
+    criteria = [{"description": "Add works.", "check": ADD},
+                {"description": "Sub works.", "check": ["python3", "-c", "import calc; assert calc.sub(5, 3) == 2"]}]
+    provider = ScriptedProvider(lambda *_: text("All done."))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        run = start(client, mode="coding", task_id=task["id"], verification=ADD, criteria=criteria)
+        detail = finish(client, run)
+    first, second = (item["id"] for item in detail["criteria"])
+    [nudge, *_] = nudges(provider)
+    assert f"[{first}]; [{second}]" in nudge
+    assert f"[{first}, {second}]" not in nudge
