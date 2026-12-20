@@ -321,6 +321,54 @@ def test_allow_web_zero_at_runtime_entry_leaves_web_tools_off(tmp_path):
     assert {"list_files", "read_file"} <= exposed  # the writable agent is otherwise unaffected
 
 
+@pytest.mark.parametrize("value", [0, 0.0, "0", "false", "", "no", 1, "yes", None])
+def test_allow_writes_non_true_values_leave_writes_off_and_web_off(tmp_path, value):
+    box = Toolbox(tmp_path)
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(box, writable=True, allow_writes=value))
+    assert not {"web_search", "web_fetch"} & _names(_tool_schemas(box, writable=True, allow_web=True,
+                                                                  allow_writes=value))
+
+
+def test_allow_writes_zero_at_runtime_entry_leaves_writes_off(tmp_path):
+    from horizon.runtime import Runtime
+    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+
+    provider = QueueProvider([assistant("done")])
+    runtime = Runtime(MemoryStore(), Toolbox(tmp_path), provider)
+
+    async def go():
+        record = runtime.start("c1", "summarize the notes", config={"allow_writes": 0, "allow_web": True})
+        await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
+
+    run(go())
+    exposed = {item["function"]["name"] for item in provider.requests[0][1] or []}
+    assert not exposed & {"web_search", "web_fetch", "browser_search", "browser_open"}  # writes off: no web
+    assert {"list_files", "read_file"} <= exposed
+
+
+@pytest.mark.parametrize("value, writes_exposed", [(0, False), ("false", False), (True, True)])
+def test_allow_writes_gate_mutating_tools_in_a_ledger_run(tmp_path, value, writes_exposed):
+    from horizon.ledger import MUTATING_TOOLS
+    from horizon.runtime import Runtime
+    from horizon.store import Store
+    from tests.test_runtime import QueueProvider, assistant
+
+    store = Store(tmp_path / "db.sqlite")
+    conversation = store.create_conversation()["id"]
+    provider = QueueProvider([assistant("done")])
+    runtime = Runtime(store, Toolbox(tmp_path), provider)
+
+    async def go():
+        record = runtime.start(conversation, "summarize the notes", config={"allow_writes": value})
+        await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
+
+    run(go())
+    exposed = {item["function"]["name"] for item in provider.requests[0][1] or []}
+    assert bool(exposed & MUTATING_TOOLS) is writes_exposed
+    # Web follows writes here (allow_web unset): a non-True allow_writes must not keep web on either.
+    assert bool(exposed & {"web_search", "web_fetch", "browser_search", "browser_open"}) is writes_exposed
+
+
 def test_allow_web_kill_switch_still_wins(tmp_path, monkeypatch):
     monkeypatch.setenv("HORIZON_WEB_TOOLS", "0")
     assert not {"web_search", "web_fetch"} & _names(_tool_schemas(Toolbox(tmp_path), writable=True, allow_web=True))

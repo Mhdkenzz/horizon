@@ -66,9 +66,10 @@ def _web_allowed(writable: bool, allow_web: bool | None, allow_writes: bool = Tr
     body or query. Filtering those fields cannot stop a fetch of an arbitrary URL, so no web tool is exposed
     to a read-only agent. An explicit allow_web=true on one is ignored, with a warning logged once.
     Only None (unset) or True leave web on; any other value, such as 0 or "false", turns it off.
+    Writes count only when allow_writes is exactly True: a non-bool 0 or "false" must not keep web on.
     """
     global _READ_ONLY_WEB_WARNED
-    if not (writable and allow_writes is not False):
+    if not (writable and allow_writes is True):
         if allow_web is True:
             if not _READ_ONLY_WEB_WARNED:  # schemas are rebuilt on every turn; warn once per process
                 _READ_ONLY_WEB_WARNED = True
@@ -83,6 +84,11 @@ def _normalize_allow_web(value: Any) -> bool | None:
     """Unset stays None (writable runs only); True enables web; every other value is off."""
     if value is None:
         return None
+    return value is True
+
+
+def _normalize_allow_writes(value: Any) -> bool:
+    """Only True enables writes; every other value, such as 0 or "false", leaves them off."""
     return value is True
 
 
