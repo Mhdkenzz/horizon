@@ -318,6 +318,27 @@ def test_receipts_from_another_task_are_not_reused(tmp_path, repo):
     assert calls == ["replace_text"] and not result.get("recovered")
 
 
+def test_absolute_path_edit_reuses_the_relative_receipt(tmp_path, repo):
+    import asyncio
+    from horizon.coding import CodingTools
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    conversation = store.create_conversation()["id"]
+    toolbox = CodingTools(task["path"], [])
+    runtime = Runtime(store, toolbox, ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+    edit = {"before": "a - b", "after": "a + b"}
+    first = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"])["id"]
+    done = asyncio.run(runtime._tool(first, "replace_text", {**edit, "path": task["path"] + "/calc.py"},
+                                     None, None, toolbox))
+    assert done["path"] == "calc.py" and ledger.steps(first)[-1]["input"]["path"] == "calc.py"
+    ledger.finish(first, "incomplete")
+    second = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=first)["id"]
+    again = asyncio.run(runtime._tool(second, "replace_text", {**edit, "path": "calc.py"}, None, None, toolbox))
+    assert again.get("recovered")
+
+
 def test_patch_receipt_records_quoted_and_plain_paths():
     from horizon.runtime import Runtime as R
     patch = ('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n'

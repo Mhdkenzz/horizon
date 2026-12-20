@@ -254,10 +254,23 @@ class Toolbox:
                  "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": False}}}
                 for name, description, props, required in tools]
 
+    def relative_path(self, raw: Any) -> Any:
+        """An absolute path inside the workspace, rewritten relative to it; anything else is returned unchanged.
+
+        Models are shown the workspace's absolute path and often repeat it. This only respells the path:
+        ``_path`` still decides whether it may be used.
+        """
+        if not isinstance(raw, str) or not Path(raw).is_absolute():
+            return raw
+        try:
+            return Path(raw).relative_to(self.workspace).as_posix()
+        except ValueError:
+            return raw
+
     def _path(self, raw: str, *, allow_missing: bool = False) -> Path:
         if not isinstance(raw, str) or not raw or "\x00" in raw:
             raise ValueError("path must be a non-empty string")
-        candidate = Path(raw)
+        candidate = Path(self.relative_path(raw))
         if candidate.is_absolute() or ".." in candidate.parts:
             raise ValueError("path must stay within the workspace")
         if any(self._private_part(part) for part in candidate.parts if part not in ("", ".")):

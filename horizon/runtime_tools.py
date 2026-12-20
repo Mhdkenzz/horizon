@@ -11,6 +11,7 @@ from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import CodingTools, schema, worktree_digest
+from .tools import Toolbox
 from .ledger import MUTATING_TOOLS, encode
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
@@ -337,6 +338,9 @@ class ToolDispatch:
             return await self._execute_tool(name, args, conversation_id, toolbox, run_id=run_id,
                                             available_schemas=available_schemas)
         import hashlib
+        if "path" in args and isinstance(toolbox, Toolbox):
+            # One spelling per file, so receipts and recovery checks match however the model wrote the path.
+            args = {**args, "path": toolbox.relative_path(args["path"])}
         inputs = self._logged_arguments(name, args)
         inputs.pop("harness", None)
         if harness:

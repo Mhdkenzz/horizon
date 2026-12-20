@@ -40,6 +40,32 @@ def test_file_tools_are_workspace_scoped_and_hide_private_paths(tmp_path):
     assert (root / "nested" / "new.txt").read_text(encoding="utf-8") == "new"
 
 
+def test_absolute_paths_inside_the_workspace_work_and_others_are_refused(tmp_path):
+    root = tmp_path / "workspace"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "note.txt").write_text("hello", encoding="utf-8")
+    (root / ".env").write_text("secret", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    sibling = tmp_path / "workspace-other"
+    sibling.mkdir()
+    (sibling / "note.txt").write_text("other", encoding="utf-8")
+    (root / "escape").symlink_to(outside)
+    box = Toolbox(root)
+
+    assert call(box, "list_files", {"path": str(root)})["entries"][0]["path"] == "pkg"
+    read = call(box, "read_file", {"path": str(root / "pkg" / "note.txt")})
+    assert read["path"] == "pkg/note.txt" and read["content"] == "hello"
+    assert call(box, "search_code", {"query": "hello", "path": str(root / "pkg")})["matches"][0]["path"] == "pkg/note.txt"
+    assert call(box, "write_file", {"path": str(root / "new.txt"), "content": "new"})["path"] == "new.txt"
+    assert (root / "new.txt").read_text(encoding="utf-8") == "new"
+    for path in ("/", str(tmp_path), str(outside), str(sibling / "note.txt"), f"{root}/../outside.txt",
+                 f"{root}/pkg/../../outside.txt", str(root / "escape"), str(root / ".env")):
+        assert "error" in call(box, "read_file", {"path": path}), path
+        assert "error" in call(box, "write_file", {"path": path, "content": "no"}), path
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
 def test_terminal_is_opt_in_and_argv_only(tmp_path):
     disabled = Toolbox(tmp_path)
     assert all(t["function"]["name"] != "run_command" for t in disabled.schemas())
