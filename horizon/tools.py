@@ -59,7 +59,8 @@ def is_public_address(address: "ipaddress.IPv4Address | ipaddress.IPv6Address") 
         if any(address in net for net in _NAT64) or address in _IPV4_COMPATIBLE:
             return False
     if (address.is_multicast or address.is_loopback or address.is_link_local or address.is_private
-            or address.is_reserved or address.is_unspecified):
+            or address.is_reserved or address.is_unspecified
+            or (address.version == 6 and address.is_site_local)):
         return False
     return address.is_global
 
