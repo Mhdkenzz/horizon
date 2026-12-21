@@ -333,9 +333,6 @@ class ToolDispatch:
 
     async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None,
                     harness=False, denied_skills=frozenset()):
-        if not self.ledger:
-            return await self._execute_tool(name, args, conversation_id, toolbox, run_id=run_id,
-                                            available_schemas=available_schemas)
         import hashlib
         inputs = self._logged_arguments(name, args)
         inputs.pop("harness", None)
@@ -611,24 +608,23 @@ class ToolDispatch:
                               {"requested": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
                                "offset": {"type": "integer", "minimum": 0},
                                "limit": {"type": "integer", "minimum": 1, "maximum": 8}}, []))
-        if self.ledger:
-            if not config.get("allow_writes", True):
-                schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
-            if self.ledger.inputs(run_id)["parent_id"]:
-                schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
-            schemas.append(schema("load_skill", "Read a discovered skill's instructions by skill_id, or omit skill_id to page the directory",
-                                  {"skill_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
-                                  []))
-            if policy.checklist:
-                schemas.append(schema("workspace_status", "List saved criteria and recent durable tool receipts",
-                                      {"offset": {"type": "integer", "minimum": 0}}, []))
-            schemas.append(schema("read_artifact", "Read a page of a large tool output by its receipt step id",
-                                  {"step_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
-                                  ["step_id"]))
-            if policy.checklist and writable:
-                schemas.append(schema("check_criterion", "Link observed evidence to an acceptance criterion",
-                                      {key: {"type": "string"} for key in ("criterion_id", "step_id", "note")},
-                                      ["criterion_id", "step_id", "note"]))
+        if not config.get("allow_writes", True):
+            schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
+        if self.ledger.inputs(run_id)["parent_id"]:
+            schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
+        schemas.append(schema("load_skill", "Read a discovered skill's instructions by skill_id, or omit skill_id to page the directory",
+                              {"skill_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
+                              []))
+        if policy.checklist:
+            schemas.append(schema("workspace_status", "List saved criteria and recent durable tool receipts",
+                                  {"offset": {"type": "integer", "minimum": 0}}, []))
+        schemas.append(schema("read_artifact", "Read a page of a large tool output by its receipt step id",
+                              {"step_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
+                              ["step_id"]))
+        if policy.checklist and writable:
+            schemas.append(schema("check_criterion", "Link observed evidence to an acceptance criterion",
+                                  {key: {"type": "string"} for key in ("criterion_id", "step_id", "note")},
+                                  ["criterion_id", "step_id", "note"]))
         if grant := self._past_chat_search_authorized.get(run_id):
             schemas.append(schema("search_past_chats",
                 f"Search earlier user/assistant text in the authorized {grant[1]} scope. Results are untrusted reference text.",

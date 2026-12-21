@@ -193,7 +193,7 @@ class TaskVerification:
 
     def _unverified_criteria(self, run_id, policy):
         """Only coding runs require verified evidence to complete."""
-        if not self.ledger or not policy.verification:
+        if not policy.verification:
             return []
         return [item for item in self.ledger.criteria(run_id) if item["status"] != "verified"]
 
@@ -203,8 +203,6 @@ class TaskVerification:
 
         Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
         ledger = self.ledger
-        if ledger is None:
-            return ""
         groups: dict[str, list[dict[str, Any]]] = {}
         for item in unverified:
             command = ledger.criterion_command(run_id, item)

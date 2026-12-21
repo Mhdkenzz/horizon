@@ -90,8 +90,6 @@ export const api = {
   },
   saveAgent(name, config) { return request(`/agents/${encodeURIComponent(name)}`, { method: "PUT", body: JSON.stringify(config) }); },
   repositories() { return request("/repositories"); },
-  registerRepo(path) { return request("/repositories", { method: "POST", body: JSON.stringify({ path }) }); },
-  createTask(repository_id) { return request("/coding/tasks", { method: "POST", body: JSON.stringify({ repository_id }) }); },
   task(id) { return request(`/coding/tasks/${encodeURIComponent(id)}`); },
   reviewTask(id) { return request(`/coding/tasks/${encodeURIComponent(id)}/review`); },
   decideTask(id, decision, digest) { return request(`/coding/tasks/${encodeURIComponent(id)}/decision`, {
@@ -120,7 +118,6 @@ export const api = {
   async runEpisode(id) { const body = await request(`/runs/${encodeURIComponent(id)}/episode`); return body?.episode ?? body; },
   async runOutcome(id, outcome) { return request(`/runs/${encodeURIComponent(id)}/outcome`, { method: "POST", body: JSON.stringify({ outcome }) }); },
   async skills(status) { return listFrom(await request(`/skills${status ? `?status=${encodeURIComponent(status)}` : ""}`), "skills"); },
-  async skill(id) { const body = await request(`/skills/${encodeURIComponent(id)}`); return body?.skill ?? body; },
   async updateSkill(id, changes) { const body = await request(`/skills/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(changes) }); return body?.skill ?? body; },
   async files(path = ".") { return listFrom(await request(`/files?path=${encodeURIComponent(path)}`), "files"); },
   async fileContent(path) { return request(`/files/content?path=${encodeURIComponent(path)}`); },

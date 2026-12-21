@@ -64,4 +64,4 @@ The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposa
 
 Open **Settings → Voice → Turn on wake word** to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Settings or its notification. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting. If Arc is minimized, tap the notification to open it and give the follow-up request. The follow-up uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, listening resumes the next time Arc opens.
 
-The wake runtime and model are Apache-2.0 licensed. Model: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`.
+The wake runtime and model are Apache-2.0 licensed. Model: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`. The vendored `app/libs/sherpa-onnx-2.0.3.aar` keeps only the `arm64-v8a` and `x86_64` libraries the build packages; the upstream x86 and armeabi-v7a libraries were removed.

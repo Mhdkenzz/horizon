@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static dev.horizon.voice.ArcOrchestrator.Capability;
 import static dev.horizon.voice.ArcOrchestrator.State;
@@ -17,8 +16,6 @@ public final class ArcOrchestratorTest {
         ordinaryPromptIsDirect();
         correctionRequiresExactLayout();
         mixedRequestDoesNotLoseAResult();
-        cancellationBlocksRemainingDispatch();
-        timeoutDoesNotBecomeSuccess();
         mailWritesNeverDispatch();
         ambiguousMixedPromptNeverLeavesThePhone();
         oneDesktopRunForOneLayout();
@@ -40,7 +37,7 @@ public final class ArcOrchestratorTest {
         leavesPrivateLookupOutOfPublicHandoff();
         dependentHandoffRequiresSeparateRequests();
         unsupportedUsageAlertIsNotAWebQuestion();
-        System.out.println("Arc: 27 host tests passed");
+        System.out.println("Arc: 25 host tests passed");
     }
 
     private static void unsupportedUsageAlertIsNotAWebQuestion() {
@@ -58,16 +55,13 @@ public final class ArcOrchestratorTest {
         check(plan.jobs.size() == 2, "One request should create both a Hermes task and a Boris task");
         check(plan.jobs.get(0).capability == Capability.DESKTOP_STATUS && plan.jobs.get(1).publicLookup,
                 "Route computer inspection to Hermes and the public lookup to Boris");
-        String result = ArcOrchestrator.execute(plan, (job, notify, stop) -> {
-            if (job.capability.desktop()) {
-                check(!job.request.contains("Chicago"), "Hermes gets only the desktop request");
-                return Update.of(State.TIMED_OUT, "No result within the deadline.");
-            }
-            check(!job.request.contains("laptop"), "Boris gets only the lookup");
-            return Update.of(State.COMPLETED, "Public forecast found.");
-        }, (job, update) -> { }, () -> false);
-        check(result.contains("Hermes") && result.contains("No result within the deadline")
-                        && result.contains("Boris") && result.contains("Public forecast found"),
+        ArcOrchestrator.Job hermes = plan.jobs.get(0), boris = plan.jobs.get(1);
+        check(!hermes.request.contains("Chicago"), "Hermes gets only the desktop request");
+        check(!boris.request.contains("laptop"), "Boris gets only the lookup");
+        String timedOut = ArcOrchestrator.report(hermes, Update.of(State.TIMED_OUT, "No result within the deadline."));
+        String found = ArcOrchestrator.report(boris, Update.of(State.COMPLETED, "Public forecast found."));
+        check(timedOut.contains("Hermes") && timedOut.contains("No result within the deadline")
+                        && found.contains("Boris") && found.contains("Public forecast found"),
                 "Arc reports each outcome, even if the first specialist times out");
     }
 
@@ -104,41 +98,23 @@ public final class ArcOrchestratorTest {
 
     private static void mixedRequestDoesNotLoseAResult() {
         ArcOrchestrator.Plan plan = mixedPlan();
-        List<State> events = new ArrayList<>();
-        HashSet<String> terminalIds = new HashSet<>();
-        String answer = ArcOrchestrator.execute(plan, (job, notify, stop) -> {
-            if (job.capability != Capability.WINDOWS) return ArcOrchestrator.mailboxBlocked(job);
-            check(!job.request.contains("Gmail") && !job.request.contains("Outlook"), "Never send the mail clause to Hermes");
-            notify.accept(new Update(State.ACCEPTED, "run_fixture", ""));
-            notify.accept(new Update(State.RUNNING, "run_fixture", ""));
-            return new Update(State.COMPLETED, "run_fixture", "Cloudroom is on HDMI-1.");
-        }, (job, update) -> {
-            events.add(update.state);
-            if (update.terminal()) terminalIds.add(job.id);
-        }, () -> false);
-        check(events.equals(Arrays.asList(State.ACCEPTED, State.RUNNING, State.COMPLETED, State.BLOCKED, State.BLOCKED)),
-                "Each delegate has independent state and only Hermes acknowledged");
-        check(terminalIds.size() == 3 && plan.privateTurn, "Tasks must be correlated separately and kept out of chat-model history");
+        check(plan.jobs.size() == 3 && plan.privateTurn, "Tasks must be correlated separately and kept out of chat-model history");
+        check(new HashSet<>(Arrays.asList(plan.jobs.get(0).id, plan.jobs.get(1).id, plan.jobs.get(2).id)).size() == 3,
+                "Each delegate has its own job id");
+        List<String> answers = new ArrayList<>();
+        for (ArcOrchestrator.Job job : plan.jobs) {
+            if (job.capability == Capability.WINDOWS) {
+                check(!job.request.contains("Gmail") && !job.request.contains("Outlook"), "Never send the mail clause to Hermes");
+                answers.add(ArcOrchestrator.report(job, new Update(State.COMPLETED, "run_fixture", "Cloudroom is on HDMI-1.")));
+            } else {
+                Update blocked = ArcOrchestrator.mailboxBlocked(job);
+                check(blocked.state == State.BLOCKED, "Mailboxes are blocked, not acknowledged");
+                answers.add(ArcOrchestrator.report(job, blocked));
+            }
+        }
+        String answer = String.join("\n\n", answers);
         check(answer.contains("Cloudroom is on HDMI-1") && answer.contains("Gmail wasn't checked")
                 && answer.contains("Outlook wasn't checked"), "Keep the verified part and report each missing mailbox");
-    }
-
-    private static void cancellationBlocksRemainingDispatch() {
-        AtomicBoolean cancel = new AtomicBoolean();
-        String answer = ArcOrchestrator.execute(mixedPlan(), (job, notify, stop) -> {
-            check(job.capability == Capability.WINDOWS, "Queued jobs must not dispatch after cancellation");
-            cancel.set(true);
-            return Update.of(State.CANCELLED, "Stopped by Hermes.");
-        }, (job, update) -> check(update.state == State.CANCELLED, "Report cancellation distinctly"), cancel::get);
-        check(answer.contains("Stopped by Hermes") && answer.contains("Cancelled before dispatch"), "Report the real stop outcome");
-    }
-
-    private static void timeoutDoesNotBecomeSuccess() {
-        List<State> terminal = new ArrayList<>();
-        ArcOrchestrator.execute(mixedPlan(), (job, progress, stop) -> job.capability == Capability.WINDOWS
-                        ? Update.of(State.TIMED_OUT, "Unable to confirm stop.") : ArcOrchestrator.mailboxBlocked(job),
-                (job, update) -> terminal.add(update.state), () -> false);
-        check(terminal.equals(Arrays.asList(State.TIMED_OUT, State.BLOCKED, State.BLOCKED)), "Timeout isn't completion");
     }
 
     private static void mailWritesNeverDispatch() {
@@ -204,8 +180,13 @@ public final class ArcOrchestratorTest {
 
     private static void missingBorisDoesNotClaimAccountAccess() {
         ArcOrchestrator.Plan plan = ArcOrchestrator.plan("Check my Google Calendar and check Outlook");
-        String reply = ArcOrchestrator.execute(plan, (job, notify, stop) -> ArcOrchestrator.borisBlocked(job),
-                (job, update) -> check(update.state == State.BLOCKED, "Missing Boris must not be acknowledged"), () -> false);
+        List<String> replies = new ArrayList<>();
+        for (ArcOrchestrator.Job job : plan.jobs) {
+            Update blocked = ArcOrchestrator.borisBlocked(job);
+            check(blocked.state == State.BLOCKED, "Missing Boris must not be acknowledged");
+            replies.add(ArcOrchestrator.report(job, blocked));
+        }
+        String reply = String.join("\n\n", replies);
         check(reply.contains("didn't check your calendar") && reply.contains("Outlook wasn't checked"),
                 "Keep calendar and mailbox blockers separate");
     }

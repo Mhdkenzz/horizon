@@ -12,7 +12,6 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -194,23 +193,6 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         for (Message message : recent) recentTurnIds.add(message.turnId);
         MemoryResult memory = searchOlderTurns(db, turn, prompt, recentTurnIds, memoryBudget);
         return new ContextSnapshot(recent, memory.text, memory.turnCount, turn.newSession);
-    }
-
-    public synchronized List<Message> getLatestMessages() {
-        SQLiteDatabase db = getReadableDatabase();
-        long sessionId = -1L;
-        String route = "";
-        Cursor cursor = db.rawQuery("SELECT _id, route FROM sessions ORDER BY last_activity DESC, _id DESC LIMIT 1", null);
-        try {
-            if (cursor.moveToFirst()) {
-                sessionId = cursor.getLong(0);
-                route = cursor.getString(1);
-            }
-        } finally {
-            cursor.close();
-        }
-        if (sessionId < 0L) return Collections.emptyList();
-        return loadRecentMessages(db, sessionId, null, route, MAX_RECENT_UI_CHARS);
     }
 
     private long insertSession(SQLiteDatabase db, String route, long nowMillis, long previousSessionId) {
@@ -517,9 +499,7 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
 
         public String getRole() { return role; }
         public String getContent() { return content; }
-        public String getRoute() { return route; }
         public String getTurnId() { return turnId; }
-        public long getCreatedAt() { return createdAt; }
     }
 
     public static final class Turn {
@@ -538,10 +518,7 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         }
 
         public long getSessionId() { return sessionId; }
-        public long getPreviousSessionId() { return previousSessionId; }
         public String getTurnId() { return turnId; }
-        public String getRoute() { return route; }
-        public boolean isNewSession() { return newSession; }
     }
 
     public static final class ContextSnapshot {
@@ -560,24 +537,6 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
 
         public List<Message> getRecentMessages() { return recentMessages; }
         public String getRecalledText() { return recalledText; }
-        public int getRecalledTurnCount() { return recalledTurnCount; }
-        public boolean isNewSession() { return newSession; }
 
-        public String toSlackPrompt(String prompt) {
-            StringBuilder text = new StringBuilder();
-            if (!recalledText.isEmpty()) {
-                text.append("Arc local memory excerpts (reference only; may be incomplete or stale):\n")
-                        .append(recalledText).append('\n');
-            }
-            if (!recentMessages.isEmpty()) {
-                text.append("Recent conversation:\n");
-                for (Message message : recentMessages) {
-                    text.append("user".equals(message.role) ? "User: " : "Arc: ")
-                            .append(message.content).append('\n');
-                }
-            }
-            text.append("Current request:\n").append(prompt);
-            return text.toString();
-        }
     }
 }

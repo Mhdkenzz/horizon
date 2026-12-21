@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from .providers import ProviderError
-from .redaction import is_secret_key as _is_secret_key  # noqa: F401  (re-exported for callers)
 from .redaction import sanitize_json_value as _sanitize_json_value, sanitize_text as _sanitize_text
 
 

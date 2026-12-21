@@ -7,7 +7,6 @@ import re
 from typing import Any
 
 from .redaction import is_secret_key as _is_secret_key
-from .redaction import sanitize_json_value as _sanitize_json_value
 from .redaction import sanitize_text as _sanitize_text
 
 _SAFE_PATH = re.compile(
