@@ -7,6 +7,7 @@ import datetime
 import json
 import logging
 import re
+from pathlib import PurePosixPath
 from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
@@ -303,10 +304,10 @@ class ToolDispatch:
             return None  # A command can touch any path in its workspace.
         if name in {"write_file", "replace_text"}:
             path = inputs.get("path")
-            return {path} if isinstance(path, str) else None
+            return {PurePosixPath(path).as_posix()} if isinstance(path, str) else None
         if name == "apply_patch":
             paths = inputs.get("paths")
-            return set(paths) if isinstance(paths, list) and paths else None
+            return {PurePosixPath(path).as_posix() for path in paths} if isinstance(paths, list) and paths else None
         return set()
 
 

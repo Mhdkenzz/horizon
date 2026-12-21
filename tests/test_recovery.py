@@ -339,6 +339,31 @@ def test_absolute_path_edit_reuses_the_relative_receipt(tmp_path, repo):
     assert again.get("recovered")
 
 
+def test_relative_alias_of_an_overwritten_file_is_not_recovered(tmp_path, repo):
+    import asyncio
+    from horizon.coding import CodingTools
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    conversation = store.create_conversation()["id"]
+    toolbox = CodingTools(task["path"], [])
+    runtime = Runtime(store, toolbox, ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+    live = Path(task["path"]) / "calc.py"
+    first = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"])["id"]
+    edit = {"before": "a - b", "after": "a + b"}
+    asyncio.run(runtime._tool(first, "replace_text", {**edit, "path": str(live)}, None, None, toolbox))
+    ledger.finish(first, "incomplete")
+    second = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=first)["id"]
+    asyncio.run(runtime._tool(second, "replace_text", {"before": "a + b", "after": "a * b", "path": "./calc.py"},
+                              None, None, toolbox))
+    ledger.finish(second, "incomplete")
+    third = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=second)["id"]
+    again = asyncio.run(runtime._tool(third, "replace_text", {**edit, "path": str(live)}, None, None, toolbox))
+    # The second edit replaced the first, so the retry must run again rather than report the first as recovered.
+    assert not again.get("recovered") and "a * b" in live.read_text(encoding="utf-8")
+
+
 def test_patch_receipt_records_quoted_and_plain_paths():
     from horizon.runtime import Runtime as R
     patch = ('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n'

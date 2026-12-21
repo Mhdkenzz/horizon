@@ -255,15 +255,19 @@ class Toolbox:
                 for name, description, props, required in tools]
 
     def relative_path(self, raw: Any) -> Any:
-        """An absolute path inside the workspace, rewritten relative to it; anything else is returned unchanged.
+        """One spelling per path: an absolute path inside the workspace, or a relative alias such as ``./a.py``,
+        becomes the workspace-relative form ``a.py``. Anything else is returned unchanged.
 
         Models are shown the workspace's absolute path and often repeat it. This only respells the path:
         ``_path`` still decides whether it may be used.
         """
-        if not isinstance(raw, str) or not Path(raw).is_absolute():
+        if not isinstance(raw, str) or not raw or "\x00" in raw:
             return raw
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            return candidate.as_posix()
         try:
-            return Path(raw).relative_to(self.workspace).as_posix()
+            return candidate.relative_to(self.workspace).as_posix()
         except ValueError:
             return raw
 

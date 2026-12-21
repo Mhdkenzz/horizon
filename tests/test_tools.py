@@ -302,6 +302,19 @@ def test_apply_patch_refuses_hard_links_symlinks_and_protected_inodes(tmp_path, 
     assert "applied" in asyncio.run(box.execute("apply_patch", {"patch": PATCH}))
 
 
+def test_patch_naming_an_absolute_path_never_touches_the_live_file(tmp_path, repo):
+    import os
+    from horizon.coding import CodingTools
+    live = repo / "calc.py"
+    before = live.read_text()
+    os.utime(live, ns=(1_000_000_000, 1_000_000_000))
+    # "b/" followed by an absolute path makes git report the absolute path as the patch target.
+    patch = f"--- a/{live}\n+++ b/{live}\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
+    result = asyncio.run(CodingTools(repo, []).execute("apply_patch", {"patch": patch}))
+    assert "error" in result
+    assert live.read_text() == before and live.stat().st_mtime_ns == 1_000_000_000
+
+
 def test_browser_open_loads_plain_http_page_end_to_end(tmp_path, monkeypatch):
     """Real Chromium through the pinning proxy: an http:// page must load (Dec 17 review, High)."""
     import pytest
