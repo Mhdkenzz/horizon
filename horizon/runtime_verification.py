@@ -16,7 +16,7 @@ from .ledger import encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
-from .runtime_tools import _confirmed_pass, _truncate_result
+from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
 
 
 def _fit_criteria_prompt(goal, budget):
@@ -164,7 +164,7 @@ class TaskVerification:
         observed_at = datetime.datetime.now(datetime.timezone.utc)
         completed = (isinstance(result, dict) and result.get("command_completed") is True
                      and type(result.get("returncode")) is int and result["returncode"] < 128
-                     and not result.get("timed_out") and not result.get("error"))
+                     and _no_failure_flags(result))
         passed = completed and result["returncode"] == 0
         observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
         status = "succeeded" if passed else "failed"

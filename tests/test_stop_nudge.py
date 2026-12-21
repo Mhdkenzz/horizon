@@ -224,6 +224,9 @@ UNUSABLE_GRADER_RESULTS = [
     pytest.param({"command_completed": "yes", "returncode": "0", "step_id": "s1"}, id="string-fields"),
     pytest.param({"command_completed": True, "returncode": 0}, id="no-receipt"),
     pytest.param({"error": "Verification infrastructure unavailable"}, id="infrastructure-error"),
+    pytest.param({"command_completed": True, "returncode": 0, "step_id": "s1", "timed_out": []}, id="empty-list-timeout"),
+    pytest.param({"command_completed": True, "returncode": 0, "step_id": "s1", "error": []}, id="empty-list-error"),
+    pytest.param({"command_completed": True, "returncode": 0, "step_id": "s1", "timed_out": 0}, id="zero-timeout"),
 ]
 
 
@@ -314,6 +317,7 @@ def fake_grader(monkeypatch, result):
     pytest.param({"command_completed": True, "returncode": 1, "step_id": "s1", "stderr": "boom"}, id="failed"),
     pytest.param({}, id="empty-dict"),
     pytest.param({"command_completed": True, "returncode": False}, id="garbage"),
+    pytest.param({"command_completed": True, "returncode": 0, "timed_out": []}, id="empty-list-timeout"),
     pytest.param(None, id="no-result"),
 ])
 def test_failed_or_unusable_grader_never_completes_the_run(tmp_path, repo, monkeypatch, result):  # noqa: F811

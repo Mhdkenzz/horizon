@@ -157,11 +157,18 @@ _RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "time
 UNCONFIRMED_VERIFICATION = "Verification did not confirm that the command completed"
 
 
+def _no_failure_flags(result: dict) -> bool:
+    """True when the result shows no timeout and no error. Only the exact empty values count as clear: a
+    malformed flag such as [] or 0 is not proof that nothing failed."""
+    timed_out, error = result.get("timed_out"), result.get("error")
+    return (timed_out is None or timed_out is False) and (error is None or error == "")
+
+
 def _confirmed_pass(result: Any) -> bool:
     """A verification passes only when the harness confirmed completion with exit status 0, no timeout, no error."""
     return (isinstance(result, dict) and result.get("command_completed") is True
             and type(result.get("returncode")) is int and result["returncode"] == 0
-            and not result.get("timed_out") and not result.get("error"))
+            and _no_failure_flags(result))
 
 
 _STREAM_CAP = 1_200
@@ -480,7 +487,7 @@ class ToolDispatch:
             observed_at = datetime.datetime.now(datetime.timezone.utc)
             task, command_id, key, revision, clean_before, digest_before = verification_context
             completed = (result.get("command_completed") is True and type(result.get("returncode")) is int
-                         and result["returncode"] < 128 and not result.get("timed_out") and not result.get("error"))
+                         and result["returncode"] < 128 and _no_failure_flags(result))
             passed = completed and result["returncode"] == 0
             observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
             after_revision, clean_after = await self._verification_snapshot(task)
