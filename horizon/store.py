@@ -327,23 +327,41 @@ class Store:
             except sqlite3.OperationalError:
                 # Keep storage usable on SQLite builds without FTS5.
                 self._fts = False
+            # A legacy skill trigger is only usable while its FTS table exists and this build can read FTS5.
+            # A dangling one, left by an interrupted or mixed-version upgrade, makes every skill insert fail,
+            # so detach those triggers. Healthy ones stay for older servers that still share the database.
+            legacy = [row["name"] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ('skills_ai','skills_ad','skills_au')")]
+            skills_fts = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skills_fts'").fetchone()
+            if legacy and not (self._fts and skills_fts):
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for name in legacy:
+                        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
         finally:
             conn.close()
 
     def retire_legacy_skill_search(self) -> None:
-        """Explicit migration: drop the retired skill search index and its triggers.
+        """Explicit migration: drop the retired skill search index and its triggers in one transaction.
 
         Normal startup never calls this. An older server sharing the database may still write skills
         through those triggers, so dropping them on open could leave a trigger pointing at a missing table.
         """
         conn = self._connect()
         try:
-            conn.executescript("""
-                DROP TRIGGER IF EXISTS skills_ai;
-                DROP TRIGGER IF EXISTS skills_ad;
-                DROP TRIGGER IF EXISTS skills_au;
-                DROP TABLE IF EXISTS skills_fts;
-            """)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in ("DROP TRIGGER IF EXISTS skills_ai", "DROP TRIGGER IF EXISTS skills_ad",
+                                  "DROP TRIGGER IF EXISTS skills_au", "DROP TABLE IF EXISTS skills_fts"):
+                    conn.execute(statement)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 

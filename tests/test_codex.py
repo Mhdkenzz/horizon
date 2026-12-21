@@ -82,7 +82,7 @@ for line in sys.stdin:
         if os.environ.get("CODEX_TEST_NO_DYNAMIC") and "dynamicTools" in params:
             emit({"id": message["id"], "error": {"code": -32600, "message": "unknown field dynamicTools"}})
             continue
-        if params.get("dynamicTools") == []:
+        if any(tool.get("name") == "horizon_support_probe" for tool in params.get("dynamicTools") or []):
             # Horizon's status probe for dynamic-tool support: no thread is kept.
             result = {"thread": {"id": "probe"}}
             emit({"id": message["id"], "result": result})
@@ -113,6 +113,65 @@ for line in sys.stdin:
                                  "CODEX_API_KEY": "test-key", "HORIZON_GMAIL_REFRESH_TOKEN": "test-gmail",
                                  "HORIZON_GITHUB_NOTIFICATIONS_TOKEN": "test-github", **extra})
     return registry
+
+
+def _chat_starts(log):
+    """Thread starts for chats; the status probe's thread start is excluded."""
+    return [item for item in log if item.get("method") == "thread/start"
+            and any(tool.get("name") != "horizon_support_probe" for tool in item["params"].get("dynamicTools") or [])]
+
+
+def _probe_starts(log):
+    return [item for item in log if item.get("method") == "thread/start"
+            and [tool.get("name") for tool in item["params"].get("dynamicTools") or []] == ["horizon_support_probe"]]
+
+
+async def test_codex_status_probe_uses_the_chat_thread_shape(tmp_path, codex_registry):
+    status = await codex_registry.codex.describe(refresh=True)
+    assert status["connection"] == "connected"
+    log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
+    [probe] = _probe_starts(log)
+    params = probe["params"]
+    assert params["serviceTier"] == "default" and params["cwd"]
+    assert params["baseInstructions"] == "You are Horizon's assistant. Follow the developer instructions."
+    assert params["ephemeral"] and params["environments"] == [] and params["approvalPolicy"] == "never"
+
+
+async def test_codex_login_does_not_clear_a_cached_upgrade_warning(codex_registry, monkeypatch):
+    codex = codex_registry.codex
+    codex._save_status(codex._profile(upgrade_required=True))
+    rechecks = []
+    original = codex._dynamic_tools_supported
+
+    async def spy(server, workdir):
+        rechecks.append(True)
+        return await original(server, workdir)
+    monkeypatch.setattr(codex, "_dynamic_tools_supported", spy)
+
+    assert await codex.start_login() == "https://auth.openai.com/example"
+    await codex._login
+    assert codex.login_status()["succeeded"]
+    # Sign-in does not advertise Codex by itself; the next status read re-checks the CLI first.
+    assert codex.status["connection"] == "upgrade_required" and not rechecks
+    assert (await codex.describe())["connection"] == "connected" and rechecks
+
+
+async def test_codex_inconclusive_probe_is_not_advertised_as_connected(codex_registry, monkeypatch):
+    codex = codex_registry.codex
+
+    class Disconnected:
+        async def request(self, method, params):
+            if method == "thread/start":
+                raise ProviderError("Codex app server disconnected")
+            return {"account": {"type": "chatgpt"}}
+
+    @asynccontextmanager
+    async def disconnected_server():
+        yield Disconnected(), "/tmp"
+
+    monkeypatch.setattr(codex, "app_server", disconnected_server)
+    status = await codex.describe(refresh=True)
+    assert not status["configured"] and status["connection"] == "unavailable"
 
 
 def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_registry):
@@ -150,7 +209,7 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
         assert client.get(f"/api/runs/{follow_up}").json()["run"]["status"] == "completed"
 
     log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
-    starts = [item for item in log if item.get("method") == "thread/start" and item["params"].get("dynamicTools")]
+    starts = _chat_starts(log)
     native = [item for item in starts if "dynamicTools" in item["params"]]
     assert len(native) == 1
     turns = [item for item in log if item.get("method") == "turn/start"
@@ -207,7 +266,7 @@ def test_codex_reuses_thread_as_recalled_memory_appears_and_clears(tmp_path, cod
     assert not store.events(runs[2], kind="memories_recalled")
 
     log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
-    starts = [item for item in log if item.get("method") == "thread/start" and item["params"].get("dynamicTools")]
+    starts = _chat_starts(log)
     [native] = [item for item in starts if "dynamicTools" in item["params"]]
     thread = f"thread-{starts.index(native)}"
     assert memory["content"] not in native["params"]["developerInstructions"]

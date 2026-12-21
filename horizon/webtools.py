@@ -16,7 +16,7 @@ import socket
 import zlib
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpcore
 import httpx
@@ -30,6 +30,8 @@ MAX_DOWNLOAD_BYTES = 2_000_000
 MAX_REDIRECTS = 5
 TIMEOUT = httpx.Timeout(12.0, connect=6.0)
 TOTAL_DEADLINE = 25.0  # Wall-clock limit for one whole fetch/search, whatever the per-operation timeouts say.
+SEARCH_PRIMARY_LIMIT = 15.0  # The HTTP search stops here, leaving the rest of TOTAL_DEADLINE for the curl fallback.
+CURL_REAP_TIMEOUT = 5.0  # How long to wait for a curl that finished or was killed.
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 DDG_URL = "https://html.duckduckgo.com/html/"
@@ -263,13 +265,28 @@ def _decode_ddg(href: str) -> str:
 trusted_executable = _tools.trusted_executable
 
 
+def _stop_curl(proc) -> None:
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+def _close_curl_pipe(proc) -> None:
+    # A reader that is paused by flow control never sees EOF, so a wait on the child can hang until the pipe closes.
+    transport = getattr(proc.stdout, "_transport", None)
+    if transport is not None:
+        transport.close()
+
+
 async def _curl_ddg(query: str) -> str | None:
     """Fetch DuckDuckGo results with the system curl.
 
     DuckDuckGo answers Python HTTP clients with an HTTP 202 bot challenge but serves curl normally,
     so this is the fallback when httpx gets no results. The URL is fixed, redirects are not followed,
-    proxies and curlrc are ignored, the connection is pinned (--resolve) to an address validated as
-    public here, and the response read is capped.
+    proxies and curlrc are ignored, the connection is pinned (--resolve) to the addresses validated as
+    public here, the form body goes over stdin (so the query is not in the process list), and the
+    response read is capped.
     """
     curl = trusted_executable("curl")
     if not curl:
@@ -283,13 +300,13 @@ async def _curl_ddg(query: str) -> str | None:
         return None
     if not addresses or any(not _tools.is_public_address(address) for address in addresses):
         return None
-    pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
+    pinned = ",".join(f"[{address}]" if address.version == 6 else str(address) for address in addresses)
+    body = urlencode({"q": query, "kl": "wt-wt"}).encode("ascii")
     proc = await asyncio.create_subprocess_exec(
         curl, "-q", "-sS", "--noproxy", "*", "--proto", "=https", "--max-time", "12",
         "--max-filesize", str(MAX_DOWNLOAD_BYTES), "--resolve", f"{parsed.hostname}:443:{pinned}",
-        "-A", USER_AGENT, "-H", "Accept: text/html", "--data-urlencode", f"q={query}",
-        "--data-urlencode", "kl=wt-wt", "-w", "\n%{http_code}", DDG_URL,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        "-A", USER_AGENT, "-H", "Accept: text/html", "--data-binary", "@-", "-w", "\n%{http_code}", DDG_URL,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
 
     async def read_capped() -> bytes:
@@ -303,30 +320,28 @@ async def _curl_ddg(query: str) -> str | None:
 
     timed_out = False
     try:
+        proc.stdin.write(body)
+        proc.stdin.close()
         try:
             out = await asyncio.wait_for(read_capped(), timeout=15)
         except asyncio.TimeoutError:
             out, timed_out = b"", True
         over = len(out) > MAX_DOWNLOAD_BYTES + 16
         if over or timed_out:  # kill only a curl that is still running past the cap or the deadline
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await proc.wait()
+            _stop_curl(proc)
+            _close_curl_pipe(proc)  # before waiting, so the wait cannot depend on a paused reader
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=CURL_REAP_TIMEOUT)
+        except asyncio.TimeoutError:
+            pass
     finally:
         if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        transport = getattr(proc.stdout, "_transport", None)
-        if transport is not None:
-            transport.close()
-    if over or timed_out:
+            _stop_curl(proc)
+        _close_curl_pipe(proc)
+    if over or timed_out or proc.returncode is None:
         return None
-    body, _, status = out.decode("utf-8", "replace").rpartition("\n")
-    return body if proc.returncode == 0 and status.strip() == "200" else None
+    body_text, _, status = out.decode("utf-8", "replace").rpartition("\n")
+    return body_text if proc.returncode == 0 and status.strip() == "200" else None
 
 
 def parse_search_results(markup: str, limit: int) -> list[dict[str, str]]:
@@ -417,8 +432,9 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
     query = query.strip()
     results: list[dict[str, str]] = []
     failure = ""
+    deadline = asyncio.get_running_loop().time() + TOTAL_DEADLINE  # one budget, shared with the curl fallback
     try:
-        async with asyncio.timeout(TOTAL_DEADLINE), _client() as client:
+        async with asyncio.timeout(SEARCH_PRIMARY_LIMIT), _client() as client:
             response, _ = await _request(client, "POST", DDG_URL, data={"q": query, "kl": "wt-wt"},
                                          accept="text/html")
             try:
@@ -432,10 +448,14 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
     except (httpx.HTTPError, OSError, ValueError, TimeoutError) as exc:
         failure = str(exc).strip() or type(exc).__name__
     if not results:
-        try:
-            markup = await _curl_ddg(query)
-        except OSError:
-            markup = None
+        markup = None
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining > 0:
+            try:
+                async with asyncio.timeout(remaining):
+                    markup = await _curl_ddg(query)
+            except (OSError, TimeoutError):
+                markup = None
         if markup:
             try:
                 results = parse_search_results(markup, max_results)

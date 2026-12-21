@@ -380,11 +380,11 @@ class Codex:
                     status.update(connection="missing", detail="Install Codex CLI on the Horizon server.")
                 else:
                     try:
-                        async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
+                        async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, workdir):
                             account = await server.request("account/read", {"refreshToken": False})
                             if (account.get("account") or {}).get("type") == "chatgpt":
                                 # An old CLI would show as connected but fail every chat, so check before advertising it.
-                                if not await self._dynamic_tools_supported(server):
+                                if not await self._dynamic_tools_supported(server, workdir):
                                     status = self._profile(upgrade_required=True)
                                 else:
                                     status = self._profile(connected=True)
@@ -415,18 +415,26 @@ class Codex:
                 self._save_status(status)
             return self.status
 
-    async def _dynamic_tools_supported(self, server):
-        """An empty dynamicTools list is enough: an old CLI rejects the field itself, not its contents."""
+    async def _dynamic_tools_supported(self, server, workdir):
+        """True when the CLI accepts a thread shaped exactly like a Horizon chat, and False when it rejects one.
+
+        The probe sends the chat's thread parameters and one representative tool, and starts no turn. Account
+        limits and sign-in problems say nothing about tool support, so they keep the account connected. A
+        timeout or lost connection is inconclusive: it raises, so the status is not advertised as connected.
+        """
+        probe = self._thread_params("", DEFAULT_MODEL)
+        probe["cwd"] = workdir
+        probe["dynamicTools"] = [_dynamic_tool({"function": {
+            "name": "support_probe", "description": "Checks that this Codex CLI accepts Horizon's tools.",
+            "parameters": {"type": "object", "properties": {}}}})]
         try:
             async with asyncio.timeout(8):
-                await server.request("thread/start", {
-                    "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only",
-                    "environments": [], "dynamicTools": []})
+                await server.request("thread/start", probe)
         except ProviderError as exc:
-            # Other failures (limits, sign-in) are not about tool support, so they keep the account connected.
-            return str(exc) != CODEX_UPGRADE_DETAIL
-        except TimeoutError:
-            return True
+            message = str(exc)
+            if "disconnected" in message:
+                raise TimeoutError from exc
+            return message.startswith(("Codex usage limit", "Codex needs a valid ChatGPT sign-in"))
         return True
 
     def _profile(self, *, connected=False, upgrade_required=False):
@@ -507,7 +515,8 @@ class Codex:
                     if message.get("method") == "account/login/completed" and params.get("loginId") == login["loginId"]:
                         if not params.get("success"):
                             raise ProviderError("ChatGPT sign-in failed. Try connecting Codex again.")
-                        self._save_status(self._profile(connected=True))
+                        # An old CLI would stay unusable under the new sign-in, so expire the cache and re-check on the next read.
+                        self._status_at = 0.0
                         self._login_succeeded = True
                         break
             # The kept-open server read the old sign-in; the next turn starts one with the new one.

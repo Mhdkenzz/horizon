@@ -160,3 +160,18 @@ def test_retired_skill_search_index_survives_startup_and_explicit_migration_drop
     assert store.create_skill("Legacy write", "d", "text") is not None
     store.retire_legacy_skill_search()
     assert "skills_fts" not in object_names() and "skills_ai" not in object_names()
+
+
+def test_dangling_legacy_skill_trigger_is_detached_on_open_so_skill_writes_work(tmp_path):
+    path = tmp_path / "dangling.sqlite3"
+    Store(path)
+    conn = sqlite3.connect(path)
+    # A trigger whose FTS table is gone, as an interrupted or mixed-version upgrade can leave behind.
+    conn.execute("CREATE TRIGGER skills_ai AFTER INSERT ON skills BEGIN "
+                 "INSERT INTO skills_fts(rowid, title) VALUES (new.rowid, new.title); END")
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    assert store.create_skill("After upgrade", "d", "text") is not None
+    with sqlite3.connect(path) as check:
+        assert "skills_ai" not in {row[0] for row in check.execute("SELECT name FROM sqlite_master")}

@@ -52,6 +52,17 @@ def mock_net(monkeypatch):
     return state
 
 
+class _FakeStdin:
+    def __init__(self):
+        self.data, self.closed = b"", False
+
+    def write(self, data):
+        self.data += data
+
+    def close(self):
+        self.closed = True
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -455,6 +466,7 @@ def test_curl_fallback_is_hardened(monkeypatch):
 
     class Proc:
         returncode = 0
+        stdin = _FakeStdin()
 
         class stdout:
             chunks = [b"<html>x</html>\n200"]
@@ -468,19 +480,24 @@ def test_curl_fallback_is_hardened(monkeypatch):
 
     async def fake_exec(*argv, **kw):
         captured["argv"], captured["kw"] = argv, kw
-        return Proc()
+        captured["proc"] = Proc()
+        return captured["proc"]
 
     async def getaddrinfo(self, host, port, **kw):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
     monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
-    assert run(webtools._curl_ddg("q")) == "<html>x</html>"
+    assert run(webtools._curl_ddg("secret words")) == "<html>x</html>"
     argv = captured["argv"]
     assert argv[0] == "/usr/bin/curl" and "-q" in argv
     assert argv[argv.index("--noproxy") + 1] == "*"
     assert argv[argv.index("--resolve") + 1] == "html.duckduckgo.com:443:93.184.216.34"
     assert set(captured["kw"]["env"]) <= {"PATH", "LANG"}
+    # The query travels on stdin, not in the process arguments.
+    assert argv[argv.index("--data-binary") + 1] == "@-" and "secret" not in " ".join(argv)
+    assert captured["kw"]["stdin"] == asyncio.subprocess.PIPE
+    assert captured["proc"].stdin.data == b"q=secret+words&kl=wt-wt" and captured["proc"].stdin.closed
     # A private resolution is refused without spawning curl.
     captured.clear()
 
@@ -496,6 +513,7 @@ def test_curl_output_is_capped(monkeypatch):
 
     class Proc:
         returncode = None
+        stdin = _FakeStdin()
 
         class stdout:
             @staticmethod
@@ -525,6 +543,7 @@ def test_curl_is_not_killed_after_a_normal_eof(monkeypatch):
 
     class Proc:
         returncode = None  # still unreaped when stdout reaches EOF, as in real life
+        stdin = _FakeStdin()
 
         class stdout:
             chunks = [b"<html>ok</html>\n200"]
@@ -549,6 +568,138 @@ def test_curl_is_not_killed_after_a_normal_eof(monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
     assert run(webtools._curl_ddg("q")) == "<html>ok</html>" and not killed
+
+
+def _resolve_to(monkeypatch, *addresses):
+    async def getaddrinfo(self, host, port, **kw):
+        return [(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+                for address in addresses]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(webtools, "trusted_executable", lambda name: "/usr/bin/curl")
+
+
+def test_curl_pins_every_validated_address_in_one_resolve_entry(monkeypatch):
+    captured = []
+
+    class Proc:
+        returncode = 0
+        stdin = _FakeStdin()
+
+        class stdout:
+            chunks = [b"<html>x</html>\n200"]
+
+            @classmethod
+            async def read(cls, n):
+                return cls.chunks.pop(0) if cls.chunks else b""
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*argv, **kw):
+        captured.append(argv)
+        return Proc()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    _resolve_to(monkeypatch, "93.184.216.34", "2606:2800:220:1::1")
+    assert run(webtools._curl_ddg("q")) == "<html>x</html>"
+    argv = captured[0]
+    assert argv[argv.index("--resolve") + 1] == "html.duckduckgo.com:443:93.184.216.34,[2606:2800:220:1::1]"
+
+
+def test_curl_is_reaped_when_its_pipe_is_closed_after_an_oversize_read(monkeypatch):
+    """The child exits only once its stdout is closed, as when a paused reader never sees EOF."""
+    closed = asyncio.Event()
+
+    class Transport:
+        def close(self):
+            closed.set()
+
+    class Proc:
+        returncode = None
+        stdin = _FakeStdin()
+
+        class stdout:
+            _transport = Transport()
+
+            @staticmethod
+            async def read(n):
+                return b"x" * n
+
+        def kill(self):
+            Proc.returncode = -9
+
+        async def wait(self):
+            await closed.wait()  # hangs unless the pipe is closed before the wait
+            return Proc.returncode
+
+    async def fake_exec(*argv, **kw):
+        return Proc()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    _resolve_to(monkeypatch, "93.184.216.34")
+    assert run(asyncio.wait_for(webtools._curl_ddg("q"), 5)) is None
+    assert closed.is_set()
+
+
+def test_curl_reap_has_a_deadline_when_the_child_never_exits(monkeypatch):
+    class Proc:
+        returncode = None
+        stdin = _FakeStdin()
+
+        class stdout:
+            @staticmethod
+            async def read(n):
+                return b"x" * n
+
+        def kill(self):
+            pass
+
+        async def wait(self):
+            await asyncio.Event().wait()
+
+    async def fake_exec(*argv, **kw):
+        return Proc()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(webtools, "CURL_REAP_TIMEOUT", 0.05)
+    _resolve_to(monkeypatch, "93.184.216.34")
+    assert run(asyncio.wait_for(webtools._curl_ddg("q"), 5)) is None
+
+
+def test_web_search_curl_fallback_cannot_outlive_the_search_deadline(monkeypatch, tmp_path):
+    import time
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    async def slow_primary(_client, *_args, **_kwargs):
+        await asyncio.sleep(10)
+
+    async def slow_curl(_query):
+        await asyncio.sleep(10)
+        return DDG_HTML
+
+    monkeypatch.setattr(webtools, "_client", Client)
+    monkeypatch.setattr(webtools, "_request", slow_primary)
+    monkeypatch.setattr(webtools, "_curl_ddg", slow_curl)
+    monkeypatch.setattr(webtools, "SEARCH_PRIMARY_LIMIT", 0.05)
+    monkeypatch.setattr(webtools, "TOTAL_DEADLINE", 0.3)
+    started = time.monotonic()
+    result = run(webtools.web_search("asyncio"))
+    assert result["results"] == [] and "error" in result
+    assert time.monotonic() - started < 2
+
+    # With the primary budget spent past the whole deadline, curl is not started at all.
+    calls = []
+
+    async def record_curl(query):
+        calls.append(query)
+        return DDG_HTML
+    monkeypatch.setattr(webtools, "_curl_ddg", record_curl)
+    monkeypatch.setattr(webtools, "SEARCH_PRIMARY_LIMIT", 0.3)
+    run(webtools.web_search("asyncio"))
+    assert calls == []
 
 
 def test_explicit_allow_web_on_a_read_only_agent_is_allowed_with_a_warning(caplog, monkeypatch):
