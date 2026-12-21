@@ -184,7 +184,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         content = ('I will create the file now.\n<tool_call>'
                    '{"name":"write_file","arguments":{"path":"note.txt","content":"unsafe"}}'
                    '</tool_call>')
-        provider = QueueProvider([assistant(content)])
+        provider = QueueProvider([assistant(content), assistant("I cannot change files from text.")])
         provider.profile = SimpleNamespace(text_tool_calls=True, instructions="",
                                            budgets_for=lambda _mode: {})
         runtime = Runtime(self.store, self.toolbox, provider)
@@ -192,7 +192,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(runtime, run)
         self.assertEqual(self.toolbox.executed, [])
         self.assertEqual(self.status(run), "completed")
-        self.assertEqual(self.store.messages(self.c1)[-1]["content"], content)
+        # The refused call is not saved as the answer: the model's next reply is.
+        self.assertEqual(self.store.messages(self.c1)[-1]["content"], "I cannot change files from text.")
 
     async def test_long_latest_user_request_is_kept_and_total_context_is_bounded(self):
         provider = QueueProvider([assistant("received")])
