@@ -755,6 +755,48 @@ def test_resume_member_checks_use_stricter_permissions():
     assert members["a"]["allow_web"] is False and members["b"]["allow_writes"] is False
 
 
+def test_resume_group_member_flags_are_strict_on_saved_and_live_values():
+    from horizon.runtime import Runtime
+    import types
+    seen = {}
+
+    class Probe(Runtime):
+        def __init__(self):
+            pass
+
+    probe = Probe()
+    probe.store = types.SimpleNamespace(get_run=lambda _id: {"status": "failed", "conversation_id": "c", "model": "m", "mode": "chat", "id": "r"},
+                                        latest_run=lambda _c: {"id": "r"})
+    probe.ledger = types.SimpleNamespace(
+        inputs=lambda _id: {"goal": "g", "provider": None, "task_id": None, "config": {
+            "agent_profiles": [{"name": "a", "config": {"allow_web": "false"}},
+                               {"name": "b", "config": {"allow_writes": 0, "allow_web": True}}]}},
+        uncertain_steps=lambda _id: [])
+    probe.start = lambda *a, **k: seen.update(k) or "ok"
+    # A malformed saved value and a malformed live value each turn the flag off; a string is not True.
+    probe.resume("r", member_profiles={"a": {"allow_web": True}, "b": {"allow_web": "false"}})
+    members = {m["name"]: m["config"] for m in seen["config"]["agent_profiles"]}
+    assert members["a"]["allow_web"] is False
+    assert members["b"]["allow_writes"] is False and members["b"]["allow_web"] is False
+
+
+def test_stored_profile_flags_must_be_exactly_true_to_keep_permissions(monkeypatch):
+    from horizon import ade_api
+
+    for stored in ({"allow_writes": "false", "allow_web": "false"}, {"allow_writes": 0, "allow_web": 0}):
+        monkeypatch.setattr(ade_api, "load_agent", lambda _store, _name, stored=stored: stored)
+        config = ade_api.run_config({"agent": "p"}, object())
+        assert config["allow_writes"] is False and config["allow_web"] is False
+    monkeypatch.setattr(ade_api, "load_agent", lambda _store, _name: {"allow_writes": None})
+    assert ade_api.run_config({"agent": "p"}, object())["allow_writes"] is False
+    # Missing keys keep the defaults: writable, and web left to the run.
+    monkeypatch.setattr(ade_api, "load_agent", lambda _store, _name: {"instructions": "x"})
+    config = ade_api.run_config({"agent": "p"}, object())
+    assert config["allow_writes"] is True and "allow_web" not in config
+    assert ade_api.stored_writes_on({}) and ade_api.stored_web_on({})
+    assert not ade_api.stored_writes_on({"allow_writes": 0}) and not ade_api.stored_web_on({"allow_web": "false"})
+
+
 def test_provider_override_does_not_keep_a_saved_agents_other_provider_model(tmp_path):
     class EchoProvider:
         profile = None

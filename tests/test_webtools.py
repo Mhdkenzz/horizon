@@ -369,6 +369,25 @@ def test_allow_writes_gate_mutating_tools_in_a_ledger_run(tmp_path, value, write
     assert bool(exposed & {"web_search", "web_fetch", "browser_search", "browser_open"}) is writes_exposed
 
 
+@pytest.mark.parametrize("value, writes_exposed", [(0, False), ("false", False), (False, False), (True, True)])
+def test_allow_writes_gate_mutating_tools_without_a_ledger(tmp_path, value, writes_exposed):
+    from horizon.ledger import MUTATING_TOOLS
+    from horizon.runtime import Runtime
+    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+
+    provider = QueueProvider([assistant("done")])
+    runtime = Runtime(MemoryStore(), Toolbox(tmp_path), provider)
+
+    async def go():
+        record = runtime.start("c1", "summarize the notes", config={"allow_writes": value})
+        await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
+
+    run(go())
+    exposed = {item["function"]["name"] for item in provider.requests[0][1] or []}
+    assert bool(exposed & MUTATING_TOOLS) is writes_exposed  # an in-memory run has no ledger to filter writes
+    assert {"list_files", "read_file"} <= exposed
+
+
 def test_allow_web_kill_switch_still_wins(tmp_path, monkeypatch):
     monkeypatch.setenv("HORIZON_WEB_TOOLS", "0")
     assert not {"web_search", "web_fetch"} & _names(_tool_schemas(Toolbox(tmp_path), writable=True, allow_web=True))
@@ -856,6 +875,8 @@ def test_web_call_outside_tools_allow_reports_not_exposed(tmp_path, monkeypatch)
     results = json.dumps([event["data"] for event in store.events(record["id"]) if event["kind"] == "tool_result"])
     assert "not exposed in this run" in results
     assert "Web tools are disabled" not in results
+    # tools_allow excludes tool_status too, so the refusal must not send the model to it.
+    assert "Use tool_status" not in results
 
 
 def test_read_only_agent_gets_no_web_tool_and_a_web_call_never_reaches_the_network(tmp_path, monkeypatch):

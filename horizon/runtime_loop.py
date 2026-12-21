@@ -353,8 +353,10 @@ class ConversationLoop:
                     elif not isinstance(name, str) or name not in definitions:
                         available = ", ".join(sorted(definitions)) or "none"
                         requested = name[:100] if isinstance(name, str) else "invalid name"
+                        # tool_status is withheld when tools_allow excludes it, so only point at it when exposed.
+                        check = "Use tool_status to check exposure. " if "tool_status" in definitions else ""
                         result = {"error": f"Tool '{requested}' is not exposed in this run. Tools exposed in this run: {available}. "
-                                           "Use tool_status to check exposure. Report connection or host health as unknown "
+                                           + check + "Report connection or host health as unknown "
                                            "unless a tool supplies health data; state the owner and remediation."}
                     elif name == "tool_status" and "requested" in args and not isinstance(args["requested"], list):
                         result = {"error": "tool_status requested must be a list"}

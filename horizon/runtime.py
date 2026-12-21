@@ -244,10 +244,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 if live is None:
                     raise ValueError(f"Agent profile {member['name']} no longer exists; start a new run instead")
                 saved = member.get("config") or {}
-                merged = {**saved, "allow_writes": bool(saved.get("allow_writes", True)) and live.get("allow_writes", True) is True}
+                merged = {**saved, "allow_writes": saved.get("allow_writes", True) is True and live.get("allow_writes", True) is True}
                 web = [v for v in (saved.get("allow_web"), live.get("allow_web")) if v is not None]
-                if web:
-                    merged["allow_web"] = all(web)
+                if web:  # Saved and live values are both strict: only exactly True keeps web on.
+                    merged["allow_web"] = all(v is True for v in web)
                 members.append({**member, "config": merged})
             config["agent_profiles"] = members
         return self.start(run["conversation_id"], inputs["goal"], model=run["model"], mode=run["mode"],

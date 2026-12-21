@@ -626,9 +626,9 @@ class ToolDispatch:
                               {"requested": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
                                "offset": {"type": "integer", "minimum": 0},
                                "limit": {"type": "integer", "minimum": 1, "maximum": 8}}, []))
+        if config.get("allow_writes", True) is not True:  # Same strict check as _web_allowed, with or without a ledger
+            schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
         if self.ledger:
-            if not config.get("allow_writes", True):
-                schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
             if self.ledger.inputs(run_id)["parent_id"]:
                 schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
             schemas.append(schema("load_skill", "Read a discovered skill's instructions by skill_id, or omit skill_id to page the directory",
