@@ -25,7 +25,7 @@ from .runtime_loop import AGENT_ROLES as AGENT_ROLES, MAX_ASSISTANT_CHARS as MAX
 from .runtime_loop import ConversationLoop, IncompleteRun
 from .runtime_prompt import PromptAssembly
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_json_value as _sanitize_json_value, _sanitize_text
-from .runtime_tools import ToolDispatch, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
+from .runtime_tools import ToolDispatch, _normalize_allow_web, _normalize_allow_writes, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
 from .runtime_verification import TaskVerification
 from .session_context import past_chat_scope
 from .store import Store
@@ -83,6 +83,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             raise RunBusyError("A run is already active for this conversation")
         selected = self._resolve_provider(provider_id, model)
         config = dict(config or {})
+        if "allow_web" in config:  # runtime entry: only an explicit True enables web (0, "false", ... are off)
+            config["allow_web"] = _normalize_allow_web(config["allow_web"])
+        if "allow_writes" in config:  # runtime entry: only an explicit True enables writes (0, "false", ... are off)
+            config["allow_writes"] = _normalize_allow_writes(config["allow_writes"])
         grant = None
         if past_chat_search is not None:
             scope = past_chat_scope(past_chat_search)
@@ -229,10 +233,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 if live is None:
                     raise ValueError(f"Agent profile {member['name']} no longer exists; start a new run instead")
                 saved = member.get("config") or {}
-                merged = {**saved, "allow_writes": bool(saved.get("allow_writes", True)) and live.get("allow_writes", True) is not False}
+                merged = {**saved, "allow_writes": saved.get("allow_writes", True) is True and live.get("allow_writes", True) is True}
                 web = [v for v in (saved.get("allow_web"), live.get("allow_web")) if v is not None]
-                if web:
-                    merged["allow_web"] = all(web)
+                if web:  # Saved and live values are both strict: only exactly True keeps web on.
+                    merged["allow_web"] = all(v is True for v in web)
                 members.append({**member, "config": merged})
             config["agent_profiles"] = members
         return self.start(run["conversation_id"], inputs["goal"], model=run["model"], mode=run["mode"],

@@ -146,8 +146,8 @@ def parser():
     actions["set"].add_argument("--clear", action="append", choices=("instructions", "sources", "scan_interval_minutes", "allow_web"),
                                 default=[], help="Remove a saved optional field")
     actions["set"].add_argument("--allow-web", dest="allow_web", action=argparse.BooleanOptionalAction, default=None,
-                                help="allow web_search/web_fetch (default: on, but off for --read-only agents; an explicit --allow-web "
-                                     "re-enables the web for a read-only agent, which can then leak workspace files via URLs)")
+                                help="allow web_search/web_fetch (default: on, but off for --read-only agents; a read-only agent never gets "
+                                     "web tools, even with --allow-web, because they could send workspace files out)")
     actions = subcommands(groups.add_parser("memory"), "list show edit")
     actions["list"].add_argument("--query", help="Search read-only SQLite memory history")
     for action in ("show", "edit"):

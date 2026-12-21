@@ -52,6 +52,17 @@ def load_agent(store, name):
     return json.loads(row["config"]) if row else None
 
 
+def stored_writes_on(profile):
+    """A stored profile allows writes only when allow_writes is exactly True; a missing key keeps the default."""
+    return profile.get("allow_writes", True) is True
+
+
+def stored_web_on(profile):
+    """Unset (missing or null) leaves web to the run; otherwise only exactly True keeps it on."""
+    value = profile.get("allow_web")
+    return value is None or value is True
+
+
 def run_config(body, store):
     profile_name = body.get("agent")
     profile = {}
@@ -63,14 +74,14 @@ def run_config(body, store):
             raise ValueError("Agent profile not found")
     config = {
         **profile, **({"agent_profile": profile_name} if profile_name is not None else {}), "budgets": {**profile.get("budgets", {}), **validated_budgets(body.get("budgets", {}))},
-        "allow_writes": profile.get("allow_writes", True) and body.get("allow_writes", True),
+        "allow_writes": stored_writes_on(profile) and body.get("allow_writes", True),
     }
     config.update({key: body[key] for key in ("tools_allow", "skills_deny") if key in body})
     if type(body.get("allow_web", True)) is not bool:
         raise ValueError("allow_web must be a boolean")
     explicit = [value for value in (profile.get("allow_web"), body.get("allow_web")) if value is not None]
     if explicit:  # Either side may turn web off; unset means "writable runs only" (runtime._web_allowed).
-        config["allow_web"] = all(explicit)
+        config["allow_web"] = all(value is True for value in explicit)
     if "memory_overrides" in body:
         keys = body["memory_overrides"]
         if (not isinstance(keys, list) or len(keys) > 50 or
@@ -348,8 +359,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
                     raise ValueError(f"Agent profile {member['name']} was deleted; start a new run instead")
                 members[member["name"]] = current
             return {"run": runtime.resume(
-                run_id, read_only=bool(profile) and profile.get("allow_writes") is False,
-                web_off=bool(profile) and profile.get("allow_web") is False,
+                run_id, read_only=bool(profile) and not stored_writes_on(profile),
+                web_off=bool(profile) and not stored_web_on(profile),
                 member_profiles=members, **search_options)}
         except HTTPException:
             raise
