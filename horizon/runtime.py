@@ -87,6 +87,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             config["allow_web"] = _normalize_allow_web(config["allow_web"])
         if "allow_writes" in config:  # runtime entry: only an explicit True enables writes (0, "false", ... are off)
             config["allow_writes"] = _normalize_allow_writes(config["allow_writes"])
+        if config.get("agent_profiles") and RunPolicy.for_run(mode, task_id, config).verification:
+            # Group members get read-only tools without run_verification or check_criterion, so a coding gate
+            # could never pass. Refused before the run is saved, so resume is refused the same way.
+            raise ValueError("Saved agent groups cannot run coding verification; start a separate coding conversation")
         grant = None
         if past_chat_search is not None:
             scope = past_chat_scope(past_chat_search)
@@ -314,8 +318,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                         workspace_guard=lambda: self._require_task_owned(task["id"]))
                     result = await self._run_chat(run_id, conversation_id, content, provider, config, toolbox,
                                                  agent=config.get("bound_agent"))
-                if self._unverified_criteria(run_id, policy):
-                    raise IncompleteRun("One or more acceptance criteria lack successful verification")
+                # The loop settled the reply against one checklist snapshot, and nothing awaits between that
+                # publish and finishing the run, so the run ends on the same decision the reply was published under.
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
             self._schedule_after_run(run_id, conversation_id, provider, content, result,

@@ -16,7 +16,7 @@ from .ledger import encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
-from .runtime_tools import _truncate_result
+from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
 
 
 def _fit_criteria_prompt(goal, budget):
@@ -159,10 +159,12 @@ class TaskVerification:
                                    sandbox=config.get("sandbox"), private_roots=self._private_roots(),
                                    workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
             "run_verification", {"criteria": []})
+        if not isinstance(result, dict):
+            result = {}  # No usable result: recorded as an infrastructure error, never as a pass.
         observed_at = datetime.datetime.now(datetime.timezone.utc)
         completed = (isinstance(result, dict) and result.get("command_completed") is True
                      and type(result.get("returncode")) is int and result["returncode"] < 128
-                     and not result.get("timed_out") and not result.get("error"))
+                     and _no_failure_flags(result))
         passed = completed and result["returncode"] == 0
         observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
         status = "succeeded" if passed else "failed"
@@ -191,11 +193,18 @@ class TaskVerification:
         return None
 
 
-    def _unverified_criteria(self, run_id, policy):
-        """Only coding runs require verified evidence to complete."""
+    async def _criteria_gap(self, run_id, policy):
+        """Why a run cannot complete yet, judged from one checklist snapshot read off the event loop.
+
+        Returns ``(reason, unverified)``. ``reason`` is None only when every criterion of a coding run is verified,
+        since only coding runs require verified evidence to complete. The snapshot hashes the worktree."""
         if not policy.verification:
-            return []
-        return [item for item in self.ledger.criteria(run_id) if item["status"] != "verified"]
+            return None, []
+        criteria = await asyncio.to_thread(self.ledger.criteria, run_id)
+        if not criteria:
+            return "No acceptance criteria were recorded, so nothing was verified", []
+        unverified = [item for item in criteria if item["status"] != "verified"]
+        return ("One or more acceptance criteria lack successful verification" if unverified else None), unverified
 
 
     async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:
@@ -226,25 +235,32 @@ class TaskVerification:
             self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", None,
                                     {"error": _safe_error(exc)}, "failed")
             raise
-        failed = isinstance(result, dict) and (
-            result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
+        # Only a clean, well-formed pass counts. An empty, malformed or failed result leaves the criteria unverified.
+        passed = _confirmed_pass(result) and bool(result.get("step_id"))
         self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
-                                _truncate_result(result), "failed" if failed else "done")
-        passed = (isinstance(result, dict) and result.get("command_completed") is True
-                  and result.get("returncode") == 0 and not result.get("timed_out") and not result.get("error")
-                  and result.get("step_id"))
+                                _truncate_result(result), "done" if passed else "failed")
         if not passed:
             detail = ""
             if isinstance(result, dict):
                 detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
             return ("The harness ran the verification check for " + ", ".join(ids) +
                     " and it failed" + (": " + detail if detail else "") + ".")
-        verified = []
+        refusals = {}
         for item in group:
             checked = await asyncio.to_thread(
                 ledger.check, run_id, item["id"], result["step_id"],
                 "Harness ran the bound verification check; it passed")
-            if "verified" in checked:
-                verified.append(item["id"])
-        return ("The harness ran the verification check and it passed for " + ", ".join(verified) + "."
-                if verified else "")
+            if "verified" not in checked:
+                refusals[item["id"]] = str(checked.get("error") or "unknown error")
+        # Judge from the saved checklist, not the check's reply: a fresh pass can be stale by the time it is read.
+        current = {item["id"]: item["status"] for item in await asyncio.to_thread(ledger.criteria, run_id)}
+        verified = [item["id"] for item in group if current.get(item["id"]) == "verified"]
+        refused = [item["id"] for item in group if item["id"] not in verified]
+        head = "The harness ran the verification check and it passed"
+        if not refused:
+            return f"{head} for {', '.join(verified)}."
+        reasons = "; ".join(f"{criterion} ({refusals.get(criterion, 'the ledger did not record it')})"
+                            for criterion in refused)
+        if not verified:
+            return f"{head}, but the result could not be recorded for {reasons}."
+        return f"{head} for {', '.join(verified)}, but the result could not be recorded for {reasons}."

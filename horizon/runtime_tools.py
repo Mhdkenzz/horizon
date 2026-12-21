@@ -169,6 +169,21 @@ def _validate_arguments(arguments, definition):
 
 _RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
                              "error", "status", "recovered"})
+UNCONFIRMED_VERIFICATION = "Verification did not confirm that the command completed"
+
+
+def _no_failure_flags(result: dict) -> bool:
+    """True when the result shows no timeout and no error. Only the exact empty values count as clear: a
+    malformed flag such as [] or 0 is not proof that nothing failed."""
+    timed_out, error = result.get("timed_out"), result.get("error")
+    return (timed_out is None or timed_out is False) and (error is None or error == "")
+
+
+def _confirmed_pass(result: Any) -> bool:
+    """A verification passes only when the harness confirmed completion with exit status 0, no timeout, no error."""
+    return (isinstance(result, dict) and result.get("command_completed") is True
+            and type(result.get("returncode")) is int and result["returncode"] == 0
+            and _no_failure_flags(result))
 
 
 _STREAM_CAP = 1_200
@@ -459,6 +474,13 @@ class ToolDispatch:
                     raise
                 result = {"error": _safe_error(exc)}
         result = _sanitize_json_value(result, 0)
+        if name == "run_verification" and not isinstance(result, dict):
+            result = {"error": "Verification returned no usable result"}  # Empty or malformed never counts as a pass.
+        if (name == "run_verification" and not _confirmed_pass(result) and not (
+                result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)):
+            # A zero exit status alone does not show that the command completed. The receipt, the model's
+            # response and the live event all report this as not passed, so they carry the same error.
+            result = {**result, "error": UNCONFIRMED_VERIFICATION}
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
         unknown_command_outcome = False
         if command_workspace is not None and failed:
@@ -477,7 +499,7 @@ class ToolDispatch:
             observed_at = datetime.datetime.now(datetime.timezone.utc)
             task, command_id, key, revision, clean_before, digest_before = verification_context
             completed = (result.get("command_completed") is True and type(result.get("returncode")) is int
-                         and result["returncode"] < 128 and not result.get("timed_out") and not result.get("error"))
+                         and result["returncode"] < 128 and _no_failure_flags(result))
             passed = completed and result["returncode"] == 0
             observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
             after_revision, clean_after = await self._verification_snapshot(task)
@@ -492,7 +514,8 @@ class ToolDispatch:
                 "outcome": ("passed" if passed else "failed") if completed else
                     ("timeout" if result.get("timed_out") else "infrastructure_error"),
                 **({"returncode": result["returncode"]} if completed else
-                   {"timed_out": bool(result.get("timed_out")), "error": "Verification infrastructure unavailable"})}
+                   {"timed_out": bool(result.get("timed_out")),
+                    "error": str(result.get("error") or "Verification infrastructure unavailable")[:300]})}
             artifact = result
             self.ledger.finish_step(step, "succeeded" if passed else "failed", summary, artifact=artifact)
             if not completed and stable and verification_attempted:
