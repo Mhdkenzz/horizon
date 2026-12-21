@@ -423,7 +423,8 @@ class Codex:
         """True when the CLI accepts a thread shaped exactly like a Horizon chat, and False when it rejects one.
 
         The probe sends the chat's thread parameters and one representative tool, and starts no turn. Account
-        limits and sign-in problems say nothing about tool support, so they keep the account connected. A
+        limits, sign-in problems and an unavailable model say nothing about tool support, so they keep the
+        account connected. A
         timeout or lost connection is inconclusive: it raises, so the status is not advertised as connected.
         """
         probe = self._thread_params("", DEFAULT_MODEL)
@@ -438,7 +439,8 @@ class Codex:
             message = str(exc)
             if "disconnected" in message:
                 raise TimeoutError from exc
-            return message.startswith(("Codex usage limit", "Codex needs a valid ChatGPT sign-in"))
+            return message.startswith(("Codex usage limit", "Codex needs a valid ChatGPT sign-in",
+                                       "The selected model is unavailable"))
         return True
 
     def _profile(self, *, connected=False, upgrade_required=False):

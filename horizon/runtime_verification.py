@@ -83,12 +83,15 @@ class TaskVerification:
             for item in items:
                 unique.setdefault(item["description"] if isinstance(item, dict) else item, item)
             self.ledger.set_plan(run_id, list(unique.values()))
-        self._plan_event(run_id)
+        await self._plan_event(run_id)
 
 
-    def _plan_event(self, run_id):
-        self._event(run_id, "checklist", {"criteria": self.ledger.criteria(run_id),
-                                          "coverage_warnings": self.ledger.coverage(run_id)["warnings"]})
+    async def _plan_event(self, run_id):
+        # Reading criteria hashes the worktree, so only that part leaves the event loop.
+        def read():
+            return {"criteria": self.ledger.criteria(run_id),
+                    "coverage_warnings": self.ledger.coverage(run_id)["warnings"]}
+        self._event(run_id, "checklist", await asyncio.to_thread(read))
 
 
     @staticmethod

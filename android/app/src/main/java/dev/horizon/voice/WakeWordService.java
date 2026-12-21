@@ -47,6 +47,7 @@ public final class WakeWordService extends Service {
     private boolean workerStarted;
     private TextToSpeech tts;
     private boolean ttsReady;
+    private boolean ttsFailed;
     private boolean greetingPending;
     private boolean greetingFinished;
 
@@ -58,8 +59,9 @@ public final class WakeWordService extends Service {
                 ttsReady = true;
                 tts.setLanguage(Locale.getDefault());
                 if (greetingPending) speakWakeGreeting();
-            } else if (greetingPending) {
-                finishWakeGreeting(false);
+            } else {
+                ttsFailed = true;
+                if (greetingPending) finishWakeGreeting(false);
             }
         });
     }
@@ -170,6 +172,11 @@ public final class WakeWordService extends Service {
 
     private void speakWakeGreeting() {
         if (!greetingPending || greetingFinished) return;
+        if (ttsFailed) {
+            // Speech output never started, so no callback will come. Continue without the greeting.
+            finishWakeGreeting(false);
+            return;
+        }
         if (tts == null || !ttsReady) return;
         greetingPending = false;
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {

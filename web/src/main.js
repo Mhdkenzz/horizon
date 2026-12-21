@@ -579,7 +579,7 @@ function finishActiveActivitySteps(status, suffix = "") {
 }
 function finishRoomAgents(status) {
   state.roomAgents = state.roomAgents.map(agent => agent.state === "Finished"
-    ? agent : { ...agent, state });
+    ? agent : { ...agent, state: status });
 }
 function commandOutcomeFrom(result, tool) {
   if (result && typeof result === "object") {

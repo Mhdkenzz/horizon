@@ -317,6 +317,7 @@ class ConversationLoop:
             truncated = stopped or clipped
             if clipped:
                 tool_calls = []
+            dropped_calls = max(0, len(tool_calls) - MAX_CALLS_PER_RESPONSE)
             tool_calls = [_normalize_tool_call(call, index, run_id, calls_used)
                           for index, call in enumerate(tool_calls[:MAX_CALLS_PER_RESPONSE])]
             for index, call in enumerate(tool_calls):
@@ -461,7 +462,11 @@ class ConversationLoop:
                 self._tool_result_event(run_id, agent, activity_id, call_id, name, result, output, tool_status,
                                         persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
                 if policy.checklist:
-                    self._plan_event(run_id)
+                    await self._plan_event(run_id)
+            if dropped_calls:
+                messages.append({"role": "developer", "content": (
+                    f"Only the first {MAX_CALLS_PER_RESPONSE} tool calls of the last reply were run. The other "
+                    f"{dropped_calls} were not run and have no results; request them again if they are still needed.")})
             if rejected_text:
                 # The model is told which text-form calls were not run, so it does not wait for their results.
                 messages.append(_rejection_notice(rejected_text))

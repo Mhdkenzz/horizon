@@ -377,16 +377,17 @@ class ToolDispatch:
         if mutates:
             inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
             latest = None
-            prior_steps = [step for origin in self.ledger.task_lineage(run_id)[:-1]
-                           for step in self.ledger.steps(origin)]
-            for index, old in enumerate(prior_steps):
+            earlier = [step for origin in self.ledger.task_lineage(run_id)[:-1] for step in self.ledger.steps(origin)]
+            # Only earlier runs supply receipts, but this run's own changes can overwrite what they recorded.
+            history = earlier + self.ledger.steps(run_id)
+            for index, old in enumerate(earlier):
                 if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
                     continue
                 targets = self._mutating_targets(old["name"], old["input"])
                 overwritten = any(
                     later["status"] == "succeeded" and later["name"] in MUTATING_TOOLS and
                     self._targets_overlap(targets, self._mutating_targets(later["name"], later["input"]))
-                    for later in prior_steps[index + 1:]
+                    for later in history[index + 1:]
                 )
                 # A receipt is reusable only while no later successful mutation may have replaced its effect.
                 if (not overwritten and (old["status"] == "succeeded" or
@@ -396,7 +397,7 @@ class ToolDispatch:
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
         if name == "run_verification" and isinstance(toolbox, CodingTools):
-            saved = {item["id"]: item for item in self.ledger.criteria(run_id)}
+            saved = {item["id"]: item for item in await asyncio.to_thread(self.ledger.criteria, run_id)}
             named = [saved[item] for item in args.get("criteria", []) if item in saved]
             if len(named) != len(args.get("criteria", [])):
                 named, verification_error = [], "Use criterion ids from the saved checklist"
@@ -437,8 +438,9 @@ class ToolDispatch:
         elif name == "workspace_status":
             offset = args.get("offset", 0)
             facts = self._receipts(run_id)
+            criteria = await asyncio.to_thread(self.ledger.criteria, run_id)
             result = {"receipts": facts[offset:offset + 6], "total": len(facts),
-                      "criteria": [{"id": item["id"], "status": item["status"]} for item in self.ledger.criteria(run_id)]}
+                      "criteria": [{"id": item["id"], "status": item["status"]} for item in criteria]}
         elif name == "load_skill":
             skill_id = args.get("skill_id")
             offset = args.get("offset", 0)

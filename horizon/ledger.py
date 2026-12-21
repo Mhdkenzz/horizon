@@ -584,7 +584,9 @@ class Ledger:
                 sharing[encode(command)] = sharing.get(encode(command), 0) + 1
         report, warnings = [], []
         run = self.store.get_run(run_id)
-        coding = bool(run) and run["mode"] == "coding"  # Other runs prove criteria with ordinary tool receipts.
+        inputs = self.inputs(run_id) or {}
+        # Other runs prove criteria with ordinary tool receipts. Judged by the policy that gates completion.
+        coding = bool(run) and RunPolicy.for_run(run["mode"], inputs.get("task_id"), inputs.get("config") or {}).verification
         for item, command in zip(criteria, commands):
             evidence = steps.get(item["evidence"]) if item.get("evidence") else None
             entry = {"criterion_id": item["id"], "description": item["description"], "status": item["status"],
@@ -608,6 +610,16 @@ class Ledger:
         return {"criteria": report, "warnings": warnings}
 
     def check(self, run_id, criterion_id, step_id, note):
+        # Hashing a large worktree is slow, so it happens before the write lock is taken. An edit that lands in
+        # between is still caught: criteria() compares the evidence with the worktree again on every read.
+        with self.store._connection() as conn:
+            task = conn.execute("SELECT t.path FROM run_inputs i JOIN coding_tasks t ON t.id=i.task_id "
+                                "WHERE i.run_id=?", (run_id,)).fetchone()
+        try:
+            current_digest = worktree_digest(task["path"]) if task else None
+        except OSError:
+            current_digest = None
+
         def update(conn):
             criterion = conn.execute("SELECT * FROM criteria WHERE id=? AND run_id=?",
                                      (criterion_id, run_id)).fetchone()
@@ -632,12 +644,10 @@ class Ledger:
                 if json.loads(step["input"]).get("command") != self.criterion_command(run_id, saved):
                     return {"error": "This step ran a different command from the check bound to this criterion"}
             if inputs["task_id"]:
-                task = conn.execute("SELECT path FROM coding_tasks WHERE id=?", (inputs["task_id"],)).fetchone()
                 try:
-                    current_digest = worktree_digest(task["path"]) if task else None
                     receipt = json.loads(step["result"]) if step["result"] else {}
-                except (OSError, ValueError, TypeError):
-                    current_digest, receipt = None, {}
+                except (ValueError, TypeError):
+                    receipt = {}
                 if (not current_digest or receipt.get("workspace_stable") is not True
                         or receipt.get("worktree_digest") != current_digest):
                     return {"error": "Workspace changed since verification; run it again"}

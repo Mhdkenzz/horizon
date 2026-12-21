@@ -195,6 +195,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         # The refused call is not saved as the answer: the model's next reply is.
         self.assertEqual(self.store.messages(self.c1)[-1]["content"], "I cannot change files from text.")
 
+    async def test_calls_past_the_per_reply_limit_are_reported_to_the_model(self):
+        calls = [{"id": f"c{index}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for index in range(18)]
+        provider = QueueProvider([assistant("", calls), assistant("done")])
+        runtime = Runtime(self.store, self.toolbox, provider)
+        run = runtime.start(self.c1, "Read everything", config={"budgets": {"tool_calls": 40}})
+        await self.finish(runtime, run)
+        self.assertEqual(self.status(run), "completed")
+        self.assertEqual(len(self.toolbox.executed), 16)
+        self.assertIn("2 were not run", json.dumps(provider.requests[1][0]))
+
     async def test_long_latest_user_request_is_kept_and_total_context_is_bounded(self):
         provider = QueueProvider([assistant("received")])
         runtime = Runtime(self.store, self.toolbox, provider)

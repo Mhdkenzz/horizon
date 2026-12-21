@@ -287,7 +287,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         try:
             async with asyncio.timeout(config["budgets"]["seconds"]):
                 await prepare_provider(provider)
-                task = self._require_task_owned(task_id) if policy.verification and task_id else None
+                task = await asyncio.to_thread(self._require_task_owned, task_id) if policy.verification and task_id else None
                 project_path = task.get("path") if task else None
                 snapshot = await asyncio.to_thread(self._session_snapshot, conversation_id, project_path)
                 self._session_documents[run_id] = snapshot["documents"]

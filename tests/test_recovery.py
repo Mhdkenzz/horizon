@@ -348,6 +348,49 @@ def test_relative_alias_of_an_overwritten_file_is_not_recovered(tmp_path, repo):
     assert not again.get("recovered") and "a * b" in live.read_text(encoding="utf-8")
 
 
+def _task_runtime(tmp_path, repo):
+    from horizon.coding import CodingTools
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    conversation = store.create_conversation()["id"]
+    toolbox = CodingTools(task["path"], [])
+    runtime = Runtime(store, toolbox, ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+
+    def begin(parent=None):
+        return ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=parent)["id"]
+
+    def edit(run_id, before, after):
+        import asyncio
+        return asyncio.run(runtime._tool(run_id, "replace_text", {"path": "calc.py", "before": before, "after": after},
+                                         None, None, toolbox))
+    return ledger, begin, edit, Path(task["path"]) / "calc.py"
+
+
+def test_receipt_is_not_reused_after_this_run_overwrote_the_edit(tmp_path, repo):
+    ledger, begin, edit, live = _task_runtime(tmp_path, repo)
+    first = begin()
+    edit(first, "a - b", "a + b")
+    ledger.finish(first, "incomplete")
+    second = begin(first)
+    assert edit(second, "a - b", "a + b").get("recovered")  # still in place, so nothing is repeated
+    edit(second, "a + b", "a - b")
+    again = edit(second, "a - b", "a + b")
+    assert "error" not in again and not again.get("recovered")
+    assert "a + b" in live.read_text(encoding="utf-8")
+
+
+def test_replace_text_runs_the_workspace_guard_off_the_event_loop(tmp_path, repo):
+    import asyncio
+    import threading
+    from horizon.coding import CodingTools
+    threads = []
+    box = CodingTools(repo, [], workspace_guard=lambda: threads.append(threading.current_thread()))
+    result = asyncio.run(box.execute("replace_text", {"path": "calc.py", "before": "a - b", "after": "a + b"}))
+    assert "error" not in result and threads and threading.main_thread() not in threads
+
+
 def test_patch_receipt_records_quoted_and_plain_paths():
     from horizon.runtime import Runtime as R
     patch = ('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n'
@@ -586,6 +629,24 @@ def test_cleanup_removes_only_old_decided_worktrees_and_keeps_data(tmp_path, rep
     assert workspaces.cleanup(7)["removed"] == []
     with pytest.raises(ValueError):
         workspaces.cleanup(-1)
+
+
+@pytest.mark.parametrize("name", [".env", "config/credentials.json", "private/notes.txt"])
+def test_cleanup_keeps_a_worktree_whose_private_files_cannot_be_archived(tmp_path, repo, name):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    private = Path(task["path"]) / name
+    private.parent.mkdir(exist_ok=True)
+    private.write_text("only copy", encoding="utf-8")
+    workspaces.decide(task["id"], "discarded")
+    _age(task, 30)
+
+    report = workspaces.cleanup(7)
+    assert report["removed"] == [] and report["archived"] == []
+    assert report["skipped"] == [{"task_id": task["id"], "reason": "has private files the archive cannot hold"}]
+    assert private.read_text(encoding="utf-8") == "only copy"
 
 
 def test_cleanup_archives_raw_diff_bytes_and_checks_against_base(tmp_path, repo):

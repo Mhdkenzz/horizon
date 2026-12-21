@@ -615,7 +615,12 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
 
 
 _INFRA_ERROR = re.compile(r"Provider returned HTTP (?:408|425|429|5\d\d)\b|Provider request timed out|"
-                          r"Could not connect to provider|Provider response exceeded|Provider returned invalid JSON")
+                          r"Could not connect to provider|Provider response exceeded|Provider returned invalid JSON|"
+                          # Codex reports outages in its own words: no allowance, no sign-in, no working app server.
+                          r"Codex request timed out|Codex usage limit reached|Codex app server|"
+                          r"Could not start the Codex app server|Codex could not complete the request|"
+                          r"Codex needs a valid ChatGPT sign-in|Connect your ChatGPT account|Install Codex CLI|"
+                          r"This Codex CLI does not support")
 
 
 def _infrastructure_error(error) -> bool:
