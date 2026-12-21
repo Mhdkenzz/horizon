@@ -386,6 +386,18 @@ async def test_codex_reports_an_old_cli_without_dynamic_tools():
         await codex._native_turn(Unsupported(), [{"role": "user", "content": "hello"}], tools, "model")
 
 
+def test_retired_native_tools_setting_is_reported_not_ignored(caplog):
+    from horizon.codex import Codex
+
+    with caplog.at_level("WARNING", logger="horizon.codex"):
+        Codex({"HORIZON_CODEX_NATIVE_TOOLS": "0"})
+    assert "HORIZON_CODEX_NATIVE_TOOLS=0 is retired" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="horizon.codex"):
+        Codex({})
+    assert "retired" not in caplog.text
+
+
 
 async def test_codex_reaper_rechecks_idle_state_after_acquiring_lock():
     import time

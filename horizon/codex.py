@@ -228,6 +228,10 @@ class Codex:
     def __init__(self, env):
         self.env = env
         self.model = env.get("HORIZON_CODEX_MODEL") or DEFAULT_MODEL
+        if env.get("HORIZON_CODEX_NATIVE_TOOLS") == "0":
+            # The JSON tool fallback is gone, so this setting no longer turns anything off. Say so instead of ignoring it.
+            log.warning("HORIZON_CODEX_NATIVE_TOOLS=0 is retired and ignored: Horizon always passes its tools to "
+                        "Codex natively. Update the Codex CLI if chats report 'Update Codex', then remove the setting.")
         self.status = {}
         self._status_at = 0.0
         self._status_lock = asyncio.Lock()

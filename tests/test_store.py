@@ -143,6 +143,7 @@ def test_retired_skill_search_index_survives_startup_and_explicit_migration_drop
         conn.execute("CREATE VIRTUAL TABLE skills_fts USING fts5(title, description, instructions, "
                      "content='skills', content_rowid='rowid')")
     except sqlite3.OperationalError:
+        conn.close()
         pytest.skip("SQLite build without FTS5")
     conn.execute("CREATE TRIGGER skills_ai AFTER INSERT ON skills BEGIN "
                  "INSERT INTO skills_fts(rowid, title, description, instructions) "
