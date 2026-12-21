@@ -7,10 +7,12 @@ import datetime
 import json
 import logging
 import re
+from pathlib import PurePosixPath
 from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import CodingTools, schema, worktree_digest
+from .tools import Toolbox
 from .ledger import MUTATING_TOOLS, encode
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
@@ -332,10 +334,10 @@ class ToolDispatch:
             return None  # A command can touch any path in its workspace.
         if name in {"write_file", "replace_text"}:
             path = inputs.get("path")
-            return {path} if isinstance(path, str) else None
+            return {PurePosixPath(path).as_posix()} if isinstance(path, str) else None
         if name == "apply_patch":
             paths = inputs.get("paths")
-            return set(paths) if isinstance(paths, list) and paths else None
+            return {PurePosixPath(path).as_posix() for path in paths} if isinstance(paths, list) and paths else None
         return set()
 
 
@@ -364,6 +366,9 @@ class ToolDispatch:
     async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None,
                     harness=False, denied_skills=frozenset()):
         import hashlib
+        if "path" in args and isinstance(toolbox, Toolbox):
+            # One spelling per file, so receipts and recovery checks match however the model wrote the path.
+            args = {**args, "path": toolbox.relative_path(args["path"])}
         inputs = self._logged_arguments(name, args)
         inputs.pop("harness", None)
         if harness:

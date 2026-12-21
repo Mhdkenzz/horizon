@@ -905,6 +905,9 @@ class CodingTools(Toolbox):
             added, deleted, path = entry.split("\t", 2)
             if not added.isdecimal() or not deleted.isdecimal() or not path:
                 raise ValueError("Patch must contain regular text file edits")
+            # Staging joins each path onto a scratch directory, and an absolute path would escape it to the live file.
+            if Path(path).is_absolute():
+                raise ValueError("Patch paths must be relative to the workspace")
             target = self._path(path, allow_missing=True)
             if target != self.workspace / path or (target.exists() and not target.is_file()):
                 raise ValueError("Patch paths must point to regular files")
