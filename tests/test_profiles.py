@@ -8,7 +8,7 @@ import pytest
 from horizon.evaluation import evaluate, load_suite, select_tasks
 from horizon.profiles import SMALL_MODEL_GUIDANCE, model_billions, resolve_profile
 from horizon.providers import Provider, ProviderError, ProviderRegistry
-from horizon.textcalls import parse_text_tool_calls
+from horizon.textcalls import MAX_TEXT_CALLS, parse_text_tool_calls
 from test_ade import bubblewrap, text  # noqa: F401  (fixture)
 
 TOOLS = {"read_file", "replace_text", "run_verification", "check_criterion"}
@@ -262,6 +262,57 @@ def test_tagged_unexposed_tool_call_is_inert():
     assert parse_text_tool_calls(content, TOOLS) == ([], content)
 
 
+def test_a_batch_in_one_envelope_is_not_a_sole_mutation():
+    tools = {"read_file", "replace_text"}
+    edit = '{"name": "replace_text", "arguments": {"path": "a", "before": "x", "after": "y"}}'
+    read = '{"name": "read_file", "arguments": {"path": "a"}}'
+    batch = f"<tool_call>[{edit}, {edit}]</tool_call>"
+    rejected = []
+    assert parse_text_tool_calls(batch, tools, mutating_tools={"replace_text"}, coding_run=True,
+                                 rejected=rejected) == ([], batch)
+    assert [name for name, _ in rejected] == ["replace_text", "replace_text"]
+    # A bare array holding a read and an edit runs the read only; the edit waits for a reply of its own.
+    rejected = []
+    calls, _ = parse_text_tool_calls(f"[{read}, {edit}]", tools, mutating_tools={"replace_text"}, coding_run=True,
+                                     rejected=rejected)
+    assert [call["function"]["name"] for call in calls] == ["read_file"]
+    assert [name for name, _ in rejected] == ["replace_text"]
+
+
+def test_tagged_example_nested_tags_stay_inert():
+    noop = '<tool_call>{"name": "noop", "arguments": {}}</tool_call>'
+    tools = {"read_file", "noop"}
+    for content in (f"For example:\n<tool_call>\n{noop}\n</tool_call>",
+                     f"Like this: <tool_call>\n{noop}\n</tool_call>"):
+        assert parse_text_tool_calls(content, tools) == ([], content)
+    # Quoted code ends where its quote ends, so a real call after it still runs.
+    read = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>'
+    calls, remaining = parse_text_tool_calls(f"Use `<tool_call>` tags.\n{read}", tools)
+    assert [call["function"]["name"] for call in calls] == ["read_file"]
+    assert remaining == "Use `<tool_call>` tags."
+
+
+def test_calls_beyond_the_reply_cap_are_reported_not_dropped():
+    tools = {"read_file"}
+    blocks = [f'<tool_call>{{"name": "read_file", "arguments": {{"path": "f{index}"}}}}</tool_call>'
+              for index in range(MAX_TEXT_CALLS + 1)]
+    rejected = []
+    calls, remaining = parse_text_tool_calls("\n".join(blocks), tools, rejected=rejected)
+    assert len(calls) == MAX_TEXT_CALLS and remaining == ""
+    assert len(rejected) == 1 and rejected[0][0] == "read_file" and "no more than" in rejected[0][1]
+
+
+def test_a_tagged_request_for_an_unexposed_tool_is_seen_when_asked_for():
+    content = '<tool_call>{"name": "write_file", "arguments": {"path": "x", "content": "y"}}</tool_call>'
+    assert parse_text_tool_calls(content, TOOLS) == ([], content)  # Unexposed tagged calls stay inert.
+    rejected = []
+    calls, _ = parse_text_tool_calls(content, TOOLS, mutating_tools={"write_file"}, rejected=rejected,
+                                     any_tagged=True)
+    assert calls == [] and [name for name, _ in rejected] == ["write_file"]
+    calls, _ = parse_text_tool_calls(content.replace("write_file", "shell"), TOOLS, any_tagged=True)
+    assert [call["function"]["name"] for call in calls] == ["shell"]  # Seen; the summary turn never dispatches it.
+
+
 class TextAgent:
     """Repairs calc.py but writes every tool call as Hermes-style text, as small local models do."""
 
@@ -398,10 +449,10 @@ def _chat_runtime(tmp_path, agent):
     return Runtime(Store(tmp_path / "db.sqlite3"), Toolbox(chat), OneRegistry())
 
 
-def _run_chat(runtime, content, budgets=None):
+def _run_chat(runtime, content, budgets=None, **config):
     async def go():
         conversation = runtime.store.create_conversation(title="x")["id"]
-        run = runtime.start(conversation, content, config={"budgets": budgets or {}})
+        run = runtime.start(conversation, content, config={"budgets": budgets or {}, **config})
         await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
         return run["id"]
     run_id = asyncio.run(go())
@@ -442,15 +493,30 @@ def test_long_text_tool_call_after_long_prose_is_run_not_clipped(tmp_path):
 
 def test_text_write_outside_a_coding_task_is_not_run(tmp_path):
     write = '{"name": "write_file", "arguments": {"path": "a.txt", "content": "new"}}'
-    agent = _Scripted([text(write)])
+    agent = _Scripted([text(write), text("I cannot change files here.")])
     runtime = _chat_runtime(tmp_path, agent)
     (tmp_path / "chat" / "a.txt").write_text("old")
     run, run_id = _run_chat(runtime, "change it")
     assert (tmp_path / "chat" / "a.txt").read_text() == "old"
-    # The reply stands as the answer, and the ignored call is recorded.
+    # The refused call is recorded, the model is told, and its next answer is the one saved as the answer.
     assert run["status"] == "completed", run
     events = runtime.store.events(run_id, kind="text_tool_calls_ignored")
     assert [event["data"]["tools"] for event in events] == [["write_file"]]
+    assert any(item["role"] == "developer" and "write_file (" in item["content"] for item in agent.requests[1])
+    answers = [message["content"] for message in runtime.store.messages(run["conversation_id"])
+               if message.get("role") == "assistant"]
+    assert answers[-1] == "I cannot change files here."  # The final answer is the model's next reply.
+
+
+def test_text_write_refused_again_and_again_is_incomplete_not_an_answer(tmp_path):
+    write = '{"name": "write_file", "arguments": {"path": "a.txt", "content": "new"}}'
+    agent = _Scripted([text(write), text(write), text(write)])
+    runtime = _chat_runtime(tmp_path, agent)
+    (tmp_path / "chat" / "a.txt").write_text("old")
+    run, _ = _run_chat(runtime, "change it")
+    assert run["status"] == "incomplete", run
+    assert (tmp_path / "chat" / "a.txt").read_text() == "old"
+    assert len(agent.requests) == 3  # Two chances to explain, then the run stops.
 
 
 def test_rejected_text_call_is_reported_to_the_model(tmp_path):
@@ -460,8 +526,10 @@ def test_rejected_text_call_is_reported_to_the_model(tmp_path):
     run, _ = _run_chat(runtime, "read and change it")
     assert run["status"] == "completed", run
     assert (tmp_path / "chat" / "a.txt").read_text() == "old"
-    notes = [item["content"] for item in agent.requests[1] if item.get("role") == "user"]
+    notes = [item["content"] for item in agent.requests[1] if item.get("role") == "developer"]
     assert any("write_file (" in note and "not run" in note for note in notes), notes
+    # The notice is not a user turn: the user's request and the read result still lead the next prompt.
+    assert [item["role"] for item in agent.requests[1] if item.get("role") in {"user", "tool"}][:2] == ["user", "tool"]
 
 
 def test_text_request_on_the_budget_summary_turn_is_not_a_final_answer(tmp_path):
@@ -481,6 +549,22 @@ def test_text_request_on_the_budget_summary_turn_is_not_a_final_answer(tmp_path)
     run, _ = _run_chat(runtime, "read it", budgets={"tool_calls": 1})
     assert run["status"] == "incomplete", run
     assert len(agent.requests) == 2  # One tool turn, then the summary turn; the text request was not dispatched.
+
+
+def test_tagged_write_request_on_the_summary_turn_is_not_a_final_answer_when_writes_are_off(tmp_path):
+    class Summarizer(_Scripted):
+        async def complete(self, messages, tools=None):
+            self.requests.append(messages)
+            if tools is None:  # The summary turn: the write tool is not exposed here, but it is still asked for.
+                return text(WRITE_A)
+            return text(READ_A)
+
+    agent = Summarizer([])
+    runtime = _chat_runtime(tmp_path, agent)
+    (tmp_path / "chat" / "a.txt").write_text("old")
+    run, _ = _run_chat(runtime, "read it", budgets={"tool_calls": 1}, allow_writes=False)
+    assert run["status"] == "incomplete", run
+    assert (tmp_path / "chat" / "a.txt").read_text() == "old"
 
 
 def test_a_partial_budget_override_keeps_the_other_defaults(tmp_path):

@@ -182,11 +182,12 @@ def _tagged_blocks(content: str) -> list[tuple[int, int, list[Any]]]:
     for match in _TAG_OPEN.finditer(content):
         if match.start() < position:
             continue
-        if any(start <= match.start() < end for start, end in quoted):
-            continue
-        if not _standalone(content, match.start()):
-            continue
+        quote = next(((start, end) for start, end in quoted if start <= match.start() < end), None)
+        # A tag in quoted code, or one that does not stand alone, is an example: it is not a call, but its
+        # block is still consumed, so a tag nested inside it is not read as a call either.
+        example = quote is not None or not _standalone(content, match.start())
         begin = _SPACE.match(content, match.end()).end()
+        end = None
         if content[begin:begin + 1] in ("{", "["):
             try:
                 value, json_end = decoder.raw_decode(content, begin)
@@ -196,14 +197,17 @@ def _tagged_blocks(content: str) -> list[tuple[int, int, list[Any]]]:
                 close = _TAG_CLOSE_AFTER.match(content, json_end)
                 if close or not content[json_end:].strip():
                     end = close.end() if close else len(content)
-                    blocks.append((match.start(), end, [value]))
-                    position = end
-                    continue
-        # Not one JSON value followed by its closing tag: the payload runs to the first closing tag.
-        close = _TAG_CLOSE.search(content, match.end())
-        payload_end = close.start() if close else len(content)
-        end = close.end() if close else len(content)
-        blocks.append((match.start(), end, _json_envelope(content[begin:payload_end].strip())))
+                    if not example:
+                        blocks.append((match.start(), end, [value]))
+        if end is None:
+            # Not one JSON value followed by its closing tag: the payload runs to the first closing tag.
+            close = _TAG_CLOSE.search(content, match.end())
+            payload_end = close.start() if close else len(content)
+            end = close.end() if close else len(content)
+            if not example:
+                blocks.append((match.start(), end, _json_envelope(content[begin:payload_end].strip())))
+        if quote is not None:
+            end = min(end, quote[1])  # Quoted code ends where its quote ends, so later text is read again.
         position = end
     return blocks
 
@@ -223,12 +227,14 @@ def _accept(found: list[tuple[str, dict[str, Any]]], mutating: set[str], sole: b
 
 
 def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools: Iterable[str] = (),
-                          coding_run: bool = False,
-                          rejected: list[tuple[str, str]] | None = None) -> tuple[list[dict[str, Any]], str]:
+                          coding_run: bool = False, rejected: list[tuple[str, str]] | None = None,
+                          any_tagged: bool = False) -> tuple[list[dict[str, Any]], str]:
     """Return (OpenAI-style tool calls, the remaining text). No calls means the content stands as written.
 
     A call to one of mutating_tools runs only when coding_run is true and the reply is that call alone.
     Each call that is not run is appended to rejected as (name, reason), for the caller to report.
+    any_tagged also returns tagged calls to tools that are not exposed, so a reply that asks for one is seen.
+    Those calls are for the caller to recognize only: a caller that has no tools to run must not dispatch them.
     """
     if not isinstance(content, str) or not content.strip():
         return [], content
@@ -240,10 +246,12 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
     spans: list[tuple[int, int]] = []  # Blocks that held a call. Decided before any text is removed.
     blocks = _tagged_blocks(content)
     if blocks:
-        # The reply is one tagged call only when nothing but whitespace surrounds the only tag.
-        sole = len(blocks) == 1 and not content[:blocks[0][0]].strip() and not content[blocks[0][1]:].strip()
+        # The reply is one tagged call only when nothing but whitespace surrounds the only tag, and that tag
+        # holds exactly one call. A batch may not mutate, since its calls would run before the model sees a result.
+        sole = (len(blocks) == 1 and len(_calls(blocks[0][2])) == 1 and not content[:blocks[0][0]].strip()
+                and not content[blocks[0][1]:].strip())
         for start, end, values in blocks:
-            found = [call for call in _calls(values) if call[0] in exposed]
+            found = [call for call in _calls(values) if any_tagged or call[0] in exposed]
             if not found:  # Unexposed or unparsable tags stay in the text, inert.
                 continue
             accepted += _accept(found, mutating, sole, coding_run, rejected)
@@ -257,9 +265,11 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
         # Only a reply that is nothing but JSON is a call; JSON mixed with prose is an answer.
         calls, complete_envelope = _envelope_calls(body)
         found = [call for call in calls if call[0] in exposed]
-        accepted = _accept(found, mutating, complete_envelope, coding_run, rejected)
+        accepted = _accept(found, mutating, complete_envelope and len(calls) == 1, coding_run, rejected)
         spans = [(0, len(content))]  # The whole reply was the call.
     calls = accepted[:MAX_TEXT_CALLS]
+    if rejected is not None:
+        rejected += [(name, f"no more than {MAX_TEXT_CALLS} calls run from one reply") for name, _ in accepted[MAX_TEXT_CALLS:]]
     if not calls:
         return [], content
     pieces, kept = [], 0

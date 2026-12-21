@@ -27,6 +27,7 @@ MAX_ASSISTANT_CHARS = 8_000
 
 
 MAX_CALLS_PER_RESPONSE = 16
+MAX_REJECTED_ONLY_TURNS = 2  # Turns given to a reply whose only calls were refused, to explain them.
 
 
 AGENT_ROLES = (
@@ -38,6 +39,14 @@ AGENT_ROLES = (
 
 class IncompleteRun(Exception):
     pass
+
+
+def _rejection_notice(rejected: list[tuple[str, str]]) -> dict[str, Any]:
+    """Runtime metadata saying which text-form calls were not run. It is a developer message, not a user turn,
+    so context trimming keeps the user's request and the tool results where they are."""
+    listing = "; ".join(f"{name[:100]} ({reason})" for name, reason in rejected)
+    return {"role": "developer", "content": "These calls written as text were not run: " + listing + (
+        ". Do not wait for their results; answer in text without repeating them.")}
 
 
 async def _gather_fail_fast(*awaitables: Any) -> list[Any]:
@@ -215,6 +224,7 @@ class ConversationLoop:
         calls_used = 0
         member_key = (run_id, agent or "__run__")
         nudges = 0
+        rejected_only = 0
         auto_checked = False
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
@@ -304,6 +314,17 @@ class ConversationLoop:
             messages.append(assistant_message)
             if truncated or refused:
                 raise IncompleteRun("Provider refused the request" if refused else "Provider response was truncated")
+            if rejected_text and not tool_calls:
+                # Every call in this reply was refused, so nothing ran and the reply is not an answer. The model
+                # gets a bounded number of turns to say so, rather than its raw call being saved as the answer.
+                rejected_only += 1
+                if rejected_only > MAX_REJECTED_ONLY_TURNS:
+                    message = "Text-form tool calls were refused and not replaced by an answer"
+                    if self.ledger:
+                        raise IncompleteRun(message)
+                    raise RuntimeError(message)
+                messages.append(_rejection_notice(rejected_text))
+                continue
             if not tool_calls:
                 unverified = self._unverified_criteria(run_id, policy)
                 if unverified:
@@ -413,8 +434,7 @@ class ConversationLoop:
                     self._plan_event(run_id)
             if rejected_text:
                 # The model is told which text-form calls were not run, so it does not wait for their results.
-                messages.append({"role": "user", "content": "These calls written as text were not run: " + "; ".join(
-                    f"{name} ({reason})" for name, reason in rejected_text) + "."})
+                messages.append(_rejection_notice(rejected_text))
             if (calls_used >= max_calls or self.ledger and
                     (self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
                      or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"])):
@@ -448,7 +468,8 @@ class ConversationLoop:
                     # No tool runs on this turn, so a reply that still asks for one is not a final answer.
                     summary_rejected: list[tuple[str, str]] = []
                     asked, _ = parse_text_tool_calls(final_content, definitions, mutating_tools=MUTATING_TOOLS,
-                                                     coding_run=coding_run, rejected=summary_rejected)
+                                                     coding_run=coding_run, rejected=summary_rejected,
+                                                     any_tagged=True)
                     if asked or summary_rejected:
                         if self.ledger:
                             raise IncompleteRun("Tool call budget exhausted before a final answer")
