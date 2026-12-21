@@ -63,10 +63,13 @@ async def _provider_reply(provider, messages, tools, agent):
 
 
 def _check_groups(ledger, run_id, unverified):
-    """Criteria ids grouped by the approved command that proves them. A verification call takes one group."""
+    """Criteria ids grouped by the approved command that proves them. A verification call takes one group.
+    Criteria with no approved command are left out: no call can prove them."""
     groups: dict[str, list[str]] = {}
     for item in unverified:
-        groups.setdefault(encode(ledger.criterion_command(run_id, item)), []).append(item["id"])
+        command = ledger.criterion_command(run_id, item)
+        if command:
+            groups.setdefault(encode(command), []).append(item["id"])
     return list(groups.values())
 
 
@@ -79,12 +82,15 @@ class ConversationLoop:
                                          "agent": agent, **message})
 
 
-    def _settle_reply(self, run_id, conversation_id, agent, message, reason):
+    def _settle_reply(self, run_id, conversation_id, agent, message, reason, *, partial=False):
         """Publish a candidate final reply only if the run may complete. Otherwise publish an explicit
-        incomplete summary with the reason instead of the model's claim, and end the run as incomplete."""
+        incomplete summary with the reason instead of the model's claim, and end the run as incomplete.
+        A ``partial`` answer cut short by the budget is kept under that summary, labelled as not verified."""
         if reason:
-            self._publish_message(run_id, conversation_id, agent, {
-                "role": "assistant", "content": f"This run is not complete: {reason}. The task is not done."})
+            content = f"This run is not complete: {reason}. The task is not done."
+            if partial and message.get("content", "").strip():
+                content += "\n\nPartial answer, not verified:\n" + message["content"]
+            self._publish_message(run_id, conversation_id, agent, {"role": "assistant", "content": content})
             raise IncompleteRun(reason)
         self._publish_message(run_id, conversation_id, agent, message)
 
@@ -333,12 +339,14 @@ class ConversationLoop:
                     else:
                         note = ""
                     limit = getattr(getattr(provider, "profile", None), "stop_nudges", 2)
-                    if unverified and nudges < limit and "run_verification" in definitions:
+                    # Only criteria with an approved command can be nudged toward a call; the rest need an approved check.
+                    checkable = [item for item in unverified if self.ledger.criterion_command(run_id, item)]
+                    if checkable and nudges < limit and "run_verification" in definitions:
                         nudges += 1
-                        listing = "; ".join(f"{item['id']}: {item['description'][:160]}" for item in unverified[:8])
+                        listing = "; ".join(f"{item['id']}: {item['description'][:160]}" for item in checkable[:8])
                         # Criteria bound to different checks cannot share one call, so each check gets its own.
                         calls = "; ".join("[" + ", ".join(ids) + "]"
-                                          for ids in _check_groups(self.ledger, run_id, unverified))
+                                          for ids in _check_groups(self.ledger, run_id, checkable))
                         nudge = {"role": "user", "content": (
                             (note + " " if note else "") +
                             "You stopped, but these acceptance criteria are not verified yet: " + listing +
@@ -350,8 +358,12 @@ class ConversationLoop:
                             "what failed and that the task is not complete.")}
                         messages.append(nudge)
                         self._event(run_id, "stop_nudge", {"agent": agent, "attempt": nudges,
-                                                           "criteria": [item["id"] for item in unverified]})
+                                                           "criteria": [item["id"] for item in checkable]})
                         continue
+                    if len(checkable) < len(unverified):
+                        unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
+                                               for item in unverified if item not in checkable)
+                        reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason)
                 return assistant_message["content"]
             for call in tool_calls:
@@ -468,7 +480,8 @@ class ConversationLoop:
                 final_content = _sanitize_text(final_content)
                 final_message = {"role": "assistant", "content": final_content[:MAX_ASSISTANT_CHARS]}
                 if self.ledger and limit_refused:
-                    self._settle_reply(run_id, conversation_id, agent, final_message, "Tool call budget exhausted")
+                    self._settle_reply(run_id, conversation_id, agent, final_message, "Tool call budget exhausted",
+                                       partial=True)
                 # Using exactly the last allowed call is not a failure: the final answer stands only when every
                 # acceptance criterion is verified; unmet criteria make the run incomplete and the answer is not kept.
                 reason, unverified = await self._criteria_gap(run_id, policy)

@@ -371,6 +371,19 @@ def test_budget_cut_run_does_not_publish_its_final_claim(tmp_path, repo, bubblew
     assert "Fixed it." not in replies and replies[-1].startswith("This run is not complete:")
 
 
+def test_chat_budget_cut_keeps_the_partial_answer_and_marks_the_run_incomplete(tmp_path):
+    two_calls = text("", tool_calls=[{"function": {"name": "list_files", "arguments": "{}"}}] * 2)
+    provider = ScriptedProvider(lambda turn, *_: two_calls if turn == 1 else
+                                text("I located example.ini but could not check the fallback."))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        run = start(client, budgets={"tool_calls": 1})
+        detail = finish(client, run)
+        replies = conversation_replies(client, run)
+    assert detail["run"]["status"] == "incomplete" and "budget" in detail["run"]["error"].lower()
+    assert replies[-1] == ("This run is not complete: Tool call budget exhausted. The task is not done.\n\n"
+                           "Partial answer, not verified:\nI located example.ini but could not check the fallback.")
+
+
 def test_unconfirmed_zero_exit_is_not_done_for_the_model_or_the_live_event(tmp_path, repo, monkeypatch,  # noqa: F811
                                                                            bubblewrap):
     fake_grader(monkeypatch, {"returncode": 0, "stdout": "ok"})  # Exit status 0, but completion is not confirmed.
@@ -423,23 +436,68 @@ def test_coding_run_with_agent_profiles_resolves_to_coding():
     assert RunPolicy.for_run("chat", None, profiles) is RunPolicy.CONVERSATION
 
 
-def test_coding_run_with_agent_profiles_is_held_to_the_no_criteria_gate(tmp_path, monkeypatch):
-    async def no_criteria(self, run_id, provider, goal, config):
-        return None
-
-    monkeypatch.setattr(Runtime, "_plan", no_criteria)
+def test_coding_run_with_agent_profiles_is_refused_before_it_is_saved(tmp_path):
+    # Group members never receive run_verification or check_criterion, so a coding gate could never pass.
     provider = ScriptedProvider(lambda *_: text("All done."))
+    store = Store(tmp_path / "horizon.sqlite")
+    runtime = Runtime(store, Toolbox(tmp_path), provider, auto_memory=False)
+    conversation = store.create_conversation()["id"]
+    config = {"agent_profiles": [{"name": "reader", "config": {}}]}
+    with pytest.raises(ValueError, match="cannot run coding verification"):
+        runtime.start(conversation, "Fix the parser.", mode="coding", config=config)
+    assert store.runs(conversation) == [] and provider.requests == []
 
-    async def turn():
-        store = Store(tmp_path / "horizon.sqlite")
-        runtime = Runtime(store, Toolbox(tmp_path), provider, auto_memory=False)
-        conversation = store.create_conversation()["id"]
-        config = {"agent_profiles": [{"name": "reader", "config": {}}]}
-        run_id = runtime.start(conversation, "Fix the parser.", mode="coding", config=config)["id"]
-        await runtime.tasks[run_id]
-        await runtime.close()
-        return store.get_run(run_id)
 
-    saved = asyncio.run(turn())
-    assert saved["status"] == "incomplete", saved
-    assert "No acceptance criteria" in saved["error"]
+def test_reply_is_published_under_the_outcome_the_run_finishes_with(tmp_path, monkeypatch):
+    # The checklist is read once for the stop decision. A later read that disagrees must not leave a success
+    # reply in a run that ends incomplete, so the reply and the run's status come from that one read.
+    reads = []
+
+    async def gap(self, run_id, policy):
+        reads.append(run_id)
+        if len(reads) == 1:
+            return None, []
+        return "One or more acceptance criteria lack successful verification", [{"id": "c1", "description": "x"}]
+
+    monkeypatch.setattr(Runtime, "_criteria_gap", gap)
+    provider = ScriptedProvider(lambda *_: text("Settings verified."))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        run = start(client)
+        detail = finish(client, run)
+        replies = conversation_replies(client, run)
+    assert len(reads) == 1
+    assert detail["run"]["status"] == "completed" and replies[-1] == "Settings verified."
+
+
+def test_unapproved_criterion_is_not_nudged_toward_a_call_that_cannot_prove_it(tmp_path, repo,  # noqa: F811
+                                                                               bubblewrap):
+    criteria = [{"description": "Add works", "check": ADD}, "Docs are updated"]
+
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("apply_patch", patch=PATCH)
+        return text("Fixed it.")
+
+    provider = ScriptedProvider(respond)
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
+        run = start(client, mode="coding", task_id=task["id"], criteria=criteria)
+        detail = finish(client, run)
+        replies = conversation_replies(client, run)
+    by_text = {item["description"]: item["status"] for item in detail["criteria"]}
+    assert by_text == {"Add works": "verified", "Docs are updated": "pending"}
+    assert detail["run"]["status"] == "incomplete" and "no approved check" in detail["run"]["error"]
+    assert "Docs are updated" in detail["run"]["error"]
+    assert not nudges(provider) and len(provider.requests) == 2
+    assert replies[-1].startswith("This run is not complete:") and "approved check" in replies[-1]
+
+
+def test_check_groups_leave_out_criteria_without_an_approved_command():
+    class Ledger:
+        def criterion_command(self, run_id, item):
+            return item["check"]
+
+    unverified = [{"id": "a", "check": ["x"]}, {"id": "b", "check": None}, {"id": "c", "check": ["x"]}]
+    assert _check_groups(Ledger(), "run", unverified) == [["a", "c"]]
+    assert _check_groups(Ledger(), "run", [{"id": "b", "check": None}]) == []
