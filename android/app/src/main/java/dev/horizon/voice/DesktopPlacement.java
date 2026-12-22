@@ -10,7 +10,6 @@ import java.util.regex.Pattern;
 
 import static dev.horizon.voice.ArcOrchestrator.CLAUSE_BREAK;
 import static dev.horizon.voice.ArcOrchestrator.DISPLAY_ID;
-import static dev.horizon.voice.ArcOrchestrator.NAMED_WINDOW;
 import static dev.horizon.voice.ArcOrchestrator.WINDOW_ACTION;
 
 final class DesktopPlacement {
@@ -22,8 +21,12 @@ final class DesktopPlacement {
     private static final Pattern QUALIFIER = Pattern.compile("\\s+(?:(?:to|onto|on|in|into|at)\\s+"
             + "|(?:\\(|(?:without|not|no|out of)\\s+)?" + MODES + "\\b)");
     private static final Pattern EXIT_FULLSCREEN = Pattern.compile("^\\s+" + FULLSCREEN + "(?: mode)?(?: (?:for|in|on|from))?\\s+");
-    private static final Pattern EXTRA_CLAUSE = Pattern.compile("(?:\\b(?:and|then)\\s+|,\\s*)(?=\\S)"
+    private static final String JOIN = "(?:\\b(?:and|then)\\s+|,\\s*)";
+    private static final Pattern EXTRA_CLAUSE = Pattern.compile(JOIN + "(?=\\S)"
             + "(?!(?:(?:without|not|no)\\s+)?" + MODES + "\\b|please[.!?]*$)");
+    private static final Pattern JOINED_MODE_TARGET = Pattern.compile(JOIN
+            + "(?:not\\s+)?(?:(?:un)?maximi[sz]e|" + FULLSCREEN + ")\\b"
+            + "(?!(?:\\s+(?:it|them|this|that))?\\s*(?:[.!?]*$|" + JOIN + "))");
     private static final Pattern GENERIC_APP = Pattern.compile("it|them|this|that|these|those|laptop|desktop|computer|"
             + "(?:(?:a|an|any|my|this|that|the|all|both|active|current|focused|selected|open|frontmost|foreground|first|last|other|laptop|desktop) )*"
             + "(?:apps?|windows?|programs?|ones?|screens?|displays?|monitors?)");
@@ -46,6 +49,8 @@ final class DesktopPlacement {
         if (clauses.length == 0) throw new IOException();
         for (String raw : clauses) {
             String clause = raw.trim().replaceAll("\\s+", " ");
+            // A joined mode verb with its own target cannot verify the preceding app's mode.
+            if (JOINED_MODE_TARGET.matcher(clause).find()) throw new IOException();
             Matcher action = WINDOW_ACTION.matcher(clause);
             int start = action.find() ? action.end() : 0;
             if (clause.substring(0, start).endsWith("exit")) {
@@ -121,9 +126,7 @@ final class DesktopPlacement {
     }
 
     private static boolean sameApp(String requested, String observed) {
-        Matcher known = NAMED_WINDOW.matcher(requested);
-        return wholeName(observed, requested) || wholeName(requested, observed)
-                || (known.find() && wholeName(observed, known.group()));
+        return wholeName(observed, requested);
     }
 
     private static boolean wholeName(String text, String name) {

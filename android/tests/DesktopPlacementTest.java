@@ -22,6 +22,9 @@ public final class DesktopPlacementTest {
 
         check(DesktopPlacement.matches("Move the chrome window to HDMI-1", List.of(new DesktopPlacement("Google Chrome", "hdmi-1", "maximized"))),
                 "A whole-word short name can match a reported app name");
+        String chromeWithChat = "Move the Chrome window with ChatGPT to HDMI-1";
+        invalid(chromeWithChat, new DesktopPlacement("Chrome", "HDMI-1", "windowed"));
+        invalid(chromeWithChat, new DesktopPlacement("ChatGPT Desktop", "HDMI-1", "windowed"));
         invalid("Move chrome to HDMI-1", new DesktopPlacement("Chromebook Utility", "HDMI-1", "windowed"));
         invalid("Move the active window to HDMI-1", new DesktopPlacement("Active Window", "HDMI-1", "windowed"));
         invalid("Move the active window HDMI-1", new DesktopPlacement("HDMI-1", "HDMI-1", "windowed"));
@@ -44,6 +47,10 @@ public final class DesktopPlacementTest {
         check(DesktopPlacement.matches("Maximize Cloudroom on HDMI-1; put ChatGPT on eDP-1 without fullscreen", List.of(chat, cloud)),
                 "Keep verifying Cloudroom and ChatGPT display and mode requests");
         invalid("Move Cloudroom and ChatGPT to HDMI-1", cloud);
+        invalid("Move Cloudroom to HDMI-1 and maximize ChatGPT", cloud);
+        invalid("Move Cloudroom to HDMI-1 and maximize this ChatGPT window", cloud);
+        invalid("Move Cloudroom to HDMI-1 and unmaximize ChatGPT", new DesktopPlacement("Cloudroom", "HDMI-1", "windowed"));
+        invalid("Move Cloudroom to HDMI-1 and fullscreen ChatGPT", new DesktopPlacement("Cloudroom", "HDMI-1", "fullscreen"));
         check(!DesktopPlacement.matches("Put Cloudroom on HDMI-1 without fullscreen", List.of(new DesktopPlacement("Cloudroom", "HDMI-1", "fullscreen"))),
                 "Keep verifying explicit requests to avoid fullscreen");
         overlappingNamesNeedDistinctPlacements();
@@ -55,7 +62,7 @@ public final class DesktopPlacementTest {
         String request = "Move Firefox and Firefox Developer Edition to HDMI-1";
         DesktopPlacement firefox = new DesktopPlacement("Firefox", "HDMI-1", "windowed");
         DesktopPlacement developer = new DesktopPlacement("Firefox Developer Edition", "HDMI-1", "windowed");
-        check(!DesktopPlacement.matches(request, List.of(firefox)), "Firefox alone cannot verify both requested apps");
+        invalid(request, firefox);
         check(DesktopPlacement.matches(request, List.of(developer, firefox))
                         && DesktopPlacement.matches("Move Firefox Developer Edition and Firefox to HDMI-1", List.of(firefox, developer)),
                 "Use both exact matches regardless of request and reply order");
@@ -88,6 +95,9 @@ public final class DesktopPlacementTest {
         check(DesktopPlacement.matches("Move Chrome to HDMI-1 and maximize it", List.of(maximized))
                         && !DesktopPlacement.matches("Move Chrome to HDMI-1 and maximize it", List.of(windowed)),
                 "A joined mode-only action still applies to the preceding app");
+        check(DesktopPlacement.matches("Move Chrome to HDMI-1 and maximize", List.of(maximized))
+                        && DesktopPlacement.matches("Move Chrome to HDMI-1 and fullscreen this", List.of(fullscreen)),
+                "Joined mode verbs without a separate target still apply to the preceding app");
     }
 
     private static void invalid(String request, DesktopPlacement... placements) {

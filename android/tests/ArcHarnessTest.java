@@ -15,6 +15,7 @@ public final class ArcHarnessTest {
         researchQueriesDiscardPlannerAddedWords();
         researchQueriesKeepAuthorizedPunctuation();
         researchQueriesRejectCredentials();
+        researchQueriesNormalizeApostrophesForCityLookups();
         removedArcWebRouteIsRejected();
         answersWithoutToolsAndReusesSpecs();
         rejectsInventedToolsAndUnsafeForwarding();
@@ -68,11 +69,13 @@ public final class ArcHarnessTest {
         checkQuery("covid-19 cases", "covid-19 cases", "covid-19 cases");
         checkQuery("1,000 yen", "1,000 yen", "1,000 yen");
         checkQuery("Boeing 737-800", "Boeing 737-800", "boeing 737-800");
+        checkQuery("RTX-4090 specs", "RTX-4090 specs", "RTX-4090 specs");
+        checkQuery("state-of-the-art-technology 2026", "state-of-the-art-technology 2026", "state-of-the-art-technology 2026");
         checkQuery("St. John's", "St. John's", "st John's");
         checkQuery("look up python 3.12", "python 3", "python 3");
         checkQuery("what's new in C++26", "C++ 26 new", "c 26 new");
         checkQuery("AT&T's bonds", "at&t's bonds", "AT&T's bonds");
-        checkQuery("AT&T’s bonds", "at&t bonds", "AT&T’s bonds");
+        checkQuery("AT&T’s bonds", "at&t bonds", "AT&T's bonds");
         checkQuery("AT&T bonds", "at&t's bonds", "AT&T bonds");
         checkQuery("C++ vs C#", "C++ vs C#", "C++ vs C#");
         checkQuery("C++", "C#", "c");
@@ -113,12 +116,38 @@ public final class ArcHarnessTest {
         for (String token : List.of("sk" + "-" + "fake".repeat(4),
                 "xox" + "b-" + "fake".repeat(4), "ghp" + "_" + "FAKE01".repeat(6),
                 "github" + "_pat_" + "F".repeat(22) + "_" + "0".repeat(59),
-                "xapp" + "-1-A000FAKE0-1234567890123-" + "0".repeat(64), google)) {
+                "xapp" + "-1-A000FAKE0-1234567890123-" + "0".repeat(64), "gl" + "pat-" + "fake".repeat(5), google)) {
             check(ArcRoutingLearning.sensitiveText("Sample (" + token + ")."), "Recognize the synthetic credential shape");
             check(queriesFor("Find documentation for " + token, "documentation " + token).isEmpty(),
                     "No approved query carrying a credential may reach Boris");
         }
         checkQuery("Find Python 3.12 docs alongside " + google, "Python 3.12 docs", "python 3.12 docs");
+
+        String shortMixed = "fake".repeat(4) + "0".repeat(3);
+        checkQuery(shortMixed, shortMixed, shortMixed);
+        for (String token : List.of(shortMixed + "0", "not-a-real-" + "test-" + "0".repeat(4))) {
+            check(queriesFor("Find documentation for " + token, "documentation " + token).isEmpty(),
+                    "An approved run of 20 letters, digits and hyphens with both a letter and a digit must block the lookup");
+        }
+        checkQuery("Find Python 3.12 docs alongside " + shortMixed + "0", "Python 3.12 docs", "python 3.12 docs");
+    }
+
+    private static void researchQueriesNormalizeApostrophesForCityLookups() {
+        String query = "population of St. John’s";
+        List<String> approved = queriesFor("Look up " + query, query);
+        check(approved.equals(List.of("population of st John's")), "Straighten apostrophes in the approved city query");
+        ArcOrchestrator.Job job = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, "Look up " + approved.get(0), true);
+        check(SlackTaskSession.publicChannelAllows("selected", "selected", "", job), "The city query needs only limited consent");
+
+        SlackTaskSession.Reply wrongCity = new SlackTaskSession.Reply("U12345678", "100.01", "100.02", "St. John's Wood has 100,000 residents.");
+        for (String city : List.of("St. John's", "St. John’s", "St John's")) {
+            String answer = city + " has 100,000 residents.";
+            SlackTaskSession.Reply reply = new SlackTaskSession.Reply(wrongCity.user, wrongCity.thread, "100.03", answer);
+            Update result = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError("Expected a final plain reply for " + city); })
+                    .waitForReply(reply.user, reply.thread, job.id, 1, () -> new SlackTaskSession.ReplyBatch(List.of(wrongCity, reply), true, 0),
+                            body -> Update.of(State.COMPLETED, body), update -> {}, () -> false, job);
+            check(result.state == State.COMPLETED && answer.equals(result.detail), "Only a plain population answer for the requested city completes the lookup");
+        }
     }
 
     private static void checkQuery(String prompt, String input, String expected) {

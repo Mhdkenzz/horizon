@@ -136,7 +136,8 @@ final class SlackTaskSession {
                 } else if (("ARC_CLARIFY " + id).equals(header)) {
                     return Update.clarification(root, "The agent needs more detail. Restate the exact target and desired result.");
                 } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
-                    if (plainAnswer != null && text.length() <= RESULT_LIMIT && plainAnswer.matcher(text).find()) {
+                    if (plainAnswer != null && text.length() <= RESULT_LIMIT
+                            && plainAnswer.matcher(text.replace('’', '\'')).find()) {
                         return result.apply(decodeSlackText(text));
                     }
                     if (!replied) {
@@ -213,7 +214,10 @@ final class SlackTaskSession {
         if (job == null || job.capability != ArcOrchestrator.Capability.CLOUD_LOOKUP || !publicTask(job)) return null;
         Matcher request = POPULATION_REQUEST.matcher(job.request.trim());
         if (!request.matches()) return null;
-        String city = Pattern.quote(request.group(1).trim());
+        String name = request.group(1).trim();
+        // The approved query may have lost the period on the abbreviation for Saint.
+        String city = name.matches("(?i)st\\.? .+")
+                ? "St\\.? " + Pattern.quote(name.substring(name.indexOf(' ') + 1)) : Pattern.quote(name);
         String population = "(?:[1-9][0-9]*(?:\\.[0-9]+)? (?:million|billion)|[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]*)(?![\\p{L}0-9]|,[0-9]|\\.[0-9])";
         String approximate = "(?:(?:about|around|approximately|roughly|an estimated) )?";
         return Pattern.compile("^(?:\\*{1,2})?(?:(?:" + city + "['’]s (?:estimated )?population|(?:the )?"
