@@ -13,6 +13,7 @@ from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import CodingTools, schema, worktree_digest
+from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox
 from .ledger import MUTATING_TOOLS, RunInactive, encode
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -318,6 +319,12 @@ class ToolDispatch:
         if name == "search_past_chats":
             query = args.get("query")
             return {"scope": args.get("scope"), "query_chars": len(query) if isinstance(query, str) else 0}
+        if name == "apply_patch" and is_codex_patch(args["patch"]):
+            try:
+                paths = sorted(patch_paths(parse_patch(args["patch"])))
+            except ValueError:
+                paths = []  # The tool itself reports what is wrong with the patch.
+            return {"patch_chars": len(args["patch"]), "paths": paths[:40]}
         if name == "apply_patch":
             paths = sorted({path for line in args["patch"].splitlines()
                             if line.startswith(("+++ ", "--- ")) and (path := _patch_path(line[4:]))})
@@ -386,8 +393,23 @@ class ToolDispatch:
         """Whether the file already shows this edit, so running it again would change nothing or insert it twice.
 
         Used once a later change to the same file makes the receipt alone inconclusive."""
-        if name not in {"write_file", "replace_text"} or not isinstance(toolbox, Toolbox):
-            return False  # A patch already applied no longer matches its context, so Git refuses it.
+        if not isinstance(toolbox, Toolbox):
+            return False
+        if name == "apply_patch" and is_codex_patch(args["patch"]):
+            try:
+                changes = parse_patch(args["patch"])
+                contents = {}
+                for path in patch_paths(changes):
+                    try:
+                        contents[path] = toolbox._read_bytes(
+                            toolbox._path(path, allow_missing=True)).decode("utf-8")
+                    except FileNotFoundError:
+                        contents[path] = None
+                return in_effect(changes, contents)
+            except (OSError, ValueError):
+                return False
+        if name not in {"write_file", "replace_text"}:
+            return False  # A Git diff already applied no longer matches its context, so Git refuses it.
         def plain(value):  # Edits keep the file's own line endings, so they are ignored here.
             return value.replace("\r\n", "\n").replace("\r", "\n")
         try:
@@ -410,6 +432,8 @@ class ToolDispatch:
             # One spelling per file, so receipts and recovery checks match however the model wrote the path.
             args = {**args, "path": toolbox.relative_path(args["path"])}
         inputs = self._logged_arguments(name, args)
+        if name == "apply_patch" and isinstance(toolbox, Toolbox):
+            inputs["paths"] = sorted({toolbox.relative_path(path) for path in inputs["paths"]})
         inputs.pop("harness", None)
         if harness:
             inputs["harness"] = True
