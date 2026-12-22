@@ -1039,7 +1039,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             wakeSpeechPending = false;
             startSpeechInput();
         } else if (prefs.getBoolean("wake_enabled", false)
-                && !prefs.getBoolean("wake_service_active", false)
+                && !WakeWordService.isActive()
                 && !wakeGreetingPending) {
             startWakeWordService();
         }
@@ -1117,6 +1117,12 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     }
 
     private void startWakeWordService() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            prefs.edit().putBoolean("wake_enabled", false).apply();
+            updateWakeWordButton();
+            setStatus("Microphone permission was removed. Re-enable it to listen for Arc.");
+            return;
+        }
         NotificationManager notifications = getSystemService(NotificationManager.class);
         if (notifications == null || !notifications.areNotificationsEnabled()) {
             prefs.edit().putBoolean("wake_enabled", false).apply();
@@ -1146,7 +1152,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             setStatus("Microphone permission was removed. Re-enable it to listen for Arc.");
             return;
         }
-        if (!activityResumed && !prefs.getBoolean("wake_service_active", false)) return;
+        if (!activityResumed && !WakeWordService.isActive()) return;
         startWakeWordService();
     }
 

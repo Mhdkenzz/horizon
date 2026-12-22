@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -13,6 +14,9 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+
+import static dev.horizon.voice.SlackTaskSession.ApiRejected;
+import static dev.horizon.voice.SlackTaskSession.RateLimit;
 
 /** Direct Slack Web API client using Arc's validated bot token. */
 final class SlackClient {
@@ -105,7 +109,7 @@ final class SlackClient {
                 connection.disconnect();
             }
         }
-        throw new IllegalStateException("Phone could not resolve Slack. Check the phone's internet or Private DNS, then try again.", lastDnsError);
+        throw new IOException("Phone could not resolve Slack. Check the phone's internet or Private DNS, then try again.", lastDnsError);
     }
 
     JSONObject slackPost(String address, JSONObject body) throws Exception {
@@ -178,7 +182,12 @@ final class SlackClient {
         if (code == 429) {
             String retry = connection.getHeaderField("Retry-After");
             long seconds = retry != null && retry.matches("[0-9]{1,5}") ? Long.parseLong(retry) : 60;
+            connection.disconnect();
             throw new RateLimit(Math.max(1, seconds) * 1000);
+        }
+        if (code >= 500 && code <= 599) {
+            connection.disconnect();
+            throw new IOException("Slack returned HTTP " + code);
         }
         InputStream stream = code >= 400 ? connection.getErrorStream() : connection.getInputStream();
         if (stream == null) {
@@ -198,26 +207,16 @@ final class SlackClient {
             connection.disconnect();
         }
         JSONObject data = new JSONObject(response);
-        if (code >= 400) throw new IllegalStateException("Slack returned HTTP " + code);
+        if (code >= 400) {
+            if (Boolean.FALSE.equals(data.opt("ok"))) requireOk(data);
+            throw new IllegalStateException("Slack returned HTTP " + code);
+        }
         return data;
-    }
-
-    static final class RateLimit extends Exception {
-        final long delayMs;
-        RateLimit(long delayMs) { this.delayMs = delayMs; }
     }
 
     static void requireOk(JSONObject data) {
         if (!data.optBoolean("ok", false)) {
             throw new ApiRejected(data.optString("error", "unknown_error"));
-        }
-    }
-
-    static final class ApiRejected extends IllegalStateException {
-        final String code;
-        ApiRejected(String code) {
-            super("Slack rejected the request");
-            this.code = code;
         }
     }
 

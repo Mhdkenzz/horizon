@@ -4,11 +4,14 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static dev.horizon.voice.ArcOrchestrator.Cause;
@@ -57,7 +60,10 @@ final class ArcHarness {
 
     static final int MAX_CALLS = 4;
     private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:e-?mails?|mails|mailbox(?:es)?|gmail|outlook|inbox(?:es)?|calendar|google (?:drive|docs|sheets)|onedrive|sharepoint|dropbox|notion|dms?|credentials?|passwords?|passcodes?|access tokens?|api keys?|ssh keys?|social security)\\b|\\bmy (?:mail|schedule|meetings|appointments|messages|account|files|documents)\\b");
-    private static final Pattern QUERY = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{N} .,+()'’?!-]{0,239}");
+    private static final Pattern QUERY = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{N} .,+()'’?!&#%-]{0,239}");
+    private static final String QUERY_WORD = "[\\p{L}\\p{N}]";
+    private static final String QUERY_PART = QUERY_WORD + "[\\p{L}\\p{N}+#%]*+";
+    private static final Pattern QUERY_TERM = Pattern.compile(QUERY_PART + "(?:(?:&|(?<=\\p{N})\\.(?=\\p{N}))" + QUERY_PART + ")*+");
     private static final Pattern LAPTOP = Pattern.compile("(?i)\\b(?:laptop|desktop|computer)\\b");
     private static final Pattern LIVE_STATUS = Pattern.compile("(?i)\\b(?:running|online|awake|powered on|temperature|overheat\\w*|hot|thermal|health)\\b");
     private static final Pattern REPAIR_YES = Pattern.compile("(?i)^(?:yes(?:[,.]? (?:please|(?:please )?(?:ask|tell) hermes(?: to fix it)?|go ahead))?|(?:please )?(?:ask|tell) hermes to fix it)[.!]?$");
@@ -145,14 +151,24 @@ final class ArcHarness {
                 // Strip planner-added wording rather than rejecting a user-authorized lookup. Never
                 // forward arbitrary model/agent text: every term sent must still come from this turn.
                 if (!QUERY.matcher(input).matches()) return null;
-                Set<String> words = new HashSet<>(Arrays.asList(original.split("[^\\p{L}\\p{N}]+")));
+                Map<String, String> words = new HashMap<>();
+                Matcher terms = QUERY_TERM.matcher(prompt);
+                while (terms.find()) {
+                    String word = terms.group();
+                    String key = word.toLowerCase(Locale.ROOT);
+                    words.putIfAbsent(key, key.matches(QUERY_WORD + "+") ? key : word);
+                }
                 StringBuilder query = new StringBuilder();
-                for (String word : requested.split("[^\\p{L}\\p{N}]+")) {
-                    if (!words.contains(word)) continue;
+                terms = QUERY_TERM.matcher(input);
+                while (terms.find()) {
+                    String word = words.get(terms.group().toLowerCase(Locale.ROOT));
+                    if (word == null) continue;
                     if (query.length() > 0) query.append(' ');
                     query.append(word);
                 }
-                return query.length() == 0 ? null : query.toString();
+                String approved = query.toString();
+                return approved.isEmpty() || privateRequest(approved)
+                        || privateRequest(approved.replaceAll("[^\\p{L}\\p{N}]+", " ")) ? null : approved;
             default: return null;
         }
     }

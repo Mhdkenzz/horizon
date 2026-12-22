@@ -147,9 +147,7 @@ final class DesktopResult {
     }
 
     private static String label(JSONObject obj, String key) throws Exception {
-        String value = obj.getString(key).trim();
-        if (value.length() > 80 || !value.matches("[\\p{L}\\p{N}][\\p{L}\\p{N} ._()#-]*")) throw new IOException();
-        return value;
+        return DesktopResultLabel.checked(obj.getString(key));
     }
 
     private static String mode(JSONObject obj, String key) throws Exception {

@@ -1,10 +1,14 @@
 package dev.horizon.voice;
 
+import java.io.IOException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 
@@ -14,6 +18,11 @@ public final class SlackTaskSessionTest {
     private static final String ID = "8d95dd07-1845-4016-b6fe-71437fb14612";
 
     public static void main(String[] args) {
+        retriesTransientPollFailures();
+        distinguishesUnreadableAndEmptyThreads();
+        stopsPollingOnCancellationOrInterruption();
+        distinguishesRejectedFromUnconfirmedPosts();
+        settlesOversizedResults();
         AtomicLong ticks = new AtomicLong();
         List<State> progress = new ArrayList<>();
         Update result = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
@@ -103,6 +112,123 @@ public final class SlackTaskSessionTest {
         check(ArcOrchestrator.plan("Look up my account password").lookupFallback == null,
                 "An ambiguous private lookup must not leave the phone");
         System.out.println("Slack task correlation tests passed");
+    }
+
+    private static void retriesTransientPollFailures() {
+        AtomicLong ticks = new AtomicLong();
+        Update result = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000, () -> {
+            if (ticks.get() == 0) throw new SocketTimeoutException();
+            if (ticks.get() == 3000) throw new SocketException("Connection reset");
+            if (ticks.get() == 6000) throw new IOException("Slack returned HTTP 503");
+            if (ticks.get() == 9000) throw new SlackTaskSession.ApiRejected("internal_error");
+            if (ticks.get() == 12000) throw new SlackTaskSession.RateLimit(5000);
+            check(ticks.get() == 17000, "Respect Retry-After before polling again");
+            return List.of(reply(PEER, ROOT, "ARC_RESULT " + ID + "\nObserved"));
+        }, body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false);
+        check(result.state == State.COMPLETED && "Observed".equals(result.detail), "A transient poll failure must not lose a later result");
+    }
+
+    private static void distinguishesUnreadableAndEmptyThreads() {
+        for (Cause expected : List.of(Cause.UNREADABLE_THREAD, Cause.NO_ACK)) {
+            AtomicLong ticks = new AtomicLong();
+            Update outcome = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 7000, () -> {
+                if (ticks.get() == 0 || expected == Cause.UNREADABLE_THREAD) throw new SocketTimeoutException();
+                return List.of();
+            }, body -> { throw new AssertionError(); }, update -> {}, () -> false);
+            check(outcome.cause == expected && ticks.get() == 7000, "Only a successful poll clears the unreadable-thread status");
+            if (expected == Cause.UNREADABLE_THREAD) {
+                check(outcome.state == State.FAILED && ROOT.equals(outcome.remoteId)
+                        && outcome.detail.contains("replies could not be read"), "Don't claim acceptance was missing when reads failed");
+            }
+        }
+        AtomicLong ticks = new AtomicLong();
+        Update limited = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 10_000, () -> {
+            check(ticks.get() == 0, "Don't read during a rate limit that outlasts the deadline");
+            throw new SlackTaskSession.RateLimit(60_000);
+        }, body -> { throw new AssertionError(); }, update -> {}, () -> false);
+        check(limited.cause == Cause.UNREADABLE_THREAD, "A skipped poll is not a successful empty read");
+
+        Update permanent = new SlackTaskSession(ticks::get, duration -> { throw new AssertionError("Don't retry a rejected poll"); })
+                .waitForReply(PEER, ROOT, ID, 30_000, () -> { throw new SlackTaskSession.ApiRejected("missing_scope"); },
+                        body -> { throw new AssertionError(); }, update -> {}, () -> false);
+        check(permanent.cause == Cause.UNREADABLE_THREAD, "An API rejection ends polling immediately");
+    }
+
+    private static void stopsPollingOnCancellationOrInterruption() {
+        AtomicLong ticks = new AtomicLong();
+        Update cancelled = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000, () -> {
+            check(ticks.get() == 0, "Cancellation wins over further retries");
+            throw new SlackTaskSession.RateLimit(60_000);
+        }, body -> { throw new AssertionError(); }, update -> {}, () -> ticks.get() >= 3000);
+        check(cancelled.state == State.CANCELLED && ticks.get() == 3000, "Cancellation does not wait out a rate limit");
+
+        try {
+            Update interrupted = new SlackTaskSession(ticks::get, ms -> { throw new InterruptedException(); })
+                    .waitForReply(PEER, ROOT, ID, 30_000, List::of, body -> { throw new AssertionError(); }, update -> {}, () -> false);
+            check(interrupted.state == State.CANCELLED && Thread.currentThread().isInterrupted(), "Interrupted wait stops and preserves interrupt");
+            Update alreadyInterrupted = new SlackTaskSession(ticks::get, ticks::addAndGet)
+                    .waitForReply(PEER, ROOT, ID, 30_000, () -> { throw new AssertionError("Don't poll when interrupted"); },
+                            body -> { throw new AssertionError(); }, update -> {}, () -> false);
+            check(alreadyInterrupted.state == State.CANCELLED, "Stop before any poll on an interrupted thread");
+        } finally {
+            Thread.interrupted();
+        }
+        try {
+            Update interrupted = new SlackTaskSession(ticks::get, ms -> { throw new AssertionError(); })
+                    .waitForReply(PEER, ROOT, ID, 30_000, () -> { throw new InterruptedException(); },
+                            body -> { throw new AssertionError(); }, update -> {}, () -> false);
+            check(interrupted.state == State.CANCELLED && Thread.currentThread().isInterrupted(), "An interrupted poll is not a temporary read failure");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private static void distinguishesRejectedFromUnconfirmedPosts() {
+        for (Update rejected : List.of(SlackTaskSession.failedSend(new SlackTaskSession.RateLimit(1000)),
+                SlackTaskSession.failedSend(new SlackTaskSession.ApiRejected("invalid_auth")),
+                SlackTaskSession.failedSend(new SlackTaskSession.ApiRejected("not_in_channel")),
+                SlackTaskSession.failedSend(new SlackTaskSession.ApiRejected("msg_too_long")))) {
+            check(rejected.state == State.FAILED && rejected.remoteId.isEmpty() && rejected.detail.contains("Nothing was sent"),
+                    "A definite Slack rejection is not an ambiguous delivery");
+        }
+        check(SlackTaskSession.failedSend(new SlackTaskSession.RateLimit(1000)).cause == Cause.RATE_LIMITED
+                && SlackTaskSession.failedSend(new SlackTaskSession.ApiRejected("invalid_auth")).cause == Cause.AUTH
+                && SlackTaskSession.failedSend(new SlackTaskSession.ApiRejected("not_in_channel")).cause == Cause.ACCESS
+                && SlackTaskSession.failedSend(new SlackTaskSession.ApiRejected("msg_too_long")).cause == Cause.SLACK_REJECTED,
+                "Report the appropriate cause without echoing Slack's error text");
+        for (Exception failure : List.of(new SocketTimeoutException(), new IllegalStateException("Unconfirmed Slack receipt"))) {
+            Update outcome = SlackTaskSession.failedSend(failure);
+            check(outcome.cause == Cause.UNCONFIRMED_DELIVERY && !outcome.detail.contains("Nothing was sent"),
+                    "A timeout or bad receipt doesn't prove the post was rejected");
+        }
+    }
+
+    private static void settlesOversizedResults() {
+        ArcOrchestrator.Job research = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, "Python", true);
+        String exact = "a".repeat(8192);
+        for (String text : List.of(exact, exact + " end")) {
+            Update outcome = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError("The result should end the wait"); })
+                    .waitForReply(PEER, ROOT, research.id, 30_000,
+                            () -> List.of(reply(PEER, ROOT, "ARC_RESULT " + research.id + "\n" + text)),
+                            body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, research);
+            check(outcome.state == State.COMPLETED && outcome.detail.length() == 8192, "Free text stays within the result limit");
+            check(text.equals(exact) ? outcome.detail.equals(text) : outcome.detail.endsWith("[Result truncated]"),
+                    "Only an oversized result is labelled truncated");
+        }
+        ArcOrchestrator.Job specs = new ArcOrchestrator.Job(ArcOrchestrator.Capability.LAPTOP_SPECS, "");
+        Update valid = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError(); })
+                .waitForReply(PEER, ROOT, specs.id, 30_000,
+                        () -> List.of(reply(PEER, ROOT, "ARC_RESULT " + specs.id + "\n{\"gpu\":\"AT&amp;T &amp;lt; &lt; &gt;\"}")),
+                        body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, specs);
+        check(valid.detail.equals("{\"gpu\":\"AT&T &lt; < >\"}"), "Structured results get exactly one decode before verification");
+        Update invalid = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError("Oversized evidence is not a timeout"); })
+                .waitForReply(PEER, ROOT, specs.id, 30_000, () -> List.of(reply(PEER, ROOT, "ARC_RESULT " + specs.id + "\n"
+                                + "{\"status\":\"laptop_specs\",\"cpu\":\"CPU\",\"gpu\":\"GPU\",\"ram_gib\":16,\"extra\":\"" + exact + "\"}")),
+                        body -> {
+                            check(body.isEmpty(), "Never verify oversized structured evidence, even if JSON could parse it");
+                            return Update.problem(State.FAILED, ROOT, "Unverified observation", Cause.INVALID_RESULT);
+                        }, update -> {}, () -> false, specs);
+        check(invalid.cause == Cause.INVALID_RESULT, "Use the verifier's normal failure status");
     }
 
     private static SlackTaskSession.Reply reply(String user, String root, String text) {

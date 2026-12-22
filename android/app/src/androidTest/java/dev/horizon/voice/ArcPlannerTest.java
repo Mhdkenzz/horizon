@@ -24,6 +24,7 @@ public final class ArcPlannerTest extends AndroidTestCase {
             assertTrue(policy.contains("Never claim sources agree without source-backed evidence"));
             if (requests.getAndIncrement() == 0) {
                 assertEquals(2, body.getJSONArray("tools").length());
+                assertTrue(body.getJSONObject("provider").getBoolean("require_parameters"));
                 return new JSONObject().put("role", "assistant").put("tool_calls", new JSONArray()
                         .put(call("boris", "boris_lookup", "{\"request\":\"best 1B model\"}"))
                         .put(call("hermes", "hermes_specs", "{}")));
@@ -45,6 +46,15 @@ public final class ArcPlannerTest extends AndroidTestCase {
                 : Update.problem(State.TIMED_OUT, "42.01", "No acknowledgment", Cause.NO_ACK), () -> false);
         assertEquals(2, requests.get());
         assertTrue(answer.contains("couldn't confirm"));
+    }
+
+    public void testPlannerWithoutToolsOmitsToolParameters() throws Exception {
+        ArcHarness.Planner planner = OpenRouterClient.planner(body -> {
+            assertFalse(body.has("tools"));
+            assertFalse(body.has("provider"));
+            return new JSONObject().put("content", "Direct answer.");
+        }, "test-model", "A question", null, Collections.emptySet(), "");
+        assertEquals("Direct answer.", planner.decide(Collections.emptyList()).answer);
     }
 
     public void testHardwareReplyRequiresTypedEvidence() {

@@ -13,6 +13,7 @@ public final class ArcHarnessTest {
     public static void main(String[] args) {
         modelCanCombineResearchAndSpecs();
         researchQueriesDiscardPlannerAddedWords();
+        researchQueriesKeepAuthorizedPunctuation();
         removedArcWebRouteIsRejected();
         answersWithoutToolsAndReusesSpecs();
         rejectsInventedToolsAndUnsafeForwarding();
@@ -59,6 +60,42 @@ public final class ArcHarnessTest {
                         && queries.get(0).contains("documentation") && !queries.get(0).contains("search")
                         && !queries.get(0).contains("homepage"),
                 "Only query words authorized by the current user turn may reach Boris");
+    }
+
+    private static void researchQueriesKeepAuthorizedPunctuation() {
+        check(queriesFor("When was Python 3.12 released?", "python 3.12 release date").equals(List.of("python 3.12")),
+                "Keep the version but don't send planner-added date wording");
+        check(queriesFor("Python 3.12 release date", "python 3.12 release date").equals(List.of("python 3.12 release date"))
+                && queriesFor("C++ popularity", "c++ popularity").equals(List.of("C++ popularity"))
+                && queriesFor("C++ and C# popularity", "C++ and C# popularity").equals(List.of("C++ and C# popularity"))
+                && queriesFor("AT&T bonds 3.5% APR", "at&t bonds 3.5% APR").equals(List.of("AT&T bonds 3.5% apr")),
+                "Keep original punctuated terms intact regardless of planner casing");
+        check(queriesFor("C and T, AT, 3 5, C+++ and Python", "C++ C# AT&T 3.5% Python").equals(List.of("python"))
+                && queriesFor("Python 3.12; C++", "3 12 C C#").isEmpty(),
+                "Don't construct new terms from fragments or accept part of a punctuated token");
+        check(queriesFor("C++ popularity and check my inbox", "C++ popularity").isEmpty()
+                && queriesFor("C++ popularity", "C++ popularity and my files").isEmpty()
+                && queriesFor("C++ and my&account", "C++ my&account").isEmpty()
+                && queriesFor("C++ popularity <@U12345678>", "C++ popularity <@U12345678>").isEmpty(),
+                "Private text and Slack markup remain blocked");
+
+        String request = "Look up " + queriesFor("C++ popularity", "C++ popularity").get(0);
+        ArcOrchestrator.Job research = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, request, true);
+        check(!SlackTaskSession.publicChannelAllows("selected", "selected", "", research)
+                && !SlackTaskSession.publicChannelAllows("selected", "selected", "other", research)
+                && SlackTaskSession.publicChannelAllows("selected", "selected", "selected", research),
+                "Punctuated research still needs expanded consent in the selected public channel");
+    }
+
+    private static List<String> queriesFor(String prompt, String input) {
+        List<String> queries = new ArrayList<>();
+        ArcHarness.run(prompt, Set.of(ArcHarness.Tool.BORIS_LOOKUP), results -> results.isEmpty()
+                        ? ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", input)) : ArcHarness.Step.answer("Done."),
+                (tool, approved) -> {
+                    queries.add(approved);
+                    return Update.of(State.COMPLETED, "Public answer");
+                }, () -> false);
+        return queries;
     }
 
     private static void removedArcWebRouteIsRejected() {

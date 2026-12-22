@@ -39,6 +39,7 @@ public final class WakeWordService extends Service {
     private static final int EVENT_NOTIFICATION_ID = 411;
     private static final int SAMPLE_RATE = 16000;
     private static final String TAG = "WakeWordService";
+    private static volatile boolean active;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -51,6 +52,8 @@ public final class WakeWordService extends Service {
     private boolean ttsFailed;
     private boolean greetingPending;
     private boolean greetingFinished;
+
+    static boolean isActive() { return active; }
 
     @Override public void onCreate() {
         super.onCreate();
@@ -72,6 +75,7 @@ public final class WakeWordService extends Service {
         if (ACTION_STOP.equals(action)) {
             getSharedPreferences("settings", MODE_PRIVATE).edit()
                     .putBoolean("wake_enabled", false).apply();
+            active = false;
             stopRequested = true;
             wakeCancelled = true;
             stopAudio();
@@ -82,7 +86,7 @@ public final class WakeWordService extends Service {
         }
         if (workerStarted) return START_NOT_STICKY;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            notifyFailure("Microphone permission is required to listen for Arc.");
+            failForegroundStart("Microphone permission is required to listen for Arc.");
             return START_NOT_STICKY;
         }
 
@@ -97,13 +101,12 @@ public final class WakeWordService extends Service {
             }
         } catch (RuntimeException error) {
             Log.e(TAG, "Could not start microphone foreground service", error);
-            notifyFailure("Android couldn't start Arc's microphone listener.");
+            failForegroundStart("Android couldn't start Arc's microphone listener.");
             return START_NOT_STICKY;
         }
 
         workerStarted = true;
-        getSharedPreferences("settings", MODE_PRIVATE).edit()
-                .putBoolean("wake_service_active", true).apply();
+        active = true;
         worker.execute(this::listenForArc);
         return START_NOT_STICKY;
     }
@@ -213,10 +216,27 @@ public final class WakeWordService extends Service {
         stopSelf();
     }
 
+    private void failForegroundStart(String message) {
+        // Fulfill startForegroundService's contract before stopping, without requesting the microphone type.
+        try {
+            Notification error = buildErrorNotification(message);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(LISTENING_NOTIFICATION_ID, error, ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(LISTENING_NOTIFICATION_ID, error, ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE);
+            } else {
+                startForeground(LISTENING_NOTIFICATION_ID, error);
+            }
+        } catch (RuntimeException error) {
+            Log.e(TAG, "Could not show wake-word start failure in the foreground", error);
+        }
+        notifyFailure(message);
+    }
+
     private void notifyFailure(String message) {
+        active = false;
         getSharedPreferences("settings", MODE_PRIVATE).edit()
-                .putBoolean("wake_enabled", false)
-                .putBoolean("wake_service_active", false).apply();
+                .putBoolean("wake_enabled", false).apply();
         NotificationManager notifications = getSystemService(NotificationManager.class);
         if (notifications != null && Build.VERSION.SDK_INT >= 26) {
             notifications.notify(EVENT_NOTIFICATION_ID, buildErrorNotification(message));
@@ -300,8 +320,7 @@ public final class WakeWordService extends Service {
         stopRequested = true;
         wakeCancelled = true;
         stopAudio();
-        getSharedPreferences("settings", MODE_PRIVATE).edit()
-                .putBoolean("wake_service_active", false).apply();
+        active = false;
         getSystemService(NotificationManager.class).cancel(LISTENING_NOTIFICATION_ID);
         worker.shutdownNow();
         if (tts != null) {

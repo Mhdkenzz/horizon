@@ -39,6 +39,8 @@ final class ArcOrchestrator {
         ACCESS("Check the channel, bot membership and Slack app scopes."),
         AUTH("Reconnect Arc's Slack bot in Settings."),
         CONNECTION("Check the connection before trying again."),
+        RATE_LIMITED("Wait for Slack's rate limit to reset before trying again."),
+        SLACK_REJECTED("Check why Slack rejected the task before retrying."),
         UNCONFIRMED_DELIVERY("Check Slack for the original task before retrying."),
         UNREADABLE_THREAD("Check the original Slack thread and Arc's read permissions."),
         NO_ACK("Check whether the expected agent received the original Slack task before retrying."),

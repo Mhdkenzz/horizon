@@ -179,6 +179,13 @@ final class ArcDelivery {
         return end < 0 ? null : text.substring(0, end + 2);
     }
 
+    static boolean isAgentReply(String text) {
+        for (String head : HEADS) {
+            if (text.startsWith(head + " ") || text.startsWith(head + "\n")) return true;
+        }
+        return false;
+    }
+
     // The head and its separator, if the text starts with one of Arc's result heads.
     private static String headOf(String text) {
         for (String head : HEADS) {
