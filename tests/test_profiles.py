@@ -24,7 +24,7 @@ def test_model_sizes_are_read_from_ollama_tags(model, size):
 def test_builtin_profiles_fit_the_kind_of_model():
     small = resolve_profile("ollama", "qwen3:4b-instruct")
     assert small.name == "ollama-small" and small.text_tool_calls and small.instructions == SMALL_MODEL_GUIDANCE
-    assert small.timeout == 900 and small.context_tokens == 16384 and small.output_tokens == 4096
+    assert small.timeout == 900 and small.context_tokens == 16384 and small.output_tokens == 2048
     assert resolve_profile("ollama", "qwen2.5-coder:32b").name == "ollama"
     assert not resolve_profile("ollama", "qwen2.5-coder:32b").instructions
     codex = resolve_profile("codex", "gpt-5")
@@ -78,8 +78,8 @@ def test_ollama_requests_use_the_profile_window():
 
     provider = Provider("ollama", model="mistral-large:123b", env={}, transport=httpx.MockTransport(handler))
     asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
-    assert bodies[0]["options"] == {"num_ctx": 16384, "num_predict": 4096}
-    assert provider.prompt_tokens == 16384 - 4096 and provider.get_profile()["model_profile"]["name"] == "ollama"
+    assert bodies[0]["options"] == {"num_ctx": 16384, "num_predict": 2048}
+    assert provider.prompt_tokens == 16384 - 2048 and provider.get_profile()["model_profile"]["name"] == "ollama"
 
 
 def test_openai_requests_use_the_profile_limits(tmp_path):
@@ -417,8 +417,8 @@ def test_profile_budgets_apply_under_user_budgets(tmp_path):
             budgets.append(runtime.ledger.inputs(run["id"])["config"]["budgets"])
         return budgets
     profiled, overridden, capped = asyncio.run(go())
-    assert profiled["seconds"] == 1800 and profiled["context_tokens"] == 12000 and (profiled["model_turns"], profiled["tool_calls"]) == (50, 40)
-    assert overridden["seconds"] == 30 and overridden["context_tokens"] == 12000
+    assert profiled["seconds"] == 1800 and profiled["context_tokens"] == 14000 and (profiled["model_turns"], profiled["tool_calls"]) == (50, 40)
+    assert overridden["seconds"] == 30 and overridden["context_tokens"] == 14000
     # A character cap the user set is not overridden by the profile's token window.
     assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 1800
 
@@ -572,7 +572,7 @@ def test_a_partial_budget_override_keeps_the_other_defaults(tmp_path):
     path.write_text(json.dumps([{"provider": "ollama", "budgets": {"coding": {"seconds": 60},
                                                                    "chat": {"model_turns": 5}}}]))
     profile = resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)})
-    assert profile.budgets == {"coding": {"context_tokens": 12000, "seconds": 60, "model_turns": 50, "tool_calls": 40},
+    assert profile.budgets == {"coding": {"context_tokens": 14000, "seconds": 60, "model_turns": 50, "tool_calls": 40},
                                "chat": {"seconds": 900, "model_turns": 5}}
 
 

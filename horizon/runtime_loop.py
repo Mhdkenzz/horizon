@@ -29,6 +29,7 @@ MAX_ASSISTANT_CHARS = 8_000
 
 
 MAX_CALLS_PER_RESPONSE = 16
+MAX_CUT_REPLIES = 2  # Times a coding run may go on after a reply hit the output limit.
 MAX_REJECTED_ONLY_TURNS = 2  # Turns given to a reply whose only calls were refused, to explain them.
 
 
@@ -311,6 +312,7 @@ class ConversationLoop:
         auto_checked = False
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
         repeats = _RepeatedCalls()
+        cut_replies = 0
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
             turn_messages = list(messages)
@@ -336,8 +338,15 @@ class ConversationLoop:
                 first_reply = False
             sent = await self._context(run_id, turn_messages, config, provider, schemas)
             repeats.visible = {item.get("tool_call_id") for item in sent if item.get("role") == "tool"}
-            response = await self._complete(run_id, provider, sent, schemas or None, config, "act", agent,
-                                            instructions_hash)
+            try:
+                response = await self._complete(run_id, provider, sent, schemas or None, config, "act", agent,
+                                                instructions_hash)
+            except ProviderLimit:  # Only the start of a tool call, or hidden reasoning, fit in the reply.
+                if not coding_run or cut_replies >= MAX_CUT_REPLIES:
+                    raise
+                cut_replies += 1
+                messages.append(self._cut_reply_notice(run_id, agent, cut_replies))
+                continue
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
             response_content = response.get("content")
@@ -400,6 +409,13 @@ class ConversationLoop:
             if tool_calls or truncated or refused:
                 # A plain reply is held until verification settles whether the run may complete.
                 self._publish_message(run_id, conversation_id, agent, recorded)
+            if coding_run and response.get("finish_reason") in {"length", "max_tokens"} and not refused and (
+                    cut_replies < MAX_CUT_REPLIES):
+                # Nothing in a cut reply ran. Its start is enough context, and all of it would crowd the window.
+                cut_replies += 1
+                messages.extend(({"role": "assistant", "content": response_content[:300] + " [cut off]"},
+                                 self._cut_reply_notice(run_id, agent, cut_replies)))
+                continue
             messages.append(assistant_message)
             if truncated or refused:
                 raise IncompleteRun("Provider refused the request" if refused else "Provider response was truncated")
@@ -595,6 +611,13 @@ class ConversationLoop:
                 self._settle_reply(run_id, conversation_id, agent, final_message, reason,
                                    unproven=await self._unproven(run_id, unverified))
                 return final_message["content"]
+
+
+    def _cut_reply_notice(self, run_id, agent, attempt):
+        self._event(run_id, "cut_reply", {"agent": agent, "attempt": attempt})
+        return {"role": "user", "content": (
+            "Your last reply was too long and was cut off, so nothing in it was done. Do not write it again. "
+            "Make one short tool call now. If you were writing a large edit, split it into smaller ones.")}
 
 
     async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,

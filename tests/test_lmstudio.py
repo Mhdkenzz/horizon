@@ -281,8 +281,8 @@ async def test_discovery_uses_valid_v0_model_types_without_falling_back(rows, ex
     (None, None, 8192, 2),
 ])
 async def test_context_metadata_preference_and_fallback(detail, listing, window, num_requests):
-    # A quarter of the window, between 1,024 and 4,096 tokens.
-    output = {2048: 1024, 4096: 1024, 8192: 2048, 12288: 3072, 32768: 4096}[window]
+    # A quarter of the window, between 1,024 and 2,048 tokens.
+    output = {2048: 1024, 4096: 1024, 8192: 2048, 12288: 2048, 32768: 2048}[window]
     model = "lab/test-model"
     detail_path = "/api/v0/models/lab%2Ftest-model"
 

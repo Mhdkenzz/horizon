@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from horizon.coding import ENV, CodingTools
+from horizon.providers import ProviderLimit
 from horizon.runtime_loop import _RepeatedCalls
 from horizon.runtime_tools import READ_FILE_CHARS, _file_page, _validate_arguments
 from test_ade import bubblewrap, use  # noqa: F401  (fixture)
@@ -133,3 +134,33 @@ def test_a_looping_model_sees_the_notice_in_a_run(tmp_path, repo, bubblewrap):  
     assert [item.get("repeated") for item in seen["results"][:3]] == [None, 2, 3]
     assert "content" in seen["results"][1] and "content" not in seen["results"][2]
     assert json.dumps(seen["results"][2]).count("nothing has changed") == 1
+
+
+# --- Cut replies ---
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_a_cut_reply_runs_nothing_and_the_model_may_go_on(tmp_path, repo, bubblewrap, empty):  # noqa: F811
+    def script(turn, ids, last):
+        if turn == 1:
+            if empty:
+                raise ProviderLimit("Provider reached its output limit without producing a final answer")
+            return {**use("replace_text", path="calc.py", before="return a - b", after="broken"),
+                    "content": "x" * 5000, "finish_reason": "length"}
+        return use("run_verification", criteria=[ids["Subtracts numbers"]]) if turn == 2 else None
+
+    seen, status, detail = _verify_run(tmp_path, repo, "a - b", script)
+    assert detail["run"]["status"] == "completed", detail["run"]
+    assert set(status.values()) == {"verified"}
+    assert not any(step["name"] == "replace_text" and step["status"] == "failed" for step in detail["steps"])
+
+
+def test_a_model_that_keeps_running_on_is_stopped(tmp_path, repo, bubblewrap):  # noqa: F811
+    turns = []
+
+    def script(turn, ids, last):
+        turns.append(turn)
+        return {"role": "assistant", "content": "and so on " * 50, "finish_reason": "length"}
+
+    _, _, detail = _verify_run(tmp_path, repo, "a - b", script)
+    assert detail["run"]["status"] == "incomplete" and "truncated" in detail["run"]["error"]
+    assert len(turns) == 3

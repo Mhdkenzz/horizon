@@ -30,8 +30,9 @@ SMALL_MODEL_GUIDANCE = (
 SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file",
                      "run_verification", "check_criterion", "load_skill")
 
-# A 4B model on a laptop GPU writes about 4 tokens a second, so one long reply can take most of 15 minutes.
-LOCAL_OUTPUT_TOKENS = 4096
+# A 4B model on a laptop GPU writes 3 to 5 tokens a second. A full reply has to finish within the reply limit, so
+# that a runaway one is cut off and answered with a notice, rather than ending the run as a timeout.
+LOCAL_OUTPUT_TOKENS = 2048
 LOCAL_REPLY_SECONDS = 900
 LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 50, "tool_calls": 40}}
 
@@ -90,7 +91,7 @@ def _builtin(provider: str, model: str) -> ModelProfile:
         profile = ModelProfile("ollama", timeout=LOCAL_REPLY_SECONDS, keep_alive="30m", context_tokens=16384,
                                output_tokens=LOCAL_OUTPUT_TOKENS, text_tool_calls=True,
                                budgets={**LOCAL_BUDGETS,
-                                        "coding": {**LOCAL_BUDGETS["coding"], "context_tokens": 12000}})
+                                        "coding": {**LOCAL_BUDGETS["coding"], "context_tokens": 14000}})
     elif provider == "lmstudio":
         profile = ModelProfile("lmstudio", text_tool_calls=True, budgets=LOCAL_BUDGETS)
     elif provider == "codex":
