@@ -39,6 +39,49 @@ AGENT_ROLES = (
 )
 
 
+class _RepeatedCalls:
+    """Tells a model when it repeats a call that cannot give anything new.
+
+    A small model can loop over the same two reads until its budget is gone. A repeat counts only while no edit
+    has landed since and the result is the same. The result is left out from the third time on, and only while
+    the model can still see an earlier copy."""
+
+    READS = frozenset({"list_files", "read_file", "search_code", "read_artifact"})
+    EDITS = frozenset({"replace_text", "write_file", "apply_patch"})
+
+    def __init__(self):
+        self.visible: set[Any] = set()  # Tool results in the prompt the model is answering.
+        self._seen: dict[str, dict[str, Any]] = {}
+
+    def note(self, name, args, result, call_id):
+        if not isinstance(result, dict):
+            return result
+        failed = bool(result.get("error"))
+        if name in MUTATING_TOOLS and not (name in self.EDITS and failed and not result.get("uncertain")):
+            self._seen.clear()  # The files may have changed, so any call can now give something new.
+            return result
+        if name not in self.READS and name not in self.EDITS:
+            return result
+        key = name + json.dumps(args, sort_keys=True, default=str)
+        facts = json.dumps({field: value for field, value in result.items() if field != "step_id"},
+                           sort_keys=True, default=str)
+        old = self._seen.get(key)
+        if old is None or old["facts"] != facts:
+            self._seen[key] = {"facts": facts, "count": 1, "call_id": call_id}
+            return result
+        old["count"] += 1
+        if failed:
+            advice = "This exact call already failed the same way. Read the error and send a different call"
+        else:
+            advice = ("You already made this exact call and nothing has changed since, so the result is the same. "
+                      "Do not make it again. Take the next step: edit a file, run the check, or answer")
+        note = {"repeated": old["count"], "advice": advice}
+        if old["count"] > 2 and not failed and old["call_id"] in self.visible:
+            return {**note, **({"step_id": result["step_id"]} if "step_id" in result else {})}
+        old["call_id"] = call_id
+        return {**note, **result}
+
+
 class IncompleteRun(Exception):
     pass
 
@@ -267,6 +310,7 @@ class ConversationLoop:
         denied = KNOWN_TOOLS - definitions.keys()  # Real tools this run may not use, so a call to one is refused.
         auto_checked = False
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
+        repeats = _RepeatedCalls()
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
             turn_messages = list(messages)
@@ -290,9 +334,10 @@ class ConversationLoop:
                     "skills": [{"id": item["id"], "name": item["title"], "description": item["description"]}
                                for item in page["skills"]]})
                 first_reply = False
-            response = await self._complete(run_id, provider,
-                                            await self._context(run_id, turn_messages, config, provider, schemas),
-                                            schemas or None, config, "act", agent, instructions_hash)
+            sent = await self._context(run_id, turn_messages, config, provider, schemas)
+            repeats.visible = {item.get("tool_call_id") for item in sent if item.get("role") == "tool"}
+            response = await self._complete(run_id, provider, sent, schemas or None, config, "act", agent,
+                                            instructions_hash)
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
             response_content = response.get("content")
@@ -436,7 +481,7 @@ class ConversationLoop:
                     else:
                         self._tool_uses[run_id] = used + 1
                         self._member_tool_uses[member_key] = member_used + 1
-                    args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
+                    args = _parse_tool_arguments(raw_arguments, 100_000 if name in {"apply_patch", "replace_text", "write_file"} else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
@@ -467,10 +512,11 @@ class ConversationLoop:
                         })
                         result = await self._tool(run_id, name, args, conversation_id, agent, toolbox, schemas,
                                                   denied_skills=denied_skills)
+                        result = repeats.note(name, args, result, call_id)
                         if name == "load_skill" and not result.get("error"):
                             skill_responses[call_id] = ({args["skill_id"]} if "skill_id" in args else
                                                         {item["id"] for item in result["skills"]})
-                output = _truncate_result(result)
+                output = _truncate_result(result, name)
                 tool_message = {"role": "tool", "tool_call_id": call_id,
                                 "content": json.dumps(output, ensure_ascii=False)}
                 if isinstance(name, str) and name:

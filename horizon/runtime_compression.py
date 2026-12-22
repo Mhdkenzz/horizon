@@ -164,7 +164,7 @@ def _envelope(item, expected):
 MAX_CONTEXT_CHARS = 24_000
 
 
-MAX_HISTORY_MESSAGES = 18
+MAX_HISTORY_MESSAGES = 48
 
 
 def _omit_tool_exchanges(messages, excluded):

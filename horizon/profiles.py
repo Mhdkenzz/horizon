@@ -16,21 +16,24 @@ from typing import Any, Mapping
 
 SMALL_MODEL_GUIDANCE = (
     "Work in small steps and make exactly one tool call per reply through the tool-calling interface. "
-    "For repository tasks: read the files the task names, change them with replace_text, run "
+    "For repository tasks: read the files the task names, change them with replace_text, or write_file for a "
+    "new file. When several files need the same change, read one and edit it before you read the next. "
+    "Do not repeat a call that already gave you its result. Then run "
     "run_verification with the ids of criteria that share one check; criteria bound to different checks "
     "need a separate run_verification call per check. A passing run_verification of a criterion's own check "
     "verifies that criterion by itself; call check_criterion with the step_id from the latest successful "
     "result only for criteria it does not report as verified, and verify again after any edit. "
     "Finish with a one-line summary and no tool call.")
 
-# The few coding tools a small model needs; every extra schema costs it context and turns.
-SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch",
+# The few coding tools a small model needs; every extra schema costs it context and turns. There is no
+# apply_patch: small models rarely write a valid diff, and resend the same broken one.
+SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file",
                      "run_verification", "check_criterion", "load_skill")
 
 # A 4B model on a laptop GPU writes about 4 tokens a second, so one long reply can take most of 15 minutes.
 LOCAL_OUTPUT_TOKENS = 4096
 LOCAL_REPLY_SECONDS = 900
-LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 40}}
+LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 50, "tool_calls": 40}}
 
 # Every tool name a run can expose; tools_allow may only name these.
 KNOWN_TOOLS = frozenset({

@@ -20,6 +20,7 @@ from .store import skill_gate_valid, skill_hash
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
+READ_FILE_CHARS = 8_000  # A longer file is returned in pages of whole lines.
 
 
 SKILL_PAGE_SIZE = 6
@@ -145,7 +146,8 @@ def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None
 def _validate_arguments(arguments, definition):
     properties = definition.get("properties", {})
     if definition.get("additionalProperties") is False and arguments.keys() - properties.keys():
-        return "Unexpected tool arguments"
+        extra = ", ".join(sorted(str(key)[:40] for key in arguments.keys() - properties.keys())[:5])
+        return f"Unexpected tool arguments: {extra}. Allowed: {', '.join(properties) or 'none'}"
     for key in definition.get("required", []):
         if key not in arguments:
             return f"Missing argument: {key}"
@@ -199,14 +201,14 @@ def _clip(value: str, cap: int) -> str:
     return value[:keep // 2] + f"...[{len(value) - keep} chars truncated]..." + value[len(value) - keep // 2:]
 
 
-def _truncate_result(result: Any) -> Any:
-    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A dict loses text from its large fields (stdout and
+def _truncate_result(result: Any, name: str | None = None) -> Any:
+    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A file page is already bounded when it is read. A dict loses text from its large fields (stdout and
     stderr each separately), never from its receipt fields such as step_id or verified_criteria."""
     try:
         encoded = json.dumps(result, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         encoded = json.dumps({"result": str(result)}, ensure_ascii=False)
-    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
+    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS or name == "read_file":
         return json.loads(encoded)
     try:
         value = json.loads(encoded)
@@ -240,6 +242,20 @@ def _truncate_result(result: Any) -> Any:
         return json.loads(encoded)
     except json.JSONDecodeError:
         return {"text": encoded}
+
+
+def _file_page(result):
+    """The lines of a file that fit in READ_FILE_CHARS, saying plainly when more follow."""
+    content = result["content"]
+    if len(content) <= READ_FILE_CHARS:
+        return result
+    page = content[:content.rindex("\n", 0, READ_FILE_CHARS) + 1]
+    first = result.get("start_line", 1)
+    following = first + page.count("\n")
+    total = result.get("total_lines") or len(content.splitlines())
+    return {**result, "content": page, "start_line": first, "total_lines": total, "artifact": True,
+            "note": f"These are lines {first} to {following - 1} of {total}. The file continues: call read_file "
+                    f"with start_line {following} for more"}
 
 
 class ToolDispatch:
@@ -606,12 +622,20 @@ class ToolDispatch:
             return {**result, "step_id": step}
         # Skills are already paged and permission-checked. Never create a generic artifact that
         # could be reopened after the underlying skill is revoked.
-        if name != "load_skill" and len(encode(result)) > 1800:
+        if name == "read_file" and isinstance(result.get("content"), str) and (
+                len(result["content"]) <= READ_FILE_CHARS or "\n" in result["content"][:READ_FILE_CHARS]):
+            receipt = _file_page(result)
+            self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
+                                    **({"artifact": result} if receipt is not result else {}))
+        elif name != "load_skill" and len(encode(result)) > 1800:
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
                 "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
             preview = result.get("content") or result.get("text") or result.get("stdout") or result.get("stderr") or encode(result)
             receipt.update(preview=preview[:1250], artifact=True)
+            if len(preview) > 1250:
+                receipt["note"] = (f"This is only the first 1250 of {len(preview)} characters. "
+                                   "Call read_artifact with this step_id for the rest")
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
         else:
             receipt = result
@@ -741,4 +765,7 @@ class ToolDispatch:
         if "tools_allow" in config:
             keep = set(config["tools_allow"])
             schemas = [item for item in schemas if item["function"]["name"] in keep]
+        if isinstance(toolbox, CodingTools) and any(item["function"]["name"] == "apply_patch" for item in schemas):
+            # A diff can already create a file, so only a model without apply_patch needs write_file here.
+            schemas = [item for item in schemas if item["function"]["name"] != "write_file"]
         return schemas

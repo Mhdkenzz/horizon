@@ -417,7 +417,7 @@ def test_profile_budgets_apply_under_user_budgets(tmp_path):
             budgets.append(runtime.ledger.inputs(run["id"])["config"]["budgets"])
         return budgets
     profiled, overridden, capped = asyncio.run(go())
-    assert profiled["seconds"] == 1800 and profiled["context_tokens"] == 12000 and profiled["model_turns"] == 40
+    assert profiled["seconds"] == 1800 and profiled["context_tokens"] == 12000 and (profiled["model_turns"], profiled["tool_calls"]) == (50, 40)
     assert overridden["seconds"] == 30 and overridden["context_tokens"] == 12000
     # A character cap the user set is not overridden by the profile's token window.
     assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 1800
@@ -572,7 +572,7 @@ def test_a_partial_budget_override_keeps_the_other_defaults(tmp_path):
     path.write_text(json.dumps([{"provider": "ollama", "budgets": {"coding": {"seconds": 60},
                                                                    "chat": {"model_turns": 5}}}]))
     profile = resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)})
-    assert profile.budgets == {"coding": {"context_tokens": 12000, "seconds": 60, "model_turns": 40},
+    assert profile.budgets == {"coding": {"context_tokens": 12000, "seconds": 60, "model_turns": 50, "tool_calls": 40},
                                "chat": {"seconds": 900, "model_turns": 5}}
 
 
