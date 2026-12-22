@@ -64,7 +64,7 @@ components:
 
 ## Overview
 
-Arc is one conversation. The avatar and name sit in the center of the header; the left menu opens Settings. No call button, bottom tabs, or agent picker. The chat is made of native Android Views.
+Arc is one conversation. The avatar and name sit in the center of the header; the left menu opens Settings. A coral waveform on the right starts voice chat. No bottom tabs or agent picker. The chat is made of native Android Views.
 
 ## Colors
 
@@ -80,7 +80,8 @@ Anchor the composer above the system bars and keyboard. Chat follows new message
 
 ## Components
 
-- The single composer action shows the microphone when empty and Send when there is a draft. Wake-word control lives under Settings → Voice.
+- The single composer action shows the microphone when empty and Send when there is a draft. Wake-word control and the voice picker live under Settings → Voice.
+- Voice chat covers the screen with a large Arc orb, one state line, a live caption and End voice chat. The orb follows the microphone while listening and Arc's own voice while speaking; tapping it interrupts.
 - Task status and Cancel appear only when needed. Use specific copy for listening, progress, errors, and results.
 - Press states use ripple and an 85–150ms scale response. Use short eased entrances for new bubbles, status, and Settings. Synchronize the composer with the IME where the platform supports it; honor Android's animation scale.
 

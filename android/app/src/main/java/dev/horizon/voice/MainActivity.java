@@ -25,8 +25,6 @@ import android.os.Looper;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
-import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Spannable;
@@ -65,7 +63,7 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public final class MainActivity extends Activity implements TextToSpeech.OnInitListener {
+public final class MainActivity extends Activity {
     private static final int REQUEST_AUDIO = 41;
     private static final int REQUEST_BLUETOOTH = 42;
     private static final int REQUEST_WAKE_PERMISSIONS = 43;
@@ -76,8 +74,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private SharedPreferences prefs;
     private SecretStore secrets;
     private ChatMemoryStore memory;
-    private TextToSpeech tts;
     private SpeechRecognizer speech;
+    private ArcVoice.Speech greeting;
+    private ArcVoice.Speech voiceSample;
     private TextView status;
     private TextView titleView;
     private ArcAvatarView avatar;
@@ -87,7 +86,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private boolean listening;
     private boolean thinkingWanted;
     private Object settingsBackCallback;
+    private Object voiceBackCallback;
     private Button settingsButton;
+    private Button voiceChatButton;
     private LinearLayout transcript;
     private LinearLayout page;
     private LinearLayout composer;
@@ -117,6 +118,20 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private Button sendButton;
     private Button micButton;
     private Button wakeWordButton;
+    private Button speakerButton;
+
+    // Voice chat: Arc listens, answers aloud and listens again until the user ends it.
+    private LinearLayout voicePanel;
+    private ArcAvatarView voiceOrb;
+    private TextView voiceState;
+    private TextView voiceCaption;
+    private boolean voiceChat;
+    private boolean voiceAwaitingReply;
+    private int voiceSilences;
+    // A quick answer never shows Cancel; a slow one does, even before any agent is involved.
+    private static final long SHOW_CANCEL_MS = 4000;
+    private final Runnable showCancel = this::updateTaskUi;
+    private final Runnable voiceListen = this::listenInVoiceChat;
 
     private boolean speechPermissionPending;
 
@@ -124,8 +139,6 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private boolean wakeReceiverRegistered;
     private boolean wakeSpeechPending;
     private boolean activityResumed;
-    private boolean ttsReady;
-    private boolean ttsFailed;
     private boolean bluetoothPermissionDenied;
     private AudioManager speechAudio;
     private int previousAudioMode;
@@ -134,6 +147,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         @Override public void onReceive(Context context, Intent intent) {
             updateTaskUi();
             restoreLatestConversation();
+            continueVoiceChat();
             if (!ArcTaskService.isActive()) resumeWakeWordIfEnabled();
         }
     };
@@ -172,9 +186,11 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         } catch (Exception error) {
             Toast.makeText(this, "Secure storage could not start.", Toast.LENGTH_LONG).show();
         }
-        tts = new TextToSpeech(this, this);
         buildUi();
-        handleWakeIntent(getIntent());
+        // A restored or relaunched-from-Recents screen carries the old wake intent; nobody just said "Arc".
+        if (saved == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            handleWakeIntent(getIntent());
+        }
     }
 
     private void buildUi() {
@@ -214,6 +230,12 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         FrameLayout.LayoutParams menuSize = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.START);
         menuSize.topMargin = dp(5);
         header.addView(settingsButton, menuSize);
+        voiceChatButton = iconButton("Start voice chat", R.drawable.ic_voice_chat, ui.primary);
+        voiceChatButton.setId(R.id.voice_chat_button);
+        voiceChatButton.setOnClickListener(v -> startVoiceChat());
+        FrameLayout.LayoutParams voiceSize = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
+        voiceSize.topMargin = dp(5);
+        header.addView(voiceChatButton, voiceSize);
         header.setMinimumHeight(dp(58));
         page.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
@@ -297,6 +319,13 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         setupContent.addView(save);
 
         setupContent.addView(section("Voice"));
+        speakerButton = button("");
+        speakerButton.setId(R.id.voice_speaker);
+        speakerButton.setOnClickListener(v -> chooseSpeaker());
+        updateSpeakerButton();
+        LinearLayout.LayoutParams speakerSize = new LinearLayout.LayoutParams(-1, -2);
+        speakerSize.bottomMargin = dp(9);
+        setupContent.addView(speakerButton, speakerSize);
         wakeWordButton = button("Wake word");
         wakeWordButton.setId(R.id.wake_word_toggle);
         wakeWordButton.setOnClickListener(v -> toggleWakeWord());
@@ -369,7 +398,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         cancelTask.setContentDescription("Cancel Arc task");
         cancelTask.setOnClickListener(v -> {
             cancelTask.setEnabled(false);
-            ArcTaskService.cancel(this);
+            if (ArcTaskService.speaking() != null) ArcTaskService.hush(this);
+            else ArcTaskService.cancel(this);
         });
         activityCard.addView(cancelTask, new LinearLayout.LayoutParams(-2, dp(48)));
         LinearLayout.LayoutParams cardSize = new LinearLayout.LayoutParams(-1, -2);
@@ -418,6 +448,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             if (actionId == EditorInfo.IME_ACTION_SEND) { submitQuestion(); return true; }
             return false;
         });
+        buildVoicePanel(root);
         if (Build.VERSION.SDK_INT >= 30) {
             Window window = getWindow();
             window.setDecorFitsSystemWindows(false);
@@ -428,6 +459,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 page.setPadding(dp(16) + bars.left, dp(8) + bars.top, dp(16) + bars.right,
                         dp(8) + Math.max(bars.bottom, ime.bottom));
+                voicePanel.setPadding(dp(24) + bars.left, dp(16) + bars.top, dp(24) + bars.right, dp(24) + bars.bottom);
                 if (atBottom) scrollToLatest(false);
                 return insets;
             });
@@ -438,6 +470,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                         dp(8) + insets.getSystemWindowInsetTop(),
                         dp(16) + insets.getSystemWindowInsetRight(),
                         dp(8) + insets.getSystemWindowInsetBottom());
+                voicePanel.setPadding(dp(24) + insets.getSystemWindowInsetLeft(), dp(16) + insets.getSystemWindowInsetTop(),
+                        dp(24) + insets.getSystemWindowInsetRight(), dp(24) + insets.getSystemWindowInsetBottom());
                 return insets;
             });
         }
@@ -551,6 +585,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
 
     private void updateTaskUi() {
         boolean busy = ArcTaskService.isActive();
+        boolean reading = ArcTaskService.speaking() != null;
         boolean follow = !conversationScroll.canScrollVertically(1);
         sendButton.setEnabled(!busy);
         micButton.setEnabled(!busy);
@@ -585,12 +620,20 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 ArcMotion.alpha(taskRows).spec(ArcMotion.GENTLE).to(1f);
             }
         }
+        boolean slow = busy && !running && !reading && ArcTaskService.elapsed() >= SHOW_CANCEL_MS;
+        canCancel |= slow;
+        if (reading || slow) taskRows.setText(reading ? "Reading aloud" : "Still working");
+        mainHandler.removeCallbacks(showCancel);
+        if (busy && !slow && !reading) mainHandler.postDelayed(showCancel, SHOW_CANCEL_MS);
+        cancelTask.setText(reading ? "Stop" : "Cancel");
+        cancelTask.setContentDescription(reading ? "Stop reading aloud" : "Cancel Arc task");
         activityCard.setPivotY(dp(48));
-        ArcMotion.show(activityCard, !settingsOpen && running, dp(10));
-        showThinking(busy && !running && !listening);
+        ArcMotion.show(activityCard, !settingsOpen && (running || reading || slow), dp(10));
+        showThinking(busy && !running && !reading && !listening);
         avatar.setState(listening ? ArcAvatarView.LISTENING
+                : reading ? ArcAvatarView.SPEAKING
                 : busy ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
-        cancelTask.setEnabled(canCancel);
+        cancelTask.setEnabled(canCancel || reading);
         setStatus(busy ? "" :
                 journal.getBoolean("in_flight", false) ? "Arc was interrupted. Check the laptop before retrying a desktop request."
                 : journal.getBoolean("service_failed", false) ? "Android couldn't start Arc's task. Please try again." : "Ready");
@@ -667,6 +710,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         ArcMotion.slideIn(open ? setupPanel : conversationArea, open);
         if (!open) ArcMotion.enterFrom(chatFooter, 0f, dp(18), 1f, ArcMotion.GENTLE, 40);
         avatar.setVisibility(open ? View.GONE : View.VISIBLE);
+        voiceChatButton.setVisibility(open ? View.GONE : View.VISIBLE);
         if (!open) ArcMotion.enterFrom(avatar, 0f, -dp(10), .6f, ArcMotion.BOUNCY, 0);
         ArcMotion.enterFrom(titleView, 0f, 0f, .9f, ArcMotion.BOUNCY, 0);
         titleView.setText(open ? "Settings" : "Arc");
@@ -679,6 +723,10 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     }
 
     @Override public void onBackPressed() {
+        if (voiceChat) {
+            endVoiceChat(true);
+            return;
+        }
         if (settingsOpen) {
             setSettingsOpen(false);
             return;
@@ -735,6 +783,21 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                 ArcReplyFormat.parse(content).text));
         // Android 13+ shows its own clipboard confirmation.
         if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
+    }
+
+    /** Android 13+ sends back gestures to registered callbacks instead of onBackPressed. */
+    private void updateVoiceBack(boolean open) {
+        if (Build.VERSION.SDK_INT < 33) return;
+        android.window.OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
+        if (open && voiceBackCallback == null) {
+            android.window.OnBackInvokedCallback callback = () -> endVoiceChat(true);
+            voiceBackCallback = callback;
+            dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+        } else if (!open && voiceBackCallback != null) {
+            dispatcher.unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) voiceBackCallback);
+            voiceBackCallback = null;
+        }
     }
 
     /** Predictive back on Android 14+: the settings page follows the back gesture before closing. */
@@ -1034,14 +1097,15 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         updateTaskUi();
         restoreLatestConversation();
         updateWakeWordButton();
-        if (ArcTaskService.isActive()) return;
+        continueVoiceChat();
+        if (ArcTaskService.isActive() || voiceChat) return;
         if (wakeSpeechPending) {
             wakeSpeechPending = false;
             startSpeechInput();
         } else if (prefs.getBoolean("wake_enabled", false)
                 && !prefs.getBoolean("wake_service_active", false)
                 && !wakeGreetingPending) {
-            startWakeWordService();
+            startWakeWordService(false);
         }
     }
 
@@ -1053,6 +1117,20 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             wakeReceiverRegistered = false;
         }
         super.onPause();
+    }
+
+    @Override protected void onStop() {
+        // The microphone never stays open behind another app. A reply already on its way is still read out.
+        if (voiceChat) endVoiceChat(false);
+        else if (speech != null) {
+            speech.destroy();
+            speech = null;
+            setListening(false);
+            releaseSpeechAudioRoute();
+            setStatus("");
+        }
+        ArcVoice.stop(voiceSample);
+        super.onStop();
     }
 
     private void handleWakeIntent(Intent intent) {
@@ -1075,21 +1153,11 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private void greetAndListen() {
         wakeGreetingPending = true;
         setStatus("Arc heard you. Say your request after the greeting.");
-        speakWakeGreetingWhenReady();
-    }
-
-    private void speakWakeGreetingWhenReady() {
-        if (!wakeGreetingPending) return;
-        if (ttsReady && tts != null) {
+        routeToBluetoothIfAvailable();
+        greeting = ArcVoice.speak(this, WakeWordPhrase.GREETING, () -> {
             wakeGreetingPending = false;
-            routeToBluetoothIfAvailable();
-            int result = tts.speak(WakeWordPhrase.GREETING, TextToSpeech.QUEUE_FLUSH,
-                    null, "horizon-wake-greeting");
-            if (result == TextToSpeech.ERROR) startSpeechInput();
-        } else if (ttsFailed) {
-            wakeGreetingPending = false;
-            listenAfterWakeGreeting();
-        }
+            if (!isDestroyed()) listenAfterWakeGreeting();
+        });
     }
 
     private void toggleWakeWord() {
@@ -1113,10 +1181,10 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             requestPermissions(missing.toArray(new String[0]), REQUEST_WAKE_PERMISSIONS);
             return;
         }
-        startWakeWordService();
+        startWakeWordService(true);
     }
 
-    private void startWakeWordService() {
+    private void startWakeWordService(boolean announce) {
         NotificationManager notifications = getSystemService(NotificationManager.class);
         if (notifications == null || !notifications.areNotificationsEnabled()) {
             prefs.edit().putBoolean("wake_enabled", false).apply();
@@ -1129,7 +1197,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             Intent start = new Intent(this, WakeWordService.class).setAction(WakeWordService.ACTION_START);
             startForegroundService(start);
             updateWakeWordButton();
-            setStatus("Listening locally for Arc. Use the notification to stop.");
+            if (announce) setStatus("Listening locally for Arc. Use the notification to stop.");
         } catch (RuntimeException error) {
             prefs.edit().putBoolean("wake_enabled", false).apply();
             updateWakeWordButton();
@@ -1138,7 +1206,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     }
 
     private void resumeWakeWordIfEnabled() {
-        if (ArcTaskService.isActive()) return;
+        if (ArcTaskService.isActive() || voiceChat) return;
         if (!prefs.getBoolean("wake_enabled", false)) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             prefs.edit().putBoolean("wake_enabled", false).apply();
@@ -1147,7 +1215,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             return;
         }
         if (!activityResumed && !prefs.getBoolean("wake_service_active", false)) return;
-        startWakeWordService();
+        startWakeWordService(false);
     }
 
     private void updateWakeWordButton() {
@@ -1191,12 +1259,15 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private void startSpeechInput() {
         if (ArcTaskService.isActive()) return;
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            releaseSpeechAudioRoute();
+            if (voiceChat) endVoiceChat(false);
             setStatus("Speech recognition is unavailable on this phone.");
             resumeWakeWordIfEnabled();
             return;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             speechPermissionPending = true;
+            releaseSpeechAudioRoute();
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_AUDIO);
             return;
         }
@@ -1205,7 +1276,10 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, REQUEST_BLUETOOTH);
             return;
         }
+        // The wake listener would hold the microphone and could fire on "Arc" in the middle of a request.
+        if (prefs.getBoolean("wake_enabled", false)) stopService(new Intent(this, WakeWordService.class));
         try {
+            if (voiceChat) showVoiceState(ArcAvatarView.LISTENING, "");
             routeToBluetoothIfAvailable();
             if (speech != null) { speech.destroy(); speech = null; }
             speech = SpeechRecognizer.createSpeechRecognizer(this);
@@ -1215,16 +1289,18 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                     setStatus("Listening…");
                 }
                 @Override public void onBeginningOfSpeech() { }
-                @Override public void onRmsChanged(float rmsdB) { avatar.setRms(rmsdB); }
+                @Override public void onRmsChanged(float rmsdB) { (voiceChat ? voiceOrb : avatar).setRms(rmsdB); }
                 @Override public void onBufferReceived(byte[] buffer) { }
                 @Override public void onEndOfSpeech() {
                     setListening(false);
                     avatar.setState(ArcAvatarView.THINKING);
+                    if (voiceChat) voiceOrb.setState(ArcAvatarView.THINKING);
                     setStatus("Thinking…");
                 }
                 @Override public void onError(int error) {
                     setListening(false);
                     releaseSpeechAudioRoute();
+                    if (voiceChat) { heardNothing(error); return; }
                     setStatus("Speech recognition stopped (" + error + "). Try again.");
                     resumeWakeWordIfEnabled();
                 }
@@ -1232,7 +1308,9 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                     setListening(false);
                     releaseSpeechAudioRoute();
                     List<String> values = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                    if (values != null && !values.isEmpty()) {
+                    if (voiceChat) {
+                        heard(values == null || values.isEmpty() ? "" : values.get(0).trim());
+                    } else if (values != null && !values.isEmpty()) {
                         questionField.setText(values.get(0));
                         submitQuestion();
                     } else {
@@ -1240,16 +1318,20 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
                         resumeWakeWordIfEnabled();
                     }
                 }
-                @Override public void onPartialResults(Bundle partialResults) { }
+                @Override public void onPartialResults(Bundle partial) {
+                    List<String> values = partial.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (voiceChat && values != null && !values.isEmpty()) voiceCaption.setText(values.get(0));
+                }
                 @Override public void onEvent(int eventType, Bundle params) { }
             });
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault());
-            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, voiceChat);
             speech.startListening(intent);
         } catch (Exception error) {
             releaseSpeechAudioRoute();
+            if (voiceChat) { restVoiceChat("The microphone didn't start. Tap to try again."); return; }
             setStatus("Could not start speech input: " + error.getMessage());
             resumeWakeWordIfEnabled();
         }
@@ -1291,7 +1373,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             boolean granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                     && (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     == PackageManager.PERMISSION_GRANTED);
-            if (granted) startWakeWordService();
+            if (granted) startWakeWordService(true);
             else setStatus("Microphone and notification permissions are needed for wake-word listening.");
             return;
         }
@@ -1310,8 +1392,193 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             startSpeechInput();
         } else if (requestCode == REQUEST_AUDIO) {
             speechPermissionPending = false;
+            if (voiceChat) endVoiceChat(false);
             setStatus("Microphone permission is needed for voice questions.");
         }
+    }
+
+    private void buildVoicePanel(FrameLayout root) {
+        voicePanel = new LinearLayout(this);
+        voicePanel.setId(R.id.voice_chat_panel);
+        voicePanel.setOrientation(LinearLayout.VERTICAL);
+        voicePanel.setGravity(Gravity.CENTER_HORIZONTAL);
+        voicePanel.setPadding(dp(24), dp(16), dp(24), dp(24));
+        voicePanel.setBackgroundColor(ui.surface);
+        voicePanel.setClickable(true);  // Touches must not reach the chat underneath.
+        voicePanel.setVisibility(View.GONE);
+
+        voicePanel.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
+        voiceOrb = new ArcAvatarView(this);
+        voiceOrb.setId(R.id.voice_chat_orb);
+        voiceOrb.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        voiceOrb.setOnClickListener(v -> tapVoiceOrb());
+        int orb = dp(getResources().getConfiguration().screenHeightDp < 480 ? 120 : 240);
+        voicePanel.addView(voiceOrb, new LinearLayout.LayoutParams(orb, orb));
+        voiceState = new TextView(this);
+        voiceState.setTextColor(ui.primary);
+        voiceState.setTextSize(15);
+        voiceState.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams stateSize = new LinearLayout.LayoutParams(-1, -2);
+        stateSize.topMargin = dp(12);
+        voicePanel.addView(voiceState, stateSize);
+        voiceCaption = new TextView(this);
+        voiceCaption.setTextColor(ui.onSurface);
+        voiceCaption.setTextSize(20);
+        voiceCaption.setLineSpacing(dp(4), 1f);
+        voiceCaption.setGravity(Gravity.CENTER_HORIZONTAL);
+        voiceCaption.setMaxLines(6);
+        voiceCaption.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams captionSize = new LinearLayout.LayoutParams(-1, 0, 1);
+        captionSize.topMargin = dp(16);
+        voicePanel.addView(voiceCaption, captionSize);
+        Button end = button("End voice chat");
+        end.setId(R.id.voice_chat_end);
+        end.setOnClickListener(v -> endVoiceChat(true));
+        LinearLayout.LayoutParams endSize = new LinearLayout.LayoutParams(-2, dp(52));
+        endSize.topMargin = dp(12);
+        voicePanel.addView(end, endSize);
+        root.addView(voicePanel, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void startVoiceChat() {
+        if (voiceChat) return;
+        if (ArcTaskService.isActive() && ArcTaskService.speaking() == null) {
+            setStatus("Arc is still working on your last message.");
+            return;
+        }
+        voiceChat = true;
+        voiceSilences = 0;
+        voiceAwaitingReply = false;
+        android.view.inputmethod.InputMethodManager keyboard =
+                getSystemService(android.view.inputmethod.InputMethodManager.class);
+        if (keyboard != null) keyboard.hideSoftInputFromWindow(page.getWindowToken(), 0);
+        page.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Rotating would recreate the screen mid-conversation.
+        setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+        updateVoiceBack(true);
+        voicePanel.setVisibility(View.VISIBLE);
+        ArcMotion.enterFrom(voiceOrb, 0f, dp(24), .5f, ArcMotion.BOUNCY, 0);
+        showVoiceState(ArcAvatarView.IDLE, "");
+        ArcVoice.preload(this);
+        if (ArcTaskService.isActive()) {
+            // Arc is reading the last reply: stop it, then listen once the turn has closed.
+            voiceAwaitingReply = true;
+            ArcTaskService.hush(this);
+        } else listenInVoiceChat();
+    }
+
+    private void endVoiceChat(boolean silence) {
+        if (!voiceChat) return;
+        voiceChat = false;
+        voiceAwaitingReply = false;
+        mainHandler.removeCallbacks(voiceListen);
+        if (speech != null) { speech.destroy(); speech = null; }
+        setListening(false);
+        releaseSpeechAudioRoute();
+        if (silence) ArcTaskService.hush(this);
+        updateVoiceBack(false);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        page.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        voicePanel.setVisibility(View.GONE);
+        updateTaskUi();
+        scrollToLatest(false);
+        resumeWakeWordIfEnabled();
+    }
+
+    private void listenInVoiceChat() {
+        mainHandler.removeCallbacks(voiceListen);
+        if (!voiceChat || ArcTaskService.isActive()) return;
+        ArcVoice.preload(this);
+        startSpeechInput();
+    }
+
+    /** Follows the turn: shows what Arc is saying, then opens the microphone when it has finished. */
+    private void continueVoiceChat() {
+        if (!voiceChat || !voiceAwaitingReply) return;
+        String sentence = ArcTaskService.speaking();
+        if (sentence != null && !sentence.isEmpty()) showVoiceState(ArcAvatarView.SPEAKING, sentence);
+        if (ArcTaskService.isActive() || !activityResumed) return;
+        voiceAwaitingReply = false;
+        listenInVoiceChat();
+    }
+
+    private void heard(String text) {
+        if (text.isEmpty()) { heardNothing(SpeechRecognizer.ERROR_NO_MATCH); return; }
+        voiceSilences = 0;
+        if (ArcVoiceChat.endsChat(text)) { endVoiceChat(true); return; }
+        showVoiceState(ArcAvatarView.THINKING, text);
+        if (!ArcTaskService.submit(this, text, true)) {
+            restVoiceChat("Arc couldn't start. Tap to try again.");
+            return;
+        }
+        voiceAwaitingReply = true;
+        updateTaskUi();
+    }
+
+    private void heardNothing(int error) {
+        if (error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                || error == SpeechRecognizer.ERROR_SERVER) {
+            restVoiceChat("Speech recognition can't connect. Tap to try again.");
+        } else if (++voiceSilences >= ArcVoiceChat.MAX_SILENT) {
+            restVoiceChat("Tap when you want to talk");
+        } else {
+            // The recognizer reports busy if it is reopened inside its own callback.
+            mainHandler.postDelayed(voiceListen, 250);
+        }
+    }
+
+    private void restVoiceChat(String message) {
+        voiceSilences = 0;
+        showVoiceState(ArcAvatarView.IDLE, "");
+        voiceState.setText(message);
+        voiceOrb.setContentDescription(message);
+    }
+
+    private void tapVoiceOrb() {
+        ArcMotion.tickHaptic(voiceOrb);
+        if (ArcTaskService.speaking() != null) ArcTaskService.hush(this);
+        else if (ArcTaskService.isActive()) {
+            // Drop this question: stop at the next step, and don't read the outcome aloud.
+            voiceState.setText("Stopping");
+            ArcTaskService.hush(this);
+            ArcTaskService.cancel(this);
+        } else if (!listening) listenInVoiceChat();
+    }
+
+    private void showVoiceState(int state, String caption) {
+        voiceOrb.setState(state);
+        String label = state == ArcAvatarView.LISTENING ? "Listening"
+                : state == ArcAvatarView.THINKING ? "Thinking. Tap to cancel"
+                : state == ArcAvatarView.SPEAKING ? "Tap to interrupt" : "";
+        voiceState.setText(label);
+        voiceOrb.setContentDescription(label.isEmpty() ? "Arc" : label);
+        voiceCaption.setText(caption);
+    }
+
+    private void updateSpeakerButton() {
+        speakerButton.setText("Arc's voice: " + ArcVoice.NAMES[ArcVoice.speaker(this)]);
+    }
+
+    /** Tapping a name plays it, so the voice is chosen by ear. */
+    private void chooseSpeaker() {
+        int[] picked = {ArcVoice.speaker(this)};
+        new android.app.AlertDialog.Builder(this).setTitle("Arc's voice")
+                .setSingleChoiceItems(ArcVoice.NAMES, picked[0], (dialog, which) -> {
+                    picked[0] = which;
+                    if (ArcTaskService.isActive()) return;
+                    voiceSample = ArcVoice.speak(this, "Hi, I'm " + ArcVoice.NAMES[which]
+                            + ". This is how I'll sound when we talk.", which, () -> { });
+                })
+                .setPositiveButton("Use this voice", (dialog, which) -> {
+                    ArcVoice.setSpeaker(this, picked[0]);
+                    updateSpeakerButton();
+                    if (prefs.getBoolean("wake_enabled", false)) ArcVoice.prepareGreeting(this);
+                })
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener(dialog -> ArcVoice.stop(voiceSample))
+                .show();
     }
 
     private void setStatus(String value) {
@@ -1351,39 +1618,16 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         final int error = 0xffffb4ab;
     }
 
-    @Override public void onInit(int result) {
-        if (result == TextToSpeech.SUCCESS && tts != null) {
-            ttsReady = true;
-            tts.setLanguage(Locale.getDefault());
-            tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                @Override public void onStart(String utteranceId) { }
-                @Override public void onDone(String utteranceId) {
-                    mainHandler.post(() -> {
-                        if ("horizon-wake-greeting".equals(utteranceId)) startSpeechInput();
-                    });
-                }
-                @Override public void onError(String utteranceId) {
-                    mainHandler.post(() -> {
-                        if ("horizon-wake-greeting".equals(utteranceId)) startSpeechInput();
-                    });
-                }
-            });
-            speakWakeGreetingWhenReady();
-        } else {
-            ttsFailed = true;
-            speakWakeGreetingWhenReady();
-        }
-    }
-
     @Override protected void onDestroy() {
         if (wakeReceiverRegistered) {
             unregisterReceiver(wakeWordReceiver);
             unregisterReceiver(taskReceiver);
             wakeReceiverRegistered = false;
         }
+        mainHandler.removeCallbacksAndMessages(null);
         if (speech != null) speech.destroy();
         releaseSpeechAudioRoute();
-        if (tts != null) { tts.stop(); tts.shutdown(); }
+        ArcVoice.stop(greeting);
         worker.shutdownNow();
         if (memory != null) memory.close();
         super.onDestroy();

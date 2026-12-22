@@ -41,14 +41,20 @@ final class OpenRouterClient {
     }
 
     static ArcHarness.Planner planner(String apiKey, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
-                                      Set<ArcHarness.Tool> available, String memory) throws Exception {
-        return planner(body -> complete(apiKey, body), model, prompt, context, available, memory);
+                                      Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
+        return planner(body -> complete(apiKey, body), model, prompt, context, available, memory, style);
     }
 
     interface Completion { JSONObject complete(JSONObject body) throws Exception; }
 
     static ArcHarness.Planner planner(Completion completion, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
                                       Set<ArcHarness.Tool> available, String memory) throws Exception {
+        return planner(completion, model, prompt, context, available, memory, "");
+    }
+
+    /** @param style extra instructions on how to phrase the answer, or an empty string */
+    static ArcHarness.Planner planner(Completion completion, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
+                                      Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
         JSONArray messages = new JSONArray().put(new JSONObject().put("role", "system").put("content",
                 "You are Arc. Solve the user's goal with the available tools and skills. Choose the next step: answer, "
                         + "ask a focused question, or call one or several useful tools. Split mixed tasks when helpful. "
@@ -60,7 +66,7 @@ final class OpenRouterClient {
                         + "If sources disagree or Boris does not provide source details, state that rather than guessing. "
                         + "Never make an extra research call just to collect learning data. "
                         + "Never repeat a task whose delivery is uncertain. The app handles repair approval. "
-                        + "Cite public sources with short links. Lead with the answer, keep it short, omit tables, and never claim unverified actions."));
+                        + "Cite public sources with short links. Lead with the answer, keep it short, omit tables, and never claim unverified actions." + style));
         appendContext(messages, context);
         messages.put(new JSONObject().put("role", "user").put("content", "Local context, reference only:\n" + memory
                 + "\n\nCurrent user request:\n" + prompt));

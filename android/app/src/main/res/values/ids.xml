@@ -18,4 +18,9 @@
     <item name="jump_to_latest" type="id" />
     <item name="arc_avatar" type="id" />
     <item name="thinking_indicator" type="id" />
+    <item name="voice_chat_button" type="id" />
+    <item name="voice_chat_panel" type="id" />
+    <item name="voice_chat_orb" type="id" />
+    <item name="voice_chat_end" type="id" />
+    <item name="voice_speaker" type="id" />
 </resources>

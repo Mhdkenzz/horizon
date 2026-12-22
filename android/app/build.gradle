@@ -2,6 +2,60 @@ plugins {
     id 'com.android.application'
 }
 
+/** Arc's speaking voice. It is too large for git, so the build downloads it once and checks its hash. */
+abstract class FetchVoiceModel extends DefaultTask {
+    static final String NAME = 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11'
+    static final String SHA256 = '82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427'
+
+    // Outside build/, so a clean build doesn't download it again.
+    @Internal abstract RegularFileProperty getArchive()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+    @Input String getSha256() { SHA256 }
+    @Inject abstract ArchiveOperations getArchives()
+    @Inject abstract FileSystemOperations getFiles()
+
+    static String hash(File file) {
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        file.eachByte(1 << 16) { bytes, count -> digest.update(bytes, 0, count) }
+        digest.digest().encodeHex().toString()
+    }
+
+    @TaskAction void fetch() {
+        File saved = archive.get().asFile
+        if (!saved.exists() || hash(saved) != SHA256) {
+            logger.lifecycle('Downloading the Arc voice model (123 MB, once)')
+            saved.parentFile.mkdirs()
+            File partial = new File(saved.path + '.part')
+            new URL("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/${NAME}.tar.bz2").withInputStream { input ->
+                partial.withOutputStream { it << input }
+            }
+            if (hash(partial) != SHA256) {
+                partial.delete()
+                throw new GradleException('The voice model download does not match its expected hash.')
+            }
+            java.nio.file.Files.move(partial.toPath(), saved.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        files.sync {
+            from(archives.tarTree(archives.bzip2(saved))) {
+                include '*/*.onnx', '*/*.bin', '*/tts.json', '*/LICENSE'
+                eachFile { it.path = "voice/${it.name}" }
+                includeEmptyDirs = false
+            }
+            into outputDirectory
+        }
+    }
+}
+
+def fetchVoiceModel = tasks.register('fetchVoiceModel', FetchVoiceModel) {
+    archive = rootProject.layout.projectDirectory.file(".gradle/voice/${FetchVoiceModel.NAME}.tar.bz2")
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.assets.addGeneratedSourceDirectory(fetchVoiceModel) { it.outputDirectory }
+    }
+}
+
 android {
     namespace 'dev.horizon.voice'
     compileSdk 36
@@ -10,14 +64,17 @@ android {
         applicationId 'dev.horizon.voice'
         minSdk 26
         targetSdk 35
-        versionCode 12
-        versionName '0.6.6'
+        versionCode 13
+        versionName '0.7.0'
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
         ndk {
             abiFilters 'arm64-v8a'
             if (project.hasProperty('arcEmulator')) abiFilters 'x86_64'
         }
     }
+
+    // Model weights barely compress, and stored files load faster.
+    androidResources { noCompress += ['onnx', 'bin'] }
 }
 
 dependencies {

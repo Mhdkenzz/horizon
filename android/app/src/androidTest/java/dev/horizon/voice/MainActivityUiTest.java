@@ -79,6 +79,16 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertFalse(send.isShown());
     }
 
+    public void testVoiceChatStartsFromTheHeaderAndVoicesFromSettings() {
+        Button start = activity.findViewById(R.id.voice_chat_button);
+        assertEquals("Start voice chat", start.getContentDescription());
+        assertTrue(start.isShown());
+        assertFalse(activity.findViewById(R.id.voice_chat_panel).isShown());
+        getInstrumentation().runOnMainSync(activity.findViewById(R.id.setup_toggle)::performClick);
+        assertFalse(start.isShown());
+        assertTrue(activity.findViewById(R.id.voice_speaker).isShown());
+    }
+
     public void testSettingsOnlyOfferSlackForAgentHandoffs() throws Exception {
         Button toggle = activity.findViewById(R.id.setup_toggle);
         getInstrumentation().runOnMainSync(toggle::performClick);
@@ -105,8 +115,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
                 for (ChatMemoryStore.Message message : memory.getArcMessages()) {
                     if (request.equals(message.getContent())) turnId = message.getTurnId();
                     if (message.getTurnId().equals(turnId) && "assistant".equals(message.getRole())) {
-                        assertTrue(message.getContent().contains("Gmail wasn't checked"));
-                        assertTrue(message.getContent().contains("Outlook wasn't checked"));
+                        assertTrue(message.getContent().contains("Nothing was sent"));
                         return;
                     }
                 }
