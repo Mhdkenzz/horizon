@@ -29,7 +29,7 @@ horizon eval run --suite hard --target codex:YOUR_MODEL --repeat 3 --output hard
 horizon skills gate SKILL --suite hard --tags hard --target codex:YOUR_MODEL
 ```
 
-`skills gate` looks for `easy` tasks unless told otherwise, and `hard` has none, so pass `--tags hard` or a family. Suites are never mixed in one report, so `core` scores stay comparable.
+`hard` has no `easy` tasks, which `skills gate` looks for by default, so pass `--tags hard` or a family. `eval run` runs one suite at a time, so `core` scores stay comparable. [Skill tests](#testing-skills) use both.
 
 ## What the report measures
 
