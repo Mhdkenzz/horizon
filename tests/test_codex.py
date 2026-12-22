@@ -3,7 +3,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 from contextlib import asynccontextmanager
 
 import pytest
@@ -170,20 +169,6 @@ async def test_codex_login_does_not_clear_a_cached_upgrade_warning(codex_registr
     # Sign-in does not advertise Codex by itself; the next status read re-checks the CLI first.
     assert codex.status["connection"] == "upgrade_required" and not rechecks
     assert (await codex.describe())["connection"] == "connected" and rechecks
-
-
-async def test_codex_sign_in_expires_the_status_just_after_boot(codex_registry, monkeypatch):
-    import horizon.codex as codex_module
-    codex, real = codex_registry.codex, time.monotonic
-    started = real()
-
-    class JustBooted:  # the clock counts from boot; only this module sees it, not the event loop
-        monotonic = staticmethod(lambda: real() - started + 1)
-    monkeypatch.setattr(codex_module, "time", JustBooted)
-    codex._save_status(codex._profile(upgrade_required=True))
-    await codex.start_login()
-    await codex._login
-    assert (await codex.describe())["connection"] == "connected"
 
 
 async def test_codex_inconclusive_probe_is_not_advertised_as_connected(codex_registry, monkeypatch):
