@@ -2,15 +2,21 @@ package dev.horizon.voice;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Shader;
 import android.os.SystemClock;
 import android.text.Layout;
+import android.text.format.DateUtils;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /** Small custom views behind Arc's chat motion. */
@@ -47,6 +53,74 @@ final class ArcWidgets {
                 canvas.drawCircle(cx + (i - 1) * spacing, cy - lift * 5f * density, radius * (1f + .15f * lift), dot);
             }
             if (animated && isShown()) postInvalidateOnAnimation();
+        }
+    }
+
+    /** "Today 9:35 PM", or the day for older messages. */
+    static String when(Context context, long time) {
+        String clock = DateUtils.formatDateTime(context, time, DateUtils.FORMAT_SHOW_TIME);
+        String day = DateUtils.isToday(time) ? "Today" : DateUtils.isToday(time + DateUtils.DAY_IN_MILLIS) ? "Yesterday"
+                : DateUtils.formatDateTime(context, time, DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_ABBREV_ALL);
+        return day + " " + clock;
+    }
+
+    /** The step Arc is on. The icon swaps with a spring and light sweeps across the words while it runs. */
+    static final class StepPill extends LinearLayout {
+        private final ImageView icon;
+        private final TextView label;
+        private final Matrix slide = new Matrix();
+        private final int dim, bright;
+        private LinearGradient sweep;
+        private int shown;
+
+        StepPill(Context context, int dim, int bright) {
+            super(context);
+            this.dim = dim;
+            this.bright = bright;
+            float density = context.getResources().getDisplayMetrics().density;
+            setGravity(Gravity.CENTER_VERTICAL);
+            setMinimumHeight((int) (44 * density));
+            setPadding((int) (14 * density), 0, (int) (18 * density), 0);
+            setWillNotDraw(false);
+            icon = new ImageView(context);
+            icon.setColorFilter(dim);
+            LayoutParams size = new LayoutParams((int) (20 * density), (int) (20 * density));
+            size.setMarginEnd((int) (9 * density));
+            addView(icon, size);
+            label = new TextView(context);
+            label.setTextSize(15);
+            label.setTextColor(dim);
+            label.setSingleLine(true);
+            addView(label);
+        }
+
+        void show(String step, int iconRes) {
+            if (step.contentEquals(label.getText())) return;
+            boolean swap = isShown();
+            label.setText(step);
+            float width = label.getPaint().measureText(step);
+            sweep = new LinearGradient(-width / 2f, 0, width / 2f, 0, new int[]{dim, bright, dim}, null, Shader.TileMode.CLAMP);
+            if (shown != iconRes) icon.setImageResource(iconRes);
+            shown = iconRes;
+            if (!swap) return;
+            ArcMotion.popIn(icon, true);
+            label.setAlpha(.2f);
+            ArcMotion.alpha(label).spec(ArcMotion.GENTLE).to(1f);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (sweep == null || !ArcMotion.enabled() || !isShown()) {
+                label.getPaint().setShader(null);
+                return;
+            }
+            float width = label.getWidth();
+            float at = SystemClock.uptimeMillis() % 1800 / 1800f;
+            slide.setTranslate(-width * .5f + at * width * 2f, 0);
+            sweep.setLocalMatrix(slide);
+            label.getPaint().setShader(sweep);
+            label.invalidate();
+            postInvalidateOnAnimation();
         }
     }
 

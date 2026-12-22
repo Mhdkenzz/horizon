@@ -67,7 +67,7 @@ final class DesktopResult {
             if (job.capability == ArcOrchestrator.Capability.DESKTOP_APP && "app_visible".equals(status)) {
                 String app = label(result, "app");
                 if (app.equalsIgnoreCase(ArcDelegationSkills.appName(job.request))) {
-                    return new Update(State.COMPLETED, remoteId, "Hermes rechecked: " + app + " is open on the laptop.");
+                    return new Update(State.COMPLETED, remoteId, app + " is open on the laptop.");
                 }
             }
             if (job.capability == ArcOrchestrator.Capability.DESKTOP_STATUS && "apps_observed".equals(status)) {
@@ -80,7 +80,7 @@ final class DesktopResult {
                     list.append(label(new JSONObject().put("app", apps.get(i)), "app"));
                 }
                 return new Update(State.COMPLETED, remoteId, apps.length() == 0
-                        ? "Hermes checked: no open app windows." : "Open on the laptop: " + list + ".");
+                        ? "Nothing's open on the laptop right now." : "Open on the laptop: " + list + ".");
             }
             if (job.capability == ArcOrchestrator.Capability.DESKTOP_STATUS && "app_checked".equals(status)) {
                 String app = ArcDelegationSkills.statusApp(job.request);
@@ -105,9 +105,9 @@ final class DesktopResult {
             }
             if (capability == ArcOrchestrator.Capability.LAPTOP_HEALTH && "laptop_health".equals(result.optString("status"))
                     && Boolean.TRUE.equals(result.opt("reachable"))) {
-                return new Update(State.COMPLETED, remoteId, "Hermes reached the laptop now. " + (result.has("cpu_c")
-                        ? "Reported CPU temperature: " + number(result, "cpu_c", -20, 150) + " °C."
-                        : "No reliable CPU temperature reading was available."));
+                return new Update(State.COMPLETED, remoteId, "The laptop's on and reachable. " + (result.has("cpu_c")
+                        ? "The CPU is at " + number(result, "cpu_c", -20, 150) + " °C."
+                        : "I couldn't get a reliable CPU temperature."));
             }
         } catch (Exception invalid) { /* Don't guess from a malformed observation. */ }
         return Update.problem(State.FAILED, remoteId, "Hermes did not return a verified laptop observation.", Cause.INVALID_RESULT);

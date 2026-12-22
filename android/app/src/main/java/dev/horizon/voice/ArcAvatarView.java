@@ -6,12 +6,12 @@ import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
-import android.graphics.SweepGradient;
 import android.os.SystemClock;
 import android.view.View;
 
 /**
- * Arc's face: a warm orb with a comet arc orbiting it and two eyes that blink and look around.
+ * Arc's face: a warm orb with a comet arc orbiting it and two eyes that blink and look around. While Arc thinks,
+ * the arc keeps changing shape (clover, ripple, tilted orbit), and each kind of step holds a shape of its own.
  * It redraws every frame only while listening, thinking, speaking or settling after a change; at rest it
  * is static apart from an occasional blink, so it costs nothing on an idle 120 Hz screen.
  */
@@ -20,6 +20,13 @@ final class ArcAvatarView extends View {
     static final int LISTENING = 1;
     static final int THINKING = 2;
     static final int SPEAKING = 3;
+
+    /** What the arc does while thinking: wander through every shape, or stay with one. */
+    static final int FREE = 0, CLOVER = 1, RIPPLE = 2, ORBIT = 3;
+    // How far each shape pushes the arc out in 3 and 7 lobes, and how far it tips over into an orbit.
+    private static final float[][] SHAPES = {{0f, 0f, 0f}, {.17f, 0f, 0f}, {0f, .075f, 0f}, {0f, 0f, 1f}, {.09f, .045f, .35f}};
+    private static final long SHAPE_MS = 1500;
+    private static final int STEPS = 72;
 
     private static final long IDLE_SETTLE_MS = 6000;
 
@@ -33,6 +40,8 @@ final class ArcAvatarView extends View {
     private final RectF eyeBounds = new RectF();
 
     private int state = IDLE;
+    private int shape = FREE;
+    private float lobes, ripple, tilt;
     private float levelTarget;
     private float level;
     private float energy;
@@ -63,6 +72,8 @@ final class ArcAvatarView extends View {
     }
 
     int state() { return state; }
+
+    void setShape(int next) { shape = next; }
 
     /** Microphone level from the speech recognizer's RMS dB, roughly -2 to 10. */
     void setRms(float rmsDb) {
@@ -112,9 +123,6 @@ final class ArcAvatarView extends View {
                 new float[]{0f, .38f, .78f, 1f}, Shader.TileMode.CLAMP));
         shine.setShader(new RadialGradient(cx - core * .38f, cy - core * .48f, core * .5f,
                 new int[]{0x80ffffff, 0x00ffffff}, null, Shader.TileMode.CLAMP));
-        ring.setShader(new SweepGradient(cx, cy,
-                new int[]{0x00ffb099, 0x00ffb099, 0x99ffb099, 0xffffe2d8},
-                new float[]{0f, .55f, .85f, 1f}));
         ring.setStrokeWidth(Math.max(2f, r * .075f));
         float orbit = r * .84f;
         arcBounds.set(cx - orbit, cy - orbit, cx + orbit, cy + orbit);
@@ -161,13 +169,12 @@ final class ArcAvatarView extends View {
         canvas.drawCircle(cx, cy, r, glow);
         canvas.restore();
 
-        canvas.save();
-        canvas.rotate(angle, cx, cy);
-        ring.setAlpha((int) (255 * (.6f + .4f * energy)));
-        canvas.drawArc(arcBounds, -sweep, sweep, false, ring);
-        float headR = ring.getStrokeWidth() * (.75f + .35f * energy);
-        canvas.drawCircle(arcBounds.right, cy, headR, head);
-        canvas.restore();
+        float[] target = SHAPES[state != THINKING ? 0 : shape != FREE ? shape : 1 + (int) (now / SHAPE_MS % (SHAPES.length - 1))];
+        float morph = 1f - (float) Math.exp(-dt * 5f);
+        lobes += (target[0] - lobes) * morph;
+        ripple += (target[1] - ripple) * morph;
+        tilt += (target[2] - tilt) * morph;
+        drawArc(canvas, cx, cy, t, false);
 
         canvas.save();
         canvas.scale(breath * pulse, breath * pulse, cx, cy);
@@ -193,6 +200,7 @@ final class ArcAvatarView extends View {
             canvas.drawRoundRect(eyeBounds, eyeW / 2f, eyeW / 2f, eye);
         }
         canvas.restore();
+        drawArc(canvas, cx, cy, t, true);
 
         boolean blinking = blinkStart >= 0;
         if (animated && (active || blinking || Math.abs(level - levelTarget) > .01f)) {
@@ -200,6 +208,49 @@ final class ArcAvatarView extends View {
         } else {
             lastFrame = 0;
         }
+    }
+
+    /**
+     * Draws the half of the arc behind the orb, or the half in front of it. It is a circle whose radius swells into
+     * lobes and whose plane tips toward the viewer; a flat one is all behind. The tail thins and darkens, in opaque
+     * colors so that neighbouring pieces don't show where they overlap.
+     */
+    private void drawArc(Canvas canvas, float cx, float cy, float t, boolean front) {
+        if (front && tilt < .02f) return;
+        float orbit = arcBounds.width() / 2f;
+        float squash = 1f - .68f * tilt;
+        float lean = -.42f * tilt;
+        float cos = (float) Math.cos(lean), sin = (float) Math.sin(lean);
+        float width = ring.getStrokeWidth();
+        float bright = .6f + .4f * energy;
+        float lastX = 0f, lastY = 0f;
+        for (int i = 0; i <= STEPS; i++) {
+            float along = i / (float) STEPS;
+            double a = Math.toRadians(angle - sweep * (1f - along));
+            float reach = orbit * (1f - lobes - ripple
+                    + lobes * (float) Math.sin(3 * a + t * 1.3f) + ripple * (float) Math.sin(7 * a - t * 2.1f));
+            float px = reach * (float) Math.cos(a), py = reach * (float) Math.sin(a) * squash;
+            float x = cx + px * cos - py * sin, y = cy + px * sin + py * cos;
+            boolean near = tilt >= .02f && Math.sin(a) > 0;
+            if (i > 0 && near == front) {
+                ring.setStrokeWidth(width * (.18f + .82f * along));
+                ring.setColor(mix(0xff3a1a15, 0xffffd9cc, along * bright));
+                canvas.drawLine(lastX, lastY, x, y, ring);
+                if (i == STEPS) canvas.drawCircle(x, y, width * (.75f + .35f * energy), head);
+            }
+            lastX = x;
+            lastY = y;
+        }
+        ring.setStrokeWidth(width);
+    }
+
+    private static int mix(int from, int to, float amount) {
+        int color = 0xff000000;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            int a = from >> shift & 0xff, b = to >> shift & 0xff;
+            color |= (int) (a + (b - a) * amount) << shift;
+        }
+        return color;
     }
 
     @Override protected void onWindowVisibilityChanged(int visibility) {

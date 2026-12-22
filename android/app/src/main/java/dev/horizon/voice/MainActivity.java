@@ -54,9 +54,6 @@ import android.text.method.LinkMovementMethod;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -84,7 +81,6 @@ public final class MainActivity extends Activity {
     private Button jumpToLatest;
     private ArcWidgets.ThinkingDots thinkingDots;
     private boolean listening;
-    private boolean thinkingWanted;
     private Object settingsBackCallback;
     private Object voiceBackCallback;
     private Button settingsButton;
@@ -105,9 +101,12 @@ public final class MainActivity extends Activity {
     private EditText questionField;
     private ScrollView setupPanel;
     private ScrollView conversationScroll;
-    private LinearLayout activityCard;
-    private TextView taskRows;
-    private Button cancelTask;
+    // Always the transcript's last child; every child before it is one rendered message.
+    private LinearLayout tail;
+    private TextView seenLabel;
+    private ArcWidgets.StepPill stepPill;
+    private Button nextStep;
+    private Button stopButton;
     private List<ChatMemoryStore.Message> rendered = new ArrayList<>();
     private UiPalette ui;
     private boolean settingsOpen;
@@ -128,9 +127,6 @@ public final class MainActivity extends Activity {
     private boolean voiceChat;
     private boolean voiceAwaitingReply;
     private int voiceSilences;
-    // A quick answer never shows Cancel; a slow one does, even before any agent is involved.
-    private static final long SHOW_CANCEL_MS = 4000;
-    private final Runnable showCancel = this::updateTaskUi;
     private final Runnable voiceListen = this::listenInVoiceChat;
 
     private boolean speechPermissionPending;
@@ -364,9 +360,7 @@ public final class MainActivity extends Activity {
         conversationArea.addView(jumpToLatest, jumpSize);
         conversationScroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> updateJumpToLatest());
         page.addView(conversationArea, new LinearLayout.LayoutParams(-1, 0, 1));
-        thinkingDots = new ArcWidgets.ThinkingDots(this, ui.onSecondaryContainer);
-        thinkingDots.setId(R.id.thinking_indicator);
-        thinkingDots.setBackground(drawable(ui.secondaryContainer, 22));
+        buildTail();
 
         chatFooter = new LinearLayout(this);
         chatFooter.setOrientation(LinearLayout.VERTICAL);
@@ -384,28 +378,6 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams statusSize = new LinearLayout.LayoutParams(-2, -2);
         statusSize.bottomMargin = dp(8);
         chatFooter.addView(status, statusSize);
-
-        activityCard = new LinearLayout(this);
-        activityCard.setId(R.id.arc_task_activity);
-        activityCard.setGravity(Gravity.CENTER_VERTICAL);
-        activityCard.setBackground(roundedBackground(ui.secondaryContainer, 16));
-        activityCard.setPadding(dp(12), dp(4), dp(4), dp(4));
-        activityCard.setVisibility(View.GONE);
-        taskRows = new TextView(this);
-        taskRows.setTextColor(ui.onSecondaryContainer);
-        taskRows.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        activityCard.addView(taskRows, new LinearLayout.LayoutParams(0, -2, 1));
-        cancelTask = button("Cancel");
-        cancelTask.setContentDescription("Cancel Arc task");
-        cancelTask.setOnClickListener(v -> {
-            cancelTask.setEnabled(false);
-            if (ArcTaskService.speaking() != null) ArcTaskService.hush(this);
-            else ArcTaskService.cancel(this);
-        });
-        activityCard.addView(cancelTask, new LinearLayout.LayoutParams(-2, dp(48)));
-        LinearLayout.LayoutParams cardSize = new LinearLayout.LayoutParams(-1, -2);
-        cardSize.bottomMargin = dp(8);
-        chatFooter.addView(activityCard, cardSize);
 
         composer = new LinearLayout(this);
         composer.setId(R.id.composer);
@@ -431,6 +403,14 @@ public final class MainActivity extends Activity {
         sendButton = iconButton("Send message", R.drawable.ic_send, ui.onPrimary);
         sendButton.setId(R.id.send_button);
         stylePrimaryButton(sendButton);
+        stopButton = iconButton("Stop", R.drawable.ic_stop, ui.onSurface);
+        stopButton.setId(R.id.stop_button);
+        stopButton.setVisibility(View.GONE);
+        stopButton.setOnClickListener(v -> {
+            if (ArcTaskService.speaking() != null) ArcTaskService.hush(this);
+            else ArcTaskService.cancel(this);
+        });
+        composerAction.addView(stopButton, new FrameLayout.LayoutParams(-1, -1));
         composerAction.addView(micButton, new FrameLayout.LayoutParams(-1, -1));
         composerAction.addView(sendButton, new FrameLayout.LayoutParams(-1, -1));
         composer.addView(composerAction, new LinearLayout.LayoutParams(dp(48), dp(48)));
@@ -440,7 +420,10 @@ public final class MainActivity extends Activity {
         sendButton.setOnClickListener(v -> submitQuestion());
         questionField.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { updateComposerAction(true); }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (s.length() > 0) ArcTaskService.typing();
+                updateComposerAction(true);
+            }
             @Override public void afterTextChanged(Editable s) { }
         });
         questionField.setOnFocusChangeListener((view, focused) ->
@@ -484,10 +467,14 @@ public final class MainActivity extends Activity {
 
     private void updateComposerAction(boolean animate) {
         boolean hasDraft = !questionField.getText().toString().trim().isEmpty();
-        Button show = hasDraft ? sendButton : micButton;
-        Button hide = hasDraft ? micButton : sendButton;
-        boolean changed = hide.getVisibility() == View.VISIBLE;
-        hide.setVisibility(View.GONE);
+        // With nothing typed there is nothing to send, so the same spot stops Arc while it works.
+        Button show = hasDraft ? sendButton : ArcTaskService.isActive() ? stopButton : micButton;
+        boolean changed = false;
+        for (Button button : new Button[]{sendButton, stopButton, micButton}) {
+            if (button == show) continue;
+            changed |= button.getVisibility() == View.VISIBLE;
+            button.setVisibility(View.GONE);
+        }
         show.setVisibility(View.VISIBLE);
         if (changed && animate) ArcMotion.popIn(show, hasDraft);
     }
@@ -554,7 +541,15 @@ public final class MainActivity extends Activity {
     private void restoreLatestConversation() {
         worker.execute(() -> {
             try {
-                List<ChatMemoryStore.Message> saved = memory.getArcMessages();
+                // Read before the database: a message that starts its turn in between is then in both, not in neither.
+                List<ChatMemoryStore.Message> waiting, saved;
+                synchronized (ArcTaskService.TRANSCRIPT) {
+                    waiting = ArcTaskService.pending();
+                    saved = new ArrayList<>(memory.getArcMessages());
+                }
+                java.util.Set<String> started = new java.util.HashSet<>();
+                for (ChatMemoryStore.Message message : saved) started.add(message.getTurnId());
+                for (ChatMemoryStore.Message message : waiting) if (!started.contains(message.getTurnId())) saved.add(message);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     boolean initial = rendered.isEmpty();
@@ -566,16 +561,21 @@ public final class MainActivity extends Activity {
                                 || !a.getContent().equals(b.getContent())) break;
                         start++;
                     }
-                    if (start < rendered.size()) {
-                        transcript.removeAllViews();
-                        start = 0;
+                    // A reply lands above messages still waiting, so only what follows it is laid out again, and
+                    // only what wasn't on screen yet is animated.
+                    List<String> onScreen = new ArrayList<>();
+                    for (int i = start; i < rendered.size(); i++) {
+                        onScreen.add(rendered.get(i).getRole() + rendered.get(i).getContent());
                     }
+                    if (!onScreen.isEmpty()) transcript.removeViews(start, onScreen.size());
                     for (int i = start; i < saved.size(); i++) {
                         ChatMemoryStore.Message message = saved.get(i);
-                        addMessageBubble(message.getRole(), message.getContent(), !initial && follow && i == saved.size() - 1);
+                        boolean known = onScreen.remove(message.getRole() + message.getContent());
+                        addMessageBubble(message, i == 0 ? null : saved.get(i - 1), !initial && follow && !known);
                     }
                     rendered = saved;
-                    if (thinkingWanted) showThinking(true);
+                    for (int i = Math.max(0, start - 1); i < saved.size(); i++) shapeBubble(saved, i);
+                    updateTaskUi();
                     if (follow && start < saved.size()) scrollToLatest(!initial);
                 });
             } catch (Exception error) {
@@ -588,57 +588,110 @@ public final class MainActivity extends Activity {
         boolean busy = ArcTaskService.isActive();
         boolean reading = ArcTaskService.speaking() != null;
         boolean follow = !conversationScroll.canScrollVertically(1);
-        sendButton.setEnabled(!busy);
-        micButton.setEnabled(!busy);
-        sendButton.setAlpha(busy ? .45f : 1f);
-        micButton.setAlpha(busy ? .45f : 1f);
-        wakeWordButton.setEnabled(!busy);
-        SharedPreferences journal = ArcTaskService.journal(this);
-        StringBuilder summary = new StringBuilder();
-        boolean running = false;
-        boolean canCancel = false;
-        if (busy && journal.getBoolean("in_flight", false)) {
-            try {
-                JSONArray rows = new JSONArray(journal.getString("rows", "[]"));
-                for (int i = 0; i < rows.length(); i++) {
-                    JSONObject row = rows.getJSONObject(i);
-                    ArcOrchestrator.State state = ArcOrchestrator.State.valueOf(row.getString("state"));
-                    running |= !state.terminal();
-                    canCancel |= state == ArcOrchestrator.State.QUEUED || state == ArcOrchestrator.State.SENT
-                            || state == ArcOrchestrator.State.REPLIED
-                            || state == ArcOrchestrator.State.ACCEPTED
-                            || state == ArcOrchestrator.State.RUNNING;
-                    if (summary.length() > 0) summary.append('\n');
-                    summary.append(row.getString("agent")).append(" · ")
-                            .append(state.name().toLowerCase(Locale.ROOT).replace('_', ' '));
-                }
-            } catch (Exception ignored) { /* The conversation remains usable if the journal is unreadable. */ }
-        }
-        if (!android.text.TextUtils.equals(taskRows.getText(), summary)) {
-            taskRows.setText(summary);
-            if (activityCard.getVisibility() == View.VISIBLE) {
-                taskRows.setAlpha(.25f);
-                ArcMotion.alpha(taskRows).spec(ArcMotion.GENTLE).to(1f);
+        if (!busy) {
+            String unsent = ArcTaskService.takeUnsent(this);
+            if (!unsent.isEmpty()) {
+                String draft = questionField.getText().toString();
+                questionField.setText(draft.isEmpty() ? unsent : unsent + "\n" + draft);
+                questionField.setSelection(questionField.length());
             }
         }
-        boolean slow = busy && !running && !reading && ArcTaskService.elapsed() >= SHOW_CANCEL_MS;
-        canCancel |= slow;
-        if (reading || slow) taskRows.setText(reading ? "Reading aloud" : "Still working");
-        mainHandler.removeCallbacks(showCancel);
-        if (busy && !slow && !reading) mainHandler.postDelayed(showCancel, SHOW_CANCEL_MS);
-        cancelTask.setText(reading ? "Stop" : "Cancel");
-        cancelTask.setContentDescription(reading ? "Stop reading aloud" : "Cancel Arc task");
-        activityCard.setPivotY(dp(48));
-        ArcMotion.show(activityCard, !settingsOpen && (running || reading || slow), dp(10));
-        showThinking(busy && !running && !reading && !listening);
+        wakeWordButton.setEnabled(!busy);
+        stopButton.setContentDescription(reading ? "Stop reading aloud" : "Stop");
+        updateComposerAction(true);
+        showProgress(busy && !reading && !listening);
         avatar.setState(listening ? ArcAvatarView.LISTENING
                 : reading ? ArcAvatarView.SPEAKING
                 : busy ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
-        cancelTask.setEnabled(canCancel || reading);
+        SharedPreferences journal = ArcTaskService.journal(this);
         setStatus(busy ? "" :
-                journal.getBoolean("in_flight", false) ? "Arc was interrupted. Check the laptop before retrying a desktop request."
-                : journal.getBoolean("service_failed", false) ? "Android couldn't start Arc's task. Please try again." : "Ready");
+                journal.getBoolean("in_flight", false) ? "I got interrupted. If that was a laptop request, check there before asking again."
+                : journal.getBoolean("service_failed", false) ? "Android wouldn't let me start that. Try again?" : "Ready");
         if (follow && !settingsOpen) scrollToLatest(false);
+    }
+
+    /** The end of the chat while Arc works: "Seen", then typing dots or the step it is on. */
+    private void showProgress(boolean show) {
+        String step = show ? ArcTaskService.step() : "";
+        boolean dots = show && step.isEmpty();
+        boolean pill = show && !dots;
+        seenLabel.setVisibility(show && ArcTaskService.seen() ? View.VISIBLE : View.GONE);
+        if (dots && thinkingDots.getVisibility() != View.VISIBLE) appear(thinkingDots);
+        thinkingDots.setVisibility(dots ? View.VISIBLE : View.GONE);
+        if (pill) {
+            int icon = step.startsWith("Messaging") ? R.drawable.ic_step_send
+                    : step.startsWith("Boris") ? R.drawable.ic_step_search
+                    : step.startsWith("Hermes") ? R.drawable.ic_step_laptop
+                    : step.startsWith("Reading") ? R.drawable.ic_step_check : R.drawable.ic_stop;
+            stepPill.show(step, icon);
+            avatar.setShape(icon == R.drawable.ic_step_send ? ArcAvatarView.ORBIT
+                    : icon == R.drawable.ic_step_search ? ArcAvatarView.RIPPLE
+                    : icon == R.drawable.ic_step_laptop ? ArcAvatarView.CLOVER : ArcAvatarView.FREE);
+            if (stepPill.getVisibility() != View.VISIBLE) appear(stepPill);
+        } else avatar.setShape(ArcAvatarView.FREE);
+        stepPill.setVisibility(pill ? View.VISIBLE : View.GONE);
+        ChatMemoryStore.Message last = rendered.isEmpty() ? null : rendered.get(rendered.size() - 1);
+        String next = last == null || !"assistant".equals(last.getRole()) ? ""
+                : ArcTaskService.suggestion(this, last.getTurnId());
+        if (!next.isEmpty() && nextStep.getVisibility() != View.VISIBLE) appear(nextStep);
+        nextStep.setText(next);
+        nextStep.setVisibility(next.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void appear(View view) {
+        view.setPivotX(0f);
+        view.setPivotY(dp(44));
+        ArcMotion.enterFrom(view, 0f, dp(8), .6f, ArcMotion.BOUNCY, 0);
+    }
+
+    private LinearLayout.LayoutParams tailSize() {
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-2, -2);
+        size.gravity = Gravity.START;
+        size.topMargin = dp(14);
+        return size;
+    }
+
+    private void buildTail() {
+        tail = new LinearLayout(this);
+        tail.setOrientation(LinearLayout.VERTICAL);
+        seenLabel = new TextView(this);
+        seenLabel.setId(R.id.seen_label);
+        seenLabel.setText("Seen");
+        seenLabel.setTextSize(12);
+        seenLabel.setTextColor(ui.onSurfaceVariant);
+        seenLabel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams seenSize = tailSize();
+        seenSize.gravity = Gravity.END;
+        seenSize.topMargin = dp(6);
+        seenSize.setMarginEnd(dp(4));
+        tail.addView(seenLabel, seenSize);
+        thinkingDots = new ArcWidgets.ThinkingDots(this, ui.onSecondaryContainer);
+        thinkingDots.setId(R.id.thinking_indicator);
+        thinkingDots.setBackground(drawable(ui.secondaryContainer, 22));
+        thinkingDots.setVisibility(View.GONE);
+        tail.addView(thinkingDots, tailSize());
+        stepPill = new ArcWidgets.StepPill(this, ui.onSurfaceVariant, ui.onSurface);
+        stepPill.setId(R.id.arc_task_activity);
+        stepPill.setBackground(outlined(ui.surface, 22, ui.outline));
+        stepPill.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        stepPill.setVisibility(View.GONE);
+        tail.addView(stepPill, tailSize());
+        nextStep = button("");
+        nextStep.setId(R.id.next_step);
+        nextStep.setTextSize(15);
+        nextStep.setPadding(dp(16), 0, dp(18), 0);
+        nextStep.setCompoundDrawablePadding(dp(8));
+        setButtonIcon(nextStep, R.drawable.ic_next, ui.onSurfaceVariant);
+        GradientDrawable mask = roundedBackground(Color.WHITE, 24);
+        nextStep.setBackground(new RippleDrawable(ColorStateList.valueOf(ui.ripple),
+                outlined(ui.surface, 24, ui.outline), mask));
+        nextStep.setVisibility(View.GONE);
+        nextStep.setOnClickListener(v -> {
+            String next = nextStep.getText().toString();
+            if (!next.isEmpty()) send(next);
+        });
+        tail.addView(nextStep, tailSize());
+        transcript.addView(tail, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private TextView section(String value) {
@@ -739,27 +792,6 @@ public final class MainActivity extends Activity {
         listening = value;
         avatar.setState(value ? ArcAvatarView.LISTENING
                 : ArcTaskService.isActive() ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
-    }
-
-    /** Shows the bouncing-dots bubble at the end of the conversation while Arc composes a reply. */
-    private void showThinking(boolean show) {
-        thinkingWanted = show;
-        boolean attached = thinkingDots.getParent() == transcript;
-        if (show && attached && transcript.indexOfChild(thinkingDots) == transcript.getChildCount() - 1) return;
-        if (!show) {
-            if (attached) transcript.removeView(thinkingDots);
-            return;
-        }
-        if (attached) transcript.removeView(thinkingDots);
-        if (emptyState != null && emptyState.getParent() == transcript) return;
-        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-2, -2);
-        size.gravity = Gravity.START;
-        size.bottomMargin = dp(12);
-        transcript.addView(thinkingDots, size);
-        thinkingDots.setPivotX(0f);
-        thinkingDots.setPivotY(dp(44));
-        ArcMotion.enterFrom(thinkingDots, 0f, dp(8), .6f, ArcMotion.BOUNCY, 0);
-        if (!conversationScroll.canScrollVertically(1) || ArcTaskService.isActive()) scrollToLatest(true);
     }
 
     private void updateJumpToLatest() {
@@ -884,12 +916,29 @@ public final class MainActivity extends Activity {
         return content;
     }
 
-    private void addMessageBubble(String role, String content, boolean animate) {
+    /** @param previous the message before this one, or null */
+    private void addMessageBubble(ChatMemoryStore.Message message, ChatMemoryStore.Message previous, boolean animate) {
+        String content = message.getContent();
         if (emptyState != null && emptyState.getParent() == transcript) transcript.removeView(emptyState);
-        boolean fromUser = "user".equals(role);
+        boolean fromUser = "user".equals(message.getRole());
+        boolean grouped = previous != null && previous.getRole().equals(message.getRole());
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
         row.setGravity(fromUser ? Gravity.END : Gravity.START);
+        // A quiet hour starts a new stretch of conversation.
+        if (message.getCreatedAt() > 0 && (previous == null
+                || message.getCreatedAt() - previous.getCreatedAt() >= 60 * 60_000L)) {
+            grouped = false;
+            TextView time = new TextView(this);
+            time.setText(ArcWidgets.when(this, message.getCreatedAt()));
+            time.setTextSize(12);
+            time.setTextColor(ui.onSurfaceVariant);
+            time.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams timeSize = new LinearLayout.LayoutParams(-1, -2);
+            timeSize.topMargin = dp(10);
+            timeSize.bottomMargin = dp(18);
+            row.addView(time, timeSize);
+        }
         ImageView copyIcon = new ImageView(this);
         copyIcon.setImageResource(R.drawable.ic_copy);
         copyIcon.setColorFilter(ui.onSurfaceVariant);
@@ -902,9 +951,8 @@ public final class MainActivity extends Activity {
         swipe.addView(copyIcon, iconSize);
         swipe.addView(row, new FrameLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
-        rowParams.bottomMargin = dp(12);
-        int index = thinkingDots.getParent() == transcript ? transcript.indexOfChild(thinkingDots) : -1;
-        transcript.addView(swipe, index, rowParams);
+        rowParams.topMargin = dp(grouped ? 3 : 14);
+        transcript.addView(swipe, transcript.indexOfChild(tail), rowParams);
 
         ArcWidgets.RevealText bubble = new ArcWidgets.RevealText(this);
         bubble.setText(fromUser ? content : formattedReply(content));
@@ -934,6 +982,7 @@ public final class MainActivity extends Activity {
         bubbleParams.setMarginStart(fromUser ? dp(40) : 0);
         bubbleParams.setMarginEnd(fromUser ? 0 : dp(40));
         row.addView(bubble, bubbleParams);
+        swipe.setTag(fill);
         if (animate) {
             bubble.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
                 @Override public void onLayoutChange(View v, int l, int t, int r, int b,
@@ -950,6 +999,24 @@ public final class MainActivity extends Activity {
                 bubble.reveal();
             }
         }
+    }
+
+    /** Messages sent in a row lock together: the corners between them, on their sender's side, are tight. */
+    private void shapeBubble(List<ChatMemoryStore.Message> messages, int index) {
+        boolean fromUser = "user".equals(messages.get(index).getRole());
+        float full = dp(22);
+        float above = joined(messages, index) ? dp(6) : full;
+        float below = joined(messages, index + 1) ? dp(6) : full;
+        GradientDrawable fill = (GradientDrawable) transcript.getChildAt(index).getTag();
+        // Pairs of radii, clockwise from the top left.
+        fill.setCornerRadii(fromUser ? new float[]{full, full, above, above, below, below, full, full}
+                : new float[]{above, above, full, full, full, full, below, below});
+    }
+
+    private static boolean joined(List<ChatMemoryStore.Message> messages, int index) {
+        return index > 0 && index < messages.size()
+                && messages.get(index).getRole().equals(messages.get(index - 1).getRole())
+                && messages.get(index).getCreatedAt() - messages.get(index - 1).getCreatedAt() < 60 * 60_000L;
     }
 
     private static CharSequence formattedReply(String content) {
@@ -1240,7 +1307,6 @@ public final class MainActivity extends Activity {
 
 
     private void submitQuestion() {
-        if (ArcTaskService.isActive()) return;
         String prompt = questionField.getText().toString().trim();
         if (prompt.isEmpty()) { resumeWakeWordIfEnabled(); return; }
         if (prompt.length() > 12000) { setStatus("Shorten the message to 12,000 characters."); return; }
@@ -1250,18 +1316,25 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_TASK_NOTIFICATIONS);
             return;
         }
-        if (!ArcTaskService.submit(this, prompt)) {
-            setStatus("Could not start Arc. Try again while the app is open.");
-            resumeWakeWordIfEnabled();
-            return;
-        }
-        if (prefs.getBoolean("wake_enabled", false)) WakeWordService.stop(this);
+        if (!send(prompt)) return;
         ArcMotion.confirmHaptic(sendButton);
         ArcMotion.kick(sendButton, dp(260), -dp(320));
         questionField.setText("");
+    }
+
+    private boolean send(String prompt) {
+        if (!ArcTaskService.submit(this, prompt)) {
+            setStatus(ArcTaskService.isActive() ? "That's a lot at once. Give me a moment to catch up."
+                    : "Could not start Arc. Try again while the app is open.");
+            resumeWakeWordIfEnabled();
+            return false;
+        }
+        if (prefs.getBoolean("wake_enabled", false)) WakeWordService.stop(this);
         avatar.wake();
         scrollToLatest(false);
         updateTaskUi();
+        restoreLatestConversation();
+        return true;
     }
 
     private void startSpeechInput() {

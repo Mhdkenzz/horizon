@@ -265,7 +265,7 @@ public final class ArcHarnessTest {
                     return Update.of(State.CANCELLED, "Stopped by Boris.");
                 }, cancel::get);
         check(calls.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP)), "Queued calls must not dispatch after cancellation");
-        check(reply.startsWith("Arc stopped.") && reply.contains("Stopped by Boris"), "Report the real stop outcome");
+        check(reply.startsWith("Okay, I stopped.") && reply.contains("Stopped by Boris"), "Report the real stop outcome");
     }
 
     private static void executorFailureIsNotSuccess() {

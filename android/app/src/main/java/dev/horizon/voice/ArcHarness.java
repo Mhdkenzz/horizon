@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import static dev.horizon.voice.ArcOrchestrator.Cause;
@@ -53,11 +54,16 @@ final class ArcHarness {
         Result(Call call, Tool tool, Update update) { this.call = call; this.tool = tool; this.update = update; }
     }
 
-    interface Planner { Step decide(List<Result> results) throws Exception; }
+    interface Planner {
+        Step decide(List<Result> results) throws Exception;
+        /** The user added these before the last step was used; that step is dropped and decided again. */
+        default void heard(List<String> messages) { }
+    }
     interface Executor { Update execute(Tool tool, String input) throws Exception; }
     interface Observer { void result(Result result); }
 
     static final int MAX_CALLS = 4;
+    private static final int MAX_ADDITIONS = 6;
     private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:e-?mails?|mails|mailbox(?:es)?|gmail|outlook|inbox(?:es)?|calendar|google (?:drive|docs|sheets)|onedrive|sharepoint|dropbox|notion|dms?|credentials?|passwords?|passcodes?|access tokens?|api keys?|ssh keys?|social security)\\b|\\bmy (?:mail|schedule|meetings|appointments|messages|account|files|documents)\\b");
     private static final Pattern QUERY = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{N} .,+()'’?!&#%-]{0,239}");
     // Hyphens end a run, so public model names such as whisper-large-v3-turbo stay searchable.
@@ -68,8 +74,8 @@ final class ArcHarness {
     private static final Pattern QUERY_EDGES = Pattern.compile("^" + WORD_BREAK + "|(?<=[\\p{L}\\p{N}+#%])[^\\p{L}\\p{N}+#%]+$");
     private static final Pattern POSSESSIVE = Pattern.compile("['’]s$");
     private static final Pattern LAPTOP = Pattern.compile("(?i)\\b(?:laptop|desktop|computer)\\b");
-    private static final Pattern LIVE_STATUS = Pattern.compile("(?i)\\b(?:running|online|awake|powered on|temperature|overheat\\w*|hot|thermal|health)\\b");
-    private static final Pattern REPAIR_YES = Pattern.compile("(?i)^(?:yes(?:[,.]? (?:please|(?:please )?(?:ask|tell) hermes(?: to fix it)?|go ahead))?|(?:please )?(?:ask|tell) hermes to fix it)[.!]?$");
+    private static final Pattern LIVE_STATUS = Pattern.compile("(?i)\\b(?:running|online|awake|powered on|temperature|temps?|overheat\\w*|hot|thermal|health)\\b");
+    private static final Pattern REPAIR_YES = Pattern.compile("(?i)^(?:(?:yes|yeah|yep|sure)(?:[,.]? (?:please|(?:please )?(?:ask|tell) hermes(?: to fix it)?|go ahead))?|(?:please )?(?:ask|tell) hermes to fix it)[.!]?$");
 
     static boolean privateRequest(String prompt) { return PRIVATE.matcher(prompt).find(); }
     static boolean liveLaptopRequest(String prompt) { return LAPTOP.matcher(prompt).find() && LIVE_STATUS.matcher(prompt).find(); }
@@ -87,6 +93,18 @@ final class ArcHarness {
 
     static String run(String prompt, Set<Tool> available, Planner planner, Executor executor,
                       BooleanSupplier stop, Observer observer) {
+        return run(Collections.singletonList(prompt), available, planner, executor, stop, observer, Collections::emptyList);
+    }
+
+    /**
+     * @param messages what the user sent, each a message of its own: a laptop action must be authorized by one of them,
+     *                 never by words from several
+     * @param added takes the messages sent since the last call that belong to this turn
+     */
+    static String run(List<String> messages, Set<Tool> available, Planner planner, Executor executor,
+                      BooleanSupplier stop, Observer observer, Supplier<List<String>> added) {
+        List<String> asked = new ArrayList<>(messages);
+        int additions = 0;
         List<Result> results = new ArrayList<>();
         Set<String> attempted = new HashSet<>();
         Set<Tool> uncertain = new HashSet<>();
@@ -96,16 +114,25 @@ final class ArcHarness {
             try { step = planner.decide(Collections.unmodifiableList(new ArrayList<>(results))); }
             catch (Exception failure) {
                 observer.result(new Result(null, null, Update.problem(State.FAILED, "", "Arc couldn't reach its planner.", Cause.MODEL_UNAVAILABLE)));
-                return withResults(results, "Arc couldn't finish planning. " + Cause.MODEL_UNAVAILABLE.next);
+                return withResults(results, "I couldn't reach my model just now. " + Cause.MODEL_UNAVAILABLE.next);
             }
             if (stop.getAsBoolean()) return cancelled(results);
+            // "Actually, don't" has to count, so nothing decided before the user finished talking is said or done.
+            List<String> more = additions < MAX_ADDITIONS ? added.get() : Collections.emptyList();
+            if (!more.isEmpty()) {
+                additions++;
+                asked.addAll(more);
+                planner.heard(more);
+                round--;
+                continue;
+            }
             if (step.answer != null && !step.answer.trim().isEmpty()) return step.answer.trim();
             if (step.calls.isEmpty() || results.size() + step.calls.size() > MAX_CALLS) break;
             for (Call call : step.calls) {
                 if (stop.getAsBoolean()) return cancelled(results);
                 Tool tool = Tool.named(call.tool);
                 Update update;
-                String input = approvedInput(tool, call.input, prompt);
+                String input = approvedInput(tool, call.input, asked);
                 if (tool == null || !available.contains(tool) || input == null) {
                     update = Update.problem(State.BLOCKED, "", "This tool or its input was not authorized. Nothing was sent.", Cause.TOOL_POLICY);
                 } else if (uncertain.contains(tool) || !attempted.add(tool.id + '\n' + normalize(input))) {
@@ -128,10 +155,11 @@ final class ArcHarness {
             }
         }
         observer.result(new Result(null, null, Update.problem(State.FAILED, "", "Arc reached its tool limit.", Cause.TOOL_POLICY)));
-        return withResults(results, "Arc reached its limit without a final answer.");
+        return withResults(results, "I went around in circles on that one and didn't get to an answer.");
     }
 
-    private static String approvedInput(Tool tool, String input, String prompt) {
+    private static String approvedInput(Tool tool, String input, List<String> messages) {
+        String prompt = String.join("\n", messages);
         if (tool == null || privateRequest(prompt) || privateRequest(input)) return null;
         String original = normalize(prompt);
         String requested = normalize(input);
@@ -141,12 +169,15 @@ final class ArcHarness {
             case HERMES_HEALTH:
                 return input.isEmpty() && liveLaptopRequest(prompt) ? "" : null;
             case HERMES_REQUEST:
-                if (input.length() > 500 || requested.isEmpty() || !containsPhrase(original, requested)) return null;
+                if (input.length() > 500 || requested.isEmpty()) return null;
+                String source = null;
+                for (String message : messages) if (containsPhrase(normalize(message), requested)) source = message;
+                if (source == null) return null;
                 ArcOrchestrator.Job proposed = supportedDesktop(ArcOrchestrator.plan(input));
                 if (proposed == null) return null;
                 if (proposed.capability == ArcOrchestrator.Capability.DESKTOP_STATUS) return input;
                 // For mutations the original request, not a substring or the model, must authorize the action.
-                for (ArcOrchestrator.Job authorized : ArcOrchestrator.plan(prompt).jobs) {
+                for (ArcOrchestrator.Job authorized : ArcOrchestrator.plan(source).jobs) {
                     if (authorized.capability == proposed.capability && authorized.request.equals(proposed.request)) return input;
                 }
                 return null;
@@ -217,13 +248,15 @@ final class ArcHarness {
     }
 
     private static String cancelled(List<Result> results) {
-        return withResults(results, "Arc stopped. Work already sent to an agent may still be running.");
+        return withResults(results, "Okay, I stopped. Anything I'd already handed off may still be running.");
     }
 
     private static String withResults(List<Result> results, String message) {
         StringBuilder answer = new StringBuilder(message);
         for (Result result : results) if (result.tool != null && result.update.cause != Cause.TOOL_POLICY) {
-            answer.append("\n\n").append(result.tool.id).append(": ").append(result.update.detail);
+            answer.append("\n\n").append(result.update.state == State.COMPLETED
+                    ? (result.tool == Tool.BORIS_LOOKUP ? "Boris: " : "Hermes: ") + result.update.detail
+                    : ArcOrchestrator.outcome(result.tool == Tool.BORIS_LOOKUP ? "Boris" : "Hermes", result.update.detail));
         }
         return answer.toString();
     }

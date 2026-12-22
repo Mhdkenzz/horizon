@@ -25,28 +25,34 @@ final class ArcDelivery {
     static final int GRADED_EXCERPT = 2400;
     /** How much of a reply Android TTS reads before pointing to the transcript. */
     static final int SPEECH_LIMIT = 1200;
-    static final String UNCHECKED_HEAD = "Boris replied (not yet source-checked):";
+    static final String UNCHECKED_HEAD = "Boris says (not checked yet):";
     static final String UNCHECKED_LABEL = UNCHECKED_HEAD + " ";
     static final String UNMATCHED_LAYOUT_HEAD =
-            "Hermes reported this layout, but Arc couldn't match it to your request. Check the laptop:\n";
+            "This is what Hermes sees, but it doesn't match what you asked for. Check the laptop:\n";
     static final String UNSUPPORTED_CURRENT =
-            "Boris's reply didn't include enough source evidence for me to present this current claim as fact.";
+            "Boris didn't find a solid enough source for that, so I'd rather not guess.";
     static final String UNVERIFIED_NOTE =
-            "Note: I couldn't confirm Boris's answer from the sources it cited, so treat this current claim as unverified.";
+            "Heads up, Boris's sources don't really back up that answer, so don't count on it yet.";
     static final String SHOWN_RECALL = "(Arc showed the agents' results on the device.)";
     static final String SENSITIVE_RECALL = "(Arc showed Boris's result on the device. It held sensitive text, so it isn't kept in model history.)";
-    private static final String MORE = " See Arc for the full result.";
-    private static final String OMITTED = "Other results are in Arc.";
+    private static final String MORE = " The rest is in our chat.";
+    private static final String OMITTED = "There's more in our chat.";
     private static final Pattern SUBJECT = Pattern.compile("\\((?:[^()\\n]|\\([^()\\n]*\\))*\\)[ \\n]");
     private static final Pattern CONTINUATION = Pattern.compile("[ \t]|[-*+>|]|\\d+[.)]");
     private static final Pattern FENCE = Pattern.compile("^\\s*(`{3,}|~{3,})(.*)$");
     // Arc's grader can't open sources, so it can never confirm that a time-sensitive answer is current; this note is
     // the most Arc ever says in favour of one.
     static final String NOT_CHECKED_NOTE =
-            "Note: Arc can't independently confirm Boris's answer, so treat time-sensitive claims from it as unverified.";
+            "Heads up, I haven't double-checked what Boris found.";
+    // Wording saved by earlier versions, which stored results and notes still start with.
+    private static final String OLD_UNCHECKED_HEAD = "Boris replied (not yet source-checked):";
+    private static final String[] NOTES = {UNVERIFIED_NOTE, NOT_CHECKED_NOTE,
+            "Note: I couldn't confirm Boris's answer from the sources it cited, so treat this current claim as unverified.",
+            "Note: Arc can't independently confirm Boris's answer, so treat time-sensitive claims from it as unverified."};
     // Heads Arc itself puts before an agent result. Clipping keeps them, so a stored result never loses its source
     // or verification status. Longest first, so the unchecked head is never mistaken for the plain Boris head.
-    private static final String[] HEADS = {UNCHECKED_HEAD, "Boris replied:", "Hermes replied:"};
+    private static final String[] HEADS = {OLD_UNCHECKED_HEAD, UNCHECKED_HEAD, "Boris replied:", "Hermes replied:",
+            "Boris says:", "Hermes says:"};
     // Only these exact attribution lines, such as "Here's what Boris found:", go with a repeated result; any other
     // lead-in, including a caveat that names an agent, is kept.
     // Each names the agent it introduces, so "Hermes replied:" never goes with a repeat of Boris's text.
@@ -90,6 +96,11 @@ final class ArcDelivery {
      * {@code currentClaim} marks a turn asking for time-sensitive information.
      */
     static Shown immediate(ArcOrchestrator.Job job, Update update, boolean currentClaim) {
+        return immediate(job, update, currentClaim, true);
+    }
+
+    /** @param named whether a Boris result says which lookup it answers, needed once a turn has several */
+    static Shown immediate(ArcOrchestrator.Job job, Update update, boolean currentClaim, boolean named) {
         if (job == null || update == null || update.detail == null) return null;
         // Show the observed layout even if the planner leaves it out of its answer.
         if (job.capability == Capability.WINDOWS && update.state == State.FAILED && update.cause == Cause.INVALID_RESULT
@@ -97,13 +108,13 @@ final class ArcDelivery {
         if (update.state != State.COMPLETED || update.detail.trim().isEmpty()) return null;
         boolean boris = job.capability == Capability.CLOUD_LOOKUP;
         boolean unchecked = boris && (currentClaim || ArcRoutingLearning.isTimeSensitiveLookup(job.request));
-        String head = unchecked ? UNCHECKED_HEAD : job.capability.desktop() ? "Hermes replied:" : "Boris replied:";
+        String head = unchecked ? UNCHECKED_HEAD : job.capability.desktop() ? "Hermes says:" : "Boris says:";
         String detail = update.detail.trim();
         // A multi-line reply, or one that opens with Markdown block syntax, starts on its own line, so the formatter
         // still sees its first line (a table header, fence or heading) intact.
         String separator = detail.contains("\n") || detail.matches("(?s)(?:```|~~~|#|>|[-*+] |\\d+[.)] |\\|).*") ? "\n" : " ";
         // A Boris result names the approved lookup it answers, so several results in one turn can be told apart.
-        String subject = boris ? job.request.replaceFirst("(?i)^\\s*look up\\s+", "").trim() : "";
+        String subject = boris && named ? job.request.replaceFirst("(?i)^\\s*look up\\s+", "").trim() : "";
         String about = subject.isEmpty() ? "" : "(" + subject + ")" + separator;
         return new Shown(job, update, head + (about.isEmpty() ? separator : " " + about) + detail);
     }
@@ -178,9 +189,53 @@ final class ArcDelivery {
         return marker + text.substring(text.length() - Math.max(0, maxChars - marker.length()));
     }
 
+    /**
+     * Whether the finished reply can take the place of the results shown while it was being written. It must answer in
+     * its own right, every result must have been a success, and a Boris result's source link must have survived.
+     */
+    static boolean standsAlone(String reply, List<Shown> shown) {
+        if (shown.isEmpty() || reply == null) return false;
+        String text = reply.trim();
+        String note = leadingNote(text);
+        if (note != null) text = text.substring(note.length()).trim();
+        // "As shown above" would point at nothing.
+        if (text.isEmpty() || text.matches("(?is).*\\b(?:above|already (?:shown|seen))\\b.*")) return false;
+        for (Shown result : shown) {
+            if (result.update.state != State.COMPLETED) return false;
+            if (!result.fromBoris()) continue;
+            boolean cited = false, kept = false;
+            Matcher links = LINK.matcher(result.update.detail);
+            while (links.find()) {
+                cited = true;
+                kept |= text.contains(links.group().replaceFirst("[/.,;:!?]+$", ""));
+            }
+            if (cited && !kept) return false;
+        }
+        return true;
+    }
+
+    private static final Pattern SUGGESTION = Pattern.compile("\\n\\s*>>\\s*([^\\n]*)\\s*$");
+
+    /** The follow-up the planner put on the last line, or empty. Tapping it sends it, so only short plain words count. */
+    static String suggestionIn(String answer) {
+        Matcher line = SUGGESTION.matcher(answer);
+        if (!line.find()) return "";
+        String text = line.group(1).trim().replaceAll("^[\"“]|[\"”]$", "");
+        return text.matches("[\\p{L}\\p{N}][\\p{L}\\p{N} ,.'’?!-]{1,39}") && !ArcHarness.privateRequest(text) ? text : "";
+    }
+
+    static String withoutSuggestion(String answer) { return SUGGESTION.matcher(answer).replaceFirst("").trim(); }
+
+    private static final Pattern LINK = Pattern.compile("https?://[^\\s<>|()\\[\\]]+");
+
+    private static boolean startsWithNote(String text) {
+        for (String note : NOTES) if (text.startsWith(note)) return true;
+        return false;
+    }
+
     // A leading evidence note or warning and the blank line after it; it qualifies the claims that follow.
     private static String preambleOf(String text) {
-        if (!text.startsWith(UNVERIFIED_NOTE) && !text.startsWith(NOT_CHECKED_NOTE)) return null;
+        if (!startsWithNote(text)) return null;
         int end = text.indexOf("\n\n");
         return end < 0 ? null : text.substring(0, end + 2);
     }
@@ -247,9 +302,7 @@ final class ArcDelivery {
 
     // The note paragraph at the start of a reply, if it opens with one of Arc's evidence notes or warnings.
     private static String leadingNote(String text) {
-        if (!text.startsWith(UNVERIFIED_NOTE) && !text.startsWith(NOT_CHECKED_NOTE)) {
-            return null;
-        }
+        if (!startsWithNote(text)) return null;
         int end = text.indexOf("\n\n");
         return end < 0 ? text : text.substring(0, end);
     }
@@ -286,7 +339,7 @@ final class ArcDelivery {
         String prefix = headOf(text);
         String head = prefix == null ? "" : prefix.trim();
         if (max < head.length() + 24 + MORE.length()) {
-            String alone = head.isEmpty() ? "" : (head.endsWith(":") ? head.substring(0, head.length() - 1) : head) + ", see Arc.";
+            String alone = head.isEmpty() ? "" : (head.endsWith(":") ? head.substring(0, head.length() - 1) : head) + ", it's in our chat.";
             // An unchecked label may be the only warning on a claim the synthesis repeats, so it is always read,
             // even if that leaves the end of the synthesis to the speech cap.
             return alone.length() <= max || keepUnchecked && head.startsWith(UNCHECKED_HEAD) ? alone : "";
@@ -316,6 +369,7 @@ final class ArcDelivery {
             }
         }
         labels.add(result.job.capability.agent + ": ");
+        labels.add(result.fromBoris() ? "Boris: " : "Hermes: ");
         for (ArcHarness.Tool tool : ArcHarness.Tool.values()) {
             if ((tool == ArcHarness.Tool.BORIS_LOOKUP) == result.fromBoris()) labels.add(tool.id + ": ");
         }

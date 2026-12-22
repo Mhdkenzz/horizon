@@ -89,6 +89,30 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertTrue(activity.findViewById(R.id.voice_speaker).isShown());
     }
 
+    public void testMessagesSentWhileBusyAreAllAnswered() {
+        // Answered on the device, so no credentials or network.
+        String first = "show arc failures", second = "Check my email " + SystemClock.elapsedRealtimeNanos();
+        getInstrumentation().runOnMainSync(() -> {
+            assertTrue(ArcTaskService.submit(activity, first));
+            assertTrue(ArcTaskService.submit(activity, second));
+            assertEquals(2, ArcTaskService.pending().size());
+        });
+        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) {
+            long until = SystemClock.elapsedRealtime() + 30_000;
+            while (SystemClock.elapsedRealtime() < until) {
+                java.util.List<ChatMemoryStore.Message> messages = memory.getArcMessages();
+                int size = messages.size();
+                if (size >= 4 && second.equals(messages.get(size - 2).getContent())
+                        && "assistant".equals(messages.get(size - 1).getRole())) {
+                    assertEquals(first, messages.get(size - 4).getContent());
+                    return;
+                }
+                SystemClock.sleep(50);
+            }
+        }
+        fail("The second message was not answered after the first");
+    }
+
     public void testSettingsOnlyOfferSlackForAgentHandoffs() throws Exception {
         Button toggle = activity.findViewById(R.id.setup_toggle);
         getInstrumentation().runOnMainSync(toggle::performClick);

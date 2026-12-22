@@ -68,9 +68,9 @@ public final class ArcReplyFormatTest {
                 + "```\ncode & < >\n```";
         check(result.detail.equals(decoded), "The tool result handed to the planner is already decoded exactly once");
         String stored = ArcDelivery.immediate(lookup, result, false).message;
-        check(stored.equals("Boris replied: (AT&T)\n" + decoded), "Store the decoded reply with its attribution");
+        check(stored.equals("Boris says: (AT&T)\n" + decoded), "Store the decoded reply with its attribution");
         var reply = ArcReplyFormat.parse(stored);
-        check(reply.text.equals("Boris replied: (AT&T)\nAT&T <5 >3 &lt; &gt; &amp;\n" + label + "\nReport\n"
+        check(reply.text.equals("Boris says: (AT&T)\nAT&T <5 >3 &lt; &gt; &amp;\n" + label + "\nReport\n"
                 + "https://example.com/plain?a=1&b=2\nhttps://example.com/escaped\ncode & < >"),
                 "Display decoded text, labels and code without a second decode");
         var links = reply.styles.stream().filter(s -> s.url != null).toList();

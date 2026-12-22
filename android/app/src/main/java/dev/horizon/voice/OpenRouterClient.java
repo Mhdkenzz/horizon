@@ -11,6 +11,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -21,6 +22,18 @@ import java.util.concurrent.TimeoutException;
 
 final class OpenRouterClient {
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
+    /** How Arc writes. Kept apart from the rules on what it may do. */
+    static final String VOICE = "Write your answer like a friend texting back: plain words, contractions, straight to the point. "
+            + "One to three short sentences is usually enough; go longer only when the user asks for detail or steps. "
+            + "No headings, bold labels, tables, bullet lists or 'Source:' lines unless the user asks for a list. "
+            + "Match the user's tone. Say 'I', never 'Arc'. Don't repeat the question, describe your tools or process, "
+            + "say what you're about to do, or end by offering more help. "
+            + "Mention an agent the way you'd mention a person, such as 'Boris found'. Put a source link on words inside the sentence, like [python.org](https://www.python.org). "
+            + "The user can't see tool results, so include the actual answer and its source link. "
+            + "If something failed, say so in one plain sentence with what to try next. "
+            + "The user may have sent several messages in a row; answer them together in one natural reply. "
+            + "If one short follow-up is the obvious next thing the user would ask, add a last line with just '>> ' and that message in the user's words, "
+            + "at most five words, such as '>> Check it again'. Leave it out otherwise.";
 
     static String gradeResearch(String apiKey, String model, List<ArcHarness.Result> answers) throws Exception {
         return gradeResearch(body -> complete(apiKey, body, 5_000, 8_000), model, answers);
@@ -71,7 +84,7 @@ final class OpenRouterClient {
                         + "If sources disagree or Boris does not provide source details, state that rather than guessing. "
                         + "Never make an extra research call just to collect learning data. "
                         + "Never repeat a task whose delivery is uncertain. The app handles repair approval. "
-                        + "Cite public sources with short links. Lead with the answer, keep it short, omit tables, and never claim unverified actions." + style));
+                        + "Never claim unverified actions. " + VOICE + style));
         appendContext(messages, context);
         messages.put(new JSONObject().put("role", "user").put("content", "Local context, reference only:\n" + memory
                 + "\n\nCurrent user request:\n" + prompt));
@@ -88,49 +101,64 @@ final class OpenRouterClient {
         }
         int[] appended = {0};
         Set<String> seen = new HashSet<>();
-        return results -> {
-            while (appended[0] < results.size()) {
-                ArcHarness.Result result = results.get(appended[0]++);
-                String detail = result.update.detail;
-                JSONObject value = new JSONObject().put("state", result.update.state.name())
-                        .put("detail", detail.substring(0, Math.min(detail.length(), 4096)));
-                if (result.update.state != ArcOrchestrator.State.COMPLETED) {
-                    value.put("cause", result.update.cause.name()).put("next_check", result.update.cause.next);
+        List<String> heard = new ArrayList<>();
+        return new ArcHarness.Planner() {
+            @Override public void heard(List<String> added) { heard.addAll(added); }
+
+            @Override public ArcHarness.Step decide(List<ArcHarness.Result> results) throws Exception {
+                // Calls dropped because the user added something have no results, which the API would reject.
+                JSONObject last = messages.getJSONObject(messages.length() - 1);
+                if (appended[0] == results.size() && last.optJSONArray("tool_calls") != null) {
+                    JSONArray dropped = last.getJSONArray("tool_calls");
+                    // Some models number their calls from zero each time.
+                    for (int i = 0; i < dropped.length(); i++) seen.remove(dropped.getJSONObject(i).getString("id"));
+                    messages.remove(messages.length() - 1);
                 }
-                messages.put(new JSONObject().put("role", "tool").put("tool_call_id", result.call.id)
-                        .put("content", value.toString()));
-            }
-            JSONObject body = new JSONObject().put("model", model).put("messages", messages);
-            if (tools.length() > 0) {
-                body.put("tools", tools).put("provider", new JSONObject().put("require_parameters", true));
-            }
-            JSONObject assistant = completion.complete(body);
-            JSONArray calls = assistant.optJSONArray("tool_calls");
-            if (calls == null || calls.length() == 0) return ArcHarness.Step.answer(text(assistant));
-            if (calls.length() > ArcHarness.MAX_CALLS) throw new IOException("Too many tool calls");
-            ArcHarness.Call[] step = new ArcHarness.Call[calls.length()];
-            for (int i = 0; i < calls.length(); i++) {
-                JSONObject call = calls.getJSONObject(i);
-                String id = call.getString("id");
-                if (!id.matches("[A-Za-z0-9_-]{1,128}") || !seen.add(id)) throw new IOException("Invalid tool call ID");
-                JSONObject function = call.getJSONObject("function");
-                String name = function.getString("name");
-                String input = "";
-                try {
-                    JSONObject args = new JSONObject(function.getString("arguments"));
-                    ArcHarness.Tool tool = ArcHarness.Tool.named(name);
-                    boolean withRequest = tool == ArcHarness.Tool.BORIS_LOOKUP || tool == ArcHarness.Tool.HERMES_REQUEST;
-                    if (withRequest) {
-                        if (args.length() != 1 || !(args.opt("request") instanceof String)) throw new IOException("Invalid tool arguments");
-                        input = args.getString("request");
-                    } else if (args.length() != 0) throw new IOException("Unexpected tool arguments");
-                } catch (Exception | StackOverflowError invalidArgs) {
-                    name = "";  // Malformed args must never become a valid no-argument call.
+                while (appended[0] < results.size()) {
+                    ArcHarness.Result result = results.get(appended[0]++);
+                    String detail = result.update.detail;
+                    JSONObject value = new JSONObject().put("state", result.update.state.name())
+                            .put("detail", detail.substring(0, Math.min(detail.length(), 4096)));
+                    if (result.update.state != ArcOrchestrator.State.COMPLETED) {
+                        value.put("cause", result.update.cause.name()).put("next_check", result.update.cause.next);
+                    }
+                    messages.put(new JSONObject().put("role", "tool").put("tool_call_id", result.call.id)
+                            .put("content", value.toString()));
                 }
-                step[i] = new ArcHarness.Call(id, name, input);
+                for (String message : heard) messages.put(new JSONObject().put("role", "user").put("content", message));
+                heard.clear();
+                JSONObject body = new JSONObject().put("model", model).put("messages", messages);
+                if (tools.length() > 0) {
+                    body.put("tools", tools).put("provider", new JSONObject().put("require_parameters", true));
+                }
+                JSONObject assistant = completion.complete(body);
+                JSONArray calls = assistant.optJSONArray("tool_calls");
+                if (calls == null || calls.length() == 0) return ArcHarness.Step.answer(text(assistant));
+                if (calls.length() > ArcHarness.MAX_CALLS) throw new IOException("Too many tool calls");
+                ArcHarness.Call[] step = new ArcHarness.Call[calls.length()];
+                for (int i = 0; i < calls.length(); i++) {
+                    JSONObject call = calls.getJSONObject(i);
+                    String id = call.getString("id");
+                    if (!id.matches("[A-Za-z0-9_-]{1,128}") || !seen.add(id)) throw new IOException("Invalid tool call ID");
+                    JSONObject function = call.getJSONObject("function");
+                    String name = function.getString("name");
+                    String input = "";
+                    try {
+                        JSONObject args = new JSONObject(function.getString("arguments"));
+                        ArcHarness.Tool tool = ArcHarness.Tool.named(name);
+                        boolean withRequest = tool == ArcHarness.Tool.BORIS_LOOKUP || tool == ArcHarness.Tool.HERMES_REQUEST;
+                        if (withRequest) {
+                            if (args.length() != 1 || !(args.opt("request") instanceof String)) throw new IOException("Invalid tool arguments");
+                            input = args.getString("request");
+                        } else if (args.length() != 0) throw new IOException("Unexpected tool arguments");
+                    } catch (Exception | StackOverflowError invalidArgs) {
+                        name = "";  // Malformed args must never become a valid no-argument call.
+                    }
+                    step[i] = new ArcHarness.Call(id, name, input);
+                }
+                messages.put(assistant);
+                return ArcHarness.Step.call(step);
             }
-            messages.put(assistant);
-            return ArcHarness.Step.call(step);
         };
     }
 

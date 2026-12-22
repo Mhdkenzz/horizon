@@ -104,7 +104,7 @@ public final class SlackTaskSessionTest {
         check(SlackTaskSession.sent(status, ROOT).detail.equals(
                 "I messaged Hermes in Slack to check whether Calculator is open. I’m waiting for a reply."),
                 "Say what was sent without claiming the agent accepted");
-        check("Hermes replied: Calculator is open.".equals(ArcOrchestrator.report(status,
+        check("Hermes says: Calculator is open.".equals(ArcOrchestrator.report(status,
                 new Update(State.COMPLETED, ROOT, "Calculator is open."))), "Deliver the reply separately");
         check(ArcOrchestrator.plan("Ask Boris to look up the population of Chicago").jobs.get(0).publicLookup,
                 "An explicit public web request can go to Boris");
