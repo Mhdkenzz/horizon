@@ -21,6 +21,10 @@ final class SlackTaskSession {
     private static final int RESULT_LIMIT = 8192;
     private static final String TRUNCATED = "\n\n[Result truncated]";
     private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
+    private static final Pattern RESULT_LINK = Pattern.compile(
+            "<https?://[^\\s|<>]+(?:\\|[^<>\\r\\n]*)?>?"
+                    + "|&lt;https?://(?:[^\\s|<>&]|&(?!gt;))++(?:\\|(?:[^<>\\r\\n&]|&(?!gt;))*+)?(?:&gt;|>)?"
+                    + "|\\bhttps?://[^\\s<>`]+", Pattern.CASE_INSENSITIVE);
     private static final Pattern POPULATION_REQUEST = Pattern.compile(
             "(?i)^(?:please )?(?:(?:ask|tell) boris to )?look up (?:the )?population of ([\\p{L}][\\p{L} .'-]{0,39}?)[?.!]?$",
             Pattern.UNICODE_CASE);
@@ -132,7 +136,8 @@ final class SlackTaskSession {
                 } else if (("ARC_CLARIFY " + id).equals(header)) {
                     return Update.clarification(root, "The agent needs more detail. Restate the exact target and desired result.");
                 } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
-                    if (plainAnswer != null && text.length() <= RESULT_LIMIT && plainAnswer.matcher(text).find()) {
+                    if (plainAnswer != null && text.length() <= RESULT_LIMIT
+                            && plainAnswer.matcher(text.replace('’', '\'')).find()) {
                         return result.apply(decodeSlackText(text));
                     }
                     if (!replied) {
@@ -171,7 +176,15 @@ final class SlackTaskSession {
         }
         if (body.length() > RESULT_LIMIT) {
             int end = RESULT_LIMIT - TRUNCATED.length();
-            if (Character.isHighSurrogate(body.charAt(end - 1))) end--;
+            // Check the original URL: a cut host or path can still look like a valid link.
+            Matcher links = RESULT_LINK.matcher(body);
+            while (links.find() && links.start() < end) {
+                if (links.end() > end) {
+                    end = links.start();
+                    break;
+                }
+            }
+            if (end > 0 && Character.isHighSurrogate(body.charAt(end - 1))) end--;
             body = body.substring(0, end) + TRUNCATED;
         }
         return decodeSlackText(body);
@@ -201,7 +214,10 @@ final class SlackTaskSession {
         if (job == null || job.capability != ArcOrchestrator.Capability.CLOUD_LOOKUP || !publicTask(job)) return null;
         Matcher request = POPULATION_REQUEST.matcher(job.request.trim());
         if (!request.matches()) return null;
-        String city = Pattern.quote(request.group(1).trim());
+        String name = request.group(1).trim();
+        // The approved query may have lost the period on the abbreviation for Saint.
+        String city = name.matches("(?i)st\\.? .+")
+                ? "St\\.? " + Pattern.quote(name.substring(name.indexOf(' ') + 1)) : Pattern.quote(name);
         String population = "(?:[1-9][0-9]*(?:\\.[0-9]+)? (?:million|billion)|[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]*)(?![\\p{L}0-9]|,[0-9]|\\.[0-9])";
         String approximate = "(?:(?:about|around|approximately|roughly|an estimated) )?";
         return Pattern.compile("^(?:\\*{1,2})?(?:(?:" + city + "['’]s (?:estimated )?population|(?:the )?"

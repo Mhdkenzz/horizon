@@ -43,7 +43,11 @@ final class DesktopResult {
                     report.append(app).append(" is on ").append(actual).append(" (").append(actualMode).append(").");
                     if (!match) report.append(" Requested: ").append(target).append(" (").append(targetMode).append(").");
                 }
-                mismatch |= !DesktopPlacement.matches(request, observed);
+                try { mismatch |= !DesktopPlacement.matches(request, observed); }
+                catch (IOException unmatched) {
+                    return Update.problem(State.FAILED, remoteId, ArcDelivery.UNMATCHED_LAYOUT_HEAD + report,
+                            Cause.INVALID_RESULT);
+                }
                 return new Update(mismatch ? State.FAILED : State.COMPLETED, remoteId,
                         (mismatch ? "Reported layout doesn't match the request:\n" : "Reported after rechecking:\n") + report);
             }

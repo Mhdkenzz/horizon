@@ -57,6 +57,20 @@ public final class ArcPlannerTest extends AndroidTestCase {
         assertEquals("Direct answer.", planner.decide(Collections.emptyList()).answer);
     }
 
+    public void testDeepToolArgumentsAreInvalid() throws Exception {
+        StringBuilder arguments = new StringBuilder("{\"nested\":");
+        for (int i = 0; i < 20_000; i++) arguments.append('[');
+        arguments.append('0');
+        for (int i = 0; i < 20_000; i++) arguments.append(']');
+        arguments.append('}');
+        ArcHarness.Planner planner = OpenRouterClient.planner(body -> new JSONObject().put("tool_calls", new JSONArray()
+                        .put(call("hermes", "hermes_specs", arguments.toString()))), "test-model", "Read my laptop specs",
+                null, EnumSet.of(ArcHarness.Tool.HERMES_SPECS), "");
+        ArcHarness.Step step = planner.decide(Collections.emptyList());
+        assertEquals(1, step.calls.size());
+        assertEquals("", step.calls.get(0).tool);
+    }
+
     public void testHardwareReplyRequiresTypedEvidence() {
         String observed = "{\"status\":\"laptop_health\",\"reachable\":true,\"cpu_c\":75}";
         Update valid = DesktopResult.laptop("42.01", observed, ArcOrchestrator.Capability.LAPTOP_HEALTH);

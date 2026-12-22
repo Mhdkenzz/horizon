@@ -6,6 +6,7 @@ import java.util.EnumSet;
 import java.util.List;
 
 import static dev.horizon.voice.ArcOrchestrator.Capability;
+import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 
@@ -19,6 +20,7 @@ public final class ArcDeliveryTest {
         completedResultIsShownImmediately();
         currentClaimIsLabelledUncheckedWhenShown();
         unfinishedOrEmptyResultsAreNotShown();
+        unmatchedLayoutIsShownWithoutClaimingCompletion();
         plannerFailureKeepsAnswerWithoutRepeatingIt();
         repairResultIsNotRepeated();
         failedEvidenceAddsNoteInsteadOfHidingAnswer();
@@ -122,6 +124,18 @@ public final class ArcDeliveryTest {
         check(ArcDelivery.immediate(LOOKUP, Update.of(State.TIMED_OUT, "No reply"), false) == null, "A timeout is not a result");
         check(ArcDelivery.immediate(LOOKUP, Update.of(State.COMPLETED, "  "), false) == null, "An empty result is not shown");
         check(ArcDelivery.immediate(null, DONE, false) == null, "A result needs its job");
+    }
+
+    private static void unmatchedLayoutIsShownWithoutClaimingCompletion() {
+        ArcOrchestrator.Job job = new ArcOrchestrator.Job(Capability.WINDOWS, "Move VS Code to HDMI-1");
+        Update unmatched = Update.problem(State.FAILED, "100.01",
+                ArcDelivery.UNMATCHED_LAYOUT_HEAD + "Visual Studio Code is on HDMI-1 (windowed).", Cause.INVALID_RESULT);
+        ArcDelivery.Shown shown = ArcDelivery.immediate(job, unmatched, false);
+        check(shown != null && shown.update == unmatched && shown.message.equals(unmatched.detail),
+                "Show the actual layout and its warning without waiting for the planner or changing the failed state");
+        check(ArcDelivery.finalReply(unmatched.detail, list(shown)).saved == null, "Don't save the same layout twice");
+        Update malformed = Update.problem(State.FAILED, "100.01", "No verifiable layout", Cause.INVALID_RESULT);
+        check(ArcDelivery.immediate(job, malformed, false) == null, "Malformed evidence is not shown as a layout");
     }
 
     // The Dec 8 failure: Boris answered, then the planner stalled or failed. The answer must already be on screen,
