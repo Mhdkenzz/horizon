@@ -28,8 +28,9 @@ from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
 from .errors import RunBusyError
+from .skilltests import SkillTester
 from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, write_owner_document
-from .store import MemoryPromotionUnavailable, Store
+from .store import MemoryPromotionUnavailable, Store, skill_test_passed
 from .tools import Toolbox
 
 MAX_JSON_BYTES = 1_000_000
@@ -204,6 +205,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     provider_ids = tuple(provider_id for provider_id in PROVIDER_LABELS if provider_id != "codex" or codex is not None)
 
     background: set[asyncio.Task] = set()
+    skill_tester = SkillTester(store, database) if runtime is not None else None
 
     def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
         """Rewrite a draft skill with the run's model in the background; failures are logged, never raised."""
@@ -243,7 +245,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         lease_task = (asyncio.create_task(runtime.watch_leases())
                       if runtime is not None and hasattr(runtime, "watch_leases") and getattr(runtime, "ledger", None)
                       else None)
+        tester_task = asyncio.create_task(skill_tester.run()) if skill_tester and skill_tester.enabled() else None
         yield
+        if tester_task:
+            tester_task.cancel()
+            await asyncio.gather(tester_task, return_exceptions=True)
         for task in list(background):
             task.cancel()
         await asyncio.gather(*background, return_exceptions=True)
@@ -840,6 +846,12 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(422, "Provide a title, description and instructions for the skill draft")
         return {"skill": store.create_skill(*(data[key].strip() for key in SKILL_FIELDS))}
 
+    @app.get("/api/skills/tests")
+    def skill_tests():
+        """How many tested skills wait for the owner's approval, and which skill is being tested now."""
+        return {"waiting": sum(skill_test_passed(skill) for skill in store.list_skills(status="draft")),
+                "testing": skill_tester.testing if skill_tester else None}
+
     @app.get("/api/skills/{skill_id}")
     async def get_skill(skill_id: str):
         if skill_id in {"horizon-cli", "blocker-recovery"}:
@@ -871,7 +883,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if existing is None:
             raise HTTPException(404, "Skill not found")
         if "status" in body:
-            allowed = {"draft": {"draft", "active"}, "active": {"active", "paused"}, "paused": {"paused", "active"},
+            allowed = {"draft": {"draft", "active", "rejected"}, "active": {"active", "paused"}, "paused": {"paused", "active"},
                        "rejected": {"rejected", "active"}}
             if body["status"] not in allowed.get(existing.get("status"), set()):
                 raise HTTPException(422, "Invalid skill status transition")
@@ -889,7 +901,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         except ValueError:
             # The gate check runs inside the write's transaction, so a concurrent edit cannot slip past it.
             raise HTTPException(409, "This skill has not passed the eval gate for its current text. Run "
-                                     "`horizon skills gate`, or activate it deliberately with force=true "
+                                     "`horizon skills test`, or activate it deliberately with force=true "
                                      "(`horizon skill activate ID --force`).")
         if updated is None:
             raise HTTPException(404, "Skill not found")

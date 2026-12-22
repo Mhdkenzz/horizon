@@ -11,6 +11,7 @@ def _auto_memory_off_by_default(monkeypatch):
     monkeypatch.setenv("HORIZON_AUTO_MEMORY", "0")
     monkeypatch.setenv("HORIZON_POST_TASK_CHECK", "0")
     monkeypatch.setenv("HORIZON_EMBED", "0")
+    monkeypatch.setenv("HORIZON_SKILL_TESTS", "0")
 
 
 def git(repository, *args):

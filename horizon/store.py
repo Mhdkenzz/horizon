@@ -42,6 +42,7 @@ def skill_gate_valid(skill: dict[str, Any]) -> bool:
 
     A gate record must be an "activated", "forced" or "legacy" decision for exactly this text (skill_hash).
     "legacy" is written by the migration for skills that were active or paused before the eval gate existed.
+    "passed" is a test result waiting for the owner: approving the skill turns it into "activated".
     A skill with no gate record, or a malformed or stale one, is never valid.
     """
     raw = skill.get("gate")
@@ -53,6 +54,15 @@ def skill_gate_valid(skill: dict[str, Any]) -> bool:
         return False
     return isinstance(gate, dict) and gate.get("decision") in ("activated", "forced", "legacy") \
         and gate.get("skill_hash") == skill_hash(skill)
+
+
+def skill_test_passed(skill: dict[str, Any]) -> bool:
+    """Whether the skill's current text passed its test and waits for the owner's approval."""
+    try:
+        gate = json.loads(skill.get("gate") or "null")
+    except ValueError:
+        return False
+    return isinstance(gate, dict) and gate.get("decision") == "passed" and gate.get("skill_hash") == skill_hash(skill)
 
 
 MEMORY_STOP_WORDS = set("a an and are can could did do does for from how i in is it me of on or please should that the to was what when where which who will with would you your".split())
@@ -1300,9 +1310,9 @@ class Store:
                 if value is not None:
                     assignments.append(f"{key} = ?")
                     values.append(str(value) if key != "status" else value)
-            # A text change to a skill that is not a draft invalidates whatever tested it: it goes back to
-            # draft with its gate cleared (an explicit status in the same call is the caller's decision).
-            if status is None and row["status"] != "draft" and any(
+            # A text change invalidates whatever tested the skill: it goes back to (or stays a) draft with its
+            # gate cleared (an explicit status in the same call is the caller's decision).
+            if status is None and any(
                     value is not None and str(value) != row[key]
                     for key, value in fields.items() if key != "status"):
                 assignments.extend(("status = ?", "gate = ?"))
@@ -1312,6 +1322,9 @@ class Store:
                 values.extend((now, id))
                 conn.execute(f"UPDATE skills SET {', '.join(assignments)} WHERE id = ?", values)
             result = dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone())
+            if status == "active" and skill_test_passed(result):  # the owner approves a passed test
+                result["gate"] = json.dumps({**json.loads(result["gate"]), "decision": "activated", "approved_at": now})
+                conn.execute("UPDATE skills SET gate = ? WHERE id = ?", (result["gate"], id))
             if require_gate and status == "active" and not skill_gate_valid(result):
                 raise ValueError("This skill has not passed the eval gate for its current text.")  # rolls back
             return result
@@ -1380,7 +1393,7 @@ class Store:
             row = conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()
             if not row or (expect_hash is not None and skill_hash(dict(row)) != expect_hash):
                 return None
-            cur = conn.execute("UPDATE skills SET title = ?, description = ?, instructions = ?, provenance = ?, "
+            cur = conn.execute("UPDATE skills SET title = ?, description = ?, instructions = ?, provenance = ?, gate = NULL, "
                                "updated_at = ? WHERE id = ? AND status = 'draft'",
                                (title, description, instructions, provenance, now, id))
             return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (id,)).fetchone()) if cur.rowcount else None
