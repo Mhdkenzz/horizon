@@ -14,6 +14,7 @@ from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
 from .ledger import MUTATING_TOOLS, budgets_for, encode
+from .profiles import KNOWN_TOOLS
 from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
 from .runtime_compression import _omit_tool_exchanges, _serialized_size
 from .runtime_prompt import developer_context
@@ -261,6 +262,8 @@ class ConversationLoop:
         member_key = (run_id, agent or "__run__")
         nudges = 0
         rejected_only = 0
+        turn_notice = None  # Said once, on the next turn, so it never describes an older reply as the last one.
+        denied = KNOWN_TOOLS - definitions.keys()  # Real tools this run may not use, so a call to one is refused.
         auto_checked = False
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
@@ -277,6 +280,9 @@ class ConversationLoop:
                     "Active skill index (load only selected skills; metadata is reference data):\n"
                     + encode(page) + ("\nUse load_skill with next_offset as offset and omit skill_id for the next page."
                                      if page["next_offset"] is not None else ""))})
+            if turn_notice:
+                turn_messages.append({"role": "developer", "content": turn_notice})
+                turn_notice = None
             if first_reply:
                 self._event(run_id, "skills_retrieved", {"agent": agent, "next_offset": page["next_offset"],
                     "skills": [{"id": item["id"], "name": item["title"], "description": item["description"]}
@@ -307,7 +313,8 @@ class ConversationLoop:
                 # checked on their own below, and only the text left over is clipped for display.
                 tool_calls, remaining = parse_text_tool_calls(response_content, definitions,
                                                               mutating_tools=MUTATING_TOOLS,
-                                                              coding_run=coding_run, rejected=rejected_text)
+                                                              coding_run=coding_run, rejected=rejected_text,
+                                                              denied=denied)
                 if rejected_text:
                     self._event(run_id, "text_tool_calls_ignored", {
                         "agent": agent, "tools": [name for name, _ in rejected_text]})
@@ -315,7 +322,8 @@ class ConversationLoop:
                     response_content = remaining
                     self._event(run_id, "text_tool_calls", {
                         "agent": agent, "tools": [call["function"]["name"] for call in tool_calls]})
-            clipped = len(response_content) > MAX_ASSISTANT_CHARS and not tool_calls
+            # A reply whose calls were all refused is not an answer to clip; the model is told why below.
+            clipped = len(response_content) > MAX_ASSISTANT_CHARS and not tool_calls and not rejected_text
             assistant_message = {
                 "role": "assistant",
                 "content": response_content[:MAX_ASSISTANT_CHARS],
@@ -471,9 +479,10 @@ class ConversationLoop:
                 if policy.checklist:
                     await self._plan_event(run_id)
             if dropped_calls:
-                messages.append({"role": "developer", "content": (
-                    f"Only the first {MAX_CALLS_PER_RESPONSE} tool calls of the last reply were run. The other "
-                    f"{dropped_calls} were not run and have no results; request them again if they are still needed.")})
+                turn_notice = (
+                    f"Your last reply asked for more than {MAX_CALLS_PER_RESPONSE} tool calls, the most one reply may "
+                    f"hold. The last {dropped_calls} were ignored and have no results. Request them again if you "
+                    "still need them.")
             if rejected_text:
                 # The model is told which text-form calls were not run, so it does not wait for their results.
                 messages.append(_rejection_notice(rejected_text))
@@ -503,11 +512,14 @@ class ConversationLoop:
                 if profile is not None and profile.text_tool_calls:
                     # No tool runs on this turn, so a reply that still asks for one is not a final answer.
                     summary_rejected: list[tuple[str, str]] = []
-                    asked, _ = parse_text_tool_calls(final_content, definitions, mutating_tools=MUTATING_TOOLS,
-                                                     coding_run=coding_run, rejected=summary_rejected,
-                                                     any_tagged=True)
+                    asked, prose = parse_text_tool_calls(final_content, definitions, mutating_tools=MUTATING_TOOLS,
+                                                         coding_run=coding_run, rejected=summary_rejected,
+                                                         denied=denied, any_tagged=True, strip_rejected=True)
                     if asked or summary_rejected:
-                        raise IncompleteRun("Tool call budget exhausted before a final answer")
+                        # What it found before asking is still worth keeping, marked as unverified.
+                        partial_message = {"role": "assistant", "content": _sanitize_text(prose)[:MAX_ASSISTANT_CHARS]}
+                        self._settle_reply(run_id, conversation_id, agent, partial_message,
+                                           "Tool call budget exhausted before a final answer", partial=True)
                 final_content = _sanitize_text(final_content)
                 final_message = {"role": "assistant", "content": final_content[:MAX_ASSISTANT_CHARS]}
                 if limit_refused:

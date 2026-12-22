@@ -179,3 +179,19 @@ def test_budget_end_keeps_an_answer_the_check_cannot_prove(session):
     detail = session.run(edit_then_stop, budgets={"tool_calls": 1})
     assert detail["run"]["status"] == "incomplete" and "already passed before" in detail["run"]["error"]
     assert "Answer, not verified:\nDone." in conversation_replies(session.client, detail["run"]["id"])[-1]
+
+
+def test_a_pass_from_before_the_edit_is_reported_as_outdated(session):
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 2:
+            respond.step = last_tool(messages)["step_id"]
+            return use("replace_text", **EDIT)
+        if turn == 3:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=respond.step, note="ok")
+        return text("Done.")
+
+    detail = session.run(respond)
+    [linked] = [step for step in detail["steps"] if step["name"] == "check_criterion"]
+    assert "changed after this verification" in linked["result"]["error"]
