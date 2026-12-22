@@ -16,23 +16,27 @@ import android.speech.tts.Voice;
 import android.util.Log;
 
 import com.k2fsa.sherpa.onnx.GeneratedAudio;
-import com.k2fsa.sherpa.onnx.GenerationConfig;
 import com.k2fsa.sherpa.onnx.OfflineTts;
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig;
+import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig;
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig;
-import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig;
 
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -54,11 +58,13 @@ final class ArcVoice {
         void onDone();
     }
 
-    /** Preset speakers in the model's own order. */
-    static final String[] NAMES = {"Maya", "Iris", "Vera", "Zoe", "Ruth", "Leo", "Max", "Theo", "Sam", "Cole"};
+    /** British male presets. The first is the default. */
+    static final String[] NAMES = {"Daniel", "George", "Lewis", "Fable"};
+    private static final int[] SPEAKER_IDS = {24, 26, 27, 25};
+    private static final float SPEED = 1.2f;
 
     private static final String TAG = "ArcVoice";
-    private static final String PREF = "voice_speaker";
+    private static final String PREF = "voice_british_speaker";
     private static final String DIR = "voice/";
     private static final long IDLE_RELEASE_MS = 120_000;
     private static final Sentence END = new Sentence("", new short[0], 0);
@@ -70,7 +76,7 @@ final class ArcVoice {
     // Synthesis thread only.
     private static OfflineTts engine;
     private static ScheduledFuture<?> release;
-    private static int steps = 8;
+    private static Set<String> words;
 
     private static Speech current;  // Main thread only.
     private static volatile float level;
@@ -230,41 +236,37 @@ final class ArcVoice {
     private static void load(AssetManager assets) throws IOException {
         if (engine != null) return;
         // The native loader can abort the process on a missing file, so check that the model was packaged first.
-        assets.open(DIR + "tts.json").close();
-        OfflineTtsSupertonicModelConfig model = new OfflineTtsSupertonicModelConfig();
-        model.setDurationPredictor(DIR + "duration_predictor.int8.onnx");
-        model.setTextEncoder(DIR + "text_encoder.int8.onnx");
-        model.setVectorEstimator(DIR + "vector_estimator.int8.onnx");
-        model.setVocoder(DIR + "vocoder.int8.onnx");
-        model.setTtsJson(DIR + "tts.json");
-        model.setUnicodeIndexer(DIR + "unicode_indexer.bin");
-        model.setVoiceStyle(DIR + "voice.bin");
+        Set<String> dictionary = new HashSet<>(400_000);
+        try (BufferedReader lines = new BufferedReader(new InputStreamReader(assets.open(DIR + "lexicon.txt"), StandardCharsets.UTF_8))) {
+            for (String line; (line = lines.readLine()) != null; ) dictionary.add(line.substring(0, line.indexOf(' ')));
+        }
+        OfflineTtsKokoroModelConfig model = new OfflineTtsKokoroModelConfig();
+        model.setModel(DIR + "model.onnx");
+        model.setVoices(DIR + "voices.bin");
+        model.setTokens(DIR + "tokens.txt");
+        model.setLexicon(DIR + "lexicon.txt");
+        model.setLang("en-gb");
         OfflineTtsModelConfig models = new OfflineTtsModelConfig();
-        models.setSupertonic(model);
+        models.setKokoro(model);
         models.setNumThreads(4);
         models.setProvider("cpu");
         OfflineTtsConfig config = new OfflineTtsConfig();
         config.setModel(models);
         long began = SystemClock.elapsedRealtime();
         engine = new OfflineTts(assets, config);
+        words = dictionary;
         Log.i(TAG, "Voice loaded in " + (SystemClock.elapsedRealtime() - began) + " ms");
     }
 
     private static Sentence render(AssetManager assets, String text, int speaker) throws IOException {
         load(assets);
-        GenerationConfig config = new GenerationConfig();
-        config.setSid(speaker);
-        config.setNumSteps(steps);
-        config.setExtra(Collections.singletonMap("lang", "en"));
         long began = SystemClock.elapsedRealtime();
-        GeneratedAudio audio = engine.generateWithConfig(ArcVoiceChat.pronounce(text), config);
+        GeneratedAudio audio = engine.generate(ArcPronunciation.pronounce(text, words), SPEAKER_IDS[speaker], SPEED);
         int rate = audio.getSampleRate();
         float[] samples = audio.getSamples();
         if (rate <= 0 || samples.length == 0) throw new IllegalStateException("The voice model returned no audio.");
         float pace = (SystemClock.elapsedRealtime() - began) / (samples.length * 1000f / rate);
-        Log.i(TAG, String.format(Locale.ROOT, "Rendered %d characters at %.2fx real time, %d steps", text.length(), pace, steps));
-        // A phone too slow for full quality would pause between sentences; five steps still sound natural.
-        if (pace > .7f) steps = 5;
+        Log.i(TAG, String.format(Locale.ROOT, "Rendered %d characters at %.2fx real time", text.length(), pace));
         return new Sentence(text, ArcVoiceChat.playable(samples, rate), rate);
     }
 
@@ -273,11 +275,12 @@ final class ArcVoice {
         release = SYNTH.schedule(() -> {
             if (engine != null) engine.release();
             engine = null;
+            words = null;
         }, IDLE_RELEASE_MS, TimeUnit.MILLISECONDS);
     }
 
     private static File greetingFile(Context context, int speaker) {
-        return new File(context.getCacheDir(), "greeting-supertonic3-" + speaker + ".pcm");
+        return new File(context.getCacheDir(), "greeting-kokoro1-" + speaker + ".pcm");
     }
 
     private static Sentence greeting(Context context, int speaker) throws IOException {

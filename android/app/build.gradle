@@ -4,11 +4,13 @@ plugins {
 
 /** Arc's speaking voice. It is too large for git, so the build downloads it once and checks its hash. */
 abstract class FetchVoiceModel extends DefaultTask {
-    static final String NAME = 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11'
-    static final String SHA256 = '82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427'
+    static final String NAME = 'kokoro-multi-lang-v1_0'
+    static final String SHA256 = '60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4'
 
     // Outside build/, so a clean build doesn't download it again.
     @Internal abstract RegularFileProperty getArchive()
+    // Words the model's own dictionary lacks. It skips a word it can't find.
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getExtraWords()
     @OutputDirectory abstract DirectoryProperty getOutputDirectory()
     @Input String getSha256() { SHA256 }
     @Inject abstract ArchiveOperations getArchives()
@@ -23,7 +25,7 @@ abstract class FetchVoiceModel extends DefaultTask {
     @TaskAction void fetch() {
         File saved = archive.get().asFile
         if (!saved.exists() || hash(saved) != SHA256) {
-            logger.lifecycle('Downloading the Arc voice model (123 MB, once)')
+            logger.lifecycle('Downloading the Arc voice model (334 MB, once)')
             saved.parentFile.mkdirs()
             File partial = new File(saved.path + '.part')
             new URL("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/${NAME}.tar.bz2").withInputStream { input ->
@@ -37,17 +39,28 @@ abstract class FetchVoiceModel extends DefaultTask {
         }
         files.sync {
             from(archives.tarTree(archives.bzip2(saved))) {
-                include '*/*.onnx', '*/*.bin', '*/tts.json', '*/LICENSE'
+                include '*/model.onnx', '*/voices.bin', '*/tokens.txt', '*/lexicon-gb-en.txt', '*/LICENSE'
                 eachFile { it.path = "voice/${it.name}" }
                 includeEmptyDirs = false
             }
             into outputDirectory
         }
+        // One dictionary, with Arc's entries first and no word listed twice.
+        File voice = outputDirectory.get().dir('voice').asFile
+        File base = new File(voice, 'lexicon-gb-en.txt')
+        def seen = new HashSet<String>()
+        new File(voice, 'lexicon.txt').withWriter('UTF-8') { out ->
+            [extraWords.get().asFile, base].each { source ->
+                source.eachLine('UTF-8') { line -> if (seen.add(line.substring(0, line.indexOf(' ')))) out << line << '\n' }
+            }
+        }
+        base.delete()
     }
 }
 
 def fetchVoiceModel = tasks.register('fetchVoiceModel', FetchVoiceModel) {
     archive = rootProject.layout.projectDirectory.file(".gradle/voice/${FetchVoiceModel.NAME}.tar.bz2")
+    extraWords = rootProject.layout.projectDirectory.file('voice/lexicon-arc.txt')
 }
 
 androidComponents {

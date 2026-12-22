@@ -8,9 +8,11 @@ Arc defaults to short, direct replies. Chat renders headings, emphasis, lists, c
 
 Tap the waveform button at the top right to talk with Arc hands-free. Arc listens, answers aloud, then listens again. Tap the orb to interrupt a reply or cancel a slow question. Say **“stop”** or **“goodbye”**, press back, or tap **End voice chat** to leave. After three silent tries the microphone rests until you tap the orb. Leaving the app ends voice chat, so the microphone never stays open behind another app. Answers in voice chat are phrased for listening and are saved in the same conversation.
 
-Arc speaks with [Supertonic 3](https://huggingface.co/Supertone/supertonic-3), a neural voice that runs on the phone: no account, no cost, and no text or audio leaves the device to produce speech. Choose one of ten voices in **Settings → Voice**. It speaks English. If the model can't run, Arc falls back to Android's offline voice. Speech recognition is still Android's, which may use a remote service.
+Arc speaks with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), a neural voice that runs on the phone: no account, no cost, and no text or audio leaves the device to produce speech. The default is Daniel, a British male voice at 1.2x speed; George, Lewis and Fable are in **Settings → Voice**. It speaks English. If the model can't run, Arc falls back to Android's offline voice. Speech recognition is still Android's, which may use a remote service.
 
-The build downloads the voice model once (123 MB, checked against a pinned SHA-256) into `.gradle/voice/` and packages it, which adds about 145 MB to the APK. The model weights are under the OpenRAIL-M license, the sample code under MIT.
+The build downloads the voice model once (334 MB, checked against a pinned SHA-256) into `.gradle/voice/` and packages it, which makes the APK about 395 MB. Kokoro is Apache-2.0. The full-precision model is used because the int8 one ran about three times slower on the x86 machine it was compared on.
+
+The model silently skips words missing from its dictionary, so `ArcPronunciation` spells out numbers and splits or spells unknown words, and `voice/lexicon-arc.txt` adds about 85,000 words. To fix how a word sounds, edit its line there.
 
 ## Connections
 
@@ -56,8 +58,8 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement,ArcVoiceChat}.java \
-  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest,ArcVoiceChatTest}.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement,ArcVoiceChat,ArcPronunciation}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest,ArcVoiceChatTest,ArcPronunciationTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
 java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 java -cp "$out" dev.horizon.voice.ArcReplyFormatTest
@@ -67,6 +69,7 @@ java -cp "$out" dev.horizon.voice.ArcDeliveryTest
 java -cp "$out" dev.horizon.voice.DesktopResultLabelTest
 java -cp "$out" dev.horizon.voice.DesktopPlacementTest
 java -cp "$out" dev.horizon.voice.ArcVoiceChatTest
+java -cp "$out" dev.horizon.voice.ArcPronunciationTest
 ```
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.

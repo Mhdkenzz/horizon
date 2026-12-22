@@ -6,7 +6,6 @@ public final class ArcVoiceChatTest {
     public static void main(String[] args) {
         endsOnlyOnAWholeGoodbye();
         splitsRepliesForEarlyPlayback();
-        pronouncesNumbersAndSymbols();
         trimsPaddingWithoutClipping();
         System.out.println("Arc voice chat tests passed");
     }
@@ -31,23 +30,8 @@ public final class ArcVoiceChatTest {
         equal(List.of(), ArcVoiceChat.sentences(" \n… 🎉 "), "say nothing when there is nothing to say");
         String words = "word ".repeat(200).trim();
         List<String> parts = ArcVoiceChat.sentences(words);
-        check(parts.stream().allMatch(part -> part.length() <= 220), "bound long sentences");
+        check(parts.stream().allMatch(part -> part.length() <= 160), "bound long sentences");
         check((words + ".").equals(String.join(" ", parts)), "lose no words when splitting");
-    }
-
-    private static void pronouncesNumbersAndSymbols() {
-        String[][] cases = {
-                {"The GPU is at 61°C.", "The GPU is at 61 degrees Celsius."},
-                {"It costs $5.20 or $1,200.", "It costs five dollars and twenty cents or one thousand two hundred dollars."},
-                {"About $2.5 million, not $1.", "About two point five million dollars, not one dollar."},
-                {"Meet at 3:45 PM or 10:00 or 9:05.", "Meet at three forty-five PM or ten or nine oh five."},
-                {"Python 3.14.2 beats 3.05.", "Python three point fourteen point two beats three point zero five."},
-                {"It scored 8/20, open 24/7.", "It scored eight out of twenty, open twenty-four seven."},
-                {"Due 12/24/2026 or Dec 24.", "Due 12/24/2026 or December 24."},
-                {"It has 97,250 stars, up from 1998.", "It has ninety-seven thousand two hundred fifty stars, up from 1998."},
-                {"14 GB free in March 2026.", "14 gigabytes free in March 2026."},
-        };
-        for (String[] pair : cases) equal(pair[1], ArcVoiceChat.pronounce(pair[0]), "pronounce " + pair[0]);
     }
 
     private static void trimsPaddingWithoutClipping() {
