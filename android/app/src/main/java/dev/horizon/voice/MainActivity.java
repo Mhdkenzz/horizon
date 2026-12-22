@@ -1095,7 +1095,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private void toggleWakeWord() {
         if (prefs.getBoolean("wake_enabled", false)) {
             prefs.edit().putBoolean("wake_enabled", false).apply();
-            stopService(new Intent(this, WakeWordService.class));
+            WakeWordService.stop(this);
             updateWakeWordButton();
             setStatus("Arc wake-word listening is off.");
             return;
@@ -1132,8 +1132,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         }
         try {
             prefs.edit().putBoolean("wake_enabled", true).apply();
-            Intent start = new Intent(this, WakeWordService.class).setAction(WakeWordService.ACTION_START);
-            startForegroundService(start);
+            WakeWordService.start(this);
             updateWakeWordButton();
             setStatus("Listening locally for Arc. Use the notification to stop.");
         } catch (RuntimeException error) {
@@ -1185,7 +1184,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             resumeWakeWordIfEnabled();
             return;
         }
-        if (prefs.getBoolean("wake_enabled", false)) stopService(new Intent(this, WakeWordService.class));
+        if (prefs.getBoolean("wake_enabled", false)) WakeWordService.stop(this);
         ArcMotion.confirmHaptic(sendButton);
         ArcMotion.kick(sendButton, dp(260), -dp(320));
         questionField.setText("");

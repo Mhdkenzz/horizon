@@ -8,6 +8,8 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -17,6 +19,7 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 import static dev.horizon.voice.SlackClient.enc;
 import static dev.horizon.voice.SlackClient.requireOk;
 import static dev.horizon.voice.SlackTaskSession.ApiRejected;
+import static dev.horizon.voice.SlackTaskSession.ReplyBatch;
 
 /** Slack is a transport, not proof of acceptance or desktop execution. */
 final class SlackTaskClient {
@@ -52,20 +55,22 @@ final class SlackTaskClient {
                 && job.request.toLowerCase(java.util.Locale.ROOT).matches("(?s).*\\b(?:e-?mails?|gmail|outlook|inbox(?:es)?|calendar|google drive|passwords?|credentials?|tokens?)\\b.*")) {
             return Update.of(State.BLOCKED, "Give only the windows and displays to move. Arc won't send a request involving private accounts in Slack. Nothing was sent.");
         }
-        String channel = prefs.getString("slack_channel", "");
-        String peer = prefs.getString(desktop ? "slack_hermes_member" : "slack_boris_member", "");
+        String peerKey = desktop ? "slack_hermes_member" : "slack_boris_member";
+        Map<String, ?> checked = prefs.getAll();
+        String channel = setting(checked, "slack_channel");
+        String peer = setting(checked, peerKey);
         String agent = desktop ? "Hermes" : "Boris";
-        if (!configured(prefs, desktop) || !slack.isConnectedAsArc()) {
+        if (!Boolean.TRUE.equals(checked.get("slack_delegation_enabled")) || !validChannel(channel)
+                || !validMember(peer) || !slack.isConnectedAsArc()) {
             return Update.problem(State.BLOCKED, "", "Configure " + agent + " and approve the Slack channel in Arc Settings. Nothing was sent.", Cause.SETTINGS);
         }
         if (job.capability == ArcOrchestrator.Capability.HERMES_REPAIR && !ArcHarness.threadId(job.request)) {
             return Update.problem(State.BLOCKED, "", "The original task could not be identified. Nothing was sent.", Cause.TOOL_POLICY);
         }
         if (SlackTaskSession.stopped(stop)) return Update.of(State.CANCELLED, "Cancelled before sending to Slack.");
-        String own = prefs.getString("slack_bot_user_id", "");
         String blocker;
         try {
-            blocker = destinationBlocker(channel, own, peer, job, stop);
+            blocker = destinationBlocker(channel, peer, checked, job, stop);
         } catch (ApiRejected rejected) {
             String detail;
             switch (rejected.code) {
@@ -90,9 +95,13 @@ final class SlackTaskClient {
 
         String root;
         try {
-            JSONObject response = slack.slackPost(API + "chat.postMessage", new JSONObject()
+            JSONObject body = new JSONObject()
                     .put("channel", channel).put("text", "<@" + peer + "> " + taskMessage(job))
-                    .put("unfurl_links", false).put("unfurl_media", false).put("link_names", false));
+                    .put("unfurl_links", false).put("unfurl_media", false).put("link_names", false);
+            if (!slack.isConnectedAsArc() || !sameDestination(checked, prefs.getAll(), peerKey)) {
+                return Update.problem(State.BLOCKED, "", "Slack handoff settings changed during verification. Nothing was sent.", Cause.SETTINGS);
+            }
+            JSONObject response = slack.slackPost(API + "chat.postMessage", body);
             if (!(response.opt("ok") instanceof Boolean)) throw new IllegalStateException("Unconfirmed Slack receipt");
             requireOk(response);
             root = response.getString("ts");
@@ -113,9 +122,23 @@ final class SlackTaskClient {
         }
     }
 
-    private String destinationBlocker(String channel, String own, String peer, ArcOrchestrator.Job job,
+    private static String setting(Map<String, ?> settings, String key) {
+        Object value = settings.get(key);
+        return value instanceof String ? (String) value : "";
+    }
+
+    private static boolean sameDestination(Map<String, ?> checked, Map<String, ?> current, String peerKey) {
+        for (String key : new String[]{"slack_delegation_enabled", "slack_channel", peerKey, "slack_public_channel",
+                "slack_expanded_channel", "slack_bot_user_id", "slack_bot_id"}) {
+            if (!Objects.equals(checked.get(key), current.get(key))) return false;
+        }
+        return true;
+    }
+
+    private String destinationBlocker(String channel, String peer, Map<String, ?> settings, ArcOrchestrator.Job job,
                                       BooleanSupplier stop) throws Exception {
         String unavailable = "Arc could not verify an eligible Slack channel containing both bots. Nothing was sent.";
+        String own = setting(settings, "slack_bot_user_id");
         if (!validMember(own) || peer.equals(own)) return unavailable;
         JSONObject info = slack.slackGet(API + "conversations.info?channel=" + enc(channel));
         requireOk(info);
@@ -126,8 +149,8 @@ final class SlackTaskClient {
                 c.optBoolean("is_archived") || c.optBoolean("is_frozen") || c.optBoolean("is_read_only"), true,
                 c.optBoolean("is_im") || c.optBoolean("is_mpim") || c.optBoolean("is_thread_only"))) return unavailable;
         if (!c.optBoolean("is_private")) {
-            if (!SlackTaskSession.publicChannelAllows(channel, prefs.getString("slack_public_channel", ""),
-                    prefs.getString("slack_expanded_channel", ""), job)) {
+            if (!SlackTaskSession.publicChannelAllows(channel, setting(settings, "slack_public_channel"),
+                    setting(settings, "slack_expanded_channel"), job)) {
                 return "This channel doesn't allow that task. Enable expanded handoffs for it in Arc Settings, or use an approved private channel. Nothing was sent.";
             }
         }
@@ -215,14 +238,21 @@ final class SlackTaskClient {
         }
     }
 
-    private List<SlackTaskSession.Reply> threadReplies(String channel, String root, BooleanSupplier stop) throws Exception {
+    private ReplyBatch threadReplies(String channel, String root, BooleanSupplier stop) throws Exception {
         String base = API + "conversations.replies?channel=" + enc(channel) + "&ts=" + enc(root) + "&limit=15";
         List<SlackTaskSession.Reply> replies = new ArrayList<>();
         String cursor = "";
         for (int page = 0; page < 3; page++) {
-            if (SlackTaskSession.stopped(stop)) return replies;
-            JSONObject data = slack.slackGet(base + (cursor.isEmpty() ? "" : "&cursor=" + enc(cursor)));
-            requireOk(data);
+            if (SlackTaskSession.stopped(stop)) break;
+            JSONObject data;
+            try {
+                data = slack.slackGet(base + (cursor.isEmpty() ? "" : "&cursor=" + enc(cursor)));
+                requireOk(data);
+            } catch (Exception failure) {
+                long retryAfterMs = SlackTaskSession.pollRetryAfter(failure);
+                if (page == 0 || retryAfterMs < 0) throw failure;
+                return new ReplyBatch(replies, false, retryAfterMs);
+            }
             JSONArray messages = data.getJSONArray("messages");
             for (int i = 0; i < messages.length(); i++) {
                 JSONObject m = messages.getJSONObject(i);
@@ -231,9 +261,9 @@ final class SlackTaskClient {
                         m.optString("ts"), m.optString("text")));
             }
             JSONObject meta = data.optJSONObject("response_metadata");
-            cursor = meta == null ? "" : meta.optString("next_cursor");
-            if (cursor.isEmpty()) return replies;
+            cursor = meta == null || meta.isNull("next_cursor") ? "" : meta.optString("next_cursor");
+            if (cursor.isEmpty()) return new ReplyBatch(replies, !data.optBoolean("has_more"), 0);
         }
-        throw new IllegalStateException("Slack task thread exceeded its reply limit");
+        return new ReplyBatch(replies, false, 0);
     }
 }

@@ -14,7 +14,7 @@ Arc defaults to short, direct replies. Chat renders headings, emphasis, lists, c
 
 In **Settings → Slack handoffs**, enter the channel ID and the distinct Slack member IDs for Hermes and Boris, and opt in. In a workspace-wide channel, limited handoffs allow simple city lookups and read-only Calculator or Clock checks. **Allow all supported agent tasks here** also admits laptop observations, supported desktop actions, public research and approved diagnostic follow-ups. This separate opt-in applies only to the selected channel. Its members can see requests and replies. Private account access is not included. Arc refuses Slack Connect and externally shared channels. The existing Arc bot token is reused; a replacement is verified with `auth.test` before saving to Android Keystore. Arc checks channel metadata and reads up to ten pages to verify both bots' membership before posting.
 
-If Slack handoffs are off or not configured, Arc reports a blocker without sending a task. Both agents must accept a direct mention from the Arc bot. For Hermes Slack gateways, restrict the channel and use `allow_bots: mentions`, not `all`. Each request gets its own thread and task ID. Arc keeps the task-ID check for structured replies. An ordinary reply from the expected agent in the exact thread shows that the agent replied, not that it finished. For bounded public population lookups, a direct answer naming the requested city and its population can finish the task without a status header. Desktop results still require structured verification. **Cancel** stops waiting; it does not retract the message or stop remote work.
+If Slack handoffs are off or not configured, Arc reports a blocker without sending a task. Arc rechecks the handoff settings just before posting and sends nothing if they changed during verification. Both agents must accept a direct mention from the Arc bot. For Hermes Slack gateways, restrict the channel and use `allow_bots: mentions`, not `all`. Each request gets its own thread and task ID. Arc keeps the task-ID check for structured replies. An ordinary reply from the expected agent in the exact thread shows that the agent replied, not that it finished. For bounded public population lookups, a direct answer naming the requested city and its population can finish the task without a status header. Desktop results still require structured verification. Window placements must cover the requested apps, with no extras, and match any explicit display IDs and window modes. **Cancel** stops waiting; it does not retract the message or stop remote work.
 
 Example: **“What's the best 1B model and can I run it on my laptop?”** Arc can research candidates and ask Hermes for specs if needed. It confirms posting in chat and uses matched replies to answer. Arc does not automatically forward an agent's output as instructions to another agent.
 
@@ -38,7 +38,7 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 ## Background work and privacy
 
 - An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. Each agent result is saved to the conversation as soon as Arc reads it, so a slow or failed planner or grading call can't hide it; the final reply adds only new text. The full reply is read by Android TTS when an offline voice is installed, with any verification warning first. Lock-screen notifications contain no request or result text.
-- Slack handoffs poll for replies for two minutes, retrying temporary read failures during that window. If reads are still failing at the deadline, Arc reports that it couldn't read the replies. A definite send rejection is reported as not sent; if Slack didn't confirm delivery, check the original channel before retrying. Arc marks truncated long text results and rejects oversized structured results as unverified. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
+- Slack handoffs poll for replies for two minutes, retrying temporary read failures during that window. A final result can settle the task even if Arc could only read part of the thread. If it hasn't found a result and still can't read the full thread at the deadline, Arc reports a read failure. A definite send rejection is reported as not sent; if Slack didn't confirm delivery, check the original channel before retrying. Arc marks truncated long text results and rejects oversized structured results as unverified. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
 - Credentials remain Keystore-backed. Conversation history stays in the existing app-private SQLite database; it is not separately encrypted. The unified transcript includes old route history, but only `openrouter` history can be recalled into OpenRouter. Arc sends only the relevant task to the approved Slack channel, not prior chat or mailbox clauses.
 
 ## Build and test
@@ -48,8 +48,8 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel}.java \
-  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest}.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
 java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 java -cp "$out" dev.horizon.voice.ArcReplyFormatTest
@@ -57,6 +57,7 @@ java -cp "$out" dev.horizon.voice.ArcHarnessTest
 java -cp "$out" dev.horizon.voice.ArcRoutingLearningTest
 java -cp "$out" dev.horizon.voice.ArcDeliveryTest
 java -cp "$out" dev.horizon.voice.DesktopResultLabelTest
+java -cp "$out" dev.horizon.voice.DesktopPlacementTest
 ```
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.

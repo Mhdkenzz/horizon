@@ -6,6 +6,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
@@ -40,6 +41,9 @@ public final class WakeWordService extends Service {
     private static final int SAMPLE_RATE = 16000;
     private static final String TAG = "WakeWordService";
     private static volatile boolean active;
+    // Accessed only on the main thread, by the Activity and the service callbacks.
+    private static boolean startPending;
+    private static boolean stopPending;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -54,6 +58,31 @@ public final class WakeWordService extends Service {
     private boolean greetingFinished;
 
     static boolean isActive() { return active; }
+
+    static void start(Context context) {
+        // A new start supersedes a deferred stop without queuing another foreground start.
+        stopPending = false;
+        if (active || startPending) return;
+        startPending = true;
+        try {
+            if (context.startForegroundService(new Intent(context, WakeWordService.class).setAction(ACTION_START)) == null) {
+                throw new IllegalStateException("Wake-word service is unavailable.");
+            }
+        } catch (RuntimeException failure) {
+            startPending = false;
+            throw failure;
+        }
+    }
+
+    static void stop(Context context) {
+        if (startPending) {
+            // Stopping the service now would break the foreground-start contract.
+            stopPending = true;
+            return;
+        }
+        context.stopService(new Intent(context, WakeWordService.class));
+        active = false;
+    }
 
     @Override public void onCreate() {
         super.onCreate();
@@ -81,6 +110,14 @@ public final class WakeWordService extends Service {
             stopAudio();
             stopForeground(STOP_FOREGROUND_REMOVE);
             getSystemService(NotificationManager.class).cancel(EVENT_NOTIFICATION_ID);
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        startPending = false;
+        if (stopPending) {
+            stopPending = false;
+            promoteWithoutMicrophone("Wake-word listening was stopped before it started.");
+            stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -217,6 +254,11 @@ public final class WakeWordService extends Service {
     }
 
     private void failForegroundStart(String message) {
+        promoteWithoutMicrophone(message);
+        notifyFailure(message);
+    }
+
+    private void promoteWithoutMicrophone(String message) {
         // Fulfill startForegroundService's contract before stopping, without requesting the microphone type.
         try {
             Notification error = buildErrorNotification(message);
@@ -228,9 +270,8 @@ public final class WakeWordService extends Service {
                 startForeground(LISTENING_NOTIFICATION_ID, error);
             }
         } catch (RuntimeException error) {
-            Log.e(TAG, "Could not show wake-word start failure in the foreground", error);
+            Log.e(TAG, "Could not promote wake-word service without the microphone", error);
         }
-        notifyFailure(message);
     }
 
     private void notifyFailure(String message) {

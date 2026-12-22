@@ -34,7 +34,19 @@ final class SlackTaskSession {
         }
     }
 
-    interface Poll { List<Reply> read() throws Exception; }
+    static final class ReplyBatch {
+        final List<Reply> replies;
+        final boolean complete;
+        final long retryAfterMs;
+
+        ReplyBatch(List<Reply> replies, boolean complete, long retryAfterMs) {
+            this.replies = replies;
+            this.complete = complete;
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
+    interface Poll { ReplyBatch read() throws Exception; }
     interface Delay { void sleep(long ms) throws InterruptedException; }
 
     static final class RateLimit extends IOException {
@@ -79,20 +91,19 @@ final class SlackTaskSession {
             List<Reply> replies = Collections.emptyList();
             if (clock.getAsLong() >= nextPoll) {
                 try {
-                    replies = poll.read();
-                    pollFailed = false;
+                    ReplyBatch batch = poll.read();
+                    replies = batch.replies;
+                    pollFailed = !batch.complete;
+                    if (batch.retryAfterMs > 0) nextPoll = clock.getAsLong() + batch.retryAfterMs;
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     return cancelled(root);
                 } catch (Exception failure) {
                     if (stopped(stop)) return cancelled(root);
-                    String code = failure instanceof ApiRejected ? ((ApiRejected) failure).code : "";
-                    if (!(failure instanceof IOException) && !code.matches("ratelimited|internal_error|fatal_error|service_unavailable|request_timeout")) {
-                        return unreadable(root);
-                    }
+                    long retryAfterMs = pollRetryAfter(failure);
+                    if (retryAfterMs < 0) return unreadable(root);
                     pollFailed = true;
-                    if (failure instanceof RateLimit) nextPoll = clock.getAsLong() + ((RateLimit) failure).delayMs;
-                    else if ("ratelimited".equals(code)) nextPoll = clock.getAsLong() + 60_000;
+                    if (retryAfterMs > 0) nextPoll = clock.getAsLong() + retryAfterMs;
                 }
             }
             if (stopped(stop)) return cancelled(root);
@@ -173,7 +184,7 @@ final class SlackTaskSession {
         while (links.find()) {
             decoded.append(decodeSlackEntities(text.substring(start, links.start())));
             // Decoded angles in a label must not become link delimiters.
-            String label = decodeSlackEntities(links.group(2)).replace("<", "").replace(">", "").trim();
+            String label = decodeSlackEntities(links.group(2)).replace('<', '‹').replace('>', '›').trim();
             decoded.append('<').append(decodeSlackEntities(links.group(1)));
             if (!label.isEmpty()) decoded.append('|').append(label);
             decoded.append('>');
@@ -201,6 +212,15 @@ final class SlackTaskSession {
     }
 
     static boolean stopped(BooleanSupplier stop) { return Thread.currentThread().isInterrupted() || stop.getAsBoolean(); }
+
+    // Negative means don't retry; zero means use the normal polling interval.
+    static long pollRetryAfter(Exception failure) {
+        if (failure instanceof RateLimit) return ((RateLimit) failure).delayMs;
+        if (failure instanceof IOException) return 0;
+        String code = failure instanceof ApiRejected ? ((ApiRejected) failure).code : "";
+        if ("ratelimited".equals(code)) return 60_000;
+        return code.matches("internal_error|fatal_error|service_unavailable|request_timeout") ? 0 : -1;
+    }
 
     private static Update cancelled(String root) {
         return new Update(State.CANCELLED, root, "Arc stopped waiting. The agent may still be working in Slack.");

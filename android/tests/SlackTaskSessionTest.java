@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
+import static dev.horizon.voice.SlackTaskSession.ReplyBatch;
 
 public final class SlackTaskSessionTest {
     private static final String PEER = "U12345678";
@@ -20,13 +21,14 @@ public final class SlackTaskSessionTest {
     public static void main(String[] args) {
         retriesTransientPollFailures();
         distinguishesUnreadableAndEmptyThreads();
+        usesPartialRepliesWithoutTreatingThemAsAFullRead();
         stopsPollingOnCancellationOrInterruption();
         distinguishesRejectedFromUnconfirmedPosts();
         settlesOversizedResults();
         AtomicLong ticks = new AtomicLong();
         List<State> progress = new ArrayList<>();
         Update result = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
-                () -> Arrays.asList(
+                () -> fullRead(
                         reply("U99999999", ROOT, "ARC_RESULT " + ID + "\nWrong agent"),
                         reply(PEER, "1796475111.000000", "ARC_RESULT " + ID + "\nWrong thread"),
                         reply(PEER, ROOT, "ARC_RESULT unrelated\nWrong job"),
@@ -38,7 +40,7 @@ public final class SlackTaskSessionTest {
         ticks.set(0);
         progress.clear();
         Update timeout = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 1,
-                () -> Arrays.asList(reply(PEER, ROOT, "Boris here. I got your message directly from the Arc bot.")),
+                () -> fullRead(reply(PEER, ROOT, "Boris here. I got your message directly from the Arc bot.")),
                 body -> { throw new AssertionError("Receipt is not a result"); }, update -> progress.add(update.state), () -> false);
         check(timeout.state == State.TIMED_OUT && timeout.detail.contains("replied in Slack"),
                 "Report the real reply even when it doesn't finish the task");
@@ -50,7 +52,7 @@ public final class SlackTaskSessionTest {
         String decodedAnswer = cityPopulation + " See age groups <18 & >65.";
         ticks.set(0);
         Update lookup = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, chicago.id, 30_000,
-                () -> Arrays.asList(
+                () -> fullRead(
                         reply("U99999999", ROOT, answer),
                         reply(PEER, "1796475111.000000", answer),
                         reply(PEER, "", answer),
@@ -65,7 +67,7 @@ public final class SlackTaskSessionTest {
 
         ticks.set(0);
         Update flattened = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, chicago.id, 1,
-                () -> Arrays.asList(reply(PEER, ROOT, "ARC_RESULT " + chicago.id + "0 Wrong task"),
+                () -> fullRead(reply(PEER, ROOT, "ARC_RESULT " + chicago.id + "0 Wrong task"),
                         reply(PEER, ROOT, "ARC_RESULT " + chicago.id + " " + answer)),
                 body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, chicago);
         check(flattened.state == State.COMPLETED && decodedAnswer.equals(flattened.detail),
@@ -125,7 +127,7 @@ public final class SlackTaskSessionTest {
             if (ticks.get() == 9000) throw new SlackTaskSession.ApiRejected("internal_error");
             if (ticks.get() == 12000) throw new SlackTaskSession.RateLimit(5000);
             check(ticks.get() == 17000, "Respect Retry-After before polling again");
-            return List.of(reply(PEER, ROOT, "ARC_RESULT " + ID + "\nObserved"));
+            return fullRead(reply(PEER, ROOT, "ARC_RESULT " + ID + "\nObserved"));
         }, body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false);
         check(result.state == State.COMPLETED && "Observed".equals(result.detail), "A transient poll failure must not lose a later result");
     }
@@ -135,7 +137,7 @@ public final class SlackTaskSessionTest {
             AtomicLong ticks = new AtomicLong();
             Update outcome = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 7000, () -> {
                 if (ticks.get() == 0 || expected == Cause.UNREADABLE_THREAD) throw new SocketTimeoutException();
-                return List.of();
+                return fullRead();
             }, body -> { throw new AssertionError(); }, update -> {}, () -> false);
             check(outcome.cause == expected && ticks.get() == 7000, "Only a successful poll clears the unreadable-thread status");
             if (expected == Cause.UNREADABLE_THREAD) {
@@ -156,6 +158,29 @@ public final class SlackTaskSessionTest {
         check(permanent.cause == Cause.UNREADABLE_THREAD, "An API rejection ends polling immediately");
     }
 
+    private static void usesPartialRepliesWithoutTreatingThemAsAFullRead() {
+        for (long retryAfter : new long[]{0, 5000}) {
+            Update result = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError("The result ends polling"); })
+                    .waitForReply(PEER, ROOT, ID, 30_000,
+                            () -> new ReplyBatch(List.of(reply(PEER, ROOT, "ARC_RESULT " + ID + "\nObserved")), false, retryAfter),
+                            body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false);
+            check(result.state == State.COMPLETED && "Observed".equals(result.detail), "A result from an incomplete read still settles the task");
+        }
+        AtomicLong ticks = new AtomicLong();
+        Update partial = new SlackTaskSession(ticks::get, ticks::addAndGet)
+                .waitForReply(PEER, ROOT, ID, 4000, () -> new ReplyBatch(List.of(), false, 5000),
+                        body -> { throw new AssertionError(); }, update -> {}, () -> false);
+        check(partial.cause == Cause.UNREADABLE_THREAD && ticks.get() == 4000, "Don't infer a lack of acceptance from an incomplete read");
+
+        ticks.set(0);
+        Update recovered = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 6000, () -> {
+            if (ticks.get() == 0) return new ReplyBatch(List.of(), false, 5000);
+            check(ticks.get() == 5000, "Honor Retry-After even when earlier pages were readable");
+            return fullRead();
+        }, body -> { throw new AssertionError(); }, update -> {}, () -> false);
+        check(recovered.cause == Cause.NO_ACK, "A subsequent full read can confirm there was no acknowledgment");
+    }
+
     private static void stopsPollingOnCancellationOrInterruption() {
         AtomicLong ticks = new AtomicLong();
         Update cancelled = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000, () -> {
@@ -166,7 +191,8 @@ public final class SlackTaskSessionTest {
 
         try {
             Update interrupted = new SlackTaskSession(ticks::get, ms -> { throw new InterruptedException(); })
-                    .waitForReply(PEER, ROOT, ID, 30_000, List::of, body -> { throw new AssertionError(); }, update -> {}, () -> false);
+                    .waitForReply(PEER, ROOT, ID, 30_000, SlackTaskSessionTest::fullRead,
+                            body -> { throw new AssertionError(); }, update -> {}, () -> false);
             check(interrupted.state == State.CANCELLED && Thread.currentThread().isInterrupted(), "Interrupted wait stops and preserves interrupt");
             Update alreadyInterrupted = new SlackTaskSession(ticks::get, ticks::addAndGet)
                     .waitForReply(PEER, ROOT, ID, 30_000, () -> { throw new AssertionError("Don't poll when interrupted"); },
@@ -217,7 +243,7 @@ public final class SlackTaskSessionTest {
         for (String text : List.of(exact, exact + " end")) {
             Update outcome = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError("The result should end the wait"); })
                     .waitForReply(PEER, ROOT, research.id, 30_000,
-                            () -> List.of(reply(PEER, ROOT, "ARC_RESULT " + research.id + "\n" + text)),
+                            () -> fullRead(reply(PEER, ROOT, "ARC_RESULT " + research.id + "\n" + text)),
                             body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, research);
             check(outcome.state == State.COMPLETED && outcome.detail.length() == 8192, "Free text stays within the result limit");
             check(text.equals(exact) ? outcome.detail.equals(text) : outcome.detail.endsWith("[Result truncated]"),
@@ -226,11 +252,11 @@ public final class SlackTaskSessionTest {
         ArcOrchestrator.Job specs = new ArcOrchestrator.Job(ArcOrchestrator.Capability.LAPTOP_SPECS, "");
         Update valid = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError(); })
                 .waitForReply(PEER, ROOT, specs.id, 30_000,
-                        () -> List.of(reply(PEER, ROOT, "ARC_RESULT " + specs.id + "\n{\"gpu\":\"AT&amp;T &amp;lt; &lt; &gt;\"}")),
+                        () -> fullRead(reply(PEER, ROOT, "ARC_RESULT " + specs.id + "\n{\"gpu\":\"AT&amp;T &amp;lt; &lt; &gt;\"}")),
                         body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, specs);
         check(valid.detail.equals("{\"gpu\":\"AT&T &lt; < >\"}"), "Structured results get exactly one decode before verification");
         Update invalid = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError("Oversized evidence is not a timeout"); })
-                .waitForReply(PEER, ROOT, specs.id, 30_000, () -> List.of(reply(PEER, ROOT, "ARC_RESULT " + specs.id + "\n"
+                .waitForReply(PEER, ROOT, specs.id, 30_000, () -> fullRead(reply(PEER, ROOT, "ARC_RESULT " + specs.id + "\n"
                                 + "{\"status\":\"laptop_specs\",\"cpu\":\"CPU\",\"gpu\":\"GPU\",\"ram_gib\":16,\"extra\":\"" + exact + "\"}")),
                         body -> {
                             check(body.isEmpty(), "Never verify oversized structured evidence, even if JSON could parse it");
@@ -241,6 +267,10 @@ public final class SlackTaskSessionTest {
 
     private static SlackTaskSession.Reply reply(String user, String root, String text) {
         return new SlackTaskSession.Reply(user, root, "1796475130.123456", text);
+    }
+
+    private static ReplyBatch fullRead(SlackTaskSession.Reply... replies) {
+        return new ReplyBatch(List.of(replies), true, 0);
     }
 
     private static void check(boolean condition, String message) {

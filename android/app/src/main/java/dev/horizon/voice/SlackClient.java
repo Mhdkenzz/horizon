@@ -113,6 +113,7 @@ final class SlackClient {
     }
 
     JSONObject slackPost(String address, JSONObject body) throws Exception {
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
         UnknownHostException lastDnsError = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
@@ -124,8 +125,9 @@ final class SlackClient {
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Authorization", "Bearer " + accessToken());
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                connection.setFixedLengthStreamingMode(payload.length);
                 try (OutputStream out = connection.getOutputStream()) {
-                    out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    out.write(payload);
                 }
                 return readResponse(connection);
             } catch (UnknownHostException error) {

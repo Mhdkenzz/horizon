@@ -123,7 +123,7 @@ final class ArcOrchestrator {
 
     private static final String LEAD = "(?:(?:please|arc,?|(?:can|could|would) you)\\s+)*";
     private static final String VERB = "(?:move|restore|put|place|arrange|resize|maximi[sz]e|unmaximi[sz]e|fullscreen|exit)";
-    private static final Pattern WINDOW_ACTION = Pattern.compile("^" + LEAD
+    static final Pattern WINDOW_ACTION = Pattern.compile("^" + LEAD
             + "(?:(?:ask|tell) hermes to )?" + VERB + "\\b");
     private static final Pattern MAIL = Pattern.compile("\\b(?:gmail|outlook|inbox(?:es)?|mailbox(?:es)?|e-?mails?)\\b");
     private static final Pattern CALENDAR = Pattern.compile("\\b(?:google calendar|calendar|my (?:schedule|appointments|meetings)|do i have (?:any )?(?:meetings|appointments))\\b");
@@ -135,7 +135,7 @@ final class ArcOrchestrator {
     private static final Pattern USAGE_ALERT = Pattern.compile("^" + LEAD
             + "(?:tell|notify|alert|remind) me (?:when|if) (?:my )?codex usage "
             + "(?:hits?|reaches?|passes?|exceeds?|drops? to) \\d{1,3}\\s*(?:%|percent)(?:\\s+(?:used|left|remaining))?[.!?]*$");
-    private static final Pattern CLAUSE_BREAK = Pattern.compile(
+    static final Pattern CLAUSE_BREAK = Pattern.compile(
             "(?i)\\s+and\\s+(?:then\\s+)?(?=(?:please\\s+)?(?:check|read|review|triage|look|ask|tell|move|restore|find|show|search|what|open|launch|list)\\b)"
                     + "|[.!?]\\s+(?:and\\s+)?also(?:,\\s*|\\s+)|[;\\n]+");
     private static final Pattern DEPENDENT_LOOKUP = Pattern.compile(
