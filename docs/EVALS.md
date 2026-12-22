@@ -49,7 +49,29 @@ The JSON report also has `by_task` and `by_tag` for every model, and per attempt
 - **Per-model settings and text tool-call fallback**: watch `No tool calls`, failed tool calls and graded passes for small models, especially on `easy` tasks.
 - **Persistent Codex session**: median seconds and model turns for Codex targets on the same tasks.
 - **Owner memory**: the `memory` tasks need a team convention that is only in the attempt's isolated `MEMORY.md`. Run with and without `--no-memories` to measure what the convention adds.
-- **Self-written skills**: tasks in the same `family:` tag (for example `family:cli-flag`) are similar, so a skill learned on one should help the other. Keep a skill only when `--baseline` shows no regressions.
+- **Self-written skills**: tasks in the same `family:` tag (for example `family:cli-flag`) are similar, so a skill learned on one should help the other. See [Testing skills](#testing-skills).
+
+## Testing skills
+
+`horizon skills test` tests every untested draft; the server does the same on its own while idle. Each task runs 3 times without and 3 times with the skill. A skill passes only if all of these hold:
+
+- It passes at least 2 more attempts in total.
+- The chance that a useless skill would do this well is at most 5% (an exact test, stratified by task).
+- No task loses 2 or more passes. A task that loses one is listed on the result but does not block.
+
+Passing never activates a skill. It waits as a draft until the owner approves it.
+
+| Result | Meaning | What happens next |
+|---|---|---|
+| passed | It helped. | Waits for approval. |
+| rejected | It did not help, or it broke a task. | Tested again only if you edit it. |
+| inconclusive, no room | The model already passes these tasks without it. | Tested again when the tasks or the model change. |
+| inconclusive, unused | The model never loaded it (or too rarely) on these tasks. | Same. You can still activate it yourself. |
+| inconclusive, outage | The provider failed or timed out, after 3 tries. | Tested again after 6 hours, then at growing intervals. |
+
+Tasks the model does not always pass run first, and the test stops as soon as the skill can no longer pass. Finished tasks are kept in `skill-tests/` beside the database for 30 days, so an interrupted test resumes and later skills reuse the without-skill results for the same model and Horizon version. Because skills share those results, an unlucky without-skill run can flatter several skills; delete the folder to measure again.
+
+Tests use the `core` and `hard` suites together when both are installed, so both small and strong models have room to improve. Set `HORIZON_SKILL_TEST_SUITE` to a comma-separated list to change that. Inconclusive skills are tested again when the tasks change. The suites run in full, whatever their tags. `horizon skills gate SKILL --target ...` runs one test with your own settings; it defaults to `--tags easy`, so pass a tag the suite has, such as `--suite hard --tags hard`.
 
 ## Core tasks
 

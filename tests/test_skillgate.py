@@ -7,7 +7,7 @@ from horizon import skillgate
 from horizon.cli import main, parser
 from horizon.evaluation import load_suite
 from horizon.learning import MODEL_PROVENANCE, improve_draft, propose_skill
-from horizon.store import Store, skill_hash
+from horizon.store import Store, skill_gate_valid, skill_hash, skill_test_passed
 
 SUITE = load_suite()
 
@@ -37,7 +37,8 @@ def suite_for(names):
 
 def report(rates, name="p:m", repeat=3, extra=(), **settings):
     by_task = {task: {"graded_attempts": repeat, "attempts": repeat, "graded_pass": round(rate * repeat),
-                      "false_completions": 0, "median_seconds": 1} for task, rate in rates.items()}
+                      "false_completions": 0, "median_seconds": 1, "infra_failures": 0,
+                      "candidate_exposed": repeat if extra else None} for task, rate in rates.items()}
     total = sum(v["graded_pass"] for v in by_task.values())
     return {"suite": "t", "repeat": repeat, "tasks": list(rates), "skills": True, "memories": True,
             "extra_skills": list(extra), **settings,
@@ -53,24 +54,29 @@ def run_gate(monkeypatch, store, before, after, repeat=3, **kw):
     async def fake(suite, targets, **options):
         seen.append(options.get("extra_skills"))
         extra = options.get("extra_skills")
-        return report(after if extra else before, repeat=options["repeat"], extra=[e["name"] for e in extra or ()])
+        rates = {task["name"]: (after if extra else before)[task["name"]] for task in suite["tasks"]}
+        return report(rates, repeat=options["repeat"], extra=[e["name"] for e in extra or ()])
 
     monkeypatch.setattr(skillgate, "evaluate", fake)
     result = asyncio.run(skillgate.gate_skill(store, "s1", suite_for(before), "p:m", repeat=repeat, **kw))
     return result, seen
 
 
-def test_gate_activates_on_gain_and_persists(monkeypatch):
+def test_a_passing_skill_waits_for_the_owner_and_the_result_persists(monkeypatch):
     store, _, _ = make_store()
     seed_skill(store)
     start = skill_hash(store.get_skill("s1"))
     result, seen = run_gate(monkeypatch, store, {"a": 0.0, "b": 1.0}, {"a": 1.0, "b": 1.0})
-    assert result["decision"] == "activated" and seen[0] is None and seen[1][0]["name"] == "Fix parsers"
+    assert result["decision"] == "passed" and seen[0] is None and seen[-1][0]["name"] == "Fix parsers"
     saved = store.get_skill("s1")
-    assert saved["status"] == "active"
+    assert saved["status"] == "draft" and store.list_skills(status="active") == []
+    assert skill_test_passed(saved) and not skill_gate_valid(saved)
     gate = json.loads(saved["gate"])
-    assert gate["decision"] == "activated" and gate["baseline_summary"] and gate["with_skill_summary"]
-    assert gate["skill_hash"] == start and gate["passes_gained"] == 3
+    assert gate["decision"] == "passed" and gate["baseline_summary"] and gate["with_skill_summary"]
+    assert gate["skill_hash"] == start and gate["passes_gained"] == 3 and gate["luck"] == 0.05
+    approved = store.update_skill("s1", status="active", require_gate=True)
+    assert skill_gate_valid(approved) and not skill_test_passed(approved)
+    assert json.loads(store.get_skill("s1")["gate"])["approved_at"]
     assert [s["id"] for s in store.list_skills(status="active")] == ["s1"]
 
 
@@ -86,8 +92,9 @@ def test_gate_rejects_no_gain_and_regression(monkeypatch):
     assert result["decision"] == "rejected"  # gain is zero
     result, _ = run_gate(monkeypatch, store, {"a": 0.0, "b": 0.0, "c": 1.0}, {"a": 1.0, "b": 1.0, "c": 0.0})
     assert result["decision"] == "rejected" and "regressed" in result["reason"]
-    result, _ = run_gate(monkeypatch, store, {"a": 0.0, "b": 0.0, "c": 1.0}, {"a": 1.0, "b": 1.0, "c": 0.0}, max_regressions=1)
-    assert result["decision"] == "activated"
+    result, _ = run_gate(monkeypatch, store, {"a": 0.0, "b": 0.0, "c": 1.0}, {"a": 1.0, "b": 1.0, "c": 0.0}, max_regressions=1,
+                         max_luck=1)
+    assert result["decision"] == "passed"
 
 
 def test_gate_min_gain_and_cached_baseline(monkeypatch, tmp_path):
@@ -99,12 +106,15 @@ def test_gate_min_gain_and_cached_baseline(monkeypatch, tmp_path):
 
     async def fake(suite, targets, **options):
         calls.append(options.get("extra_skills"))
-        return report({"a": 1.0, "b": 1.0}, extra=["Fix parsers"])
+        return report({task["name"]: 1.0 for task in suite["tasks"]}, extra=["Fix parsers"])
 
     monkeypatch.setattr(skillgate, "evaluate", fake)
     result = asyncio.run(skillgate.gate_skill(store, "Fix Parsers", suite_for("ab"), "p:m", repeat=3, baseline=path,
+                                              min_gain=0.4))
+    assert result["decision"] == "passed" and all(calls)  # +0.5; the without-skill run was not repeated
+    result = asyncio.run(skillgate.gate_skill(store, "Fix Parsers", suite_for("ab"), "p:m", repeat=3, baseline=path,
                                               min_gain=0.5))
-    assert len(calls) == 1 and result["decision"] == "rejected"  # +0.333 does not exceed 0.5
+    assert result["decision"] == "inconclusive"  # +0.5 at best does not exceed 0.5
     # Manual activation still works after a rejection (the store does not enforce the gate; the API and CLI do).
     assert store.update_skill("s1", status="active")["status"] == "active"
 
@@ -130,13 +140,13 @@ def test_gate_needs_a_noise_margin_not_one_lucky_pass(monkeypatch):
     store, _, _ = make_store()
     seed_skill(store)
     # One task, repeat 5: 2/5 -> 3/5 is a gain of 0.2 but only one more pass.
-    result, _ = run_gate(monkeypatch, store, {"a": 0.4}, {"a": 0.6}, repeat=5)
+    result, _ = run_gate(monkeypatch, store, {"a": 0.4}, {"a": 0.6}, repeat=5, max_luck=1)
     assert result["decision"] == "rejected" and "noise" in result["reason"]
-    result, _ = run_gate(monkeypatch, store, {"a": 0.4}, {"a": 0.8}, repeat=5)  # two more passes
-    assert result["decision"] == "activated"
+    result, _ = run_gate(monkeypatch, store, {"a": 0.2}, {"a": 0.6}, repeat=5)  # two more passes: still a coin toss
+    assert result["decision"] == "rejected" and "could be luck (26% chance" in result["reason"]
     store.update_skill("s1", status="paused")
-    result, _ = run_gate(monkeypatch, store, {"a": 0.4}, {"a": 0.6}, repeat=5, min_extra_passes=1)
-    assert result["decision"] == "activated"
+    result, _ = run_gate(monkeypatch, store, {"a": 0.4}, {"a": 0.6}, repeat=5, min_extra_passes=1, max_luck=1)
+    assert result["decision"] == "passed" and result["skill"]["status"] == "draft"
 
 
 def test_ungraded_attempts_do_not_drop_out_of_the_pass_rate(monkeypatch):
@@ -154,7 +164,7 @@ def test_ungraded_attempts_do_not_drop_out_of_the_pass_rate(monkeypatch):
         return data
 
     monkeypatch.setattr(skillgate, "evaluate", fake)
-    result = asyncio.run(skillgate.gate_skill(store, "s1", suite_for("ab"), "p:m", repeat=3))
+    result = asyncio.run(skillgate.gate_skill(store, "s1", suite_for("ab"), "p:m", repeat=3, jobs=6))
     assert result["decision"] == "rejected" and "did not grade all 6" in result["reason"]
     assert store.get_skill("s1")["status"] == "rejected"
 
@@ -612,6 +622,7 @@ def test_concurrent_openers_do_not_erase_gate_and_provenance(tmp_path):
 
 
 def test_gate_is_inconclusive_on_infrastructure_failures_or_no_exposure(monkeypatch):
+    monkeypatch.setattr(skillgate, "INFRA_RETRY_SECONDS", 0)
     for key, value, word in (("infra_failures", 1, "infrastructure"), ("candidate_exposed", 0, "never saw")):
         store, _, _ = make_store()
         seed_skill(store)
@@ -620,7 +631,7 @@ def test_gate_is_inconclusive_on_infrastructure_failures_or_no_exposure(monkeypa
             extra = options.get("extra_skills")
             data = report({"a": 1.0 if extra else 0.0}, repeat=options["repeat"], extra=[e["name"] for e in extra or ()])
             if extra:
-                data["summary"][0][_key] = _value
+                data["summary"][0]["by_task"]["a"][_key] = _value
             return data
         monkeypatch.setattr(skillgate, "evaluate", fake)
         result = asyncio.run(skillgate.gate_skill(store, "s1", suite_for("a"), "p:m", repeat=3))

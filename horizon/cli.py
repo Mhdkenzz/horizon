@@ -109,10 +109,17 @@ def parser():
                                 help="Do not seed the memories tasks define, to measure what memory adds")
     actions["compare"].add_argument("baseline", help="Earlier JSON report")
     actions["compare"].add_argument("report", help="Later JSON report")
-    actions = subcommands(groups.add_parser("skills", help="Eval-gate learned skills (runs in this process)"),
-                          "list gate")
+    actions = subcommands(groups.add_parser("skills", help="Test learned skills on eval tasks (runs in this process)"),
+                          "list gate test")
     for action in actions.values():
         action.add_argument("--db", help="Database file (default: HORIZON_DB or the standard location)")
+    actions["test"].add_argument("skill", nargs="*", help="Skill ids or exact names (default: every untested draft)")
+    actions["test"].add_argument("--target", metavar="PROVIDER:MODEL",
+                                 help="Model to test with (default: HORIZON_SKILL_TEST_TARGET, else your default model)")
+    actions["test"].add_argument("--suite", help="Suite names or JSON files, comma separated "
+                                                    "(default: HORIZON_SKILL_TEST_SUITE, else core,hard)")
+    actions["test"].add_argument("--when-idle", action="store_true",
+                                 help="Hold the test while Horizon is running something for you")
     actions["gate"].add_argument("skill", help="Skill id or exact name")
     actions["gate"].add_argument("--target", required=True, metavar="PROVIDER:MODEL", help="Model to evaluate with")
     actions["gate"].add_argument("--suite", help="Built-in suite name or suite JSON file (default core)")
@@ -125,6 +132,8 @@ def parser():
                                  help="Pass-rate gain that must be exceeded, 0 <= value < 1")
     actions["gate"].add_argument("--min-extra-passes", type=int, default=2,
                                  help="Passing attempts the skill must add over the baseline, as a noise margin")
+    actions["gate"].add_argument("--max-luck", type=float, default=0.05,
+                                 help="Highest accepted chance that the gain is luck (default 0.05; 1 turns this off)")
     actions["gate"].add_argument("--max-regressions", type=int, default=0, help="Tasks allowed to get worse")
     actions["gate"].add_argument("--provider-timeout", type=int)
     actions = subcommands(groups.add_parser("plan", help="Draft a checklist to edit before running"), "draft")
@@ -160,9 +169,9 @@ def parser():
     actions["list"].add_argument("--limit", type=int, choices=range(1, 501), metavar="1-500", default=100)
     for action in ("accept", "dismiss"):
         options(actions[action], "id")
-    actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause")
+    actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause reject")
     actions["list"].add_argument("--status", choices=("draft", "active", "paused", "rejected"))
-    for action in ("show", "edit", "activate", "pause"):
+    for action in ("show", "edit", "activate", "pause", "reject"):
         options(actions[action], "id")
     actions["activate"].add_argument("--force", action="store_true",
                                      help="Activate a draft or rejected skill that has not passed the eval gate "
@@ -407,7 +416,7 @@ def dispatch(client, args):
         if action == "create":
             return client.call("POST", "skills", fields(args, "title description instructions"))
         changes = fields(args, "title description instructions") if action == "edit" else {
-            "status": "active" if action == "activate" else "paused"}
+            "status": {"activate": "active", "pause": "paused", "reject": "rejected"}[action]}
         if action == "activate" and args.force:
             changes["force"] = True
         return client.call("PATCH", f"skills/{ident}", changes)
@@ -494,13 +503,23 @@ def run_skills(args):
             note = f"  gate: {gate['decision']} ({gate['reason']})" if gate else ""
             _print(f"{skill['id']}  {skill['status']:<8}  {skill['title']}{note}")
         return 0
+    if args.action == "test":
+        from .skilltests import run_tests
+        try:
+            return asyncio.run(run_tests(store, args.skill, target=args.target, suite=args.suite,
+                                         when_idle=args.when_idle, report=_print))
+        except (ValueError, OSError) as exc:
+            print(f"horizon: {exc}", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            return 130
     from .evaluation import load_suite
     from .skillgate import gate_skill
     try:
         result = asyncio.run(gate_skill(store, args.skill, load_suite(args.suite), args.target, tags=args.tags,
                                         repeat=args.repeat, jobs=args.jobs, baseline=args.baseline,
                                         min_gain=args.min_gain, max_regressions=args.max_regressions,
-                                        min_extra_passes=args.min_extra_passes,
+                                        min_extra_passes=args.min_extra_passes, max_luck=args.max_luck,
                                         provider_timeout=args.provider_timeout))
     except (ValueError, OSError) as exc:
         print(f"horizon: {exc}", file=sys.stderr)
@@ -508,7 +527,9 @@ def run_skills(args):
     except KeyboardInterrupt:
         return 130
     _print(f"{result['decision']}: {result['reason']}")
-    return 0 if result["decision"] == "activated" else 1
+    if result["decision"] == "passed":
+        _print(f"Waiting for your approval: horizon skill activate {result['skill']['id']}")
+    return 0 if result["decision"] == "passed" else 1
 
 
 def main(argv=None):
