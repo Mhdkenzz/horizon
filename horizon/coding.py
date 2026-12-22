@@ -1006,17 +1006,7 @@ class CodingTools(Toolbox):
                or line.startswith("new file mode ") and line != "new file mode 100644"
                for line in patch.splitlines()):
             raise ValueError("Patch must contain regular text file edits")
-        if not patch.endswith("\n"):
-            patch += "\n"
-        counts: tuple[str, ...] = ()
-        try:
-            entries = git(self.workspace, "apply", "--numstat", "-z", "-", text=patch).split("\0")
-        except ValueError as exc:
-            if "corrupt patch" not in str(exc):
-                raise
-            # Models often miscount the lines in a hunk header. Git can count them itself; the context must still match.
-            counts = ("--recount",)
-            entries = git(self.workspace, "apply", *counts, "--numstat", "-z", "-", text=patch).split("\0")
+        entries = git(self.workspace, "apply", "--numstat", "-z", "-", text=patch).split("\0")
         paths = []
         for entry in filter(None, entries):
             added, deleted, path = entry.split("\t", 2)
@@ -1056,8 +1046,8 @@ class CodingTools(Toolbox):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(content)
                     target.chmod(modes[path])
-                git(staged, "apply", *counts, "--check", "-", text=patch)
-                git(staged, "apply", *counts, "-", text=patch)
+                git(staged, "apply", "--check", "-", text=patch)
+                git(staged, "apply", "-", text=patch)
                 outputs = {}
                 for path in paths:
                     target = staged / path

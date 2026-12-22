@@ -94,14 +94,6 @@ def test_write_file_creates_and_replaces_but_respects_the_workspace(tools):
     assert not (tools.workspace.parent / "outside.py").exists()
 
 
-def test_a_patch_with_miscounted_lines_still_applies(tools):
-    patch = "--- a/calc.py\n+++ b/calc.py\n@@ -1,9 +1,9 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n \n \n def sub(a, b):"
-    assert run(tools, "apply_patch", patch=patch) == {"applied": True, "paths": ["calc.py"]}
-    assert (tools.workspace / "calc.py").read_text().startswith("def add(a, b):\n    return a + b\n\n\ndef sub")
-    wrong = patch.replace("def add(a, b)", "def other(a, b)")
-    assert run(tools, "apply_patch", patch=wrong)["error"]  # The context must still match.
-
-
 # --- Repeated calls ---
 
 def test_a_repeat_is_named_then_answered_without_the_result():
