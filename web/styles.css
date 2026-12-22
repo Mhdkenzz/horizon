@@ -349,6 +349,11 @@ kbd { font-family: inherit; color: #77746d; font-size: 10px; border: 1px solid #
 .skill-card label { display: block; margin: 0 0 9px; color: #858179; font-size: 9px; }
 .skill-title,.skill-card textarea { display: block; width: 100%; margin-top: 4px; padding: 6px 7px; resize: vertical; border: 1px solid #34322e; border-radius: 5px; color: #d6d2ca; background: #141413; font-size: 11px; line-height: 1.5; }
 .skill-evidence { margin: 4px 0 8px; color: #89857d; font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.skill-card.is-ready { border-color: #5c4433; }
+.skill-test { margin: 4px 0 8px; color: #b3aea5; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.skill-test p { margin: 0; }
+.tab-count { min-width: 14px; padding: 0 4px; border-radius: 7px; color: #141413; background: #e2a176; font-size: 9px; font-weight: 700; line-height: 14px; text-align: center; }
+.tab-count[hidden] { display: none; }
 .skill-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 .episode-card strong { display: block; color: #c9c5bd; font-size: 11px; font-weight: 550; white-space: pre-wrap; overflow-wrap: anywhere; }
 .episode-card > span { display: block; margin-top: 5px; color: #c28b65; font-size: 9px; text-transform: uppercase; letter-spacing: .08em; }

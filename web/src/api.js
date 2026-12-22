@@ -118,6 +118,7 @@ export const api = {
   async runEpisode(id) { const body = await request(`/runs/${encodeURIComponent(id)}/episode`); return body?.episode ?? body; },
   async runOutcome(id, outcome) { return request(`/runs/${encodeURIComponent(id)}/outcome`, { method: "POST", body: JSON.stringify({ outcome }) }); },
   async skills(status) { return listFrom(await request(`/skills${status ? `?status=${encodeURIComponent(status)}` : ""}`), "skills"); },
+  skillTests() { return request("/skills/tests"); },
   async updateSkill(id, changes) { const body = await request(`/skills/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(changes) }); return body?.skill ?? body; },
   async files(path = ".") { return listFrom(await request(`/files?path=${encodeURIComponent(path)}`), "files"); },
   async fileContent(path) { return request(`/files/content?path=${encodeURIComponent(path)}`); },
