@@ -13,6 +13,9 @@ from .coding import worktree_digest
 from .run_policy import RunPolicy
 from .store import Store, _now
 
+NOTHING_CHANGED = "No files have changed since the work began, so a passing check does not show that it was done"
+ALREADY_PASSING = "This check already passed before the work began, so a pass does not prove the work was done"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_inputs (
     run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
@@ -125,6 +128,12 @@ def event(conn, run_id, kind, data, now):
 
 class RunInactive(RuntimeError):
     """The run was finished, recovered or cancelled, so its worker must stop."""
+
+
+def _may_edit(config):
+    allowed = config.get("tools_allow")
+    return config.get("allow_writes", True) is True and (
+        allowed is None or bool({"replace_text", "apply_patch", "write_file"} & set(allowed)))
 
 
 class Ledger:
@@ -573,6 +582,31 @@ class Ledger:
             return criterion["check"]
         return ((self.inputs(run_id) or {}).get("config") or {}).get("verification")
 
+    def baseline(self, run_id):
+        """The workspace as it was before this work began: its ``digest`` and the checks already ``passing``.
+
+        A resumed run continues its parent's work, so it is judged from where that work began. A follow-up with a
+        new goal starts its own. None means nothing can be concluded: the run may not change files, or work was
+        done before a baseline was recorded."""
+        inputs = self.inputs(run_id)
+        if not inputs or not inputs["task_id"] or not _may_edit(inputs["config"]):
+            return None
+        chain = [run_id]
+        while inputs["parent_id"]:
+            parent, run = self.inputs(inputs["parent_id"]), self.store.get_run(inputs["parent_id"])
+            if (not parent or not run or run["status"] == "completed" or parent["goal"] != inputs["goal"]
+                    or parent["task_id"] != inputs["task_id"]):
+                break
+            chain.append(inputs["parent_id"])
+            inputs = parent
+        for origin in reversed(chain):
+            saved = self.store.events(origin, kind="workspace_baseline")
+            if saved:
+                return saved[0]["data"]
+            if any(step["mutates"] for step in self.steps(origin)):
+                return None
+        return None
+
     def coverage(self, run_id):
         """Report which command can prove each criterion and what the latest evidence shows."""
         criteria = self.criteria(run_id)
@@ -587,6 +621,7 @@ class Ledger:
         inputs = self.inputs(run_id) or {}
         # Other runs prove criteria with ordinary tool receipts. Judged by the policy that gates completion.
         coding = bool(run) and RunPolicy.for_run(run["mode"], inputs.get("task_id"), inputs.get("config") or {}).verification
+        passing = (self.baseline(run_id) or {}).get("passing", []) if coding else []
         for item, command in zip(criteria, commands):
             evidence = steps.get(item["evidence"]) if item.get("evidence") else None
             entry = {"criterion_id": item["id"], "description": item["description"], "status": item["status"],
@@ -607,6 +642,8 @@ class Ledger:
                                  "message": "One command's exit status is the only evidence for this and "
                                             f"{entry['shared_with']} other criteria; give it its own check to "
                                             "prove it separately"})
+            if command and command in passing:
+                warnings.append({"criterion_id": item["id"], "warning": "already_passing", "message": ALREADY_PASSING})
         return {"criteria": report, "warnings": warnings}
 
     def check(self, run_id, criterion_id, step_id, note):
@@ -619,6 +656,7 @@ class Ledger:
             current_digest = worktree_digest(task["path"]) if task else None
         except OSError:
             current_digest = None
+        baseline = self.baseline(run_id) or {}
 
         def update(conn):
             criterion = conn.execute("SELECT * FROM criteria WHERE id=? AND run_id=?",
@@ -651,6 +689,8 @@ class Ledger:
                 if (not current_digest or receipt.get("workspace_stable") is not True
                         or receipt.get("worktree_digest") != current_digest):
                     return {"error": "Workspace changed since verification; run it again"}
+            if coding and current_digest and current_digest == baseline.get("digest"):
+                return {"error": NOTHING_CHANGED}
             if coding and any(criterion_id in json.loads(row["input"]).get("criteria", []) for row in conn.execute(
                     "SELECT input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification'",
                     (run_id, step["seq"]))):
@@ -660,7 +700,9 @@ class Ledger:
                 return {"error": "Workspace changed after this verification; run it again"}
             conn.execute("UPDATE criteria SET status='verified',evidence=?,note=? WHERE id=?",
                          (step_id, note, criterion_id))
-            return {"verified": criterion_id, "evidence": step_id}
+            return {"verified": criterion_id, "evidence": step_id,
+                    **({"warning": ALREADY_PASSING + ". Compare your changes with every requirement"}
+                       if coding and json.loads(step["input"]).get("command") in baseline.get("passing", []) else {})}
         return self.store._transaction(update)
 
     def detail(self, run_id):

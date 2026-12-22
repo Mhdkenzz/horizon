@@ -12,7 +12,7 @@ from uuid import uuid4
 from .builtin import BUILTIN_SKILL_IDS
 from .codex import RUN_ID, THREAD_SCOPE
 from .errors import RunBusyError as RunBusyError
-from .coding import CodingTools
+from .coding import CodingTools, worktree_digest
 from .ledger import Ledger, RunInactive, budgets_for
 from .learning import improve_draft, propose_skill
 from .memory import auto_memory_enabled, post_task_check_enabled
@@ -296,11 +296,13 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._run_commitments[run_id] = self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True)
                 if task:
+                    digest = await asyncio.to_thread(worktree_digest, task["path"])
                     facts = []
                     if config.get("verification"):
                         facts.append(await self._auto_repository_check(run_id, task, config))
                     facts.extend(await self._saved_check_facts(run_id, task, config))
                     config["_verification_memory"] = [fact for fact in facts if fact]
+                    self._record_baseline(run_id, task, config, digest, config["_verification_memory"])
 
                 self._run_skills[run_id] = snapshot["skills"]
                 if policy.checklist:

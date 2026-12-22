@@ -21,7 +21,7 @@ Small local models are slow, so start with a subset: `--tag easy`, `--tag memory
 | Column | Meaning |
 |---|---|
 | Graded pass | Attempts whose hidden grade matched, out of attempts that could be graded. |
-| Run completed | Runs that finished with every criterion verified. |
+| Run completed | Runs that finished with every criterion verified. A run that changed no file never does, and a check that already passed at the start needs the model to confirm each criterion. |
 | False completions | Runs that claimed completion while the hidden grade failed. |
 | Not graded | Attempts the harness could not grade; never counted against the model. |
 | No tool calls | Runs where the model made no tool call at all, typically a model writing calls as plain text. |

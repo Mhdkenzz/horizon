@@ -178,6 +178,8 @@ horizon code start REPO_ID "Fix rounding and keep the API" --verify '["python3",
            {"description":"The public signature is unchanged","check":["python3","check_api.py"]}]'
 ```
 
+A passing check completes a run only when it says something about the work. A run that changed no file ends incomplete, unless it was not allowed to edit. If the check already passed before the work began, Horizon does not tick the checklist on its own: the model must compare its changes with each requirement and confirm them, and the run detail shows a warning. In both cases the answer is kept, labelled as not verified.
+
 A criterion bound to a check can only be verified by a passing run of that exact command. The run detail and **Tasks** show coverage warnings for criteria no approved command can verify.
 
 ### Verification sandbox

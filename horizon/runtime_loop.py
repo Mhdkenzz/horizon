@@ -91,10 +91,15 @@ class ConversationLoop:
                                          "agent": agent, **message})
 
 
-    def _settle_reply(self, run_id, conversation_id, agent, message, reason, *, partial=False):
+    def _settle_reply(self, run_id, conversation_id, agent, message, reason, *, partial=False, unproven=None):
         """Publish a candidate final reply only if the run may complete. Otherwise publish an explicit
         incomplete summary with the reason instead of the model's claim, and end the run as incomplete.
-        A ``partial`` answer cut short by the budget is kept under that summary, labelled as not verified."""
+        A ``partial`` answer cut short by the budget is kept under that summary, labelled as not verified.
+        So is one whose checks pass but prove nothing (``unproven`` says why): the work may still be right."""
+        if reason and unproven:
+            self._publish_message(run_id, conversation_id, agent, {"role": "assistant", "content": (
+                f"This run is not marked complete: {unproven}.\n\nAnswer, not verified:\n{message['content']}")})
+            raise IncompleteRun(unproven)
         if reason:
             content = f"This run is not complete: {reason}. The task is not done."
             if partial and message.get("content", "").strip():
@@ -131,7 +136,8 @@ class ConversationLoop:
                 "tool links a criterion to a step_id returned by a successful tool. For repository work use "
                 "run_verification with ids of criteria that share one check; use separate calls for different "
                 "checks. A passing run verifies criteria with their own check; check_criterion with the latest "
-                "step_id is for the others. Use standard git diff format and unique before/after excerpts."))
+                "step_id is for the others. A check that passed before your changes does not prove them, so compare "
+                "your changes with each requirement first. Use standard git diff format and unique before/after excerpts."))
 
         dynamic = developer_context(sections)
         if dynamic:
@@ -387,7 +393,8 @@ class ConversationLoop:
                         unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
                                                for item in unverified if item not in checkable)
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
-                self._settle_reply(run_id, conversation_id, agent, recorded, reason)
+                self._settle_reply(run_id, conversation_id, agent, recorded, reason,
+                                   unproven=await self._unproven(run_id, unverified))
                 return assistant_message["content"]
             for call in tool_calls:
                 activity_id = f"tool-{uuid4().hex}"
@@ -512,8 +519,9 @@ class ConversationLoop:
                 if unverified and not auto_checked and isinstance(toolbox, CodingTools):
                     auto_checked = True
                     await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
-                    reason, _ = await self._criteria_gap(run_id, policy)
-                self._settle_reply(run_id, conversation_id, agent, final_message, reason)
+                    reason, unverified = await self._criteria_gap(run_id, policy)
+                self._settle_reply(run_id, conversation_id, agent, final_message, reason,
+                                   unproven=await self._unproven(run_id, unverified))
                 return final_message["content"]
 
 
