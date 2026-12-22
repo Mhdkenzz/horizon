@@ -356,8 +356,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("critic result", joined)
         self.assertEqual(sum(1 for event in self.store.events(run["id"]) if event["kind"] == "agent_started"), 3)
         self.assertFalse(any(message["role"] == "system" for message in self.store.messages(self.c1)))
-        self.assertEqual([m.get("agent") for m in self.store.messages(self.c1) if m["role"] == "assistant"],
-                         ["analyst", "critic", "synthesizer"])
+        agents = [m.get("agent") for m in self.store.messages(self.c1) if m["role"] == "assistant"]
+        # The first two run in parallel, so either may finish first. The synthesizer always comes last.
+        self.assertEqual((sorted(agents[:2]), agents[2:]), (["analyst", "critic"], ["synthesizer"]))
 
     async def test_room_followup_includes_prior_labeled_user_turns(self):
         class RoomProvider(QueueProvider):
