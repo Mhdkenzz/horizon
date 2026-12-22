@@ -65,12 +65,14 @@ BUILTIN_SUITES = {path.stem: path for path in sorted(SUITES_DIRECTORY.glob("*.js
 DEFAULT_SUITE = "core"
 BUILTIN_SUITE = BUILTIN_SUITES[DEFAULT_SUITE]
 MEMORY_KINDS = ("preference", "decision")
+# Grade programs reach the sandbox through a pipe, not argv, so they may be longer than other commands.
+GRADE_CODE_LIMIT = 20_000
 # Tool steps the harness takes on its own before the model acts; they are not the model's tool calls.
 HARNESS_STEPS = {"repository_verification_precheck"}
 
 
 def load_suite(path=None) -> dict[str, Any]:
-    """Load a built-in suite by name ("core", "repair") or a suite JSON file by path."""
+    """Load a built-in suite by name ("core", "hard", "repair") or a suite JSON file by path."""
     path = BUILTIN_SUITES.get(path, path) if isinstance(path, str) else path
     return validate_suite(json.loads(Path(path or BUILTIN_SUITE).read_text(encoding="utf-8")))
 
@@ -461,7 +463,7 @@ def validate_suite(suite) -> dict[str, Any]:
             raise ValueError(f"{task['name']}: expect must be plain JSON, without NaN or infinity") from None
         command_args(task["verification"])
         try:
-            _bootstrap_command(command_args(task["grade"]), 0)
+            _bootstrap_command(command_args(task["grade"], GRADE_CODE_LIMIT), 0)
         except ValueError as exc:
             raise ValueError(f"{task['name']}: {exc}") from None
         sandbox_profile(task.get("sandbox"))
@@ -475,6 +477,13 @@ def _same_json(left, right) -> bool:
         return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
     except ValueError:
         return False
+
+
+def _failed_checks(reported, expect) -> list[str] | None:
+    """Names of the hidden checks that did not match, for grades that report an object of named checks."""
+    if not isinstance(expect, dict) or not isinstance(reported, dict):
+        return None
+    return [name for name in expect if name not in reported or not _same_json(reported[name], expect[name])]
 
 
 def parse_target(value: str) -> tuple[str, str]:
@@ -598,6 +607,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "grade_error": ("Infrastructure failure: " + str(run_error)[:200]) if infra else
                        None if grade_ran else (grading.get("error") or "Grading did not run"),
         "infra_failure": bool(infra) or not grade_ran,
+        "failed_checks": _failed_checks(reported, task["expect"]) if parsed and not infra else None,
         **({"candidate_exposed": bool(candidate_ids & runtime.skills_exposed)} if extra_skills else {}),
         "grade_returncode": grading.get("returncode"),
         "model_turns": sum(step["kind"] == "model" for step in steps),
@@ -912,16 +922,17 @@ async def _grade(task, files, root: Path):
 
 async def check_suite(suite, workdir=None) -> list[dict[str, Any]]:
     """Prove each task is gradable without a model: the starting files must fail the grade, and the
-    reference solution must pass both the grade and the task's verification check."""
+    reference solution must pass both the grade and the task's verification check. ``check_passes_at_start``
+    marks tasks whose visible check already passes before any work, so a run that does nothing can look finished."""
     suite = validate_suite(suite)
     owner = tempfile.TemporaryDirectory(prefix="horizon-eval-check-") if workdir is None else None
     base = Path(owner.name) if owner else _fresh_run_dir(workdir)
     results = []
     try:
         for number, task in enumerate(suite["tasks"]):
-            problems = []
+            problems, at_start = [], None
             try:
-                before, found, _ = await _grade(task, task["files"], base / f"{number}-start")
+                before, found, at_start = await _grade(task, task["files"], base / f"{number}-start")
                 if found and _same_json(before, task["expect"]):
                     problems.append("the starting files already pass the grade")
                 if "reference" not in task:
@@ -935,7 +946,8 @@ async def check_suite(suite, workdir=None) -> list[dict[str, Any]]:
                         problems.append("the reference solution fails the verification check")
             except (RuntimeError, OSError, ValueError) as exc:
                 problems.append(str(exc)[:300])
-            results.append({"task": task["name"], "ok": not problems, "problems": problems})
+            results.append({"task": task["name"], "ok": not problems, "problems": problems,
+                            "check_passes_at_start": at_start})
     finally:
         if owner:
             owner.cleanup()

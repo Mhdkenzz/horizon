@@ -92,7 +92,7 @@ def parser():
     actions["run"].add_argument("--target", action="append", required=True, metavar="PROVIDER:MODEL",
                                 help="Model to evaluate, e.g. ollama:qwen3:4b-instruct. Repeat to compare.")
     for action in ("run", "check"):
-        actions[action].add_argument("--suite", help="Built-in suite name (core, repair) or a suite JSON file. "
+        actions[action].add_argument("--suite", help="Built-in suite name (core, hard, repair) or a suite JSON file. "
                                                      "Defaults to core.")
         actions[action].add_argument("--task", action="append", help="Only this task. Repeat for more.")
         actions[action].add_argument("--tag", "--tags", dest="tag", action="append", nargs="+", metavar="TAG",
@@ -457,6 +457,7 @@ def run_eval(args):
             results = asyncio.run(check_suite(suite))
             for item in results:
                 _print(("ok    " if item["ok"] else "FAIL  ") + item["task"] +
+                       ("  (visible check already passes before any work)" if item["check_passes_at_start"] else "") +
                        "".join("\n      " + problem for problem in item["problems"]))
             return 0 if all(item["ok"] for item in results) else 1
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8")) if args.baseline else None
