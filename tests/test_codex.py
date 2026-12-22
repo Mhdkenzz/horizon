@@ -171,6 +171,17 @@ async def test_codex_login_does_not_clear_a_cached_upgrade_warning(codex_registr
     assert (await codex.describe())["connection"] == "connected" and rechecks
 
 
+async def test_codex_sign_in_expires_the_status_just_after_boot(codex_registry, monkeypatch):
+    codex = codex_registry.codex
+    started = codex_module.time.monotonic()
+    real = codex_module.time.monotonic
+    monkeypatch.setattr(codex_module.time, "monotonic", lambda: real() - started + 1)  # the clock counts from boot
+    codex._save_status(codex._profile(upgrade_required=True))
+    await codex.start_login()
+    await codex._login
+    assert (await codex.describe())["connection"] == "connected"
+
+
 async def test_codex_inconclusive_probe_is_not_advertised_as_connected(codex_registry, monkeypatch):
     codex = codex_registry.codex
 
