@@ -6,7 +6,7 @@ public final class ArcReplyFormatTest {
         stacksTableRowsForPhoneWidth();
         keepsUnsafeLinksInertAndCodeLiteral();
         rendersSlackLinks();
-        decodesSlackEntitiesOnceWithoutCreatingLinks();
+        rendersSlackRepliesDecodedAtReadTime();
         System.out.println("Arc reply formatting tests passed");
     }
 
@@ -46,13 +46,12 @@ public final class ArcReplyFormatTest {
         check("<plain> and <b>".equals(ArcReplyFormat.parse("<plain> and <b>").text), "leave other angle brackets alone");
     }
 
-    private static void decodesSlackEntitiesOnceWithoutCreatingLinks() {
+    private static void rendersSlackRepliesDecodedAtReadTime() {
         String wire = "AT&amp;T &lt;5 &gt;3 &amp;lt; &amp;gt; &amp;amp;\n"
-                + "<https://example.com/?a=1&amp;b=2|AT&amp;T &lt;Docs&gt;>\n"
+                + "<https://example.com/?a=1&amp;b=&amp;lt;|AT&amp;T &lt;Docs&gt; &amp;lt;>\n"
                 + "[Report](https://example.com/report?a=1&amp;b=2)\n"
                 + "https://example.com/plain?a=1&amp;b=2\n"
-                + "&lt;https://example.com/?a=1&amp;b=2|not a link&gt;\n&lt;https://example.com/&gt;\n"
-                + "<https://example.com/also-literal&gt;\n"
+                + "&lt;https://example.com/escaped&gt;\n"
                 + "```\ncode &amp; &lt; &gt;\n```";
         String peer = "U12345678", root = "1234.001";
         ArcOrchestrator.Job lookup = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, "Look up AT&T", true);
@@ -60,20 +59,30 @@ public final class ArcReplyFormatTest {
                 .waitForReply(peer, root, lookup.id, 30_000,
                         () -> java.util.List.of(new SlackTaskSession.Reply(peer, root, "1234.002", "ARC_RESULT " + lookup.id + "\n" + wire)),
                         body -> new ArcOrchestrator.Update(ArcOrchestrator.State.COMPLETED, root, body), update -> {}, () -> false, lookup);
-        check(result.detail.startsWith("AT&T"), "Ordinary Slack ampersands are decoded in the reply text");
-        var reply = ArcReplyFormat.parse(ArcDelivery.immediate(lookup, result, false).message);
-        check(reply.text.equals("Boris replied: (AT&T)\nAT&T <5 >3 &lt; &gt; &amp;\nAT&T <Docs>\nReport\n"
-                + "https://example.com/plain?a=1&b=2\n"
-                + "<https://example.com/?a=1&b=2|not a link>\n<https://example.com/>\n<https://example.com/also-literal>\ncode & < >"),
-                "Display exactly one layer of Slack escapes, including labels, literal angles and code");
+        String decoded = "AT&T <5 >3 &lt; &gt; &amp;\n"
+                + "<https://example.com/?a=1&b=&lt;|AT&T Docs &lt;>\n"
+                + "[Report](https://example.com/report?a=1&b=2)\n"
+                + "https://example.com/plain?a=1&b=2\n<https://example.com/escaped>\n"
+                + "```\ncode & < >\n```";
+        check(result.detail.equals(decoded), "The tool result handed to the planner is already decoded exactly once");
+        String stored = ArcDelivery.immediate(lookup, result, false).message;
+        check(stored.equals("Boris replied: (AT&T)\n" + decoded), "Store the decoded reply with its attribution");
+        var reply = ArcReplyFormat.parse(stored);
+        check(reply.text.equals("Boris replied: (AT&T)\nAT&T <5 >3 &lt; &gt; &amp;\nAT&T Docs &lt;\nReport\n"
+                + "https://example.com/plain?a=1&b=2\nhttps://example.com/escaped\ncode & < >"),
+                "Display decoded text, labels and code without a second decode");
         var links = reply.styles.stream().filter(s -> s.url != null).toList();
-        check(links.size() == 3 && "https://example.com/?a=1&b=2".equals(links.get(0).url)
-                && "AT&T <Docs>".equals(reply.text.substring(links.get(0).start, links.get(0).end))
+        check(links.size() == 4 && "https://example.com/?a=1&b=&lt;".equals(links.get(0).url)
+                && "AT&T Docs &lt;".equals(reply.text.substring(links.get(0).start, links.get(0).end))
                 && "https://example.com/report?a=1&b=2".equals(links.get(1).url)
-                && "https://example.com/plain?a=1&b=2".equals(links.get(2).url),
-                "Actual links stay clickable, with their full decoded targets; escaped link markup stays literal");
-        check(ArcReplyFormat.parse("Example: `&lt;tag&gt;`\n```\n&amp;\n```").text.equals("Example: &lt;tag&gt;\n&amp;"),
-                "Non-Slack code stays literal");
+                && "https://example.com/plain?a=1&b=2".equals(links.get(2).url)
+                && "https://example.com/escaped".equals(links.get(3).url),
+                "Real links stay clickable even if the label had escaped angles");
+        String spoken = ArcDelivery.speakable(stored);
+        check(spoken.contains("AT&T <5 >3 &lt; &gt; &amp;\nAT&T Docs &lt;\nReport")
+                && spoken.endsWith("code & < >") && !spoken.contains("https://"), "Speech uses decoded text and link labels");
+        check(ArcReplyFormat.parse("Boris replied: `&lt;tag&gt;`\n```\n&amp;\n```").text.equals("Boris replied: &lt;tag&gt;\n&amp;"),
+                "A result heading alone does not trigger entity decoding");
     }
 
     private static void check(boolean condition, String message) {

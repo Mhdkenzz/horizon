@@ -63,6 +63,21 @@ public final class ArcHarnessTest {
     }
 
     private static void researchQueriesKeepAuthorizedPunctuation() {
+        checkQuery("node.js releases", "node.js releases", "node.js releases");
+        checkQuery("covid-19 cases", "covid-19 cases", "covid-19 cases");
+        checkQuery("1,000 yen", "1,000 yen", "1,000 yen");
+        checkQuery("Boeing 737-800", "Boeing 737-800", "boeing 737-800");
+        checkQuery("St. John's", "St. John's", "st John's");
+        checkQuery("look up python 3.12", "python 3", "python 3");
+        checkQuery("what's new in C++26", "C++ 26 new", "c 26 new");
+        checkQuery("AT&T's bonds", "at&t's bonds", "AT&T's bonds");
+        checkQuery("AT&T’s bonds", "at&t bonds", "AT&T’s bonds");
+        checkQuery("AT&T bonds", "at&t's bonds", "AT&T bonds");
+        checkQuery("C++ vs C#", "C++ vs C#", "C++ vs C#");
+        checkQuery("C++", "C#", "c");
+        checkQuery("C#", "C++", "c");
+        checkQuery("About (3.12),\t(3.5%).", "about (3.12), (3.5%)?", "about 3.12 3.5%");
+        checkQuery("Compare node.js(v22)-LTS releases.", "node.js(v22)-LTS releases", "node.js(v22)-LTS releases");
         check(queriesFor("When was Python 3.12 released?", "python 3.12 release date").equals(List.of("python 3.12")),
                 "Keep the version but don't send planner-added date wording");
         check(queriesFor("Python 3.12 release date", "python 3.12 release date").equals(List.of("python 3.12 release date"))
@@ -70,14 +85,19 @@ public final class ArcHarnessTest {
                 && queriesFor("C++ and C# popularity", "C++ and C# popularity").equals(List.of("C++ and C# popularity"))
                 && queriesFor("AT&T bonds 3.5% APR", "at&t bonds 3.5% APR").equals(List.of("AT&T bonds 3.5% apr")),
                 "Keep original punctuated terms intact regardless of planner casing");
-        check(queriesFor("C and T, AT, 3 5, C+++ and Python", "C++ C# AT&T 3.5% Python").equals(List.of("python"))
-                && queriesFor("Python 3.12; C++", "3 12 C C#").isEmpty(),
-                "Don't construct new terms from fragments or accept part of a punctuated token");
+        checkQuery("C and T, AT, 3 5, C+++ and Python", "C++ C# AT&T 3.5% Python", "c c at t 3 5 python");
+        checkQuery("Python 3.12; C++", "3 12 C C#", "3 12 c c");
         check(queriesFor("C++ popularity and check my inbox", "C++ popularity").isEmpty()
                 && queriesFor("C++ popularity", "C++ popularity and my files").isEmpty()
                 && queriesFor("C++ and my&account", "C++ my&account").isEmpty()
+                && queriesFor("my other account", "my unrelated account").isEmpty()
                 && queriesFor("C++ popularity <@U12345678>", "C++ popularity <@U12345678>").isEmpty(),
                 "Private text and Slack markup remain blocked");
+        for (String invalid : List.of("node@js", "node:js", "node/js", "a".repeat(241))) {
+            check(queriesFor(invalid, invalid).isEmpty(), "Query limit must still reject " + invalid);
+        }
+        String atLimit = "a".repeat(240);
+        checkQuery(atLimit, atLimit, atLimit);
 
         String request = "Look up " + queriesFor("C++ popularity", "C++ popularity").get(0);
         ArcOrchestrator.Job research = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, request, true);
@@ -85,6 +105,11 @@ public final class ArcHarnessTest {
                 && !SlackTaskSession.publicChannelAllows("selected", "selected", "other", research)
                 && SlackTaskSession.publicChannelAllows("selected", "selected", "selected", research),
                 "Punctuated research still needs expanded consent in the selected public channel");
+    }
+
+    private static void checkQuery(String prompt, String input, String expected) {
+        List<String> actual = queriesFor(prompt, input);
+        check(actual.equals(List.of(expected)), "For '" + input + "' in '" + prompt + "', expected '" + expected + "', got " + actual);
     }
 
     private static List<String> queriesFor(String prompt, String input) {

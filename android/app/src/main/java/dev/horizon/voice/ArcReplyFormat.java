@@ -12,14 +12,12 @@ final class ArcReplyFormat {
     private static final Pattern HEADING = Pattern.compile("^\\s{0,3}#{1,6}\\s+(.+)$");
     private static final Pattern BULLET = Pattern.compile("^\\s*[-+*]\\s+");
     private static final Pattern FENCE = Pattern.compile("^\\s*(`{3,}|~{3,})(.*)$");
-    private static final String INLINE_MARKUP =
+    private static final Pattern INLINE = Pattern.compile(
             "\\\\([\\\\`*_\\[\\]])|(`++)([^`]++)\\2|\\[([^\\[\\]]++)\\]\\(([^\\s()]++(?:\\([^\\s()]*+\\)[^\\s()]*+)?+)\\)"
             + "|\\*\\*([^*\\s](?:[^*]*?[^*\\s])?)\\*\\*|(?<!\\*)\\*([^*\\s](?:[^*]*?[^*\\s])?)\\*(?!\\*)"
             // Slack's own link syntax, <https://example.com|label> or <https://example.com>, as agents' Slack replies use it.
-            + "|<(https?://[^\\s|<>]+)(?:\\|([^<>\\n]+))?>";
-    private static final Pattern INLINE = Pattern.compile(INLINE_MARKUP + "|\\bhttps?://[^\\s<>\\[\\]`]+", Pattern.CASE_INSENSITIVE);
-    private static final Pattern SLACK_INLINE = Pattern.compile(INLINE_MARKUP
-            + "|(?<!<)(?<!&lt;)(?<!&amp;lt;)\\bhttps?://(?:(?!&(?:lt|gt);)[^\\s<>\\[\\]`])++", Pattern.CASE_INSENSITIVE);
+            + "|<(https?://[^\\s|<>]+)(?:\\|([^<>\\n]+))?>"
+            + "|\\bhttps?://[^\\s<>\\[\\]`]+", Pattern.CASE_INSENSITIVE);
 
     static final class Style {
         final String kind, url;
@@ -43,7 +41,6 @@ final class ArcReplyFormat {
     static ArcReplyFormat parse(String source) {
         StringBuilder text = new StringBuilder(source.length());
         List<Style> styles = new ArrayList<>();
-        boolean slack = ArcDelivery.isAgentReply(source);
         String[] lines = source.split("\\r\\n|\\n|\\r", -1);
         String fence = "";
         boolean hasLine = false;
@@ -71,12 +68,12 @@ final class ArcReplyFormat {
                     hasLine = true;
                     text.append("• ");
                     boolean hasCell = !row[0].isEmpty();
-                    appendInline(row[0], text, styles, slack);
+                    appendInline(row[0], text, styles);
                     for (int j = 1; j < row.length; j++) {
                         if (row[j].isEmpty()) continue;
                         if (hasCell) text.append(j == 1 && !row[0].isEmpty() ? ": " : " · ");
-                        if (!headers[j].isEmpty()) appendInline(headers[j] + ": ", text, styles, slack);
-                        appendInline(row[j], text, styles, slack);
+                        if (!headers[j].isEmpty()) appendInline(headers[j] + ": ", text, styles);
+                        appendInline(row[j], text, styles);
                         hasCell = true;
                     }
                     i++;
@@ -88,15 +85,15 @@ final class ArcReplyFormat {
             hasLine = true;
             int start = text.length();
             if (!fence.isEmpty()) {
-                text.append(decoded(line, slack));
+                text.append(line);
                 style(styles, "code", null, start, text.length());
             } else {
                 Matcher heading = HEADING.matcher(line);
                 if (heading.matches()) {
-                    appendInline(heading.group(1), text, styles, slack);
+                    appendInline(heading.group(1), text, styles);
                     style(styles, "bold", null, start, text.length());
                 } else {
-                    appendInline(BULLET.matcher(line).replaceFirst("• "), text, styles, slack);
+                    appendInline(BULLET.matcher(line).replaceFirst("• "), text, styles);
                 }
             }
         }
@@ -119,49 +116,40 @@ final class ArcReplyFormat {
         return true;
     }
 
-    private static void appendInline(String line, StringBuilder text, List<Style> styles, boolean slack) {
-        Matcher tokens = (slack ? SLACK_INLINE : INLINE).matcher(line);
+    private static void appendInline(String line, StringBuilder text, List<Style> styles) {
+        Matcher tokens = INLINE.matcher(line);
         int cursor = 0;
         while (tokens.find()) {
-            text.append(decoded(line.substring(cursor, tokens.start()), slack));
+            text.append(line, cursor, tokens.start());
             int start = text.length();
             if (tokens.group(1) != null) {
                 text.append(tokens.group(1));
             } else if (tokens.group(3) != null) {
-                text.append(decoded(tokens.group(3), slack));
+                text.append(tokens.group(3));
                 style(styles, "code", null, start, text.length());
             } else if (tokens.group(4) != null) {
-                text.append(decoded(tokens.group(4), slack));
-                String url = decoded(tokens.group(5), slack);
+                text.append(tokens.group(4));
+                String url = tokens.group(5);
                 if (webLink(url)) style(styles, "link", url, start, text.length());
             } else if (tokens.group(6) != null || tokens.group(7) != null) {
                 boolean bold = tokens.group(6) != null;
-                text.append(decoded(tokens.group(bold ? 6 : 7), slack));
+                text.append(tokens.group(bold ? 6 : 7));
                 style(styles, bold ? "bold" : "italic", null, start, text.length());
             } else if (tokens.group(8) != null) {
-                String url = decodeSlackEntities(tokens.group(8));
-                String label = tokens.group(9) == null ? url : decodeSlackEntities(tokens.group(9)).trim();
+                String url = tokens.group(8);
+                String label = tokens.group(9) == null ? url : tokens.group(9).trim();
                 if (label.isEmpty()) label = url;
                 text.append(label);
                 if (webLink(url)) style(styles, "link", url, start, text.length());
             } else {
-                String raw = decoded(tokens.group(), slack);
+                String raw = tokens.group();
                 String url = raw.replaceFirst("[.,;:!?)}]+$", "");
                 text.append(raw);
                 if (webLink(url)) style(styles, "link", url, start, start + url.length());
             }
             cursor = tokens.end();
         }
-        text.append(decoded(line.substring(cursor), slack));
-    }
-
-    private static String decoded(String text, boolean slack) {
-        return slack ? decodeSlackEntities(text) : text;
-    }
-
-    // Entity text is decoded only after tokenizing the markup, so escaped angles cannot delimit a link.
-    static String decodeSlackEntities(String text) {
-        return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+        text.append(line, cursor, line.length());
     }
 
     private static boolean webLink(String value) {

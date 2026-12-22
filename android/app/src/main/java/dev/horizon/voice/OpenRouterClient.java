@@ -166,7 +166,7 @@ final class OpenRouterClient {
         worker.start();
         try {
             // Bound the entire exchange, not just time spent waiting for an individual read.
-            return request.get(readTimeout, TimeUnit.MILLISECONDS);
+            return request.get((long) connectTimeout + readTimeout, TimeUnit.MILLISECONDS);
         } catch (TimeoutException expired) {
             throw new IOException("OpenRouter request deadline exceeded", expired);
         } catch (ExecutionException failed) {

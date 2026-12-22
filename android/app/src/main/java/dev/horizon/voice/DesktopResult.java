@@ -147,7 +147,7 @@ final class DesktopResult {
     }
 
     private static String label(JSONObject obj, String key) throws Exception {
-        return DesktopResultLabel.checked(obj.getString(key));
+        return DesktopResultLabel.checked(key, obj.getString(key));
     }
 
     private static String mode(JSONObject obj, String key) throws Exception {

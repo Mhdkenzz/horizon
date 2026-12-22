@@ -20,7 +20,7 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 final class SlackTaskSession {
     private static final int RESULT_LIMIT = 8192;
     private static final String TRUNCATED = "\n\n[Result truncated]";
-    private static final Pattern SLACK_AMP = Pattern.compile("&amp;(?!amp;|lt;|gt;)");
+    private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern POPULATION_REQUEST = Pattern.compile(
             "(?i)^(?:please )?(?:(?:ask|tell) boris to )?look up (?:the )?population of ([\\p{L}][\\p{L} .'-]{0,39}?)[?.!]?$",
             Pattern.UNICODE_CASE);
@@ -122,7 +122,7 @@ final class SlackTaskSession {
                     return Update.clarification(root, "The agent needs more detail. Restate the exact target and desired result.");
                 } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
                     if (plainAnswer != null && text.length() <= RESULT_LIMIT && plainAnswer.matcher(text).find()) {
-                        return result.apply(slackMarkup(text));
+                        return result.apply(decodeSlackText(text));
                     }
                     if (!replied) {
                         replied = true;
@@ -154,7 +154,7 @@ final class SlackTaskSession {
             switch (job.capability) {
                 case WINDOWS: case DESKTOP_APP: case DESKTOP_STATUS: case LAPTOP_SPECS: case LAPTOP_HEALTH:
                     // Oversized evidence goes through the normal invalid-result path, not through a partial JSON parse.
-                    return body.length() > RESULT_LIMIT ? "" : ArcReplyFormat.decodeSlackEntities(body);
+                    return body.length() > RESULT_LIMIT ? "" : decodeSlackEntities(body);
                 default: break;
             }
         }
@@ -163,12 +163,27 @@ final class SlackTaskSession {
             if (Character.isHighSurrogate(body.charAt(end - 1))) end--;
             body = body.substring(0, end) + TRUNCATED;
         }
-        return slackMarkup(body);
+        return decodeSlackText(body);
     }
 
-    private static String slackMarkup(String text) {
-        // Keep escaped angles (and any ampersand that would form another entity) until links are recognized.
-        return SLACK_AMP.matcher(text).replaceAll("&");
+    private static String decodeSlackText(String text) {
+        Matcher links = SLACK_LINK.matcher(text);
+        StringBuilder decoded = new StringBuilder(text.length());
+        int start = 0;
+        while (links.find()) {
+            decoded.append(decodeSlackEntities(text.substring(start, links.start())));
+            // Decoded angles in a label must not become link delimiters.
+            String label = decodeSlackEntities(links.group(2)).replace("<", "").replace(">", "").trim();
+            decoded.append('<').append(decodeSlackEntities(links.group(1)));
+            if (!label.isEmpty()) decoded.append('|').append(label);
+            decoded.append('>');
+            start = links.end();
+        }
+        return decoded.append(decodeSlackEntities(text.substring(start))).toString();
+    }
+
+    private static String decodeSlackEntities(String text) {
+        return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
     }
 
     private static Pattern populationAnswer(ArcOrchestrator.Job job) {
@@ -200,7 +215,7 @@ final class SlackTaskSession {
         if (failure instanceof RateLimit || "ratelimited".equals(code)) {
             return Update.problem(State.FAILED, "", "Slack rate-limited Arc. Nothing was sent. Try again later.", Cause.RATE_LIMITED);
         }
-        if (failure instanceof ApiRejected) {
+        if (failure instanceof ApiRejected && !code.matches("internal_error|fatal_error|service_unavailable|request_timeout|unknown_error")) {
             if (code.matches("invalid_auth|not_authed|token_revoked|token_expired|account_inactive")) {
                 return Update.problem(State.FAILED, "", "Slack rejected Arc's bot token. Nothing was sent.", Cause.AUTH);
             }

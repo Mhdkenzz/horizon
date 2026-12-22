@@ -45,7 +45,9 @@ public final class SlackTaskSessionTest {
         check(progress.size() == 1 && !progress.contains(State.ACCEPTED), "Receipt is progress, not acceptance");
 
         ArcOrchestrator.Job chicago = ArcOrchestrator.plan("Ask Boris to look up the population of Chicago").jobs.get(0);
-        String answer = "Chicago's population is 2,721,308 (2024 estimate).";
+        String cityPopulation = "Chicago's population is 2,721,308 (2024 estimate).";
+        String answer = cityPopulation + " See age groups &lt;18 &amp; &gt;65.";
+        String decodedAnswer = cityPopulation + " See age groups <18 & >65.";
         ticks.set(0);
         Update lookup = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, chicago.id, 30_000,
                 () -> Arrays.asList(
@@ -58,7 +60,7 @@ public final class SlackTaskSessionTest {
                         reply(PEER, ROOT, "```\nARC_RESULT wrong-task\n" + answer + "\n```"),
                         reply(PEER, ROOT, ticks.get() == 0 ? "Boris here. I got your message." : answer)),
                 body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, chicago);
-        check(lookup.state == State.COMPLETED && answer.equals(lookup.detail) && ticks.get() > 0,
+        check(lookup.state == State.COMPLETED && decodedAnswer.equals(lookup.detail) && ticks.get() > 0,
                 "Only a plain population answer for the requested city from the expected agent and thread finishes the lookup");
 
         ticks.set(0);
@@ -66,7 +68,7 @@ public final class SlackTaskSessionTest {
                 () -> Arrays.asList(reply(PEER, ROOT, "ARC_RESULT " + chicago.id + "0 Wrong task"),
                         reply(PEER, ROOT, "ARC_RESULT " + chicago.id + " " + answer)),
                 body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false, chicago);
-        check(flattened.state == State.COMPLETED && answer.equals(flattened.detail),
+        check(flattened.state == State.COMPLETED && decodedAnswer.equals(flattened.detail),
                 "Accept Slack's flattened result only with the exact task ID and a nonempty body");
 
         Update stopped = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
@@ -200,6 +202,12 @@ public final class SlackTaskSessionTest {
             Update outcome = SlackTaskSession.failedSend(failure);
             check(outcome.cause == Cause.UNCONFIRMED_DELIVERY && !outcome.detail.contains("Nothing was sent"),
                     "A timeout or bad receipt doesn't prove the post was rejected");
+        }
+        for (String code : List.of("internal_error", "fatal_error", "service_unavailable", "request_timeout", "unknown_error")) {
+            Update outcome = SlackTaskSession.failedSend(new SlackTaskSession.ApiRejected(code));
+            check(outcome.state == State.FAILED && outcome.remoteId.isEmpty() && outcome.cause == Cause.UNCONFIRMED_DELIVERY
+                    && outcome.detail.contains("Check the channel") && !outcome.detail.contains("Nothing was sent"),
+                    "Slack may have posted before reporting " + code);
         }
     }
 

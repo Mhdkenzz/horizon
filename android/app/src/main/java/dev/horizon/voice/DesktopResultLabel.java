@@ -5,10 +5,11 @@ import java.io.IOException;
 final class DesktopResultLabel {
     private DesktopResultLabel() { }
 
-    static String checked(String raw) throws IOException {
+    static String checked(String key, String raw) throws IOException {
         String value = raw.trim();
-        if (raw.chars().anyMatch(Character::isISOControl) || value.length() > 80
-                || !value.matches("[\\p{L}\\p{N}][\\p{L}\\p{N} ._()#@/+\\[\\]-]*")
+        int limit = "cpu".equals(key) || "gpu".equals(key) ? 160 : 80;
+        if (raw.chars().anyMatch(Character::isISOControl) || value.length() > limit
+                || !value.matches("[\\p{L}\\p{N}][\\p{L}\\p{N} ._()#@/+\\[\\]&,'’®™-]*")
                 || value.contains("](") || value.contains("][")) throw new IOException();
         return value;
     }
