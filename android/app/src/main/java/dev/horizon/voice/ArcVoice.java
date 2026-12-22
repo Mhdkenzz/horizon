@@ -1,6 +1,7 @@
 package dev.horizon.voice;
 
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -15,28 +16,21 @@ import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 import android.util.Log;
 
-import com.k2fsa.sherpa.onnx.GeneratedAudio;
-import com.k2fsa.sherpa.onnx.OfflineTts;
-import com.k2fsa.sherpa.onnx.OfflineTtsConfig;
-import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig;
-import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig;
-
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-import java.util.Collections;
-import java.util.HashSet;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
+import java.util.Random;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -45,38 +39,39 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
+import ai.onnxruntime.OrtException;
+
 /**
- * Arc's speaking voice. A neural model runs on this phone, sentence by sentence, so nothing is sent anywhere and
- * playback starts before the whole reply is ready. If the model can't run, Android's offline voice reads instead.
+ * Arc's speaking voice. A neural model runs on this phone, so nothing is sent anywhere, and playback starts while the
+ * sentence is still being made. If the model can't run, Android's offline voice reads instead.
  * Call it from the main thread; listeners are called there too.
  */
 final class ArcVoice {
     interface Listener {
-        /** The sentence now being heard. */
+        /** The words now being heard. */
         default void onSentence(String text) { }
         /** Speech ended, failed or was stopped. Called once. */
         void onDone();
     }
 
-    /** British male presets. The first is the default. */
-    static final String[] NAMES = {"Daniel", "George", "Lewis", "Fable"};
-    private static final int[] SPEAKER_IDS = {24, 26, 27, 25};
-    private static final float SPEED = 1.2f;
-
     private static final String TAG = "ArcVoice";
-    private static final String PREF = "voice_british_speaker";
     private static final String DIR = "voice/";
     private static final long IDLE_RELEASE_MS = 120_000;
-    private static final Sentence END = new Sentence("", new short[0], 0);
+    private static final int RATE = PocketVoice.RATE;
+    /** Frames of 80 ms to have ready before playing, so a slow moment isn't heard. */
+    private static final int HEAD_START = 3;
+    /** Slower than this and each sentence is finished before it plays, because it would stutter. */
+    private static final float STREAMING_PACE = .85f;
+    private static final Sound END = new Sound(null, new short[0]);
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ScheduledExecutorService SYNTH = Executors.newSingleThreadScheduledExecutor(task -> daemon(task, "arc-synth"));
     private static final ExecutorService PLAYER = Executors.newSingleThreadExecutor(task -> daemon(task, "arc-player"));
 
     // Synthesis thread only.
-    private static OfflineTts engine;
+    private static PocketVoice engine;
     private static ScheduledFuture<?> release;
-    private static Set<String> words;
+    private static float pace;  // Time taken per second of speech, last time.
 
     private static Speech current;  // Main thread only.
     private static volatile float level;
@@ -92,23 +87,10 @@ final class ArcVoice {
     /** Loudness of what is playing now, 0 to 1. */
     static float level() { return level; }
 
-    static int speaker(Context context) {
-        int saved = context.getSharedPreferences("settings", Context.MODE_PRIVATE).getInt(PREF, 0);
-        return saved >= 0 && saved < NAMES.length ? saved : 0;
-    }
-
-    static void setSpeaker(Context context, int speaker) {
-        context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putInt(PREF, speaker).apply();
-    }
-
-    static Speech speak(Context context, String text, Listener listener) {
-        return speak(context, text, speaker(context), listener);
-    }
-
     /** Speaks text, replacing anything already playing. */
-    static Speech speak(Context context, String text, int speaker, Listener listener) {
+    static Speech speak(Context context, String text, Listener listener) {
         stop(current);
-        Speech speech = new Speech(context.getApplicationContext(), text, speaker, listener);
+        Speech speech = new Speech(context.getApplicationContext(), text, listener);
         current = speech;
         SYNTH.execute(() -> synthesize(speech));
         return speech;
@@ -125,19 +107,19 @@ final class ArcVoice {
         AssetManager assets = context.getApplicationContext().getAssets();
         SYNTH.execute(() -> {
             try { load(assets); }
-            catch (IOException | RuntimeException | LinkageError unavailable) { Log.w(TAG, "Voice model unavailable", unavailable); }
+            catch (IOException | OrtException | RuntimeException | LinkageError unavailable) { Log.w(TAG, "Voice model unavailable", unavailable); }
             finally { releaseWhenIdle(); }
         });
     }
 
-    /** Renders the wake greeting once per speaker, so a wake word is answered without loading the model. */
+    /** Records the wake greeting once, so a wake word is answered without loading the model. */
     static void prepareGreeting(Context context) {
         Context app = context.getApplicationContext();
-        int speaker = speaker(app);
         SYNTH.execute(() -> {
-            if (greetingFile(app, speaker).exists()) return;
-            try { greeting(app, speaker); }
-            catch (IOException | RuntimeException | LinkageError unavailable) { Log.w(TAG, "Greeting not prepared", unavailable); }
+            if (greetingFile(app).exists()) return;
+            try { greeting(app); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            catch (IOException | OrtException | RuntimeException | LinkageError unavailable) { Log.w(TAG, "Greeting not prepared", unavailable); }
             finally { releaseWhenIdle(); }
         });
     }
@@ -145,17 +127,15 @@ final class ArcVoice {
     static final class Speech {
         private final Context context;
         private final String text;
-        private final int speaker;
         private final Listener listener;
-        private final BlockingQueue<Sentence> queue = new ArrayBlockingQueue<>(2);
+        private final BlockingQueue<Sound> queue = new ArrayBlockingQueue<>(256);
         private volatile boolean cancelled;
         private boolean done;             // Main thread only.
         private TextToSpeech systemVoice; // Main thread only.
 
-        private Speech(Context context, String text, int speaker, Listener listener) {
+        private Speech(Context context, String text, Listener listener) {
             this.context = context;
             this.text = text;
-            this.speaker = speaker;
             this.listener = listener;
         }
 
@@ -167,8 +147,8 @@ final class ArcVoice {
             listener.onDone();
         }
 
-        private void offer(Sentence sentence) throws InterruptedException {
-            while (!cancelled && !queue.offer(sentence, 100, TimeUnit.MILLISECONDS)) { /* Playback is behind. */ }
+        private void offer(Sound sound) throws InterruptedException {
+            while (!cancelled && !queue.offer(sound, 100, TimeUnit.MILLISECONDS)) { /* Playback is behind. */ }
         }
 
         private void speakWithSystemVoice() {
@@ -189,38 +169,40 @@ final class ArcVoice {
         }
     }
 
-    private static final class Sentence {
+    /** A stretch of audio. The first one of a sentence carries its words. */
+    private static final class Sound {
         final String text;
         final short[] pcm;
-        final int rate;
-        Sentence(String text, short[] pcm, int rate) {
+        Sound(String text, short[] pcm) {
             this.text = text;
             this.pcm = pcm;
-            this.rate = rate;
         }
     }
 
     private static void synthesize(Speech speech) {
-        boolean started = false;
+        boolean[] started = {false};
         try {
-            boolean greeting = WakeWordPhrase.GREETING.equals(speech.text);
-            List<String> parts = greeting ? Collections.singletonList(speech.text) : ArcVoiceChat.sentences(speech.text);
-            for (String part : parts) {
-                if (speech.cancelled) return;
-                Sentence sentence = greeting ? greeting(speech.context, speech.speaker)
-                        : render(speech.context.getAssets(), part, speech.speaker);
-                if (sentence.pcm.length == 0) continue;
-                if (!started) {
-                    started = true;
-                    PLAYER.execute(() -> play(speech));
+            if (WakeWordPhrase.GREETING.equals(speech.text)) {
+                play(speech, new ArrayList<>(List.of(greeting(speech.context))), started);
+            } else {
+                for (String part : ArcVoiceChat.sentences(speech.text)) {
+                    if (speech.cancelled) return;
+                    boolean stream = pace < STREAMING_PACE;
+                    List<Sound> ready = new ArrayList<>();
+                    render(speech.context.getAssets(), part, sound -> {
+                        ready.add(sound);
+                        if (stream && (started[0] || ready.size() >= HEAD_START)) play(speech, ready, started);
+                        return !speech.cancelled;
+                    });
+                    ready.add(new Sound(null, new short[RATE / 10]));  // A breath between sentences.
+                    play(speech, ready, started);
                 }
-                speech.offer(sentence);
             }
-            if (started) speech.offer(END);
+            if (started[0]) speech.offer(END);
             else MAIN.post(speech::finish);
-        } catch (IOException | RuntimeException | LinkageError failure) {
+        } catch (IOException | OrtException | RuntimeException | LinkageError failure) {
             Log.w(TAG, "Neural voice failed", failure);
-            if (!started) MAIN.post(speech::speakWithSystemVoice);
+            if (!started[0]) MAIN.post(speech::speakWithSystemVoice);
             else {
                 try { speech.offer(END); }
                 catch (InterruptedException interrupted) { speech.cancelled = true; }
@@ -233,75 +215,97 @@ final class ArcVoice {
         }
     }
 
-    private static void load(AssetManager assets) throws IOException {
-        if (engine != null) return;
-        // The native loader can abort the process on a missing file, so check that the model was packaged first.
-        Set<String> dictionary = new HashSet<>(400_000);
-        try (BufferedReader lines = new BufferedReader(new InputStreamReader(assets.open(DIR + "lexicon.txt"), StandardCharsets.UTF_8))) {
-            for (String line; (line = lines.readLine()) != null; ) dictionary.add(line.substring(0, line.indexOf(' ')));
+    /** Hands over what is ready and starts the player the first time. */
+    private static void play(Speech speech, List<Sound> ready, boolean[] started) throws InterruptedException {
+        if (ready.isEmpty()) return;
+        if (!started[0]) {
+            started[0] = true;
+            PLAYER.execute(() -> play(speech));
         }
-        OfflineTtsKokoroModelConfig model = new OfflineTtsKokoroModelConfig();
-        model.setModel(DIR + "model.onnx");
-        model.setVoices(DIR + "voices.bin");
-        model.setTokens(DIR + "tokens.txt");
-        model.setLexicon(DIR + "lexicon.txt");
-        model.setLang("en-gb");
-        OfflineTtsModelConfig models = new OfflineTtsModelConfig();
-        models.setKokoro(model);
-        models.setNumThreads(4);
-        models.setProvider("cpu");
-        OfflineTtsConfig config = new OfflineTtsConfig();
-        config.setModel(models);
+        for (Sound sound : ready) speech.offer(sound);
+        ready.clear();
+    }
+
+    private static void load(AssetManager assets) throws IOException, OrtException {
+        if (engine != null) return;
         long began = SystemClock.elapsedRealtime();
-        engine = new OfflineTts(assets, config);
-        words = dictionary;
+        engine = new PocketVoice(new PocketVoice.Files() {
+            @Override public InputStream open(String name) throws IOException { return assets.open(DIR + name); }
+            @Override public ByteBuffer model(String name) throws IOException {
+                // Stored uncompressed in the APK, so it can be read in place instead of copied to the heap.
+                try (AssetFileDescriptor file = assets.openFd(DIR + name); FileInputStream in = file.createInputStream()) {
+                    return in.getChannel().map(FileChannel.MapMode.READ_ONLY, file.getStartOffset(), file.getLength());
+                }
+            }
+        }, 2);
         Log.i(TAG, "Voice loaded in " + (SystemClock.elapsedRealtime() - began) + " ms");
     }
 
-    private static Sentence render(AssetManager assets, String text, int speaker) throws IOException {
+    private interface Sink { boolean accept(Sound sound) throws InterruptedException; }
+
+    /** Makes one part of a reply, passing it on in 80 ms pieces without the silence before the first word. */
+    private static void render(AssetManager assets, String text, Sink sink) throws IOException, OrtException, InterruptedException {
         load(assets);
         long began = SystemClock.elapsedRealtime();
-        GeneratedAudio audio = engine.generate(ArcPronunciation.pronounce(text, words), SPEAKER_IDS[speaker], SPEED);
-        int rate = audio.getSampleRate();
-        float[] samples = audio.getSamples();
-        if (rate <= 0 || samples.length == 0) throw new IllegalStateException("The voice model returned no audio.");
-        float pace = (SystemClock.elapsedRealtime() - began) / (samples.length * 1000f / rate);
-        Log.i(TAG, String.format(Locale.ROOT, "Rendered %d characters at %.2fx real time", text.length(), pace));
-        return new Sentence(text, ArcVoiceChat.playable(samples, rate), rate);
+        long[] firstAt = {0};
+        int[] samples = {0};
+        engine.speak(ArcPronunciation.spoken(text), new Random(), audio -> {
+            samples[0] += audio.length;
+            if (firstAt[0] == 0) {
+                int start = ArcVoiceChat.speechStart(audio, RATE / 50);
+                if (start == audio.length) return true;
+                firstAt[0] = SystemClock.elapsedRealtime();
+                return sink.accept(new Sound(text, ArcVoiceChat.pcm(audio, start)));
+            }
+            return sink.accept(new Sound(null, ArcVoiceChat.pcm(audio, 0)));
+        });
+        if (samples[0] == 0) return;
+        pace = (SystemClock.elapsedRealtime() - began) / (samples[0] * 1000f / RATE);
+        Log.i(TAG, String.format(Locale.ROOT, "Rendered %d characters at %.2fx real time, first sound after %d ms",
+                text.length(), pace, firstAt[0] - began));
     }
 
     private static void releaseWhenIdle() {
         if (release != null) release.cancel(false);
         release = SYNTH.schedule(() -> {
-            if (engine != null) engine.release();
+            if (engine != null) engine.close();
             engine = null;
-            words = null;
         }, IDLE_RELEASE_MS, TimeUnit.MILLISECONDS);
     }
 
-    private static File greetingFile(Context context, int speaker) {
-        return new File(context.getCacheDir(), "greeting-kokoro1-" + speaker + ".pcm");
+    private static File greetingFile(Context context) {
+        return new File(context.getCacheDir(), "greeting-pocket1.pcm");
     }
 
-    private static Sentence greeting(Context context, int speaker) throws IOException {
-        File file = greetingFile(context, speaker);
+    private static Sound greeting(Context context) throws IOException, OrtException, InterruptedException {
+        File file = greetingFile(context);
         if (file.exists()) {
             try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(file)))) {
-                int rate = in.readInt();
                 short[] pcm = new short[in.readInt()];
                 for (int i = 0; i < pcm.length; i++) pcm[i] = in.readShort();
-                return new Sentence(WakeWordPhrase.GREETING, pcm, rate);
+                return new Sound(WakeWordPhrase.GREETING, pcm);
             }
         }
-        Sentence rendered = render(context.getAssets(), WakeWordPhrase.GREETING, speaker);
+        List<short[]> pieces = new ArrayList<>();
+        int[] length = {0};
+        render(context.getAssets(), WakeWordPhrase.GREETING, sound -> {
+            length[0] += sound.pcm.length;
+            return pieces.add(sound.pcm);
+        });
+        if (length[0] == 0) throw new IllegalStateException("The voice model returned no audio.");
+        short[] pcm = new short[length[0]];
+        int at = 0;
+        for (short[] piece : pieces) {
+            System.arraycopy(piece, 0, pcm, at, piece.length);
+            at += piece.length;
+        }
         File partial = new File(file.getPath() + ".tmp");
         try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(partial)))) {
-            out.writeInt(rendered.rate);
-            out.writeInt(rendered.pcm.length);
-            for (short sample : rendered.pcm) out.writeShort(sample);
+            out.writeInt(pcm.length);
+            for (short sample : pcm) out.writeShort(sample);
         }
         if (!partial.renameTo(file)) Log.w(TAG, "Greeting could not be cached");
-        return rendered;
+        return new Sound(WakeWordPhrase.GREETING, pcm);
     }
 
     private static AudioAttributes attributes() {
@@ -322,26 +326,26 @@ final class ArcVoice {
             if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
             int buffered = 0;
             while (!speech.cancelled) {
-                Sentence sentence = speech.queue.poll(100, TimeUnit.MILLISECONDS);
-                if (sentence == null) continue;
-                if (sentence == END) {
+                Sound sound = speech.queue.poll(100, TimeUnit.MILLISECONDS);
+                if (sound == null) continue;
+                if (sound == END) {
                     // Push the last words through the buffer before the track is released.
-                    if (track != null) write(speech, track, new short[buffered], track.getSampleRate());
+                    if (track != null) write(speech, track, new short[buffered]);
                     return;
                 }
                 if (track == null) {
-                    int bytes = Math.max(sentence.rate / 5 * 2, AudioTrack.getMinBufferSize(sentence.rate,
+                    int bytes = Math.max(RATE / 5 * 2, AudioTrack.getMinBufferSize(RATE,
                             AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT));
                     track = new AudioTrack.Builder().setAudioAttributes(attributes())
-                            .setAudioFormat(new AudioFormat.Builder().setSampleRate(sentence.rate)
+                            .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
                                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                             .setBufferSizeInBytes(bytes).setTransferMode(AudioTrack.MODE_STREAM).build();
                     buffered = track.getBufferSizeInFrames();
                     track.play();
                 }
-                MAIN.post(() -> { if (!speech.done) speech.listener.onSentence(sentence.text); });
-                write(speech, track, sentence.pcm, sentence.rate);
+                if (sound.text != null) MAIN.post(() -> { if (!speech.done) speech.listener.onSentence(sound.text); });
+                write(speech, track, sound.pcm);
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -356,8 +360,8 @@ final class ArcVoice {
         }
     }
 
-    private static void write(Speech speech, AudioTrack track, short[] pcm, int rate) {
-        int block = rate / 50;
+    private static void write(Speech speech, AudioTrack track, short[] pcm) {
+        int block = RATE / 50;
         for (int at = 0; at < pcm.length && !speech.cancelled; ) {
             int count = Math.min(block, pcm.length - at);
             level = ArcVoiceChat.level(pcm, at, count);

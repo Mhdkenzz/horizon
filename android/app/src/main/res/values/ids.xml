@@ -25,5 +25,4 @@
     <item name="voice_chat_panel" type="id" />
     <item name="voice_chat_orb" type="id" />
     <item name="voice_chat_end" type="id" />
-    <item name="voice_speaker" type="id" />
 </resources>

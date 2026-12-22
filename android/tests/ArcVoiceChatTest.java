@@ -6,7 +6,7 @@ public final class ArcVoiceChatTest {
     public static void main(String[] args) {
         endsOnlyOnAWholeGoodbye();
         splitsRepliesForEarlyPlayback();
-        trimsPaddingWithoutClipping();
+        preparesAudio();
         System.out.println("Arc voice chat tests passed");
     }
 
@@ -20,11 +20,16 @@ public final class ArcVoiceChatTest {
     }
 
     private static void splitsRepliesForEarlyPlayback() {
-        equal(List.of("Your laptop is online right now.", "The GPU is at 61.5 degrees, which is normal."),
-                ArcVoiceChat.sentences("Your laptop is online right now. The GPU is at 61.5 degrees, which is normal."), "split sentences, not decimals");
+        equal(List.of("Your laptop is online right now, and it has been up for about three days.", "The GPU is at 61.5 degrees, which is normal. "
+                        + "Nothing needs your attention."),
+                ArcVoiceChat.sentences("Your laptop is online right now, and it has been up for about three days. The GPU is at 61.5 degrees, "
+                        + "which is normal. Nothing needs your attention."), "split sentences, not decimals");
         equal(List.of("Sure. I can open Calculator for you."), ArcVoiceChat.sentences("Sure. I can open Calculator for you."),
                 "join a fragment to its neighbour");
-        equal(List.of("Here is what I found today:", "First option here. Second option over there."),
+        String first = "Bitcoin is at ninety seven thousand two hundred and fifty dollars today.";
+        equal(List.of(first + " Boris couldn't verify it."), ArcVoiceChat.sentences(first + " Boris couldn't verify it."),
+                "never leave a short last sentence on its own");
+        equal(List.of("Here is what I found today: First option here. Second option over there."),
                 ArcVoiceChat.sentences("Here is what I found today:\n• First option here\n\n• Second option over there 🎉"),
                 "read list items without markers or emoji");
         equal(List.of(), ArcVoiceChat.sentences(" \n… 🎉 "), "say nothing when there is nothing to say");
@@ -34,16 +39,18 @@ public final class ArcVoiceChatTest {
         check((words + ".").equals(String.join(" ", parts)), "lose no words when splitting");
     }
 
-    private static void trimsPaddingWithoutClipping() {
-        int rate = 1000;
+    private static void preparesAudio() {
         float[] samples = new float[2000];
-        for (int i = 800; i < 1000; i++) samples[i] = i % 2 == 0 ? .9f : -.9f;
-        short[] pcm = ArcVoiceChat.playable(samples, rate);
-        equal(200 + 2 * 40 + 166, pcm.length, "keep a short margin and one natural pause");
+        for (int i = 800; i < 2000; i++) samples[i] = i % 2 == 0 ? .9f : -.9f;
+        int start = ArcVoiceChat.speechStart(samples, 40);
+        equal(760, start, "skip the silence before the first word");
+        equal(0, ArcVoiceChat.speechStart(new float[] {.5f}, 40), "keep speech that starts at once");
+        equal(500, ArcVoiceChat.speechStart(new float[500], 40), "find no speech in silence");
+        short[] pcm = ArcVoiceChat.pcm(samples, start);
+        equal(1240, pcm.length, "keep everything after the start");
         int peak = 0;
         for (short sample : pcm) peak = Math.max(peak, Math.abs(sample));
-        check(peak > 30000 && peak < Short.MAX_VALUE, "raise the level without clipping");
-        equal(0, ArcVoiceChat.playable(new float[500], rate).length, "drop silent audio");
+        check(peak > 30000 && peak <= Short.MAX_VALUE && pcm[41] < 0 && pcm[40] > 0, "raise the level without clipping");
         check(ArcVoiceChat.level(pcm, 100, 50) > .9f && ArcVoiceChat.level(pcm, 0, 20) == 0f, "report loudness");
     }
 
