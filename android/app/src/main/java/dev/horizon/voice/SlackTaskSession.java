@@ -1,14 +1,14 @@
 package dev.horizon.voice;
 
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
-import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -18,6 +18,9 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 
 /** A Slack delivery receipt is not an agent receipt. Only the expected peer can settle its job. */
 final class SlackTaskSession {
+    private static final int RESULT_LIMIT = 8192;
+    private static final String TRUNCATED = "\n\n[Result truncated]";
+    private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern POPULATION_REQUEST = Pattern.compile(
             "(?i)^(?:please )?(?:(?:ask|tell) boris to )?look up (?:the )?population of ([\\p{L}][\\p{L} .'-]{0,39}?)[?.!]?$",
             Pattern.UNICODE_CASE);
@@ -31,20 +34,48 @@ final class SlackTaskSession {
         }
     }
 
-    private final LongSupplier clock;
-    private final LongConsumer delay;
+    static final class ReplyBatch {
+        final List<Reply> replies;
+        final boolean complete;
+        final long retryAfterMs;
 
-    SlackTaskSession(LongSupplier clock, LongConsumer delay) {
+        ReplyBatch(List<Reply> replies, boolean complete, long retryAfterMs) {
+            this.replies = replies;
+            this.complete = complete;
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
+    interface Poll { ReplyBatch read() throws Exception; }
+    interface Delay { void sleep(long ms) throws InterruptedException; }
+
+    static final class RateLimit extends IOException {
+        final long delayMs;
+        RateLimit(long delayMs) { this.delayMs = delayMs; }
+    }
+
+    static final class ApiRejected extends IllegalStateException {
+        final String code;
+        ApiRejected(String code) {
+            super("Slack rejected the request");
+            this.code = code;
+        }
+    }
+
+    private final LongSupplier clock;
+    private final Delay delay;
+
+    SlackTaskSession(LongSupplier clock, Delay delay) {
         this.clock = clock;
         this.delay = delay;
     }
 
-    Update waitForReply(String peer, String root, String id, long timeoutMs, Supplier<List<Reply>> poll,
+    Update waitForReply(String peer, String root, String id, long timeoutMs, Poll poll,
                         Function<String, Update> result, Consumer<Update> progress, BooleanSupplier stop) {
         return waitForReply(peer, root, id, timeoutMs, poll, result, progress, stop, null);
     }
 
-    Update waitForReply(String peer, String root, String id, long timeoutMs, Supplier<List<Reply>> poll,
+    Update waitForReply(String peer, String root, String id, long timeoutMs, Poll poll,
                         Function<String, Update> result, Consumer<Update> progress, BooleanSupplier stop,
                         ArcOrchestrator.Job job) {
         Pattern plainAnswer = populationAnswer(job);
@@ -53,10 +84,29 @@ final class SlackTaskSession {
         boolean accepted = false;
         boolean running = false;
         boolean replied = false;
+        boolean pollFailed = false;
+        long nextPoll = 0;
         while (clock.getAsLong() < deadline) {
-            if (stop.getAsBoolean()) return cancelled(root);
-            List<Reply> replies = poll.get();
-            if (stop.getAsBoolean()) return cancelled(root);
+            if (stopped(stop)) return cancelled(root);
+            List<Reply> replies = Collections.emptyList();
+            if (clock.getAsLong() >= nextPoll) {
+                try {
+                    ReplyBatch batch = poll.read();
+                    replies = batch.replies;
+                    pollFailed = !batch.complete;
+                    if (batch.retryAfterMs > 0) nextPoll = clock.getAsLong() + batch.retryAfterMs;
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return cancelled(root);
+                } catch (Exception failure) {
+                    if (stopped(stop)) return cancelled(root);
+                    long retryAfterMs = pollRetryAfter(failure);
+                    if (retryAfterMs < 0) return unreadable(root);
+                    pollFailed = true;
+                    if (retryAfterMs > 0) nextPoll = clock.getAsLong() + retryAfterMs;
+                }
+            }
+            if (stopped(stop)) return cancelled(root);
             for (Reply reply : replies) {
                 if (!peer.equals(reply.user) || (!reply.thread.isEmpty() && !root.equals(reply.thread))
                         || !after(reply.timestamp, root)) continue;
@@ -75,15 +125,15 @@ final class SlackTaskSession {
                 } else if (("ARC_RUNNING " + id).equals(header) && !running) {
                     accepted = running = true;
                     progress.accept(new Update(State.RUNNING, root, "The agent is working on the Slack task."));
-                } else if (resultHeader.equals(header) && !body.isEmpty() && body.length() <= 8192) {
-                    return result.apply(body);
+                } else if (resultHeader.equals(header) && !body.isEmpty()) {
+                    return result.apply(resultBody(job, body));
                 } else if (("ARC_BLOCKED " + id).equals(header)) {
                     return Update.problem(State.BLOCKED, root, "The agent reported that it could not complete the task.", Cause.AGENT_BLOCKED);
                 } else if (("ARC_CLARIFY " + id).equals(header)) {
                     return Update.clarification(root, "The agent needs more detail. Restate the exact target and desired result.");
                 } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
-                    if (plainAnswer != null && text.length() <= 8192 && plainAnswer.matcher(text).find()) {
-                        return result.apply(text);
+                    if (plainAnswer != null && text.length() <= RESULT_LIMIT && plainAnswer.matcher(text).find()) {
+                        return result.apply(decodeSlackText(text));
                     }
                     if (!replied) {
                         replied = true;
@@ -92,14 +142,59 @@ final class SlackTaskSession {
                     }
                 }
             }
-            delay.accept(Math.min(3000, Math.max(0, deadline - clock.getAsLong())));
+            long now = clock.getAsLong();
+            long wait = Math.min(3000, Math.max(0, deadline - now));
+            if (nextPoll > now) wait = Math.min(wait, nextPoll - now);
+            try { delay.sleep(wait); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return cancelled(root);
+            }
         }
-        if (stop.getAsBoolean()) return cancelled(root);
+        if (stopped(stop)) return cancelled(root);
+        if (pollFailed) return unreadable(root);
         return Update.problem(State.TIMED_OUT, root, accepted
                 ? "The agent acknowledged the Slack task but did not return a final result. It may still be working."
                 : replied ? "The agent replied in Slack but did not return a usable result."
                 : "Sent to Slack, but acceptance was not confirmed. Check the thread before retrying.",
                 accepted || replied ? Cause.NO_RESULT : Cause.NO_ACK);
+    }
+
+    private static String resultBody(ArcOrchestrator.Job job, String body) {
+        if (job != null) {
+            switch (job.capability) {
+                case WINDOWS: case DESKTOP_APP: case DESKTOP_STATUS: case LAPTOP_SPECS: case LAPTOP_HEALTH:
+                    // Oversized evidence goes through the normal invalid-result path, not through a partial JSON parse.
+                    return body.length() > RESULT_LIMIT ? "" : decodeSlackEntities(body);
+                default: break;
+            }
+        }
+        if (body.length() > RESULT_LIMIT) {
+            int end = RESULT_LIMIT - TRUNCATED.length();
+            if (Character.isHighSurrogate(body.charAt(end - 1))) end--;
+            body = body.substring(0, end) + TRUNCATED;
+        }
+        return decodeSlackText(body);
+    }
+
+    private static String decodeSlackText(String text) {
+        Matcher links = SLACK_LINK.matcher(text);
+        StringBuilder decoded = new StringBuilder(text.length());
+        int start = 0;
+        while (links.find()) {
+            decoded.append(decodeSlackEntities(text.substring(start, links.start())));
+            // Decoded angles in a label must not become link delimiters.
+            String label = decodeSlackEntities(links.group(2)).replace('<', '‹').replace('>', '›').trim();
+            decoded.append('<').append(decodeSlackEntities(links.group(1)));
+            if (!label.isEmpty()) decoded.append('|').append(label);
+            decoded.append('>');
+            start = links.end();
+        }
+        return decoded.append(decodeSlackEntities(text.substring(start))).toString();
+    }
+
+    private static String decodeSlackEntities(String text) {
+        return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
     }
 
     private static Pattern populationAnswer(ArcOrchestrator.Job job) {
@@ -116,8 +211,40 @@ final class SlackTaskSession {
                 Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
+    static boolean stopped(BooleanSupplier stop) { return Thread.currentThread().isInterrupted() || stop.getAsBoolean(); }
+
+    // Negative means don't retry; zero means use the normal polling interval.
+    static long pollRetryAfter(Exception failure) {
+        if (failure instanceof RateLimit) return ((RateLimit) failure).delayMs;
+        if (failure instanceof IOException) return 0;
+        String code = failure instanceof ApiRejected ? ((ApiRejected) failure).code : "";
+        if ("ratelimited".equals(code)) return 60_000;
+        return code.matches("internal_error|fatal_error|service_unavailable|request_timeout") ? 0 : -1;
+    }
+
     private static Update cancelled(String root) {
         return new Update(State.CANCELLED, root, "Arc stopped waiting. The agent may still be working in Slack.");
+    }
+
+    static Update unreadable(String root) {
+        return Update.problem(State.FAILED, root, "Sent to Slack, but replies could not be read. Check the thread before retrying.", Cause.UNREADABLE_THREAD);
+    }
+
+    static Update failedSend(Exception failure) {
+        String code = failure instanceof ApiRejected ? ((ApiRejected) failure).code : "";
+        if (failure instanceof RateLimit || "ratelimited".equals(code)) {
+            return Update.problem(State.FAILED, "", "Slack rate-limited Arc. Nothing was sent. Try again later.", Cause.RATE_LIMITED);
+        }
+        if (failure instanceof ApiRejected && !code.matches("internal_error|fatal_error|service_unavailable|request_timeout|unknown_error")) {
+            if (code.matches("invalid_auth|not_authed|token_revoked|token_expired|account_inactive")) {
+                return Update.problem(State.FAILED, "", "Slack rejected Arc's bot token. Nothing was sent.", Cause.AUTH);
+            }
+            if (code.matches("missing_scope|not_in_channel|channel_not_found|is_archived|restricted_action")) {
+                return Update.problem(State.FAILED, "", "Slack denied posting to the selected channel. Nothing was sent.", Cause.ACCESS);
+            }
+            return Update.problem(State.FAILED, "", "Slack rejected the task. Nothing was sent.", Cause.SLACK_REJECTED);
+        }
+        return Update.problem(State.FAILED, "", "Slack did not confirm delivery. Check the channel before retrying.", Cause.UNCONFIRMED_DELIVERY);
     }
 
     private static boolean after(String timestamp, String root) {

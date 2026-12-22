@@ -14,15 +14,15 @@ The build downloads the voice model once (123 MB, checked against a pinned SHA-2
 
 ## Connections
 
-- **OpenRouter:** Set an API key and a tool-calling model in **Settings**. OpenRouter plans Arc's steps and can assess Boris's returned research, but Arc does not send web searches or fetch requests through OpenRouter.
+- **OpenRouter:** Set an API key and model in **Settings**. Slack handoffs need a tool-calling model; without configured tools Arc does not request tool calling. OpenRouter plans Arc's steps and can assess Boris's returned research, but Arc does not send web searches or fetch requests through OpenRouter. Planner calls have a 110-second deadline and a 1 MiB response limit. Grading calls have a 13-second deadline.
 - **Hermes:** Handles supported tasks on the laptop. Configure its Slack member ID below. Arc 0.6.1 removes the direct gateway connection; old gateway settings and credentials are not used.
 - **Boris:** Arc's only public-research route. Configure Boris's Slack member ID and approve the selected channel. Mailbox, calendar, and cloud account connectors are not part of this harness.
 
 ### Slack handoffs
 
-In **Settings → Slack handoffs**, enter the channel ID and the distinct Slack member IDs for Hermes and Boris, and opt in. In a workspace-wide channel, limited handoffs allow simple city lookups and read-only Calculator or Clock checks. **Allow all supported agent tasks here** also admits laptop observations, supported desktop actions, public research and approved diagnostic follow-ups. This separate opt-in applies only to the selected channel. Its members can see requests and replies. Private account access is not included. Arc refuses Slack Connect and externally shared channels. The existing Arc bot token is reused; a replacement is verified with `auth.test` before saving to Android Keystore. Arc checks channel metadata and bot membership before posting.
+In **Settings → Slack handoffs**, enter the channel ID and the distinct Slack member IDs for Hermes and Boris, and opt in. In a workspace-wide channel, limited handoffs allow simple city lookups and read-only Calculator or Clock checks. **Allow all supported agent tasks here** also admits laptop observations, supported desktop actions, public research and approved diagnostic follow-ups. This separate opt-in applies only to the selected channel. Its members can see requests and replies. Private account access is not included. Arc refuses Slack Connect and externally shared channels. The existing Arc bot token is reused; a replacement is verified with `auth.test` before saving to Android Keystore. Arc checks channel metadata and reads up to ten pages to verify both bots' membership before posting.
 
-If Slack handoffs are off or not configured, Arc reports a blocker without sending a task. Both agents must accept a direct mention from the Arc bot. For Hermes Slack gateways, restrict the channel and use `allow_bots: mentions`, not `all`. Each request gets its own thread and task ID. Arc keeps the task-ID check for structured replies. An ordinary reply from the expected agent in the exact thread shows that the agent replied, not that it finished. For bounded public population lookups, a direct answer naming the requested city and its population can finish the task without a status header. Desktop results still require structured verification. **Cancel** stops waiting; it does not retract the message or stop remote work.
+If Slack handoffs are off or not configured, Arc reports a blocker without sending a task. Arc rechecks the handoff settings just before posting and sends nothing if they changed during verification. Both agents must accept a direct mention from the Arc bot. For Hermes Slack gateways, restrict the channel and use `allow_bots: mentions`, not `all`. Each request gets its own thread and task ID. Arc keeps the task-ID check for structured replies. An ordinary reply from the expected agent in the exact thread shows that the agent replied, not that it finished. For bounded public population lookups, a direct answer naming the requested city and its population can finish the task without a status header. Desktop results still require structured verification. Window placements must cover the requested apps, with no extras, and match any explicit display IDs and window modes. **Cancel** stops waiting; it does not retract the message or stop remote work.
 
 Example: **“What's the best 1B model and can I run it on my laptop?”** Arc can research candidates and ask Hermes for specs if needed. It confirms posting in chat and uses matched replies to answer. Arc does not automatically forward an agent's output as instructions to another agent.
 
@@ -46,7 +46,7 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 ## Background work and privacy
 
 - An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. Each agent result is saved to the conversation as soon as Arc reads it, so a slow or failed planner or grading call can't hide it; the final reply adds only new text. The reply is read aloud on-device, with any verification warning first; **Stop** in the app or notification ends the reading. Lock-screen notifications contain no request or result text.
-- Slack handoffs wait up to two minutes for replies, without claiming remote cancellation. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
+- Slack handoffs poll for replies for two minutes, retrying temporary read failures during that window. A final result can settle the task even if Arc could only read part of the thread. If it hasn't found a result and still can't read the full thread at the deadline, Arc reports a read failure. A definite send rejection is reported as not sent; if Slack didn't confirm delivery, check the original channel before retrying. Arc marks truncated long text results and rejects oversized structured results as unverified. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
 - Credentials remain Keystore-backed. Conversation history stays in the existing app-private SQLite database; it is not separately encrypted. The unified transcript includes old route history, but only `openrouter` history can be recalled into OpenRouter. Arc sends only the relevant task to the approved Slack channel, not prior chat or mailbox clauses.
 
 ## Build and test
@@ -56,14 +56,16 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,ArcVoiceChat}.java \
-  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,ArcVoiceChatTest}.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement,ArcVoiceChat}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest,ArcVoiceChatTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
 java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 java -cp "$out" dev.horizon.voice.ArcReplyFormatTest
 java -cp "$out" dev.horizon.voice.ArcHarnessTest
 java -cp "$out" dev.horizon.voice.ArcRoutingLearningTest
 java -cp "$out" dev.horizon.voice.ArcDeliveryTest
+java -cp "$out" dev.horizon.voice.DesktopResultLabelTest
+java -cp "$out" dev.horizon.voice.DesktopPlacementTest
 java -cp "$out" dev.horizon.voice.ArcVoiceChatTest
 ```
 
@@ -71,6 +73,6 @@ The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposa
 
 ## Arc wake word
 
-Open **Settings → Voice → Turn on wake word** to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Settings or its notification. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting. If Arc is minimized, tap the notification to open it and give the follow-up request. The follow-up uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, listening resumes the next time Arc opens.
+Open **Settings → Voice → Turn on wake word** to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Settings or its notification. If microphone permission was removed, Arc turns wake listening off and shows why when you open the app. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting. If Arc is minimized, tap the notification to open it and give the follow-up request. The follow-up uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, or the process restarts, listening resumes the next time Arc opens if it is still enabled and has permission.
 
 The wake runtime and model are Apache-2.0 licensed. Model: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`. The vendored `app/libs/sherpa-onnx-2.0.3.aar` keeps only the `arm64-v8a` and `x86_64` libraries the build packages; the upstream x86 and armeabi-v7a libraries were removed.

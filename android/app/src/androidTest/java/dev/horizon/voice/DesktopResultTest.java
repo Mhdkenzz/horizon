@@ -5,6 +5,7 @@ import android.test.AndroidTestCase;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.State;
 
 public final class DesktopResultTest extends AndroidTestCase {
@@ -28,6 +29,16 @@ public final class DesktopResultTest extends AndroidTestCase {
                 "{\"status\":\"app_visible\",\"app\":\"Calculator\"}", job).state);
         assertEquals(State.FAILED, DesktopResult.observedDesktop(TASK_ID,
                 "{\"status\":\"app_visible\",\"app\":\"Notes\"}", job).state);
+    }
+
+    public void testPlacementFieldsMustBeJsonStrings() throws Exception {
+        for (String key : new String[]{"app", "target_display", "actual_display", "target_mode", "actual_mode"}) {
+            for (Object value : new Object[]{JSONObject.NULL, true, 1}) {
+                JSONObject result = new JSONObject(placement("HDMI-1"));
+                result.getJSONArray("placements").getJSONObject(0).put(key, value);
+                assertEquals(key, Cause.INVALID_RESULT, DesktopResult.observed(TASK_ID, result.toString(), windowJob().request).cause);
+            }
+        }
     }
 
     private static ArcOrchestrator.Job windowJob() {

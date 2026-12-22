@@ -3,10 +3,10 @@ package dev.horizon.voice;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -14,8 +14,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 final class OpenRouterClient {
+    private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
 
     static String gradeResearch(String apiKey, String model, List<ArcHarness.Result> answers) throws Exception {
         return gradeResearch(body -> complete(apiKey, body, 5_000, 8_000), model, answers);
@@ -95,8 +100,10 @@ final class OpenRouterClient {
                 messages.put(new JSONObject().put("role", "tool").put("tool_call_id", result.call.id)
                         .put("content", value.toString()));
             }
-            JSONObject body = new JSONObject().put("model", model).put("messages", messages).put("tools", tools)
-                    .put("provider", new JSONObject().put("require_parameters", true));
+            JSONObject body = new JSONObject().put("model", model).put("messages", messages);
+            if (tools.length() > 0) {
+                body.put("tools", tools).put("provider", new JSONObject().put("require_parameters", true));
+            }
             JSONObject assistant = completion.complete(body);
             JSONArray calls = assistant.optJSONArray("tool_calls");
             if (calls == null || calls.length() == 0) return ArcHarness.Step.answer(text(assistant));
@@ -159,8 +166,38 @@ final class OpenRouterClient {
         connection.setRequestProperty("HTTP-Referer", "https://horizon.local/");
         connection.setRequestProperty("X-Title", "Horizon Voice");
         byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+        FutureTask<JSONObject> request = new FutureTask<>(() -> complete(connection, bytes));
+        Thread worker = new Thread(request, "arc-openrouter");
+        worker.setDaemon(true);
+        worker.start();
         try {
+            // Bound the entire exchange, not just time spent waiting for an individual read.
+            return request.get((long) connectTimeout + readTimeout, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException expired) {
+            throw new IOException("OpenRouter request deadline exceeded", expired);
+        } catch (ExecutionException failed) {
+            Throwable cause = failed.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw failed;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        } finally {
+            if (request.cancel(true)) {
+                // Disconnect off the caller thread: a stuck read must not hold up timeout or interruption.
+                Thread abort = new Thread(connection::disconnect, "arc-openrouter-abort");
+                abort.setDaemon(true);
+                abort.start();
+            }
+        }
+    }
+
+    private static JSONObject complete(HttpURLConnection connection, byte[] bytes) throws Exception {
+        try {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
             try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
             int code = connection.getResponseCode();
             if (code < 200 || code >= 300) throw new IOException("OpenRouter request failed (HTTP " + code + ")");
             try (InputStream stream = connection.getInputStream()) {
@@ -173,13 +210,16 @@ final class OpenRouterClient {
         }
     }
 
-    private static String read(InputStream stream) throws Exception {
+    private static String read(InputStream stream) throws IOException {
         if (stream == null) return "{}";
-        StringBuilder result = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) result.append(line);
+        ByteArrayOutputStream result = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int count;
+        while ((count = stream.read(buffer)) != -1) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            if (count > MAX_RESPONSE_BYTES - result.size()) throw new IOException("OpenRouter response too large");
+            result.write(buffer, 0, count);
         }
-        return result.toString();
+        return new String(result.toByteArray(), StandardCharsets.UTF_8);
     }
 }
