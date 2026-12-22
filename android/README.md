@@ -8,7 +8,7 @@ Arc defaults to short, direct replies. Chat renders headings, emphasis, lists, c
 
 - **OpenRouter:** Set an API key and model in **Settings**. Slack handoffs need a tool-calling model; without configured tools Arc does not request tool calling. OpenRouter plans Arc's steps and can assess Boris's returned research, but Arc does not send web searches or fetch requests through OpenRouter. Planner calls have a 110-second deadline and a 1 MiB response limit. Grading calls have a 13-second deadline.
 - **Hermes:** Handles supported tasks on the laptop. Configure its Slack member ID below. Arc 0.6.1 removes the direct gateway connection; old gateway settings and credentials are not used.
-- **Boris:** Arc's only public-research route. Configure Boris's Slack member ID and approve the selected channel. Arc refuses to send queries containing recognizable credentials or token-like runs of 20 or more letters, digits, or hyphens with at least one letter and one digit. Mailbox, calendar, and cloud account connectors are not part of this harness.
+- **Boris:** Arc's only public-research route. Configure Boris's Slack member ID and approve the selected channel. Arc refuses to send queries containing recognizable credentials or token-like runs of 12 or more letters and digits containing both. Mailbox, calendar, and cloud account connectors are not part of this harness.
 
 ### Slack handoffs
 

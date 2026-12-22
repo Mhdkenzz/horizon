@@ -48,6 +48,10 @@ final class SlackTaskClient {
             Update blocked = ArcOrchestrator.borisBlocked(job);
             return Update.of(State.BLOCKED, blocked.detail + " Slack handoffs do not send private account requests.");
         }
+        // Saved shortcuts reach this point without the planner's query check.
+        if (job.capability == ArcOrchestrator.Capability.CLOUD_LOOKUP && ArcHarness.credentialLike(job.request)) {
+            return Update.of(State.BLOCKED, "That lookup looks like it contains a password or access token. Remove it and try again. Nothing was sent.");
+        }
         if (job.capability == ArcOrchestrator.Capability.DESKTOP_OTHER) {
             return Update.of(State.BLOCKED, "Arc only hands off window placement, opening a named installed app, or checking open apps. Nothing was sent.");
         }

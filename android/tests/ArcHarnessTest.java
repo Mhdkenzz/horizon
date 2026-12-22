@@ -123,11 +123,14 @@ public final class ArcHarnessTest {
         }
         checkQuery("Find Python 3.12 docs alongside " + google, "Python 3.12 docs", "python 3.12 docs");
 
-        String shortMixed = "fake".repeat(4) + "0".repeat(3);
-        checkQuery(shortMixed, shortMixed, shortMixed);
-        for (String token : List.of(shortMixed + "0", "not-a-real-" + "test-" + "0".repeat(4))) {
+        String shortMixed = "fake".repeat(2) + "0".repeat(3);
+        for (String safe : List.of(shortMixed, "whisper-large-v3-turbo", "covid-19", "RTX-4090", "737-800")) {
+            check(!ArcHarness.credentialLike(safe) && queriesFor(safe, safe).size() == 1, "Ordinary terms stay searchable: " + safe);
+        }
+        for (String token : List.of(shortMixed + "0", "0" + "fake".repeat(3), "test-" + shortMixed + "0")) {
+            check(ArcHarness.credentialLike("Look up " + token), "Saved lookups use the same credential check");
             check(queriesFor("Find documentation for " + token, "documentation " + token).isEmpty(),
-                    "An approved run of 20 letters, digits and hyphens with both a letter and a digit must block the lookup");
+                    "An unbroken run of 12 letters and digits containing both must block the lookup");
         }
         checkQuery("Find Python 3.12 docs alongside " + shortMixed + "0", "Python 3.12 docs", "python 3.12 docs");
     }

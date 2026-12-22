@@ -60,9 +60,9 @@ final class ArcHarness {
     static final int MAX_CALLS = 4;
     private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:e-?mails?|mails|mailbox(?:es)?|gmail|outlook|inbox(?:es)?|calendar|google (?:drive|docs|sheets)|onedrive|sharepoint|dropbox|notion|dms?|credentials?|passwords?|passcodes?|access tokens?|api keys?|ssh keys?|social security)\\b|\\bmy (?:mail|schedule|meetings|appointments|messages|account|files|documents)\\b");
     private static final Pattern QUERY = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{N} .,+()'’?!&#%-]{0,239}");
-    private static final String CREDENTIAL_CHAR = "[\\p{L}\\p{Nd}-]";
-    private static final Pattern CREDENTIAL_LIKE = Pattern.compile("(?<!" + CREDENTIAL_CHAR + ")"
-            + "(?=" + CREDENTIAL_CHAR + "*\\p{L})(?=" + CREDENTIAL_CHAR + "*\\p{Nd})" + CREDENTIAL_CHAR + "{20,}");
+    // Hyphens end a run, so public model names such as whisper-large-v3-turbo stay searchable.
+    private static final Pattern CREDENTIAL_LIKE = Pattern.compile(
+            "(?<![\\p{L}\\p{Nd}])(?=\\p{Nd}*\\p{L})(?=\\p{L}*\\p{Nd})[\\p{L}\\p{Nd}]{12,}");
     private static final String WORD_BREAK = "[^\\p{L}\\p{N}]+";
     private static final Pattern QUERY_SPACE = Pattern.compile("[\\s\\p{Z}]+");
     private static final Pattern QUERY_EDGES = Pattern.compile("^" + WORD_BREAK + "|(?<=[\\p{L}\\p{N}+#%])[^\\p{L}\\p{N}+#%]+$");
@@ -182,10 +182,14 @@ final class ArcHarness {
                 }
                 String approved = String.join(" ", query).replace('’', '\'');
                 return !QUERY.matcher(approved).matches() || privateRequest(approved)
-                        || ArcRoutingLearning.sensitiveText(approved) || CREDENTIAL_LIKE.matcher(approved).find()
+                        || credentialLike(approved)
                         || privateRequest(approved.replaceAll(WORD_BREAK, " ")) ? null : approved;
             default: return null;
         }
+    }
+
+    static boolean credentialLike(String text) {
+        return ArcRoutingLearning.sensitiveText(text) || CREDENTIAL_LIKE.matcher(text).find();
     }
 
     private static boolean containsPhrase(String original, String phrase) {
