@@ -108,6 +108,11 @@ public final class MainActivity extends Activity {
     private Button nextStep;
     private Button stopButton;
     private List<ChatMemoryStore.Message> rendered = new ArrayList<>();
+    private boolean historyShown;
+    // Counts sent messages, so a transcript read before one was sent can't take it off the screen again.
+    private volatile int sends;
+    private boolean pillLeaving;
+    private final Runnable stepNoticeOver = this::updateTaskUi;
     private UiPalette ui;
     private boolean settingsOpen;
     private boolean tabletLayout;
@@ -343,6 +348,7 @@ public final class MainActivity extends Activity {
         transcript.setOrientation(LinearLayout.VERTICAL);
         transcript.setGravity(Gravity.BOTTOM);
         transcript.setPadding(dp(2), dp(12), dp(2), dp(16));
+        transcript.setClipToPadding(false);
         emptyState = createEmptyState();
         transcript.addView(emptyState, new LinearLayout.LayoutParams(-1, -1));
         conversationScroll.addView(transcript);
@@ -541,6 +547,7 @@ public final class MainActivity extends Activity {
     private void restoreLatestConversation() {
         worker.execute(() -> {
             try {
+                int asOf = sends;
                 // Read before the database: a message that starts its turn in between is then in both, not in neither.
                 List<ChatMemoryStore.Message> waiting, saved;
                 synchronized (ArcTaskService.TRANSCRIPT) {
@@ -551,14 +558,16 @@ public final class MainActivity extends Activity {
                 for (ChatMemoryStore.Message message : saved) started.add(message.getTurnId());
                 for (ChatMemoryStore.Message message : waiting) if (!started.contains(message.getTurnId())) saved.add(message);
                 runOnUiThread(() -> {
-                    if (isDestroyed()) return;
-                    boolean initial = rendered.isEmpty();
+                    if (isDestroyed() || asOf != sends) return;
+                    boolean initial = !historyShown;
+                    historyShown = true;
                     boolean follow = initial || !conversationScroll.canScrollVertically(1);
                     int start = 0;
                     while (start < rendered.size() && start < saved.size()) {
                         ChatMemoryStore.Message a = rendered.get(start), b = saved.get(start);
-                        if (!a.getTurnId().equals(b.getTurnId()) || !a.getRole().equals(b.getRole())
-                                || !a.getContent().equals(b.getContent())) break;
+                        // A message gets its turn's ID once Arc takes it, but it's the same bubble, maybe mid-animation.
+                        boolean sameTurn = a.getTurnId().equals(b.getTurnId()) || a.getTurnId().startsWith(ArcTaskService.WAITING);
+                        if (!sameTurn || !a.getRole().equals(b.getRole()) || !a.getContent().equals(b.getContent())) break;
                         start++;
                     }
                     // A reply lands above messages still waiting, so only what follows it is laid out again, and
@@ -610,26 +619,48 @@ public final class MainActivity extends Activity {
         if (follow && !settingsOpen) scrollToLatest(false);
     }
 
-    /** The end of the chat while Arc works: "Seen", then typing dots or the step it is on. */
+    /** The end of the chat while Arc works: "Seen", then typing dots, with each new step shown briefly in their place. */
     private void showProgress(boolean show) {
         String step = show ? ArcTaskService.step() : "";
-        boolean dots = show && step.isEmpty();
-        boolean pill = show && !dots;
+        long left = step.isEmpty() ? 0 : ArcTaskService.stepNoticeLeft();
+        boolean pill = left > 0;
+        mainHandler.removeCallbacks(stepNoticeOver);
+        if (pill) mainHandler.postDelayed(stepNoticeOver, left);
         seenLabel.setVisibility(show && ArcTaskService.seen() ? View.VISIBLE : View.GONE);
-        if (dots && thinkingDots.getVisibility() != View.VISIBLE) appear(thinkingDots);
-        thinkingDots.setVisibility(dots ? View.VISIBLE : View.GONE);
-        if (pill) {
+        if (step.isEmpty()) avatar.setShape(ArcAvatarView.FREE);
+        else {
             int icon = step.startsWith("Messaging") ? R.drawable.ic_step_send
                     : step.startsWith("Boris") ? R.drawable.ic_step_search
                     : step.startsWith("Hermes") ? R.drawable.ic_step_laptop
                     : step.startsWith("Reading") ? R.drawable.ic_step_check : R.drawable.ic_stop;
-            stepPill.show(step, icon);
+            // The face keeps the step's shape after its notice has gone.
             avatar.setShape(icon == R.drawable.ic_step_send ? ArcAvatarView.ORBIT
                     : icon == R.drawable.ic_step_search ? ArcAvatarView.RIPPLE
                     : icon == R.drawable.ic_step_laptop ? ArcAvatarView.CLOVER : ArcAvatarView.FREE);
-            if (stepPill.getVisibility() != View.VISIBLE) appear(stepPill);
-        } else avatar.setShape(ArcAvatarView.FREE);
-        stepPill.setVisibility(pill ? View.VISIBLE : View.GONE);
+            if (pill) {
+                stepPill.show(step, icon);
+                if (pillLeaving || stepPill.getVisibility() != View.VISIBLE) appear(stepPill);
+                stepPill.setVisibility(View.VISIBLE);
+                pillLeaving = false;
+            }
+        }
+        if (!show) {
+            pillLeaving = false;
+            stepPill.setVisibility(View.GONE);
+        } else if (!pill && !pillLeaving && stepPill.getVisibility() == View.VISIBLE) {
+            pillLeaving = true;
+            ArcMotion.scale(stepPill).spec(ArcMotion.SNAPPY).to(.85f);
+            ArcMotion.alpha(stepPill).spec(ArcMotion.SNAPPY).to(0f, () -> {
+                if (!pillLeaving) return;
+                pillLeaving = false;
+                stepPill.setVisibility(View.GONE);
+                updateTaskUi();
+            });
+        }
+        // The dots take over once the notice has faded.
+        boolean dots = show && stepPill.getVisibility() != View.VISIBLE;
+        if (dots && thinkingDots.getVisibility() != View.VISIBLE) appear(thinkingDots);
+        thinkingDots.setVisibility(dots ? View.VISIBLE : View.GONE);
         ChatMemoryStore.Message last = rendered.isEmpty() ? null : rendered.get(rendered.size() - 1);
         String next = last == null || !"assistant".equals(last.getRole()) ? ""
                 : ArcTaskService.suggestion(this, last.getTurnId());
@@ -1331,10 +1362,57 @@ public final class MainActivity extends Activity {
         }
         if (prefs.getBoolean("wake_enabled", false)) WakeWordService.stop(this);
         avatar.wake();
-        scrollToLatest(false);
-        updateTaskUi();
+        showSent(prompt);
         restoreLatestConversation();
         return true;
+    }
+
+    /** Puts a sent message in the chat right away, before Arc has saved it, and flies it up from the composer. */
+    private void showSent(String prompt) {
+        sends++;
+        View above = rendered.isEmpty() ? null : transcript.getChildAt(rendered.size() - 1);
+        float before = above == null ? 0f : onScreen(above);
+        long now = System.currentTimeMillis();
+        List<ChatMemoryStore.Message> messages = new ArrayList<>(rendered);
+        messages.add(new ChatMemoryStore.Message("user", prompt, ArcTaskService.WAITING, ArcTaskService.WAITING + now, now));
+        int index = messages.size() - 1;
+        addMessageBubble(messages.get(index), index == 0 ? null : messages.get(index - 1), false);
+        rendered = messages;
+        for (int i = Math.max(0, index - 1); i <= index; i++) shapeBubble(messages, i);
+        View sent = transcript.getChildAt(index);
+        updateTaskUi();
+        // "Seen" and the dots wait for the message to land.
+        ArcMotion.enterFrom(tail, 0f, dp(10), 1f, ArcMotion.GENTLE, 240);
+        // The new positions are known once the next frame is laid out, so the motion is set up just before it's drawn.
+        conversationScroll.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                conversationScroll.getViewTreeObserver().removeOnPreDrawListener(this);
+                finishScrollToLatest(false);
+                if (!ArcMotion.enabled() || sent.getParent() != transcript) return true;
+                // What was already there slides up from where it was.
+                float limit = conversationScroll.getHeight() / 3f;
+                float slide = above == null || above.getParent() != transcript ? 0f
+                        : Math.max(-limit, Math.min(limit, before - onScreen(above) + transcript.getTranslationY()));
+                transcript.setTranslationY(slide);
+                ArcMotion.y(transcript).spec(ArcMotion.SEND).to(0f);
+                // The message starts half behind the composer, so it's on screen from the first frame.
+                float rise = conversationScroll.getHeight() - onScreen(sent) - Math.min(sent.getHeight(), dp(96)) / 2f;
+                sent.setPivotX(sent.getWidth());
+                sent.setPivotY(0f);
+                sent.setTranslationY(Math.max(0f, rise));
+                ArcMotion.y(sent).spec(ArcMotion.SEND).to(0f);
+                sent.setScaleX(.9f);
+                sent.setScaleY(.9f);
+                ArcMotion.scale(sent).spec(ArcMotion.SEND).to(1f);
+                return true;
+            }
+        });
+        conversationScroll.invalidate();
+    }
+
+    /** Where a message is drawn, measured from the top of the chat area. */
+    private float onScreen(View message) {
+        return message.getTop() + transcript.getTop() - conversationScroll.getScrollY() + transcript.getTranslationY();
     }
 
     private void startSpeechInput() {

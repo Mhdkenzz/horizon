@@ -66,6 +66,9 @@ public final class ArcTaskService extends Service {
     private static volatile long typedAt;
     // What Arc is doing now, for the chat: empty while it is only thinking.
     private static volatile String step = "";
+    private static volatile long stepAt;
+    // A step is news, not a status line: the chat shows it this long, then goes back to typing dots.
+    private static final long STEP_NOTICE_MS = 5000;
     // A follow-up offered under the last reply, tied to its turn.
     private static final String SUGGESTION = "suggestion_v1";
     // The sentence being read aloud, or empty while speech is starting. Null when Arc is not speaking.
@@ -123,6 +126,11 @@ public final class ArcTaskService extends Service {
     /** What Arc is doing right now in a few words, or empty while it is thinking. */
     static String step() { return active ? step : ""; }
 
+    /** How much longer the chat should show the current step, in milliseconds. "Stopping" stays until it's done. */
+    static long stepNoticeLeft() {
+        return STOPPING.equals(step) ? STEP_NOTICE_MS : stepAt + STEP_NOTICE_MS - SystemClock.elapsedRealtime();
+    }
+
     /** Whether Arc has read everything sent so far. */
     static boolean seen() { return active && inbox.isEmpty(); }
 
@@ -145,6 +153,7 @@ public final class ArcTaskService extends Service {
     }
 
     static final String WAITING = "waiting:";
+    private static final String STOPPING = "Stopping";
     private static volatile long sentLast;
 
     /**
@@ -214,7 +223,7 @@ public final class ArcTaskService extends Service {
                 else if (intent.getData() != null && activeTurn.equals(intent.getData().getSchemeSpecificPart())) {
                     if (CANCEL.equals(intent.getAction())) {
                         cancelled.set(true);
-                        step = "Stopping";
+                        step = STOPPING;
                         changed();
                     }
                     else {
@@ -297,7 +306,10 @@ public final class ArcTaskService extends Service {
     private boolean handledLocally(String text) { return ArcDelegationSkills.localOverride(text, loadLessons()) != null; }
 
     private void step(String doing) {
-        if (!cancelled.get()) step = doing;
+        if (!cancelled.get() && !doing.equals(step)) {
+            stepAt = SystemClock.elapsedRealtime();
+            step = doing;
+        }
         publish();
     }
 
