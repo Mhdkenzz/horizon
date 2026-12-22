@@ -79,7 +79,6 @@ def test_line_endings_and_spacing_of_the_file_are_kept(box):
     (("*** Update File: note.txt", "@@", "-absent", "+x"), "not found"),
     (("*** Update File: note.txt", "@@ absent", "-two", "+x"), "not found"),
     (("*** Update File: note.txt", "@@", "-three", "+3", "@@", "-one", "+1"), "file order"),
-    (("*** Update File: note.txt", "@@", " two"), "no '+' or '-'"),
     (("*** Update File: missing.txt", "@@", "-two", "+x"), "does not exist"),
     (("*** Update File: note.txt",), "is empty"),
     (("*** Add File: note.txt", "+x"), "already exists"),
@@ -100,8 +99,24 @@ def test_refused_patches_say_why_and_change_nothing(box, lines, message):
     assert {name: read(box, name) for name in before} == before and not (box.workspace / "good.txt").exists()
 
 
+def test_absolute_paths_inside_the_workspace_are_accepted(box):
+    root = box.workspace
+    result = patch(box, f"*** Update File: {root}/note.txt", f"*** Move to: {root}/docs/n.txt", "@@", "-two", "+2",
+                   f"*** Add File: {root}/b.txt", "+b")
+    assert result == {"applied": True, "paths": ["docs/n.txt", "note.txt", "b.txt"]}
+    assert read(box, "docs/n.txt") == "one\n2\nthree\n" and read(box, "b.txt") == "b\n"
+
+
+def test_unchanged_lines_place_the_next_change(box):
+    assert patch(box, "*** Update File: a.py", "@@", " class B:", "     def run(self):", "@@",
+                 "-        x = 1", "+        x = 2")["applied"]
+    assert read(box, "a.py").count("x = 2") == 1 and read(box, "a.py").index("x = 2") > CODE.index("class B")
+    assert "not found" in patch(box, "*** Update File: a.py", "@@", " class C:", "@@", "-class A:", "+class D:")["error"]
+
+
 def test_a_patch_that_changes_nothing_is_refused(box):
     assert patch(box, "*** Update File: note.txt", "@@", "-two", "+two")["error"] == "No patch changes"
+    assert patch(box, "*** Update File: note.txt", "@@", " two")["error"] == "No patch changes"
 
 
 def test_symlinks_and_ignored_files_are_refused(box):

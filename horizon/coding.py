@@ -983,6 +983,9 @@ class CodingTools(Toolbox):
         changes, options = None, ()
         if is_codex_patch(patch):
             changes = parse_patch(patch)
+            for change in changes:  # Models often repeat the workspace's absolute path, as in the other file tools.
+                change.path = self.relative_path(change.path)
+                change.move_to = self.relative_path(change.move_to)
             candidates = patch_paths(changes)
         else:
             candidates, options = self._diff_paths(patch)

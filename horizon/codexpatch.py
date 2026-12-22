@@ -91,10 +91,8 @@ def parse_patch(patch):
     if not changes:
         raise ValueError("No patch changes")
     for change in changes:
-        for chunk in change.chunks:
-            if not any(mark != " " for mark, _ in chunk.lines) and any(text for _, text in chunk.lines):
-                raise ValueError(f"A change to {change.path} has no '+' or '-' lines")
-        change.chunks = [chunk for chunk in change.chunks if any(mark != " " for mark, _ in chunk.lines)]
+        # A chunk of unchanged lines is allowed: it has to match, and places the chunks after it.
+        change.chunks = [chunk for chunk in change.chunks if any(mark != " " or text for mark, text in chunk.lines)]
         if change.kind == "update" and not change.chunks and not change.move_to:
             raise ValueError(f"The change to {change.path} is empty")
     return changes

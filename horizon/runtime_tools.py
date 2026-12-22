@@ -432,6 +432,8 @@ class ToolDispatch:
             # One spelling per file, so receipts and recovery checks match however the model wrote the path.
             args = {**args, "path": toolbox.relative_path(args["path"])}
         inputs = self._logged_arguments(name, args)
+        if name == "apply_patch" and isinstance(toolbox, Toolbox):
+            inputs["paths"] = sorted({toolbox.relative_path(path) for path in inputs["paths"]})
         inputs.pop("harness", None)
         if harness:
             inputs["harness"] = True
