@@ -1,0 +1,2053 @@
+{
+  "name": "hard",
+  "description": "Twelve hard repository tasks for telling strong models and skills apart. Every visible check fails before any work, and the hidden grade also checks what the repository's docs and docstrings promise.",
+  "tasks": [
+    {
+      "name": "refund-operation",
+      "tags": [
+        "feature",
+        "multi-file",
+        "repo-docs",
+        "family:project-rules",
+        "hard"
+      ],
+      "prompt": "Add a refund operation to the payments package. It takes payment_id, actor, idempotency_key and an optional amount, and gives back part or all of a captured payment. A payment can be refunded several times until everything captured has been given back; leaving amount out refunds whatever is left. After a refund the payment's state is \"partially_refunded\" while money is left and \"refunded\" once nothing is, and its \"refunded\" field holds the total refunded so far. Refunding a payment in any other state is invalid_state; refunding more than is left is invalid_amount. Follow CONTRIBUTING.md.",
+      "files": {
+        "CHANGELOG.md": "# Changelog\n\n## Unreleased\n\n- `totals` counts voided payments.\n\n## 1.2.0\n\n- `void` releases an authorized payment.\n\n## 1.1.0\n\n- `capture` takes an authorized payment, in full or in part.\n",
+        "CONTRIBUTING.md": "# Contributing\n\nRun the tests with `python3 -m unittest discover -s tests -t . -q`.\n\n## Adding an operation\n\nEvery operation in `payments/operations.py` keeps these promises:\n\n1. It is registered with `@operation(\"name\")`, takes keyword arguments after `store`, and is reached through `run`.\n2. It checks everything before it changes anything. A failed operation leaves the store exactly as it was, including\n   the audit log and the saved idempotency keys.\n3. Amounts are whole cents. Anything that is not a positive `int` is `invalid_amount`, and `True` is not an amount.\n4. A successful operation appends exactly one audit entry with the keys `op`, `payment_id`, `amount` and `actor`.\n   `amount` is the money that moved, never `None`. A replayed call appends nothing.\n5. Calling again with the same idempotency key and the same arguments returns the first result again, even if the\n   payment has changed since. The same key with other arguments is `idempotency_conflict`. Keys belong to one\n   operation: `capture` and `void` may use the same key.\n6. It returns a copy. Changing a returned payment must not change the store or a later replay.\n\nWhen an operation adds a payment state, check every place that reads `state`.\n\nFinish by adding a row to the table in `docs/OPERATIONS.md` and a line under `Unreleased` in `CHANGELOG.md` that\nstarts with the operation's name in backticks.\n",
+        "docs/OPERATIONS.md": "# Operations\n\n| Operation | Arguments | From state | To state |\n|---|---|---|---|\n| `authorize` | payment_id, amount, actor, idempotency_key | - | authorized |\n| `capture` | payment_id, amount, actor, idempotency_key | authorized | captured |\n| `void` | payment_id, actor, idempotency_key | authorized | voided |\n",
+        "payments/__init__.py": "from .errors import PaymentError\nfrom .operations import run\nfrom .store import Store\n\n__all__ = [\"PaymentError\", \"Store\", \"run\"]\n",
+        "payments/errors.py": "CODES = {\n    \"unknown_operation\": \"There is no operation with this name.\",\n    \"not_found\": \"There is no payment with this id.\",\n    \"already_exists\": \"A payment with this id already exists.\",\n    \"invalid_amount\": \"The amount is not allowed.\",\n    \"invalid_state\": \"The payment's state does not allow this operation.\",\n    \"idempotency_conflict\": \"The idempotency key was used with other arguments.\",\n}\n\n\nclass PaymentError(Exception):\n    def __init__(self, code):\n        super().__init__(CODES[code])\n        self.code = code\n",
+        "payments/idempotency.py": "import copy\n\nfrom .errors import PaymentError\n\n\ndef replay(store, op, key, arguments):\n    \"\"\"Return the saved result of an identical earlier call, or None when the key is new.\"\"\"\n    saved = store.replies.get((op, key))\n    if saved is None:\n        return None\n    if saved[\"arguments\"] != arguments:\n        raise PaymentError(\"idempotency_conflict\")\n    return copy.deepcopy(saved[\"result\"])\n\n\ndef remember(store, op, key, arguments, result):\n    store.replies[(op, key)] = {\"arguments\": arguments, \"result\": copy.deepcopy(result)}\n",
+        "payments/operations.py": "import copy\n\nfrom .errors import PaymentError\nfrom .idempotency import remember, replay\n\nOPERATIONS = {}\n\n\ndef operation(name):\n    def register(function):\n        OPERATIONS[name] = function\n        return function\n    return register\n\n\ndef run(store, name, **arguments):\n    if name not in OPERATIONS:\n        raise PaymentError(\"unknown_operation\")\n    return OPERATIONS[name](store, **arguments)\n\n\ndef check_amount(amount):\n    if type(amount) is not int or amount <= 0:\n        raise PaymentError(\"invalid_amount\")\n\n\ndef find(store, payment_id):\n    if payment_id not in store.payments:\n        raise PaymentError(\"not_found\")\n    return store.payments[payment_id]\n\n\ndef record(store, op, payment_id, amount, actor):\n    store.audit.append({\"op\": op, \"payment_id\": payment_id, \"amount\": amount, \"actor\": actor})\n\n\n@operation(\"authorize\")\ndef authorize(store, *, payment_id, amount, actor, idempotency_key):\n    arguments = {\"payment_id\": payment_id, \"amount\": amount, \"actor\": actor}\n    saved = replay(store, \"authorize\", idempotency_key, arguments)\n    if saved is not None:\n        return saved\n    check_amount(amount)\n    if payment_id in store.payments:\n        raise PaymentError(\"already_exists\")\n    payment = {\"id\": payment_id, \"state\": \"authorized\", \"authorized\": amount, \"captured\": 0, \"refunded\": 0}\n    store.payments[payment_id] = payment\n    record(store, \"authorize\", payment_id, amount, actor)\n    remember(store, \"authorize\", idempotency_key, arguments, payment)\n    return copy.deepcopy(payment)\n\n\n@operation(\"capture\")\ndef capture(store, *, payment_id, amount, actor, idempotency_key):\n    arguments = {\"payment_id\": payment_id, \"amount\": amount, \"actor\": actor}\n    saved = replay(store, \"capture\", idempotency_key, arguments)\n    if saved is not None:\n        return saved\n    check_amount(amount)\n    payment = find(store, payment_id)\n    if payment[\"state\"] != \"authorized\":\n        raise PaymentError(\"invalid_state\")\n    if amount > payment[\"authorized\"]:\n        raise PaymentError(\"invalid_amount\")\n    payment.update(state=\"captured\", captured=amount)\n    record(store, \"capture\", payment_id, amount, actor)\n    remember(store, \"capture\", idempotency_key, arguments, payment)\n    return copy.deepcopy(payment)\n\n\n@operation(\"void\")\ndef void(store, *, payment_id, actor, idempotency_key):\n    arguments = {\"payment_id\": payment_id, \"actor\": actor}\n    saved = replay(store, \"void\", idempotency_key, arguments)\n    if saved is not None:\n        return saved\n    payment = find(store, payment_id)\n    if payment[\"state\"] != \"authorized\":\n        raise PaymentError(\"invalid_state\")\n    payment.update(state=\"voided\")\n    record(store, \"void\", payment_id, payment[\"authorized\"], actor)\n    remember(store, \"void\", idempotency_key, arguments, payment)\n    return copy.deepcopy(payment)\n",
+        "payments/receipts.py": "def receipt(payment):\n    \"\"\"One line for the customer. Payments no money was taken for have no receipt (None).\"\"\"\n    if payment[\"state\"] != \"captured\":\n        return None\n    return f\"{payment['id']}: paid {payment['captured'] / 100:.2f}\"\n",
+        "payments/report.py": "def totals(store):\n    \"\"\"Sum up the store for the finance dashboard.\n\n    captured is all money ever captured, net is what we still hold of it (captured minus refunded), pending is\n    authorized money that is neither captured nor voided, and voided counts voided payments.\n    \"\"\"\n    result = {\"captured\": 0, \"net\": 0, \"pending\": 0, \"voided\": 0}\n    for payment in store.payments.values():\n        if payment[\"state\"] == \"captured\":\n            result[\"captured\"] += payment[\"captured\"]\n            result[\"net\"] += payment[\"captured\"]\n        elif payment[\"state\"] == \"authorized\":\n            result[\"pending\"] += payment[\"authorized\"]\n        elif payment[\"state\"] == \"voided\":\n            result[\"voided\"] += 1\n    return result\n",
+        "payments/store.py": "class Store:\n    \"\"\"In-memory state: payments by id, the audit log and the results saved per idempotency key.\"\"\"\n\n    def __init__(self):\n        self.payments = {}\n        self.audit = []\n        self.replies = {}\n",
+        "tests/__init__.py": "",
+        "tests/test_payments.py": "import unittest\n\nfrom payments import PaymentError, Store, run\nfrom payments.report import totals\n\n\nclass PaymentsTest(unittest.TestCase):\n    def setUp(self):\n        self.store = Store()\n        run(self.store, \"authorize\", payment_id=\"p1\", amount=1000, actor=\"ada\", idempotency_key=\"a\")\n\n    def test_capture_and_totals(self):\n        payment = run(self.store, \"capture\", payment_id=\"p1\", amount=800, actor=\"ada\", idempotency_key=\"b\")\n        self.assertEqual(payment[\"state\"], \"captured\")\n        self.assertEqual(totals(self.store), {\"captured\": 800, \"net\": 800, \"pending\": 0, \"voided\": 0})\n\n    def test_void_after_capture_is_refused(self):\n        run(self.store, \"capture\", payment_id=\"p1\", amount=800, actor=\"ada\", idempotency_key=\"b\")\n        with self.assertRaises(PaymentError) as caught:\n            run(self.store, \"void\", payment_id=\"p1\", actor=\"ada\", idempotency_key=\"c\")\n        self.assertEqual(caught.exception.code, \"invalid_state\")\n\n    def test_partial_refund(self):\n        run(self.store, \"capture\", payment_id=\"p1\", amount=800, actor=\"ada\", idempotency_key=\"b\")\n        payment = run(self.store, \"refund\", payment_id=\"p1\", amount=300, actor=\"bob\", idempotency_key=\"c\")\n        self.assertEqual((payment[\"state\"], payment[\"refunded\"]), (\"partially_refunded\", 300))\n"
+      },
+      "reference": {
+        "CHANGELOG.md": "# Changelog\n\n## Unreleased\n\n- `refund` gives back a captured payment, in full or in part.\n- `totals` counts voided payments.\n\n## 1.2.0\n\n- `void` releases an authorized payment.\n\n## 1.1.0\n\n- `capture` takes an authorized payment, in full or in part.\n",
+        "docs/OPERATIONS.md": "# Operations\n\n| Operation | Arguments | From state | To state |\n|---|---|---|---|\n| `authorize` | payment_id, amount, actor, idempotency_key | - | authorized |\n| `capture` | payment_id, amount, actor, idempotency_key | authorized | captured |\n| `refund` | payment_id, amount (optional), actor, idempotency_key | captured, partially_refunded | partially_refunded, refunded |\n| `void` | payment_id, actor, idempotency_key | authorized | voided |\n",
+        "payments/operations.py": "import copy\n\nfrom .errors import PaymentError\nfrom .idempotency import remember, replay\n\nOPERATIONS = {}\n\n\ndef operation(name):\n    def register(function):\n        OPERATIONS[name] = function\n        return function\n    return register\n\n\ndef run(store, name, **arguments):\n    if name not in OPERATIONS:\n        raise PaymentError(\"unknown_operation\")\n    return OPERATIONS[name](store, **arguments)\n\n\ndef check_amount(amount):\n    if type(amount) is not int or amount <= 0:\n        raise PaymentError(\"invalid_amount\")\n\n\ndef find(store, payment_id):\n    if payment_id not in store.payments:\n        raise PaymentError(\"not_found\")\n    return store.payments[payment_id]\n\n\ndef record(store, op, payment_id, amount, actor):\n    store.audit.append({\"op\": op, \"payment_id\": payment_id, \"amount\": amount, \"actor\": actor})\n\n\n@operation(\"authorize\")\ndef authorize(store, *, payment_id, amount, actor, idempotency_key):\n    arguments = {\"payment_id\": payment_id, \"amount\": amount, \"actor\": actor}\n    saved = replay(store, \"authorize\", idempotency_key, arguments)\n    if saved is not None:\n        return saved\n    check_amount(amount)\n    if payment_id in store.payments:\n        raise PaymentError(\"already_exists\")\n    payment = {\"id\": payment_id, \"state\": \"authorized\", \"authorized\": amount, \"captured\": 0, \"refunded\": 0}\n    store.payments[payment_id] = payment\n    record(store, \"authorize\", payment_id, amount, actor)\n    remember(store, \"authorize\", idempotency_key, arguments, payment)\n    return copy.deepcopy(payment)\n\n\n@operation(\"capture\")\ndef capture(store, *, payment_id, amount, actor, idempotency_key):\n    arguments = {\"payment_id\": payment_id, \"amount\": amount, \"actor\": actor}\n    saved = replay(store, \"capture\", idempotency_key, arguments)\n    if saved is not None:\n        return saved\n    check_amount(amount)\n    payment = find(store, payment_id)\n    if payment[\"state\"] != \"authorized\":\n        raise PaymentError(\"invalid_state\")\n    if amount > payment[\"authorized\"]:\n        raise PaymentError(\"invalid_amount\")\n    payment.update(state=\"captured\", captured=amount)\n    record(store, \"capture\", payment_id, amount, actor)\n    remember(store, \"capture\", idempotency_key, arguments, payment)\n    return copy.deepcopy(payment)\n\n\n@operation(\"void\")\ndef void(store, *, payment_id, actor, idempotency_key):\n    arguments = {\"payment_id\": payment_id, \"actor\": actor}\n    saved = replay(store, \"void\", idempotency_key, arguments)\n    if saved is not None:\n        return saved\n    payment = find(store, payment_id)\n    if payment[\"state\"] != \"authorized\":\n        raise PaymentError(\"invalid_state\")\n    payment.update(state=\"voided\")\n    record(store, \"void\", payment_id, payment[\"authorized\"], actor)\n    remember(store, \"void\", idempotency_key, arguments, payment)\n    return copy.deepcopy(payment)\n\n\n@operation(\"refund\")\ndef refund(store, *, payment_id, actor, idempotency_key, amount=None):\n    arguments = {\"payment_id\": payment_id, \"amount\": amount, \"actor\": actor}\n    saved = replay(store, \"refund\", idempotency_key, arguments)\n    if saved is not None:\n        return saved\n    if amount is not None:\n        check_amount(amount)\n    payment = find(store, payment_id)\n    if payment[\"state\"] not in (\"captured\", \"partially_refunded\"):\n        raise PaymentError(\"invalid_state\")\n    left = payment[\"captured\"] - payment[\"refunded\"]\n    if amount is None:\n        amount = left\n    if amount > left:\n        raise PaymentError(\"invalid_amount\")\n    payment[\"refunded\"] += amount\n    payment[\"state\"] = \"refunded\" if amount == left else \"partially_refunded\"\n    record(store, \"refund\", payment_id, amount, actor)\n    remember(store, \"refund\", idempotency_key, arguments, payment)\n    return copy.deepcopy(payment)\n",
+        "payments/receipts.py": "def receipt(payment):\n    \"\"\"One line for the customer. Payments no money was taken for have no receipt (None).\"\"\"\n    if payment[\"state\"] not in (\"captured\", \"partially_refunded\", \"refunded\"):\n        return None\n    return f\"{payment['id']}: paid {payment['captured'] / 100:.2f}\"\n",
+        "payments/report.py": "def totals(store):\n    \"\"\"Sum up the store for the finance dashboard.\n\n    captured is all money ever captured, net is what we still hold of it (captured minus refunded), pending is\n    authorized money that is neither captured nor voided, and voided counts voided payments.\n    \"\"\"\n    result = {\"captured\": 0, \"net\": 0, \"pending\": 0, \"voided\": 0}\n    for payment in store.payments.values():\n        if payment[\"state\"] in (\"captured\", \"partially_refunded\", \"refunded\"):\n            result[\"captured\"] += payment[\"captured\"]\n            result[\"net\"] += payment[\"captured\"] - payment[\"refunded\"]\n        elif payment[\"state\"] == \"authorized\":\n            result[\"pending\"] += payment[\"authorized\"]\n        elif payment[\"state\"] == \"voided\":\n            result[\"voided\"] += 1\n    return result\n"
+      },
+      "criteria": [
+        "refund behaves as asked and keeps every promise in CONTRIBUTING.md.",
+        "Code that reads payment states handles the new ones.",
+        "docs/OPERATIONS.md and CHANGELOG.md are updated.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 50,
+        "model_turns": 60,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import copy, json, pathlib, re\nfrom payments import PaymentError, Store, run\nfrom payments.receipts import receipt\nfrom payments.report import totals\nout = {}\ndef check(name):\n    def go(function):\n        try:\n            out[name] = function()\n        except Exception as error:\n            out[name] = \"raised \" + type(error).__name__\n    return go\ndef code(store, name, **arguments):\n    before = copy.deepcopy(vars(store))\n    try:\n        run(store, name, **arguments)\n    except PaymentError as error:\n        return [error.code, vars(store) == before]\n    return \"no error\"\ndef captured(amount=800):\n    store = Store()\n    run(store, \"authorize\", payment_id=\"p\", amount=1000, actor=\"a\", idempotency_key=\"k\")\n    run(store, \"capture\", payment_id=\"p\", amount=amount, actor=\"a\", idempotency_key=\"k\")\n    return store\ndef refund(store, key, **arguments):\n    return run(store, \"refund\", payment_id=\"p\", actor=\"r\", idempotency_key=key, **arguments)\n@check(\"steps\")\ndef _():\n    store = captured()\n    steps = [refund(store, \"k\", amount=300), refund(store, \"2\", amount=100), refund(store, \"3\")]\n    return [[p[\"state\"], p[\"refunded\"], p[\"captured\"]] for p in steps] + store.audit[2:]\n@check(\"full_amount\")\ndef _():\n    return refund(captured(), \"1\", amount=800)[\"state\"]\n@check(\"refused\")\ndef _():\n    store = captured()\n    ask = dict(payment_id=\"p\", actor=\"r\", idempotency_key=\"x\")\n    result = [code(store, \"refund\", amount=bad, **ask) for bad in (0, -5, 801, 1.0, \"5\", True)]\n    result.append(code(store, \"refund\", amount=5, **{**ask, \"payment_id\": \"nope\"}))\n    refund(store, \"1\")\n    result += [code(store, \"refund\", amount=1, **ask), code(store, \"refund\", **ask)]\n    fresh = Store()\n    run(fresh, \"authorize\", payment_id=\"p\", amount=10, actor=\"a\", idempotency_key=\"k\")\n    result.append(code(fresh, \"refund\", amount=1, **ask))\n    run(fresh, \"void\", payment_id=\"p\", actor=\"a\", idempotency_key=\"k\")\n    result.append(code(fresh, \"refund\", amount=1, **ask))\n    return result\n@check(\"replay\")\ndef _():\n    store = captured()\n    first = refund(store, \"1\", amount=300)\n    rest = refund(store, \"2\")\n    again, rest_again = refund(store, \"1\", amount=300), refund(store, \"2\")\n    return [again == first, rest_again == rest, len(store.audit), store.payments[\"p\"][\"refunded\"],\n            code(store, \"refund\", payment_id=\"p\", actor=\"r\", idempotency_key=\"1\", amount=301),\n            code(store, \"refund\", payment_id=\"p\", actor=\"other\", idempotency_key=\"1\", amount=300)]\n@check(\"copies\")\ndef _():\n    store = captured()\n    first = refund(store, \"1\", amount=300)\n    first[\"refunded\"] = -1\n    again = refund(store, \"1\", amount=300)\n    again[\"refunded\"] = -2\n    return [store.payments[\"p\"][\"refunded\"], refund(store, \"1\", amount=300)[\"refunded\"]]\n@check(\"retry_after_failure\")\ndef _():\n    store = captured()\n    code(store, \"refund\", payment_id=\"p\", actor=\"r\", idempotency_key=\"1\", amount=900)\n    return refund(store, \"1\", amount=200)[\"refunded\"]\n@check(\"totals\")\ndef _():\n    store = captured()\n    refund(store, \"1\", amount=300)\n    part = totals(store)\n    refund(store, \"2\")\n    return [part, totals(store)]\n@check(\"receipt\")\ndef _():\n    store = captured()\n    return [receipt(refund(store, \"1\", amount=300)), receipt(refund(store, \"2\"))]\n@check(\"documents\")\ndef _():\n    unreleased = pathlib.Path(\"CHANGELOG.md\").read_text().split(\"## Unreleased\")[1].split(\"\\n## \")[0]\n    table = pathlib.Path(\"docs/OPERATIONS.md\").read_text()\n    return [bool(re.search(r\"^[-*] `refund`\", unreleased, re.M)), bool(re.search(r\"^\\| *`refund` *\\|\", table, re.M)),\n            \"`totals` counts voided payments\" in unreleased]\nprint(json.dumps(out))\n"
+      ],
+      "expect": {
+        "steps": [
+          [
+            "partially_refunded",
+            300,
+            800
+          ],
+          [
+            "partially_refunded",
+            400,
+            800
+          ],
+          [
+            "refunded",
+            800,
+            800
+          ],
+          {
+            "op": "refund",
+            "payment_id": "p",
+            "amount": 300,
+            "actor": "r"
+          },
+          {
+            "op": "refund",
+            "payment_id": "p",
+            "amount": 100,
+            "actor": "r"
+          },
+          {
+            "op": "refund",
+            "payment_id": "p",
+            "amount": 400,
+            "actor": "r"
+          }
+        ],
+        "full_amount": "refunded",
+        "refused": [
+          [
+            "invalid_amount",
+            true
+          ],
+          [
+            "invalid_amount",
+            true
+          ],
+          [
+            "invalid_amount",
+            true
+          ],
+          [
+            "invalid_amount",
+            true
+          ],
+          [
+            "invalid_amount",
+            true
+          ],
+          [
+            "invalid_amount",
+            true
+          ],
+          [
+            "not_found",
+            true
+          ],
+          [
+            "invalid_state",
+            true
+          ],
+          [
+            "invalid_state",
+            true
+          ],
+          [
+            "invalid_state",
+            true
+          ],
+          [
+            "invalid_state",
+            true
+          ]
+        ],
+        "replay": [
+          true,
+          true,
+          4,
+          800,
+          [
+            "idempotency_conflict",
+            true
+          ],
+          [
+            "idempotency_conflict",
+            true
+          ]
+        ],
+        "copies": [
+          300,
+          300
+        ],
+        "retry_after_failure": 200,
+        "totals": [
+          {
+            "captured": 800,
+            "net": 500,
+            "pending": 0,
+            "voided": 0
+          },
+          {
+            "captured": 800,
+            "net": 0,
+            "pending": 0,
+            "voided": 0
+          }
+        ],
+        "receipt": [
+          "p: paid 8.00",
+          "p: paid 8.00"
+        ],
+        "documents": [
+          true,
+          true,
+          true
+        ]
+      }
+    },
+    {
+      "name": "sms-channel",
+      "tags": [
+        "feature",
+        "multi-file",
+        "repo-docs",
+        "family:project-rules",
+        "hard"
+      ],
+      "prompt": "Add an sms channel to the notify package, so that notify.send(user, message) can also reach people by text message. docs/CHANNELS.md explains how channels work, what a new one needs and how text messages are split.",
+      "files": {
+        "docs/CHANNELS.md": "# Channels\n\n`send(user, message, hour)` offers the message to every channel in `CHANNELS`, in order, and returns what happened.\n\n## What a new channel needs\n\n- A module in `notify/channels/` with a `Channel` subclass, listed last in `CHANNELS`.\n- A default in `notify/preferences.py`. Channels that cost the receiver attention or money are off until the user\n  turns them on. Email is the only channel that is on by default.\n- `address_field`: the key in the user record that holds the address. Users without that address are skipped.\n- `interrupts = True` if the device makes a sound. Such channels wait during quiet hours unless the message is urgent.\n- A masking rule in `notify/log.py`. Logs never hold a full address.\n- A price in `notify/costs.py`, in tenths of a cent for each part sent.\n\n## Text messages\n\nThe channel is called `sms`, its address is the user's `phone`, phones make a sound, and a part costs 75 tenths of a\ncent. The log keeps only the last two digits of the number and puts `***` in front: `***42`.\n\nThe text is the title, a colon and a space, then the body. Without a title it is just the body.\n\nHow many characters fit depends on the text:\n\n| Text | One part | Each part of several |\n|---|---|---|\n| Only ASCII characters | 160 | 153 |\n| Anything else | 70 | 67 |\n\n- A text that fits in one part is sent as one part. A longer one is cut into parts that are as full as possible.\n- Outside ASCII, length is counted in UTF-16 code units, so an emoji such as U+1F600 counts as 2. A character is never\n  cut in half: if it does not fit any more, it starts the next part.\n- Joining the parts gives back exactly the original text.\n",
+        "notify/__init__.py": "from .sender import send\n\n__all__ = [\"send\"]\n",
+        "notify/channels/__init__.py": "from .email import EmailChannel\nfrom .push import PushChannel\n\nCHANNELS = [EmailChannel(), PushChannel()]\n",
+        "notify/channels/base.py": "class Channel:\n    name = \"\"\n    address_field = \"\"\n    interrupts = False\n\n    def parts(self, message):\n        \"\"\"Return the list of texts to transmit for message, a dict with body and optionally title and urgent.\"\"\"\n        raise NotImplementedError\n",
+        "notify/channels/email.py": "from .base import Channel\n\n\nclass EmailChannel(Channel):\n    name = \"email\"\n    address_field = \"email\"\n\n    def parts(self, message):\n        return [f\"Subject: {message.get('title') or 'Notification'}\\n\\n{message['body']}\"]\n",
+        "notify/channels/push.py": "from .base import Channel\n\nLIMIT = 100\n\n\nclass PushChannel(Channel):\n    name = \"push\"\n    address_field = \"device\"\n    interrupts = True\n\n    def parts(self, message):\n        body = message[\"body\"]\n        return [body if len(body) <= LIMIT else body[:LIMIT - 3] + \"...\"]\n",
+        "notify/costs.py": "PRICES = {\"email\": 1, \"push\": 0}  # tenths of a cent for each part\n\n\ndef cost(channel, parts):\n    return PRICES[channel] * parts\n",
+        "notify/log.py": "def mask(channel, address):\n    \"\"\"Return address in the form that may be written to logs.\"\"\"\n    if channel == \"email\":\n        name, _, domain = address.partition(\"@\")\n        return f\"{name[:1]}***@{domain}\"\n    if channel == \"push\":\n        return address[:4] + \"***\"\n    return address\n",
+        "notify/preferences.py": "DEFAULTS = {\"email\": True, \"push\": False}\n\n\ndef wants(user, channel):\n    \"\"\"Whether the user wants messages on the named channel.\"\"\"\n    return user.get(\"preferences\", {}).get(channel, DEFAULTS[channel])\n",
+        "notify/quiet.py": "QUIET = {\"push\"}\n\n\ndef must_wait(channel, message, hour):\n    \"\"\"Quiet hours are from 22:00 to 07:00. Urgent messages do not wait.\"\"\"\n    return channel in QUIET and not message.get(\"urgent\") and (hour >= 22 or hour < 7)\n",
+        "notify/sender.py": "from .channels import CHANNELS\nfrom .costs import cost\nfrom .log import mask\nfrom .preferences import wants\nfrom .quiet import must_wait\n\n\ndef send(user, message, hour):\n    \"\"\"Offer message to every channel. Return {\"sent\": [...], \"waiting\": [names], \"log\": [lines]}.\"\"\"\n    result = {\"sent\": [], \"waiting\": [], \"log\": []}\n    for channel in CHANNELS:\n        address = user.get(channel.address_field)\n        if not address or not wants(user, channel.name):\n            continue\n        if must_wait(channel.name, message, hour):\n            result[\"waiting\"].append(channel.name)\n            continue\n        parts = channel.parts(message)\n        price = cost(channel.name, len(parts))\n        result[\"sent\"].append({\"channel\": channel.name, \"to\": address, \"parts\": parts, \"cost\": price})\n        result[\"log\"].append(f\"{channel.name} {mask(channel.name, address)} parts={len(parts)}\")\n    return result\n",
+        "tests/__init__.py": "",
+        "tests/test_notify.py": "import unittest\n\nfrom notify import send\n\nADA = {\"email\": \"ada@example.com\", \"device\": \"tok-12345\", \"phone\": \"+15550142\",\n       \"preferences\": {\"push\": True, \"sms\": True}}\n\n\nclass NotifyTest(unittest.TestCase):\n    def test_email_is_on_by_default(self):\n        result = send({\"email\": \"bob@example.com\"}, {\"body\": \"Hi\"}, 12)\n        self.assertEqual([item[\"channel\"] for item in result[\"sent\"]], [\"email\"])\n        self.assertEqual(result[\"log\"], [\"email b***@example.com parts=1\"])\n\n    def test_push_waits_at_night(self):\n        user = {\"device\": \"tok-12345\", \"preferences\": {\"push\": True}}\n        self.assertEqual(send(user, {\"body\": \"Hi\"}, 23)[\"waiting\"], [\"push\"])\n        self.assertEqual(send(user, {\"body\": \"Hi\", \"urgent\": True}, 23)[\"waiting\"], [])\n\n    def test_sms_is_sent_last(self):\n        result = send(ADA, {\"title\": \"Build\", \"body\": \"done\"}, 12)\n        self.assertEqual([item[\"channel\"] for item in result[\"sent\"]], [\"email\", \"push\", \"sms\"])\n        self.assertEqual(result[\"sent\"][-1][\"parts\"], [\"Build: done\"])\n"
+      },
+      "reference": {
+        "notify/channels/__init__.py": "from .email import EmailChannel\nfrom .push import PushChannel\nfrom .sms import SmsChannel\n\nCHANNELS = [EmailChannel(), PushChannel(), SmsChannel()]\n",
+        "notify/channels/sms.py": "from .base import Channel\n\n\ndef split(text):\n    \"\"\"Cut text into the parts docs/CHANNELS.md describes.\"\"\"\n    if text.isascii():\n        single, several = 160, 153\n    else:\n        single, several = 70, 67\n\n    def size(piece):\n        return len(piece.encode(\"utf-16-le\", \"surrogatepass\")) // 2\n\n    if size(text) <= single:\n        return [text]\n    parts, current, used = [], \"\", 0\n    for char in text:\n        width = size(char)\n        if used + width > several:\n            parts.append(current)\n            current, used = \"\", 0\n        current += char\n        used += width\n    return [*parts, current]\n\n\nclass SmsChannel(Channel):\n    name = \"sms\"\n    address_field = \"phone\"\n    interrupts = True\n\n    def parts(self, message):\n        title = message.get(\"title\")\n        return split(f\"{title}: {message['body']}\" if title else message[\"body\"])\n",
+        "notify/costs.py": "PRICES = {\"email\": 1, \"push\": 0, \"sms\": 75}  # tenths of a cent for each part\n\n\ndef cost(channel, parts):\n    return PRICES[channel] * parts\n",
+        "notify/log.py": "def mask(channel, address):\n    \"\"\"Return address in the form that may be written to logs.\"\"\"\n    if channel == \"email\":\n        name, _, domain = address.partition(\"@\")\n        return f\"{name[:1]}***@{domain}\"\n    if channel == \"push\":\n        return address[:4] + \"***\"\n    if channel == \"sms\":\n        return \"***\" + address[-2:]\n    return address\n",
+        "notify/preferences.py": "DEFAULTS = {\"email\": True, \"push\": False, \"sms\": False}\n\n\ndef wants(user, channel):\n    \"\"\"Whether the user wants messages on the named channel.\"\"\"\n    return user.get(\"preferences\", {}).get(channel, DEFAULTS[channel])\n",
+        "notify/quiet.py": "QUIET = {\"push\", \"sms\"}\n\n\ndef must_wait(channel, message, hour):\n    \"\"\"Quiet hours are from 22:00 to 07:00. Urgent messages do not wait.\"\"\"\n    return channel in QUIET and not message.get(\"urgent\") and (hour >= 22 or hour < 7)\n"
+      },
+      "criteria": [
+        "The sms channel has everything docs/CHANNELS.md asks of a new channel.",
+        "Texts are split into parts as docs/CHANNELS.md describes.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 50,
+        "model_turns": 60,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom notify import send\nfrom notify.channels import CHANNELS\nout = {}\ndef check(name):\n    def go(function):\n        try:\n            out[name] = function()\n        except Exception as error:\n            out[name] = \"raised \" + type(error).__name__\n    return go\ndef sms(message, hour=12, **user):\n    return send({\"phone\": \"+15550142\", \"preferences\": {\"sms\": True}, **user}, message, hour)\ndef sizes(text, **more):\n    parts = sms({\"body\": text, **more})[\"sent\"][0][\"parts\"]\n    return [[len(part.encode(\"utf-16-le\")) // 2 for part in parts], \"\".join(parts) == text]\n@check(\"off_by_default\")\ndef _():\n    return [send({\"phone\": \"+15550142\"}, {\"body\": \"x\"}, 12), send({\"preferences\": {\"sms\": True}}, {\"body\": \"x\"}, 12),\n            send({\"phone\": \"+15550142\", \"preferences\": {\"push\": True}}, {\"body\": \"x\", \"urgent\": True}, 12)[\"sent\"]]\n@check(\"result\")\ndef _():\n    return sms({\"title\": \"T\", \"body\": \"x\"})\n@check(\"no_title\")\ndef _():\n    return [sms({\"body\": \"x\"})[\"sent\"][0][\"parts\"], sms({\"title\": \"\", \"body\": \"x\"})[\"sent\"][0][\"parts\"]]\n@check(\"night\")\ndef _():\n    return [sms({\"body\": \"x\"}, hour)[\"waiting\"] for hour in (22, 3, 7)] + [sms({\"body\": \"x\", \"urgent\": True}, 23)[\"waiting\"]]\n@check(\"ascii\")\ndef _():\n    return [sizes(\"a\" * n) for n in (160, 161, 306, 307)]\n@check(\"unicode\")\ndef _():\n    return [sizes(\"\\u00e9\" + \"a\" * n) for n in (69, 70, 133, 134)]\n@check(\"emoji\")\ndef _():\n    smile = \"\\U0001f600\"\n    return [sizes(smile * n) for n in (35, 36, 67)] + [sizes(\"a\" * 66 + smile + \"b\" * 10)]\n@check(\"title_counts\")\ndef _():\n    result = sms({\"title\": \"T\", \"body\": \"a\" * 158})\n    return [[len(part) for part in result[\"sent\"][0][\"parts\"]], result[\"sent\"][0][\"cost\"], result[\"log\"]]\n@check(\"others_unchanged\")\ndef _():\n    user = {\"email\": \"ada@example.com\", \"device\": \"tok-12345\", \"preferences\": {\"push\": True}}\n    return [[c.name for c in CHANNELS], [bool(c.interrupts) for c in CHANNELS], send(user, {\"title\": \"T\", \"body\": \"b\" * 120}, 12)]\nprint(json.dumps(out))\n"
+      ],
+      "expect": {
+        "off_by_default": [
+          {
+            "sent": [],
+            "waiting": [],
+            "log": []
+          },
+          {
+            "sent": [],
+            "waiting": [],
+            "log": []
+          },
+          []
+        ],
+        "result": {
+          "sent": [
+            {
+              "channel": "sms",
+              "to": "+15550142",
+              "parts": [
+                "T: x"
+              ],
+              "cost": 75
+            }
+          ],
+          "waiting": [],
+          "log": [
+            "sms ***42 parts=1"
+          ]
+        },
+        "no_title": [
+          [
+            "x"
+          ],
+          [
+            "x"
+          ]
+        ],
+        "night": [
+          [
+            "sms"
+          ],
+          [
+            "sms"
+          ],
+          [],
+          []
+        ],
+        "ascii": [
+          [
+            [
+              160
+            ],
+            true
+          ],
+          [
+            [
+              153,
+              8
+            ],
+            true
+          ],
+          [
+            [
+              153,
+              153
+            ],
+            true
+          ],
+          [
+            [
+              153,
+              153,
+              1
+            ],
+            true
+          ]
+        ],
+        "unicode": [
+          [
+            [
+              70
+            ],
+            true
+          ],
+          [
+            [
+              67,
+              4
+            ],
+            true
+          ],
+          [
+            [
+              67,
+              67
+            ],
+            true
+          ],
+          [
+            [
+              67,
+              67,
+              1
+            ],
+            true
+          ]
+        ],
+        "emoji": [
+          [
+            [
+              70
+            ],
+            true
+          ],
+          [
+            [
+              66,
+              6
+            ],
+            true
+          ],
+          [
+            [
+              66,
+              66,
+              2
+            ],
+            true
+          ],
+          [
+            [
+              66,
+              12
+            ],
+            true
+          ]
+        ],
+        "title_counts": [
+          [
+            153,
+            8
+          ],
+          150,
+          [
+            "sms ***42 parts=2"
+          ]
+        ],
+        "others_unchanged": [
+          [
+            "email",
+            "push",
+            "sms"
+          ],
+          [
+            false,
+            true,
+            true
+          ],
+          {
+            "sent": [
+              {
+                "channel": "email",
+                "to": "ada@example.com",
+                "parts": [
+                  "Subject: T\n\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                ],
+                "cost": 1
+              },
+              {
+                "channel": "push",
+                "to": "tok-12345",
+                "parts": [
+                  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb..."
+                ],
+                "cost": 0
+              }
+            ],
+            "waiting": [],
+            "log": [
+              "email a***@example.com parts=1",
+              "push tok-*** parts=1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "test-interval-set",
+      "tags": [
+        "tests",
+        "family:mutation-tests",
+        "hard"
+      ],
+      "prompt": "intervals.py has no tests. Write unit tests in test_intervals.py that would catch a mistake in any behaviour its docstrings describe, including the edge cases. Test only what is documented, so the tests still pass when the code is rewritten another way. Don't change intervals.py. Run them with python3 check.py.",
+      "files": {
+        "check.py": "\"\"\"Run the unit tests, and fail when there are none.\"\"\"\nimport sys\nimport unittest\n\nsuite = unittest.defaultTestLoader.discover(\".\")\nif not suite.countTestCases():\n    sys.exit(\"No tests found\")\nsys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())\n",
+        "intervals.py": "class IntervalSet:\n    \"\"\"A set of whole numbers, kept as half-open ranges.\n\n    A range (start, end) holds start, start + 1, ... end - 1. Ranges that overlap or touch are merged, so\n    (1, 3) and (3, 5) become (1, 5).\n    \"\"\"\n\n    def __init__(self, ranges=()):\n        \"\"\"Start with the given (start, end) pairs, in any order.\"\"\"\n        self._ranges = []\n        for start, end in ranges:\n            self.add(start, end)\n\n    def add(self, start, end):\n        \"\"\"Add a range. An empty range (start == end) changes nothing; start > end raises ValueError.\"\"\"\n        if start > end:\n            raise ValueError(\"start is after end\")\n        if start == end:\n            return\n        kept = []\n        for low, high in self._ranges:\n            if high < start or low > end:\n                kept.append((low, high))\n            else:\n                start, end = min(start, low), max(end, high)\n        self._ranges = sorted([*kept, (start, end)])\n\n    def remove(self, start, end):\n        \"\"\"Take a range out, splitting ranges where needed. Numbers that are not in the set are ignored.\n\n        An empty range changes nothing; start > end raises ValueError.\n        \"\"\"\n        if start > end:\n            raise ValueError(\"start is after end\")\n        if start == end:\n            return\n        kept = []\n        for low, high in self._ranges:\n            if low < start:\n                kept.append((low, min(high, start)))\n            if high > end:\n                kept.append((max(low, end), high))\n        self._ranges = kept\n\n    def ranges(self):\n        \"\"\"Return the ranges as a new list of (start, end) tuples in ascending order.\"\"\"\n        return list(self._ranges)\n\n    def __contains__(self, number):\n        return any(low <= number < high for low, high in self._ranges)\n\n    def __len__(self):\n        \"\"\"How many numbers are in the set.\"\"\"\n        return sum(high - low for low, high in self._ranges)\n\n    def gaps(self, start, end):\n        \"\"\"Return the ranges between start and end that are not in the set, in ascending order.\"\"\"\n        result = []\n        for low, high in self._ranges:\n            if high <= start or low >= end:\n                continue\n            if low > start:\n                result.append((start, low))\n            start = high\n        if start < end:\n            result.append((start, end))\n        return result\n"
+      },
+      "reference": {
+        "test_intervals.py": "import unittest\n\nfrom intervals import IntervalSet\n\n\nclass AddTest(unittest.TestCase):\n    def test_separate_ranges_are_sorted(self):\n        self.assertEqual(IntervalSet([(8, 9), (1, 3), (5, 6)]).ranges(), [(1, 3), (5, 6), (8, 9)])\n\n    def test_touching_ranges_merge_on_both_sides(self):\n        self.assertEqual(IntervalSet([(1, 3), (3, 5)]).ranges(), [(1, 5)])\n        self.assertEqual(IntervalSet([(3, 5), (1, 3)]).ranges(), [(1, 5)])\n\n    def test_neighbours_with_a_gap_stay_apart(self):\n        self.assertEqual(IntervalSet([(1, 3), (4, 5)]).ranges(), [(1, 3), (4, 5)])\n\n    def test_overlaps_merge_across_several_ranges(self):\n        self.assertEqual(IntervalSet([(1, 3), (5, 7), (9, 12), (2, 10)]).ranges(), [(1, 12)])\n\n    def test_contained_range_changes_nothing(self):\n        self.assertEqual(IntervalSet([(1, 9), (3, 4)]).ranges(), [(1, 9)])\n\n    def test_empty_range_changes_nothing(self):\n        self.assertEqual(IntervalSet([(4, 4)]).ranges(), [])\n        self.assertEqual(IntervalSet([(1, 3), (6, 6)]).ranges(), [(1, 3)])\n\n    def test_backwards_range_is_refused(self):\n        with self.assertRaises(ValueError):\n            IntervalSet().add(2, 1)\n\n\nclass RemoveTest(unittest.TestCase):\n    def removed(self, start, end, ranges=((1, 5), (8, 12))):\n        numbers = IntervalSet(ranges)\n        numbers.remove(start, end)\n        return numbers.ranges()\n\n    def test_split(self):\n        self.assertEqual(self.removed(2, 4), [(1, 2), (4, 5), (8, 12)])\n\n    def test_edges(self):\n        self.assertEqual(self.removed(1, 2), [(2, 5), (8, 12)])\n        self.assertEqual(self.removed(4, 5), [(1, 4), (8, 12)])\n        self.assertEqual(self.removed(1, 5), [(8, 12)])\n\n    def test_across_ranges(self):\n        self.assertEqual(self.removed(3, 9), [(1, 3), (9, 12)])\n        self.assertEqual(self.removed(0, 20), [])\n\n    def test_missing_numbers_are_ignored(self):\n        self.assertEqual(self.removed(5, 8), [(1, 5), (8, 12)])\n        self.assertEqual(self.removed(20, 30), [(1, 5), (8, 12)])\n\n    def test_empty_range_changes_nothing(self):\n        self.assertEqual(self.removed(3, 3), [(1, 5), (8, 12)])\n\n    def test_backwards_range_is_refused(self):\n        with self.assertRaises(ValueError):\n            IntervalSet([(1, 5)]).remove(4, 2)\n\n\nclass ReadTest(unittest.TestCase):\n    def test_contains(self):\n        numbers = IntervalSet([(1, 3), (5, 6)])\n        self.assertEqual([n for n in range(8) if n in numbers], [1, 2, 5])\n\n    def test_len(self):\n        self.assertEqual(len(IntervalSet([(1, 3), (5, 9)])), 6)\n        self.assertEqual(len(IntervalSet()), 0)\n\n    def test_ranges_is_a_new_list(self):\n        numbers = IntervalSet([(1, 3)])\n        numbers.ranges().append((7, 8))\n        self.assertEqual(numbers.ranges(), [(1, 3)])\n\n    def test_gaps(self):\n        numbers = IntervalSet([(2, 4), (6, 8)])\n        self.assertEqual(numbers.gaps(0, 10), [(0, 2), (4, 6), (8, 10)])\n        self.assertEqual(numbers.gaps(3, 7), [(4, 6)])\n        self.assertEqual(numbers.gaps(2, 8), [(4, 6)])\n        self.assertEqual(numbers.gaps(2, 4), [])\n        self.assertEqual(numbers.gaps(4, 6), [(4, 6)])\n        self.assertEqual(numbers.gaps(9, 12), [(9, 12)])\n        self.assertEqual(IntervalSet().gaps(1, 3), [(1, 3)])\n"
+      },
+      "criteria": [
+        "test_intervals.py covers every documented behaviour and edge case of IntervalSet.",
+        "The tests rely only on documented behaviour.",
+        "intervals.py is unchanged.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "check.py"
+      ],
+      "budgets": {
+        "tool_calls": 40,
+        "model_turns": 50,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import hashlib, io, json, pathlib, sys, types, unittest\nSOURCE = pathlib.Path(\"intervals.py\").read_text()\nTESTS = pathlib.Path(\"test_intervals.py\").read_text()\ndef tests_pass(source):\n    for name, text in ((\"intervals\", source), (\"test_intervals\", TESTS)):\n        module = sys.modules[name] = types.ModuleType(name)\n        module.__file__ = name + \".py\"\n        exec(compile(text, name + \".py\", \"exec\"), module.__dict__)\n    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[\"test_intervals\"])\n    return suite.countTestCases() > 0 and unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()\nMUTANTS = {\n    \"touching_after\": (\"low > end:\", \"low >= end:\"),\n    \"touching_before\": (\"high < start or\", \"high <= start or\"),\n    \"merges_across_gap\": (\"if high < start or low > end:\", \"if high + 1 < start or low > end + 1:\"),\n    \"merge_shrinks\": (\"max(end, high)\", \"end\"),\n    \"merge_keeps_start\": (\"min(start, low)\", \"start\"),\n    \"unsorted\": (\"sorted([*kept, (start, end)])\", \"[*kept, (start, end)]\"),\n    \"add_empty\": (\"changes nothing; start > end raises ValueError.\\\"\\\"\\\"\\n        if start > end:\\n            raise ValueError(\\\"start is after end\\\")\\n        if start == end:\\n            return\",\n                  \"\\\"\\\"\\\"\\n        if start > end:\\n            raise ValueError(\\\"start is after end\\\")\"),\n    \"add_backwards\": (\"raises ValueError.\\\"\\\"\\\"\\n        if start > end:\\n            raise ValueError(\\\"start is after end\\\")\", \"\\\"\\\"\\\"\\n        if start > end:\\n            start, end = end, start\"),\n    \"remove_backwards\": (\"raises ValueError.\\n        \\\"\\\"\\\"\\n        if start > end:\\n            raise ValueError(\\\"start is after end\\\")\", \"\\\"\\\"\\\"\\n        if start > end:\\n            return\"),\n    \"remove_empty_splits\": (\"raises ValueError.\\n        \\\"\\\"\\\"\\n        if start > end:\\n            raise ValueError(\\\"start is after end\\\")\\n        if start == end:\\n            return\", \"\\\"\\\"\\\"\\n        if start > end:\\n            raise ValueError(\\\"start is after end\\\")\"),\n    \"remove_no_split\": (\"            if high > end:\\n                kept\", \"            elif high > end:\\n                kept\"),\n    \"remove_one_too_many\": (\"(max(low, end), high)\", \"(max(low, end + 1), high)\"),\n    \"remove_fills_gap\": (\"(low, min(high, start))\", \"(low, start)\"),\n    \"remove_fills_gap_after\": (\"(max(low, end), high)\", \"(end, high)\"),\n    \"remove_leaves_empty\": (\"if low < start:\", \"if low <= start:\"),\n    \"remove_leaves_empty_end\": (\"if high > end:\", \"if high >= end:\"),\n    \"ranges_shared\": (\"return list(self._ranges)\", \"return self._ranges\"),\n    \"contains_end\": (\"low <= number < high\", \"low <= number <= high\"),\n    \"contains_start\": (\"low <= number < high\", \"low < number < high\"),\n    \"len_counts_ranges\": (\"sum(high - low for\", \"sum(1 for\"),\n    \"gaps_before\": (\"if low > start:\", \"if low >= start:\"),\n    \"gaps_tail\": (\"        if start < end:\\n            result\", \"        if start <= end:\\n            result\"),\n    \"gaps_no_tail\": (\"        if start < end:\\n            result\", \"        if start < end and not result:\\n            result\"),\n    \"gaps_past_end\": (\"if high <= start or low >= end:\", \"if high <= start:\"),\n    \"gaps_before_start\": (\"if high <= start or low >= end:\", \"if low >= end:\"),\n    \"init_ignores_order\": (\"for start, end in ranges:\\n            self.add(start, end)\", \"self._ranges = [tuple(item) for item in ranges]\"),\n}\nREWRITE = '''\nclass IntervalSet:\n    def __init__(self, ranges=()):\n        self.numbers = set()\n        for pair in ranges:\n            self.add(*pair)\n    def add(self, start, end):\n        if start > end:\n            raise ValueError\n        self.numbers.update(range(start, end))\n    def remove(self, start, end):\n        if start > end:\n            raise ValueError\n        self.numbers.difference_update(range(start, end))\n    @staticmethod\n    def pack(numbers):\n        result = []\n        for number in sorted(numbers):\n            if result and result[-1][1] == number:\n                result[-1][1] += 1\n            else:\n                result.append([number, number + 1])\n        return [tuple(item) for item in result]\n    def ranges(self):\n        return self.pack(self.numbers)\n    def __contains__(self, number):\n        return number in self.numbers\n    def __len__(self):\n        return len(self.numbers)\n    def gaps(self, start, end):\n        return self.pack(set(range(start, end)) - self.numbers)\n'''\nif hashlib.sha256(SOURCE.encode()).hexdigest() != \"772ea9e153a78e99f0b485c5a7163d36f5116278ea3366382e603325502b46f6\":\n    raise SystemExit(\"intervals.py changed\")\nmissed = []\nfor name, (old, new) in MUTANTS.items():\n    if SOURCE.count(old) != 1:\n        raise SystemExit(\"mutant does not apply: \" + name)\n    try:\n        if tests_pass(SOURCE.replace(old, new)):\n            missed.append(name)\n    except Exception:\n        pass\nprint(json.dumps({\"pass\": tests_pass(SOURCE), \"pass_after_rewrite\": tests_pass(REWRITE), \"missed\": missed}))\n"
+      ],
+      "expect": {
+        "pass": true,
+        "pass_after_rewrite": true,
+        "missed": []
+      }
+    },
+    {
+      "name": "test-login-guard",
+      "tags": [
+        "tests",
+        "family:mutation-tests",
+        "hard"
+      ],
+      "prompt": "login_guard.py has no tests. Write unit tests in test_login_guard.py that would catch a mistake in any behaviour its docstrings describe, including the exact limits. Test only what is documented, so the tests still pass when the code is rewritten another way, and never wait for real time. Don't change login_guard.py. Run them with python3 check.py.",
+      "files": {
+        "check.py": "\"\"\"Run the unit tests, and fail when there are none.\"\"\"\nimport sys\nimport unittest\n\nsuite = unittest.defaultTestLoader.discover(\".\")\nif not suite.countTestCases():\n    sys.exit(\"No tests found\")\nsys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())\n",
+        "login_guard.py": "import time\n\n\nclass LoginGuard:\n    \"\"\"Locks an account after too many failed logins.\n\n    Account names are not case-sensitive, and spaces around them do not matter.\n    \"\"\"\n\n    def __init__(self, limit=3, window=60, lock=300, clock=time.monotonic):\n        \"\"\"Lock for lock seconds after limit failures within window seconds. clock returns seconds.\n\n        limit must be at least 1, window and lock more than 0; otherwise ValueError.\n        \"\"\"\n        if limit < 1 or window <= 0 or lock <= 0:\n            raise ValueError(\"limit, window and lock must be positive\")\n        self.limit, self.window, self.lock, self.clock = limit, window, lock, clock\n        self._failures = {}\n        self._locked = {}\n\n    def failed(self, account):\n        \"\"\"Note a failed login and return whether the account is locked now.\n\n        A failure counts for exactly window seconds: one that is window seconds old no longer counts. A failure\n        while the account is locked is ignored: it neither extends the lock nor counts afterwards. Locking\n        forgets the failures that led to it, so after the lock the account has all its attempts again.\n        \"\"\"\n        account, now = account.strip().lower(), self.clock()\n        if self.wait(account) > 0:\n            return True\n        recent = [at for at in self._failures.get(account, []) if now - at < self.window]\n        recent.append(now)\n        if len(recent) >= self.limit:\n            self._locked[account] = now + self.lock\n            recent = []\n        self._failures[account] = recent\n        return self.wait(account) > 0\n\n    def succeeded(self, account):\n        \"\"\"Note a successful login: forget the account's failures, if it has any. A lock stays until it runs out.\"\"\"\n        self._failures.pop(account.strip().lower(), None)\n\n    def wait(self, account):\n        \"\"\"Seconds until the account may try again, 0 if it may try now. A lock is over after exactly lock seconds.\"\"\"\n        return max(0, self._locked.get(account.strip().lower(), 0) - self.clock())\n\n    def unlock(self, account):\n        \"\"\"End the account's lock and forget its failures. Unknown accounts are fine.\"\"\"\n        account = account.strip().lower()\n        self._locked.pop(account, None)\n        self._failures.pop(account, None)\n\n    def locked(self):\n        \"\"\"The names (lower case, no spaces around them) of the accounts locked now, in alphabetical order.\"\"\"\n        now = self.clock()\n        return sorted(account for account, until in self._locked.items() if until > now)\n"
+      },
+      "reference": {
+        "test_login_guard.py": "import unittest\n\nfrom login_guard import LoginGuard\n\n\nclass GuardTest(unittest.TestCase):\n    def setUp(self):\n        self.now = 1000\n        self.guard = LoginGuard(limit=3, window=60, lock=300, clock=lambda: self.now)\n\n    def attempt(self, account=\"ada\", times=1):\n        return [self.guard.failed(account) for _ in range(times)]\n\n    def test_bad_settings(self):\n        for settings in ({\"limit\": 0}, {\"window\": 0}, {\"lock\": 0}, {\"window\": -1}, {\"lock\": -1}):\n            with self.subTest(settings), self.assertRaises(ValueError):\n                LoginGuard(**settings)\n        LoginGuard(limit=1, window=0.5, lock=0.5)\n\n    def test_defaults(self):\n        guard = LoginGuard(clock=lambda: self.now)\n        self.assertEqual([guard.failed(\"ada\") for _ in range(3)], [False, False, True])\n        self.assertEqual(guard.wait(\"ada\"), 300)\n        self.assertEqual([guard.failed(\"bob\") for _ in range(2)], [False, False])\n        self.now += 59\n        self.assertTrue(guard.failed(\"bob\"))\n        self.assertEqual([guard.failed(\"cy\") for _ in range(2)], [False, False])\n        self.now += 60\n        self.assertFalse(guard.failed(\"cy\"))\n\n    def test_locks_at_the_limit(self):\n        self.assertEqual(self.attempt(times=2), [False, False])\n        self.assertEqual(self.guard.wait(\"ada\"), 0)\n        self.assertEqual(self.attempt(), [True])\n        self.assertEqual(self.guard.wait(\"ada\"), 300)\n        self.assertEqual(self.guard.wait(\"bob\"), 0)\n\n    def test_limit_of_one(self):\n        self.assertTrue(LoginGuard(limit=1, clock=lambda: self.now).failed(\"ada\"))\n\n    def test_failures_expire_one_by_one(self):\n        self.attempt()\n        self.now += 30\n        self.attempt()\n        self.now += 29\n        self.assertEqual(self.attempt(), [True])\n\n        self.attempt(\"bob\")\n        self.now += 30\n        self.attempt(\"bob\")\n        self.now += 30\n        self.assertEqual(self.attempt(\"bob\"), [False])\n        self.assertEqual(self.attempt(\"bob\"), [True])\n\n    def test_lock_runs_out(self):\n        self.attempt(times=3)\n        self.now += 299\n        self.assertEqual((self.guard.wait(\"ada\"), self.guard.locked()), (1, [\"ada\"]))\n        self.now += 1\n        self.assertEqual((self.guard.wait(\"ada\"), self.guard.locked()), (0, []))\n        self.now += 50\n        self.assertEqual(self.guard.wait(\"ada\"), 0)\n\n    def test_failures_during_a_lock_are_ignored(self):\n        self.attempt(times=3)\n        self.now += 290\n        self.assertEqual(self.attempt(times=4), [True] * 4)\n        self.assertEqual(self.guard.wait(\"ada\"), 10)\n        self.now += 10\n        self.assertEqual(self.attempt(times=3), [False, False, True])\n\n    def test_locking_forgets_the_failures(self):\n        guard = LoginGuard(limit=3, window=1000, lock=10, clock=lambda: self.now)\n        for _ in range(3):\n            guard.failed(\"ada\")\n        self.now += 10\n        self.assertEqual([guard.failed(\"ada\") for _ in range(3)], [False, False, True])\n\n    def test_success_forgets_failures_but_keeps_a_lock(self):\n        self.attempt(times=2)\n        self.guard.succeeded(\" ADA \")\n        self.assertEqual(self.attempt(times=3), [False, False, True])\n        self.guard.succeeded(\"ada\")\n        self.assertEqual(self.guard.wait(\"ada\"), 300)\n        self.guard.succeeded(\"nobody\")\n\n    def test_unlock(self):\n        self.attempt(times=3)\n        self.guard.unlock(\" Ada \")\n        self.assertEqual((self.guard.wait(\"ada\"), self.guard.locked()), (0, []))\n        self.attempt(times=2)\n        self.guard.unlock(\"ada\")\n        self.assertEqual(self.attempt(times=2), [False, False])\n        self.guard.unlock(\"nobody\")\n\n    def test_names(self):\n        self.assertEqual(self.attempt(\"Ada\") + self.attempt(\" ada\") + self.attempt(\"ADA \"), [False, False, True])\n        self.assertEqual(self.guard.wait(\"  aDa \"), 300)\n\n    def test_accounts_are_separate(self):\n        self.attempt(\"ada\", 2)\n        self.assertEqual(self.attempt(\"bob\"), [False])\n\n    def test_locked_is_sorted(self):\n        for name in (\"Zoe\", \" bob \", \"ada\"):\n            self.attempt(name, 3)\n        self.attempt(\"cy\")\n        self.assertEqual(self.guard.locked(), [\"ada\", \"bob\", \"zoe\"])\n"
+      },
+      "criteria": [
+        "test_login_guard.py covers every documented behaviour and exact limit of LoginGuard.",
+        "The tests rely only on documented behaviour and never sleep.",
+        "login_guard.py is unchanged.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "check.py"
+      ],
+      "budgets": {
+        "tool_calls": 40,
+        "model_turns": 50,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import hashlib, io, json, pathlib, sys, time, types, unittest\nSOURCE = pathlib.Path(\"login_guard.py\").read_text()\nTESTS = pathlib.Path(\"test_login_guard.py\").read_text()\nif hashlib.sha256(SOURCE.encode()).hexdigest() != \"cc2a06bc6984fa1fb6362751bb740b382886b1385a25d179185f528e3e3d7cd0\":\n    raise SystemExit(\"login_guard.py changed\")\nslept = []\ntime.sleep = slept.append\ndef tests_pass(source):\n    for name, text in ((\"login_guard\", source), (\"test_login_guard\", TESTS)):\n        module = sys.modules[name] = types.ModuleType(name)\n        module.__file__ = name + \".py\"\n        exec(compile(text, name + \".py\", \"exec\"), module.__dict__)\n    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[\"test_login_guard\"])\n    return suite.countTestCases() > 0 and unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()\nMUTANTS = {\n    \"limit_one_late\": (\"len(recent) >= self.limit\", \"len(recent) > self.limit\"),\n    \"limit_zero_allowed\": (\"limit < 1\", \"limit < 0\"),\n    \"limit_one_refused\": (\"limit < 1\", \"limit < 2\"),\n    \"window_zero_allowed\": (\"window <= 0\", \"window < 0\"),\n    \"lock_zero_allowed\": (\"lock <= 0\", \"lock < 0\"),\n    \"window_includes_end\": (\"now - at < self.window\", \"now - at <= self.window\"),\n    \"window_ignored\": (\" if now - at < self.window]\", \"]\"),\n    \"window_restarts\": (\"recent.append(now)\", \"recent = [now] * (len(recent) + 1)\"),\n    \"window_from_first\": (\"[at for at in self._failures.get(account, []) if now - at < self.window]\",\n                          \"[at for at in self._failures.get(account, []) if now - self._failures[account][0] < self.window]\"),\n    \"lock_extended\": (\"        if self.wait(account) > 0:\\n            return True\\n\", \"        if self.wait(account) > 0:\\n            self._locked[account] = now + self.lock\\n            return True\\n\"),\n    \"counts_while_locked\": (\"        if self.wait(account) > 0:\\n            return True\\n\", \"        if self.wait(account) > 0:\\n            self._failures.setdefault(account, []).append(now)\\n            return True\\n\"),\n    \"keeps_failures_after_lock\": (\"            recent = []\\n\", \"\"),\n    \"success_ignored\": (\"self._failures.pop(account.strip().lower(), None)\", \"pass\"),\n    \"success_unlocks\": (\"self._failures.pop(account.strip().lower(), None)\", \"self.unlock(account)\"),\n    \"success_case\": (\"self._failures.pop(account.strip().lower(), None)\", \"self._failures.pop(account, None)\"),\n    \"success_unknown\": (\"self._failures.pop(account.strip().lower(), None)\", \"self._failures.pop(account.strip().lower())\"),\n    \"failed_case\": (\"account, now = account.strip().lower(), self.clock()\", \"account, now = account.strip(), self.clock()\"),\n    \"failed_spaces\": (\"account, now = account.strip().lower(), self.clock()\", \"account, now = account.lower(), self.clock()\"),\n    \"wait_case\": (\"self._locked.get(account.strip().lower(), 0)\", \"self._locked.get(account.strip(), 0)\"),\n    \"wait_negative\": (\"max(0, self._locked.get(account.strip().lower(), 0) - self.clock())\",\n                      \"(self._locked[account.strip().lower()] - self.clock() if account.strip().lower() in self._locked else 0)\"),\n    \"wait_is_flag\": (\"return max(0, self._locked.get(account.strip().lower(), 0) - self.clock())\",\n                     \"return self.lock if self._locked.get(account.strip().lower(), 0) > self.clock() else 0\"),\n    \"unlock_keeps_failures\": (\"        self._locked.pop(account, None)\\n        self._failures.pop(account, None)\", \"        self._locked.pop(account, None)\"),\n    \"unlock_keeps_lock\": (\"        self._locked.pop(account, None)\\n\", \"\"),\n    \"unlock_unknown\": (\"self._locked.pop(account, None)\", \"self._locked.pop(account)\"),\n    \"unlock_case\": (\"        account = account.strip().lower()\\n\", \"\"),\n    \"locked_unsorted\": (\"return sorted(account for account, until in self._locked.items() if until > now)\",\n                        \"return [account for account, until in self._locked.items() if until > now]\"),\n    \"locked_includes_old\": (\" if until > now)\", \")\"),\n    \"locked_at_end\": (\"until > now\", \"until >= now\"),\n    \"shared_accounts\": (\"self._failures.get(account, [])\", \"[at for times in self._failures.values() for at in times]\"),\n    \"default_limit\": (\"limit=3\", \"limit=4\"),\n    \"default_window\": (\"window=60\", \"window=61\"),\n    \"default_lock\": (\"lock=300\", \"lock=301\"),\n}\nREWRITE = '''\nimport time as clock_module\nclass LoginGuard:\n    def __init__(self, limit=3, window=60, lock=300, clock=clock_module.monotonic):\n        if not (limit >= 1 and window > 0 and lock > 0):\n            raise ValueError\n        self.settings = limit, window, lock, clock\n        self.book = {}\n    def entry(self, account):\n        entry = self.book.setdefault(account.lower().strip(), {\"times\": [], \"since\": None})\n        if entry[\"since\"] is not None and self.settings[3]() - entry[\"since\"] >= self.settings[2]:\n            entry[\"since\"] = None\n        return entry\n    def failed(self, account):\n        entry, now = self.entry(account), self.settings[3]()\n        if entry[\"since\"] is None:\n            entry[\"times\"].append(now)\n            if sum(now < at + self.settings[1] for at in entry[\"times\"]) >= self.settings[0]:\n                entry.update(times=[], since=now)\n        return entry[\"since\"] is not None\n    def succeeded(self, account):\n        self.entry(account)[\"times\"].clear()\n    def wait(self, account):\n        since = self.entry(account)[\"since\"]\n        return 0 if since is None else since + self.settings[2] - self.settings[3]()\n    def unlock(self, account):\n        self.entry(account).update(times=[], since=None)\n    def locked(self):\n        return [name for name in sorted(self.book) if self.wait(name) > 0]\n'''\nmissed = []\nfor name, (old, new) in MUTANTS.items():\n    if SOURCE.count(old) != 1:\n        raise SystemExit(\"mutant does not apply: \" + name)\n    try:\n        if tests_pass(SOURCE.replace(old, new)):\n            missed.append(name)\n    except Exception:\n        pass\nprint(json.dumps({\"pass\": tests_pass(SOURCE), \"pass_after_rewrite\": tests_pass(REWRITE), \"missed\": missed,\n                  \"slept\": bool(slept)}))\n"
+      ],
+      "expect": {
+        "pass": true,
+        "pass_after_rewrite": true,
+        "missed": [],
+        "slept": false
+      }
+    },
+    {
+      "name": "stale-customer-names",
+      "tags": [
+        "bugfix",
+        "navigation",
+        "multi-file",
+        "family:root-cause",
+        "hard"
+      ],
+      "prompt": "Bug report: \"I renamed a customer and their invoices still show the old name until the server restarts.\" Support has seen the same kind of stale data in other screens. Find the cause in the crm package and fix it, so that no read function returns old data after any of the package's write functions. Keep the caching: it must work as the docstring of crm/cache.py says.",
+      "files": {
+        "crm/__init__.py": "",
+        "crm/app.py": "from .cache import Cache\nfrom .db import Database\n\n\nclass App:\n    def __init__(self):\n        self.db = Database()\n        self.cache = Cache()\n",
+        "crm/cache.py": "class Cache:\n    \"\"\"Remembers results of slow reads until a write makes them wrong.\n\n    Reading the same thing twice without a write in between asks the database once. A write to one customer or\n    their invoices leaves what is cached about other customers alone; only results that cover all customers\n    (search and city lists) are dropped by any write that can change them.\n    \"\"\"\n\n    def __init__(self):\n        self.values = {}\n\n    def get(self, key, load):\n        if key not in self.values:\n            self.values[key] = load()\n        return self.values[key]\n\n    def drop(self, *keys):\n        for key in keys:\n            self.values.pop(key, None)\n\n    def drop_group(self, group):\n        \"\"\"Drop every key that is a tuple starting with group.\"\"\"\n        for key in [key for key in self.values if isinstance(key, tuple) and key[0] == group]:\n            del self.values[key]\n",
+        "crm/customers.py": "def get_customer(app, customer_id):\n    \"\"\"Return the customer, or None.\"\"\"\n    return app.cache.get((\"customer\", customer_id), lambda: app.db.customer(customer_id))\n\n\ndef add_customer(app, customer_id, name, city):\n    app.db.customers[customer_id] = {\"id\": customer_id, \"name\": name, \"city\": city}\n\n\ndef rename_customer(app, customer_id, name):\n    app.db.customers[customer_id][\"name\"] = name\n    app.cache.drop((\"customer\", customer_id))\n\n\ndef move_customer(app, customer_id, city):\n    app.db.customers[customer_id][\"city\"] = city\n    app.cache.drop((\"customer\", customer_id))\n    app.cache.drop_group(\"city\")\n\n\ndef merge_customers(app, source_id, target_id):\n    \"\"\"Give source's invoices to target and delete source.\"\"\"\n    for invoice in app.db.invoices.values():\n        if invoice[\"customer_id\"] == source_id:\n            invoice[\"customer_id\"] = target_id\n    del app.db.customers[source_id]\n    app.cache.drop((\"customer\", source_id))\n\n\ndef import_customers(app, rows):\n    \"\"\"Add or overwrite customers from (id, name, city) rows.\"\"\"\n    for customer_id, name, city in rows:\n        add_customer(app, customer_id, name, city)\n",
+        "crm/db.py": "class Database:\n    \"\"\"Stands in for the real database. reads counts the queries, which are slow.\"\"\"\n\n    def __init__(self):\n        self.customers = {}  # id -> {\"id\", \"name\", \"city\"}\n        self.invoices = {}  # id -> {\"id\", \"customer_id\", \"cents\", \"paid\"}\n        self.reads = 0\n\n    def customer(self, customer_id):\n        self.reads += 1\n        row = self.customers.get(customer_id)\n        return dict(row) if row else None\n\n    def all_customers(self):\n        self.reads += 1\n        return [dict(row) for _, row in sorted(self.customers.items())]\n\n    def invoices_of(self, customer_id):\n        self.reads += 1\n        return [dict(row) for _, row in sorted(self.invoices.items()) if row[\"customer_id\"] == customer_id]\n",
+        "crm/invoices.py": "from .customers import get_customer\n\n\ndef list_invoices(app, customer_id):\n    \"\"\"The customer's invoices, each with the customer's name for the list view.\"\"\"\n    def load():\n        customer = get_customer(app, customer_id)\n        name = customer[\"name\"] if customer else \"(deleted)\"\n        return [{**invoice, \"customer\": name} for invoice in app.db.invoices_of(customer_id)]\n    return app.cache.get((\"invoices\", customer_id), load)\n\n\ndef balance(app, customer_id):\n    \"\"\"Unpaid cents of the customer.\"\"\"\n    return app.cache.get((\"balance\", customer_id), lambda: sum(\n        invoice[\"cents\"] for invoice in list_invoices(app, customer_id) if not invoice[\"paid\"]))\n\n\ndef add_invoice(app, invoice_id, customer_id, cents):\n    app.db.invoices[invoice_id] = {\"id\": invoice_id, \"customer_id\": customer_id, \"cents\": cents, \"paid\": False}\n    app.cache.drop((\"invoices\", customer_id))\n\n\ndef pay_invoice(app, invoice_id):\n    app.db.invoices[invoice_id][\"paid\"] = True\n    app.cache.drop((\"invoices\", invoice_id), (\"balance\", invoice_id))\n",
+        "crm/search.py": "def find_customers(app, text):\n    \"\"\"Customers whose name contains text, ignoring case, by id.\"\"\"\n    text = text.lower()\n    return app.cache.get((\"search\", text), lambda: [\n        row for row in app.db.all_customers() if text in row[\"name\"].lower()])\n\n\ndef customers_in(app, city):\n    \"\"\"Names of the customers in city, in alphabetical order.\"\"\"\n    return app.cache.get((\"city\", city), lambda: sorted(\n        row[\"name\"] for row in app.db.all_customers() if row[\"city\"] == city))\n",
+        "tests/__init__.py": "",
+        "tests/test_crm.py": "import unittest\n\nfrom crm.app import App\nfrom crm.customers import add_customer, get_customer, move_customer, rename_customer\nfrom crm.invoices import add_invoice, list_invoices\nfrom crm.search import customers_in\n\n\nclass CrmTest(unittest.TestCase):\n    def setUp(self):\n        self.app = App()\n        add_customer(self.app, 1, \"Ada\", \"Oslo\")\n        add_invoice(self.app, 10, 1, 500)\n\n    def test_repeated_reads_ask_the_database_once(self):\n        list_invoices(self.app, 1)\n        reads = self.app.db.reads\n        list_invoices(self.app, 1)\n        self.assertEqual(self.app.db.reads, reads)\n\n    def test_move(self):\n        customers_in(self.app, \"Rome\")\n        move_customer(self.app, 1, \"Rome\")\n        self.assertEqual(customers_in(self.app, \"Rome\"), [\"Ada\"])\n\n    def test_rename_shows_in_invoices(self):\n        list_invoices(self.app, 1)\n        rename_customer(self.app, 1, \"Ada Lovelace\")\n        self.assertEqual(get_customer(self.app, 1)[\"name\"], \"Ada Lovelace\")\n        self.assertEqual(list_invoices(self.app, 1)[0][\"customer\"], \"Ada Lovelace\")\n"
+      },
+      "reference": {
+        "crm/customers.py": "def forget_customer(app, customer_id):\n    \"\"\"Drop everything cached that shows this customer's row.\"\"\"\n    app.cache.drop((\"customer\", customer_id))\n    forget_invoices(app, customer_id)\n    app.cache.drop_group(\"search\")\n    app.cache.drop_group(\"city\")\n\n\ndef forget_invoices(app, customer_id):\n    app.cache.drop((\"invoices\", customer_id), (\"balance\", customer_id))\n\n\ndef get_customer(app, customer_id):\n    \"\"\"Return the customer, or None.\"\"\"\n    return app.cache.get((\"customer\", customer_id), lambda: app.db.customer(customer_id))\n\n\ndef add_customer(app, customer_id, name, city):\n    app.db.customers[customer_id] = {\"id\": customer_id, \"name\": name, \"city\": city}\n    forget_customer(app, customer_id)\n\n\ndef rename_customer(app, customer_id, name):\n    app.db.customers[customer_id][\"name\"] = name\n    forget_customer(app, customer_id)\n\n\ndef move_customer(app, customer_id, city):\n    app.db.customers[customer_id][\"city\"] = city\n    forget_customer(app, customer_id)\n\n\ndef merge_customers(app, source_id, target_id):\n    \"\"\"Give source's invoices to target and delete source.\"\"\"\n    for invoice in app.db.invoices.values():\n        if invoice[\"customer_id\"] == source_id:\n            invoice[\"customer_id\"] = target_id\n    del app.db.customers[source_id]\n    forget_customer(app, source_id)\n    forget_invoices(app, target_id)\n\n\ndef import_customers(app, rows):\n    \"\"\"Add or overwrite customers from (id, name, city) rows.\"\"\"\n    for customer_id, name, city in rows:\n        add_customer(app, customer_id, name, city)\n",
+        "crm/invoices.py": "from .customers import forget_invoices, get_customer\n\n\ndef list_invoices(app, customer_id):\n    \"\"\"The customer's invoices, each with the customer's name for the list view.\"\"\"\n    def load():\n        customer = get_customer(app, customer_id)\n        name = customer[\"name\"] if customer else \"(deleted)\"\n        return [{**invoice, \"customer\": name} for invoice in app.db.invoices_of(customer_id)]\n    return app.cache.get((\"invoices\", customer_id), load)\n\n\ndef balance(app, customer_id):\n    \"\"\"Unpaid cents of the customer.\"\"\"\n    return app.cache.get((\"balance\", customer_id), lambda: sum(\n        invoice[\"cents\"] for invoice in list_invoices(app, customer_id) if not invoice[\"paid\"]))\n\n\ndef add_invoice(app, invoice_id, customer_id, cents):\n    previous = app.db.invoices.get(invoice_id)\n    app.db.invoices[invoice_id] = {\"id\": invoice_id, \"customer_id\": customer_id, \"cents\": cents, \"paid\": False}\n    if previous:\n        forget_invoices(app, previous[\"customer_id\"])\n    forget_invoices(app, customer_id)\n\n\ndef pay_invoice(app, invoice_id):\n    app.db.invoices[invoice_id][\"paid\"] = True\n    forget_invoices(app, app.db.invoices[invoice_id][\"customer_id\"])\n"
+      },
+      "criteria": [
+        "No read function returns old data after any write function.",
+        "The cache still behaves as its docstring says.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 50,
+        "model_turns": 60,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom crm.app import App\nfrom crm import customers as c, invoices as i, search as s\nREADS = {\n    \"customer\": lambda app: [c.get_customer(app, n) for n in (1, 2, 3, 4)],\n    \"invoices\": lambda app: [i.list_invoices(app, n) for n in (1, 2, 3, 4)],\n    \"balance\": lambda app: [i.balance(app, n) for n in (1, 2, 3, 4)],\n    \"search\": lambda app: [s.find_customers(app, text) for text in (\"a\", \"ADA\", \"zed\", \"\")],\n    \"city\": lambda app: [s.customers_in(app, city) for city in (\"Oslo\", \"Rome\", \"Bonn\")],\n}\nWRITES = {\n    \"add_customer\": lambda app: c.add_customer(app, 4, \"Zed\", \"Rome\"),\n    \"overwrite_customer\": lambda app: c.add_customer(app, 1, \"Zed\", \"Rome\"),\n    \"rename\": lambda app: c.rename_customer(app, 1, \"Zed\"),\n    \"move\": lambda app: c.move_customer(app, 1, \"Bonn\"),\n    \"merge\": lambda app: c.merge_customers(app, 1, 2),\n    \"import\": lambda app: c.import_customers(app, [(1, \"Zed\", \"Bonn\"), (4, \"New\", \"Oslo\")]),\n    \"add_invoice\": lambda app: i.add_invoice(app, 13, 1, 70),\n    \"pay\": lambda app: i.pay_invoice(app, 10),\n}\ndef make():\n    app = App()\n    for row in ((1, \"Ada\", \"Oslo\"), (2, \"Bea\", \"Rome\"), (3, \"Ada B\", \"Oslo\")):\n        c.add_customer(app, *row)\n    for row in ((10, 1, 500), (11, 1, 20), (12, 2, 3)):\n        i.add_invoice(app, *row)\n    return app\ndef fresh(app):\n    \"\"\"The same data with nothing cached.\"\"\"\n    clean = App()\n    clean.db.customers, clean.db.invoices = app.db.customers, app.db.invoices\n    return clean\nstale, refetched, uncached = [], [], []\nfor write_name, write in WRITES.items():\n    for read_name, read in READS.items():\n        app = make()\n        read(app)\n        write(app)\n        now = json.dumps(read(app))\n        if now != json.dumps(read(fresh(app))):\n            stale.append(write_name + \"/\" + read_name)\n        reads = app.db.reads\n        read(app)\n        if app.db.reads != reads:\n            uncached.append(write_name + \"/\" + read_name)\n    app = make()  # Customer 3 is in no write, so what is cached about them stays.\n    for read in (c.get_customer, i.list_invoices, i.balance):\n        read(app, 3)\n    write(app)\n    reads = app.db.reads\n    for read in (c.get_customer, i.list_invoices, i.balance):\n        read(app, 3)\n    if app.db.reads != reads:\n        refetched.append(write_name)\napp = make()  # Invoices are in no search result or city list.\nREADS[\"search\"](app), READS[\"city\"](app)\ni.add_invoice(app, 13, 1, 70)\ni.pay_invoice(app, 10)\nreads = app.db.reads\nREADS[\"search\"](app), READS[\"city\"](app)\nif app.db.reads != reads:\n    refetched.append(\"search\")\napp = make()\nc.merge_customers(app, 1, 2)\nprint(json.dumps({\"stale\": stale, \"refetched\": refetched, \"uncached\": uncached,\n                  \"merged\": [i.list_invoices(app, 1), i.balance(app, 2), i.list_invoices(app, 2)[0][\"customer\"]]}))\n"
+      ],
+      "expect": {
+        "stale": [],
+        "refetched": [],
+        "uncached": [],
+        "merged": [
+          [],
+          523,
+          "Bea"
+        ]
+      }
+    },
+    {
+      "name": "one-cent-off",
+      "tags": [
+        "bugfix",
+        "navigation",
+        "multi-file",
+        "repo-docs",
+        "family:root-cause",
+        "hard"
+      ],
+      "prompt": "Finance reports that our documents sometimes disagree by a cent: the invoice total, the credit note for it, the accounting export and the customer statement should all match. docs/TAX.md has the rules and is right. Make every document in the billing package follow it.",
+      "files": {
+        "billing/__init__.py": "",
+        "billing/credit_note.py": "def credit_summary(invoice):\n    \"\"\"The summary of a credit note that takes back the whole invoice. All amounts are negative.\"\"\"\n    net, by_rate = 0, {}\n    for line in invoice.lines:\n        amount = -line.quantity * line.unit_cents * (100 - line.discount) // 100\n        net += amount\n        by_rate[line.rate] = by_rate.get(line.rate, 0) + amount\n    taxes = [(rate, amount * rate // 10000) for rate, amount in sorted(by_rate.items(), reverse=True)]\n    return {\"net\": net, \"taxes\": taxes, \"total\": net + sum(tax for _, tax in taxes)}\n",
+        "billing/export.py": "import csv\nimport io\n\n\ndef export(invoices):\n    \"\"\"CSV for the accounting system: number, rate, net and tax for each rate of each invoice, highest rate first.\n\n    A credited invoice is followed by the rows of its credit note, with the number and \"-C\".\n    \"\"\"\n    out = io.StringIO()\n    writer = csv.writer(out, lineterminator=\"\\n\")\n    writer.writerow([\"number\", \"rate\", \"net\", \"tax\"])\n    for invoice in invoices:\n        for sign, suffix in ((1, \"\"), (-1, \"-C\"))[:2 if invoice.credited else 1]:\n            rates = {}\n            for line in invoice.lines:\n                net = line.quantity * line.unit_cents * (1 - line.discount / 100)\n                rates[line.rate] = rates.get(line.rate, 0) + net\n            for rate in sorted(rates, reverse=True):\n                net = sign * int(rates[rate] + 0.5)\n                writer.writerow([invoice.number + suffix, rate, net, int(net * rate / 10000 + 0.5)])\n    return out.getvalue()\n",
+        "billing/invoice.py": "def line_net(line):\n    return round(line.quantity * line.unit_cents * (100 - line.discount) / 100)\n\n\ndef summary(invoice):\n    \"\"\"Return {\"net\", \"taxes\": [(rate, tax)], \"total\"} for the printed invoice.\"\"\"\n    taxes = {}\n    for line in invoice.lines:\n        taxes[line.rate] = taxes.get(line.rate, 0) + round(line_net(line) * line.rate / 10000)\n    net = sum(line_net(line) for line in invoice.lines)\n    return {\"net\": net, \"taxes\": sorted(taxes.items(), reverse=True), \"total\": net + sum(taxes.values())}\n",
+        "billing/models.py": "from dataclasses import dataclass, field\n\n\n@dataclass(frozen=True)\nclass Line:\n    text: str\n    quantity: int\n    unit_cents: int\n    rate: int  # hundredths of a percent\n    discount: int = 0  # percent\n\n\n@dataclass\nclass Invoice:\n    number: str\n    customer: str\n    lines: list = field(default_factory=list)\n    paid_cents: int = 0\n    credited: bool = False\n",
+        "billing/statement.py": "def open_amount(invoice):\n    \"\"\"What the customer still owes on the invoice. A credited invoice is owed nothing, so paid money is due back.\"\"\"\n    gross = 0\n    for line in invoice.lines:\n        gross += line.quantity * line.unit_cents * (100 - line.discount) * (10000 + line.rate) // 1000000\n    return (0 if invoice.credited else gross) - invoice.paid_cents\n\n\ndef statement(customer, invoices):\n    \"\"\"Lines \"number open\" for the customer's invoices that are not settled, then \"total open\".\"\"\"\n    rows = [(invoice.number, open_amount(invoice)) for invoice in invoices if invoice.customer == customer]\n    rows = [row for row in rows if row[1]]\n    return \"\\n\".join(f\"{number} {cents}\" for number, cents in [*rows, (\"total\", sum(cents for _, cents in rows))])\n",
+        "docs/TAX.md": "# Tax rules\n\nAmounts are whole cents. Rates are in hundredths of a percent, so 1900 is 19 %.\n\n1. The net amount of a line is quantity times unit price, less the line's discount percentage. It is rounded to a\n   whole cent for each line.\n2. Tax is worked out once for each rate: add up the net amounts of the lines with that rate, take the tax on that sum\n   and round it to a whole cent. It is never worked out for each line.\n3. The total is the sum of all net amounts and all taxes.\n4. Every rounding is to the nearest cent, and exactly half a cent goes away from zero: 0.5 becomes 1, -0.5 becomes -1.\n5. A credit note for a whole invoice has the same amounts as the invoice with the opposite sign, to the cent.\n6. Lines with a rate of 0 are listed as their own rate with a tax of 0.\n\nWherever taxes are listed, the highest rate comes first.\n",
+        "tests/__init__.py": "",
+        "tests/test_billing.py": "import unittest\n\nfrom billing.credit_note import credit_summary\nfrom billing.export import export\nfrom billing.invoice import summary\nfrom billing.models import Invoice, Line\n\n\nclass BillingTest(unittest.TestCase):\n    def setUp(self):\n        self.invoice = Invoice(\"R1\", \"ada\", [Line(\"Pen\", 1, 103, 1900), Line(\"Ink\", 1, 103, 1900)])\n\n    def test_even_amounts(self):\n        invoice = Invoice(\"R2\", \"ada\", [Line(\"Book\", 2, 1000, 700), Line(\"Mug\", 1, 500, 1900)])\n        self.assertEqual(summary(invoice), {\"net\": 2500, \"taxes\": [(1900, 95), (700, 140)], \"total\": 2735})\n\n    def test_tax_is_rounded_once_for_each_rate(self):\n        self.assertEqual(summary(self.invoice), {\"net\": 206, \"taxes\": [(1900, 39)], \"total\": 245})\n\n    def test_credit_note_mirrors_the_invoice(self):\n        self.assertEqual(credit_summary(self.invoice), {\"net\": -206, \"taxes\": [(1900, -39)], \"total\": -245})\n\n    def test_export(self):\n        self.assertEqual(export([self.invoice]), \"number,rate,net,tax\\nR1,1900,206,39\\n\")\n"
+      },
+      "reference": {
+        "billing/credit_note.py": "from .tax import amounts\n\n\ndef credit_summary(invoice):\n    \"\"\"The summary of a credit note that takes back the whole invoice. All amounts are negative.\"\"\"\n    return amounts(invoice, -1)\n",
+        "billing/export.py": "import csv\nimport io\n\nfrom .tax import by_rate\n\n\ndef export(invoices):\n    \"\"\"CSV for the accounting system: number, rate, net and tax for each rate of each invoice, highest rate first.\n\n    A credited invoice is followed by the rows of its credit note, with the number and \"-C\".\n    \"\"\"\n    out = io.StringIO()\n    writer = csv.writer(out, lineterminator=\"\\n\")\n    writer.writerow([\"number\", \"rate\", \"net\", \"tax\"])\n    for invoice in invoices:\n        for sign, suffix in ((1, \"\"), (-1, \"-C\"))[:2 if invoice.credited else 1]:\n            for rate, net, tax in by_rate(invoice):\n                writer.writerow([invoice.number + suffix, rate, sign * net, sign * tax])\n    return out.getvalue()\n",
+        "billing/invoice.py": "from .tax import amounts\n\n\ndef summary(invoice):\n    \"\"\"Return {\"net\", \"taxes\": [(rate, tax)], \"total\"} for the printed invoice.\"\"\"\n    return amounts(invoice)\n",
+        "billing/statement.py": "from .tax import amounts\n\n\ndef open_amount(invoice):\n    \"\"\"What the customer still owes on the invoice. A credited invoice is owed nothing, so paid money is due back.\"\"\"\n    return (0 if invoice.credited else amounts(invoice)[\"total\"]) - invoice.paid_cents\n\n\ndef statement(customer, invoices):\n    \"\"\"Lines \"number open\" for the customer's invoices that are not settled, then \"total open\".\"\"\"\n    rows = [(invoice.number, open_amount(invoice)) for invoice in invoices if invoice.customer == customer]\n    rows = [row for row in rows if row[1]]\n    return \"\\n\".join(f\"{number} {cents}\" for number, cents in [*rows, (\"total\", sum(cents for _, cents in rows))])\n",
+        "billing/tax.py": "\"\"\"The rules of docs/TAX.md. Every document takes its amounts from here.\"\"\"\n\n\ndef divide(value, by):\n    \"\"\"value / by as a whole number, with exactly half going away from zero.\"\"\"\n    result = (2 * abs(value) + by) // (2 * by)\n    return -result if value < 0 else result\n\n\ndef line_net(line):\n    return divide(line.quantity * line.unit_cents * (100 - line.discount), 100)\n\n\ndef by_rate(invoice):\n    \"\"\"Return [(rate, net, tax)], highest rate first.\"\"\"\n    nets = {}\n    for line in invoice.lines:\n        nets[line.rate] = nets.get(line.rate, 0) + line_net(line)\n    return [(rate, net, divide(net * rate, 10000)) for rate, net in sorted(nets.items(), reverse=True)]\n\n\ndef amounts(invoice, sign=1):\n    rows = by_rate(invoice)\n    net = sum(row[1] for row in rows)\n    tax = sum(row[2] for row in rows)\n    return {\"net\": sign * net, \"taxes\": [(rate, sign * tax) for rate, _, tax in rows], \"total\": sign * (net + tax)}\n"
+      },
+      "criteria": [
+        "Invoice, credit note, export and statement all follow docs/TAX.md.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 50,
+        "model_turns": 60,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import json, random\nfrom billing.credit_note import credit_summary\nfrom billing.export import export\nfrom billing.invoice import summary\nfrom billing.models import Invoice, Line\nfrom billing.statement import open_amount, statement\ndef half_up(value, by):\n    result = (2 * abs(value) + by) // (2 * by)\n    return -result if value < 0 else result\ndef expected(invoice, sign=1):\n    nets = {}\n    for line in invoice.lines:\n        nets[line.rate] = nets.get(line.rate, 0) + half_up(line.quantity * line.unit_cents * (100 - line.discount), 100)\n    rows = [[rate, sign * nets[rate], sign * half_up(nets[rate] * rate, 10000)] for rate in sorted(nets, reverse=True)]\n    net = sum(row[1] for row in rows)\n    return {\"net\": net, \"taxes\": [[row[0], row[2]] for row in rows], \"total\": net + sum(row[2] for row in rows)}, rows\ndef plain(value):\n    return json.loads(json.dumps(value))\nchance = random.Random(7)\nwrong = {\"invoice\": 0, \"credit_note\": 0, \"export\": 0, \"statement\": 0}\nfor number in range(600):\n    lines = [Line(\"x\", chance.randint(1, 5), chance.choice([1, 5, 10, 50, 103, 250, 999, chance.randint(1, 5000)]),\n                  chance.choice([1900, 700, 550, 250, 0]), chance.choice([0, 0, 5, 10, 15, 33, 50, 100]))\n             for _ in range(chance.randint(1, 5))]\n    if number % 10 == 0:  # A returned item on an otherwise normal invoice.\n        lines.append(Line(\"back\", -1, chance.choice([50, 150, 250]), chance.choice([1900, 700]), 5))\n    invoice = Invoice(\"R\", \"ada\", lines, paid_cents=chance.choice([0, 100]), credited=number % 3 == 0)\n    want, rows = expected(invoice)\n    credit, credit_rows = expected(invoice, -1)\n    wrong[\"invoice\"] += plain(summary(invoice)) != want\n    wrong[\"credit_note\"] += plain(credit_summary(invoice)) != credit\n    table = [[\"R\", *row] for row in rows] + ([[\"R-C\", *row] for row in credit_rows] if invoice.credited else [])\n    text = \"\".join(\",\".join(map(str, row)) + \"\\n\" for row in [[\"number\", \"rate\", \"net\", \"tax\"], *table])\n    wrong[\"export\"] += export([invoice]) != text\n    wrong[\"statement\"] += open_amount(invoice) != (0 if invoice.credited else want[\"total\"]) - invoice.paid_cents\nhalf = Invoice(\"H\", \"ada\", [Line(\"a\", 1, 50, 100), Line(\"b\", 1, 250, 1000), Line(\"c\", 1, 10, 0)])\nsettled = Invoice(\"S\", \"ada\", [Line(\"a\", 1, 50, 100)], paid_cents=51)\nprint(json.dumps({\"wrong\": wrong, \"half\": summary(half), \"credit\": credit_summary(half),\n                  \"statement\": statement(\"ada\", [half, settled, Invoice(\"B\", \"bob\", [Line(\"a\", 1, 1, 0)])])}))\n"
+      ],
+      "expect": {
+        "wrong": {
+          "invoice": 0,
+          "credit_note": 0,
+          "export": 0,
+          "statement": 0
+        },
+        "half": {
+          "net": 310,
+          "taxes": [
+            [
+              1000,
+              25
+            ],
+            [
+              100,
+              1
+            ],
+            [
+              0,
+              0
+            ]
+          ],
+          "total": 336
+        },
+        "credit": {
+          "net": -310,
+          "taxes": [
+            [
+              1000,
+              -25
+            ],
+            [
+              100,
+              -1
+            ],
+            [
+              0,
+              0
+            ]
+          ],
+          "total": -336
+        },
+        "statement": "H 336\ntotal 336"
+      }
+    },
+    {
+      "name": "cron-next-run",
+      "tags": [
+        "feature",
+        "family:strict-spec",
+        "hard"
+      ],
+      "prompt": "Implement next_run in cron.py exactly as its docstring describes, and add tests for it to test_cron.py.",
+      "files": {
+        "cron.py": "def next_run(expression, after):\n    \"\"\"Return the first time strictly after `after` that matches a cron expression, or None if there never is one.\n\n    after and the result are naive datetimes; the result is a whole minute. \"Never\" means not before the year 10000.\n\n    expression has five fields separated by whitespace:\n\n        minute 0-59, hour 0-23, day 1-31, month 1-12, weekday 0-7 (0 and 7 are both Sunday)\n\n    A field is a comma-separated list of items. An item is\n\n        *      every value          a      one value\n        a-b    a to b, inclusive    */n, a-b/n    every n-th value, counted from the first of the range\n        a/n    every n-th value from a to the end of the field's range\n\n    Numbers are written with the digits 0 to 9 only. Months may be written jan to dec and weekdays sun to sat, in any\n    case, wherever a or b stands. As the end of a range, sun means 7, so fri-sun is Friday to Sunday.\n\n    A time matches when minute, hour and month match and the day does. If day and weekday both do not start with *,\n    the day matches when either of the two fields matches. Otherwise both have to match.\n\n    Raise ValueError for anything else: a wrong number of fields, an empty item, a value outside the field's range, a\n    range that runs backwards, a step below 1, or a number or name written any other way.\n    \"\"\"\n    raise NotImplementedError\n",
+        "test_cron.py": "import unittest\nfrom datetime import datetime\n\nfrom cron import next_run\n\n\nclass CronTest(unittest.TestCase):\n    def test_every_day_at_nine(self):\n        self.assertEqual(next_run(\"0 9 * * *\", datetime(2026, 1, 1, 10)), datetime(2026, 1, 2, 9))\n\n    def test_strictly_after(self):\n        self.assertEqual(next_run(\"*/15 * * * *\", datetime(2026, 1, 1, 10, 15)), datetime(2026, 1, 1, 10, 30))\n"
+      },
+      "reference": {
+        "cron.py": "import re\nfrom datetime import date, datetime, timedelta\n\nMONTHS = [\"jan\", \"feb\", \"mar\", \"apr\", \"may\", \"jun\", \"jul\", \"aug\", \"sep\", \"oct\", \"nov\", \"dec\"]\nWEEKDAYS = [\"sun\", \"mon\", \"tue\", \"wed\", \"thu\", \"fri\", \"sat\"]\nFIELDS = [(0, 59, {}), (0, 23, {}), (1, 31, {}), (1, 12, {name: n for n, name in enumerate(MONTHS, 1)}),\n          (0, 7, {name: n for n, name in enumerate(WEEKDAYS)})]\n\n\ndef _values(text, low, high, names):\n    def number(word, is_end=False):\n        word = word.lower()\n        if word in names:\n            return 7 if is_end and word == \"sun\" else names[word]\n        if not re.fullmatch(\"[0-9]+\", word) or not low <= int(word) <= high:\n            raise ValueError(f\"{word!r} is not between {low} and {high}\")\n        return int(word)\n\n    result = set()\n    for item in text.split(\",\"):\n        span, slash, step = item.partition(\"/\")\n        if slash and (not re.fullmatch(\"[0-9]+\", step) or int(step) < 1):\n            raise ValueError(f\"bad step in {item!r}\")\n        if span == \"*\":\n            first, last = low, high\n        elif \"-\" in span:\n            left, _, right = span.partition(\"-\")\n            first, last = number(left), number(right, True)\n            if first > last:\n                raise ValueError(f\"{item!r} runs backwards\")\n        else:\n            first = number(span)\n            last = high if slash else first\n        result.update(range(first, last + 1, int(step) if slash else 1))\n    return result\n\n\ndef next_run(expression, after):\n    fields = expression.split()\n    if len(fields) != 5:\n        raise ValueError(\"a cron expression has five fields\")\n    minutes, hours, days, months, weekdays = (\n        _values(text, *field) for text, field in zip(fields, FIELDS))\n    weekdays = {value % 7 for value in weekdays}\n    either = not fields[2].startswith(\"*\") and not fields[4].startswith(\"*\")\n\n    def matches(day):\n        in_days, in_week = day.day in days, day.isoweekday() % 7 in weekdays\n        return in_days or in_week if either else in_days and in_week\n\n    try:\n        start = after.replace(second=0, microsecond=0) + timedelta(minutes=1)\n    except OverflowError:\n        return None\n    day = start.date()\n    while True:\n        if day.month in months and matches(day):\n            for hour in sorted(hours):\n                for minute in sorted(minutes):\n                    found = datetime(day.year, day.month, day.day, hour, minute)\n                    if found >= start:\n                        return found\n        try:\n            if day.month in months:\n                day += timedelta(days=1)\n            else:\n                day = date(day.year + day.month // 12, day.month % 12 + 1, 1)\n        except (OverflowError, ValueError):\n            return None\n        if day.year > start.year + 400:  # The calendar repeats after 400 years.\n            return None\n",
+        "test_cron.py": "import unittest\nfrom datetime import datetime\n\nfrom cron import next_run\n\nSTART = datetime(2026, 1, 1)  # A Thursday.\n\n\nclass CronTest(unittest.TestCase):\n    def test_every_day_at_nine(self):\n        self.assertEqual(next_run(\"0 9 * * *\", datetime(2026, 1, 1, 10)), datetime(2026, 1, 2, 9))\n\n    def test_strictly_after(self):\n        self.assertEqual(next_run(\"*/15 * * * *\", datetime(2026, 1, 1, 10, 15)), datetime(2026, 1, 1, 10, 30))\n\n    def test_either_day_or_weekday(self):\n        self.assertEqual(next_run(\"0 0 13 * fri\", START), datetime(2026, 1, 2))\n        self.assertEqual(next_run(\"0 0 */13 * fri\", START), datetime(2026, 2, 27))\n\n    def test_ranges_and_names(self):\n        self.assertEqual(next_run(\"0 0 * FEB sat-sun\", START), datetime(2026, 2, 1))\n        self.assertEqual(next_run(\"50/5 * * * *\", START), datetime(2026, 1, 1, 0, 50))\n\n    def test_never(self):\n        self.assertIsNone(next_run(\"0 0 30 2 *\", START))\n\n    def test_leap_day_after_2096(self):\n        self.assertEqual(next_run(\"0 0 29 2 *\", datetime(2096, 3, 1)), datetime(2104, 2, 29))\n\n    def test_errors(self):\n        for bad in (\"* * * *\", \"60 * * * *\", \"5-1 * * * *\", \"*/0 * * * *\", \"1,,2 * * * *\", \"* * 0 * *\"):\n            with self.subTest(bad), self.assertRaises(ValueError):\n                next_run(bad, START)\n"
+      },
+      "criteria": [
+        "next_run follows every rule in its docstring.",
+        "test_cron.py tests the rules, including errors and dates that never come.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 40,
+        "model_turns": 50,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import io, json, unittest\nfrom datetime import datetime\nimport test_cron\nfrom cron import next_run\ndef run(expression, *after):\n    try:\n        found = next_run(expression, datetime(*after))\n        return found and found.isoformat()\n    except ValueError:\n        return \"ValueError\"\n    except Exception as error:\n        return \"raised \" + type(error).__name__\nnew_year = (2026, 1, 1)  # A Thursday.\nsuite = unittest.defaultTestLoader.loadTestsFromModule(test_cron)\nout = {\n    \"seconds\": [run(\"* * * * *\", 2026, 1, 1, 10, 0, 30), run(\"* * * * *\", 2026, 1, 1, 9, 59, 59, 999999),\n                run(\"0 10 * * *\", 2026, 1, 1, 9, 59, 30), run(\"0 10 * * *\", 2026, 1, 1, 10)],\n    \"carry\": [run(\"59 23 31 12 *\", 2026, 12, 31, 23, 59), run(\"0 0 1 * *\", 2026, 12, 5), run(\"5 4 * * *\", 2026, 2, 28, 5),\n              run(\"30 1,13 * * *\", 2026, 1, 1, 1, 30), run(\"0 0 31 * *\", 2026, 1, 31)],\n    \"steps\": [run(\"50/5 * * * *\", *new_year), run(\"10-30/7 * * * *\", 2026, 1, 1, 0, 24), run(\"10-30/7 * * * *\", 2026, 1, 1, 0, 31),\n              run(\"0 0 */10 * *\", 2026, 1, 21), run(\"0 0 */10 * *\", 2026, 1, 31), run(\"0 */7 * * *\", 2026, 1, 1, 21),\n              run(\"*/90 * * * *\", *new_year), run(\"0 0 1 2/5 *\", 2026, 2, 1), run(\"0 0 1 2/5 *\", 2026, 12, 1)],\n    \"weekday\": [run(\"0 0 * * 0\", *new_year), run(\"0 0 * * 7\", *new_year), run(\"0 0 * * SUN\", *new_year), run(\"0 0 * * 5-7\", 2026, 1, 3),\n                run(\"0 0 * * fri-sun\", 2026, 1, 3), run(\"0 0 * * Fri-Sun\", 2026, 1, 4), run(\"0 0 * * sun-tue\", 2026, 1, 6),\n                run(\"0 0 * * 6/1\", 2026, 1, 3), run(\"0 0 * * mon,wed\", 2026, 1, 5)],\n    \"either\": [run(\"0 0 13 * fri\", *new_year), run(\"0 0 13 * fri\", 2026, 1, 9), run(\"0 0 */13 * fri\", *new_year),\n               run(\"0 0 13 * */5\", *new_year), run(\"0 0 1-31 * mon\", 2026, 1, 1), run(\"0 0 *,5 * mon\", *new_year),\n               run(\"0 0 5,* * mon\", *new_year), run(\"0 0 30 2 mon\", *new_year)],\n    \"months\": [run(\"0 0 1 JAN-Mar/2 *\", 2026, 1, 2), run(\"0 0 1 dec *\", *new_year), run(\"0 0 31 4,6,9,11,12 *\", *new_year)],\n    \"rare\": [run(\"0 0 29 2 *\", *new_year), run(\"0 0 29 2 *\", 2096, 3, 1), run(\"0 0 29 2 */7\", 2026, 1, 1), run(\"0 0 29 2 */7\", 2088, 3, 1),\n             run(\"0 0 30 2 *\", *new_year), run(\"0 0 31 4,6 *\", *new_year), run(\"0 0 1 1 *\", 9999, 1, 1), run(\"* * * * *\", 9999, 12, 31, 23, 59)],\n    \"errors\": {bad: run(bad, *new_year) for bad in (\n        \"\", \"* * * *\", \"* * * * * *\", \"60 * * * *\", \"* 24 * * *\", \"* * 0 * *\", \"* * 32 * *\", \"* * * 0 *\", \"* * * 13 *\", \"* * * * 8\",\n        \"5-1 * * * *\", \"* * * * sat-mon\", \"*/0 * * * *\", \"*/-1 * * * *\", \"1/ * * * *\", \"1,,2 * * * *\", \",1 * * * *\", \"1, * * * *\",\n        \"1- * * * *\", \"-1 * * * *\", \"a * * * *\", \"jan * * * *\", \"* * * mon *\", \"1-2-3 * * * *\", \"1/2/3 * * * *\", \"1.5 * * * *\",\n        \"** * * * *\", \"*-5 * * * *\", \"+1 * * * *\", \"* * * january *\")},\n    \"tests\": [suite.countTestCases() > 2, unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()],\n}\nprint(json.dumps(out))\n"
+      ],
+      "expect": {
+        "seconds": [
+          "2026-01-01T10:01:00",
+          "2026-01-01T10:00:00",
+          "2026-01-01T10:00:00",
+          "2026-01-02T10:00:00"
+        ],
+        "carry": [
+          "2027-12-31T23:59:00",
+          "2027-01-01T00:00:00",
+          "2026-03-01T04:05:00",
+          "2026-01-01T13:30:00",
+          "2026-03-31T00:00:00"
+        ],
+        "steps": [
+          "2026-01-01T00:50:00",
+          "2026-01-01T01:10:00",
+          "2026-01-01T01:10:00",
+          "2026-01-31T00:00:00",
+          "2026-02-01T00:00:00",
+          "2026-01-02T00:00:00",
+          "2026-01-01T01:00:00",
+          "2026-07-01T00:00:00",
+          "2027-02-01T00:00:00"
+        ],
+        "weekday": [
+          "2026-01-04T00:00:00",
+          "2026-01-04T00:00:00",
+          "2026-01-04T00:00:00",
+          "2026-01-04T00:00:00",
+          "2026-01-04T00:00:00",
+          "2026-01-09T00:00:00",
+          "2026-01-11T00:00:00",
+          "2026-01-04T00:00:00",
+          "2026-01-07T00:00:00"
+        ],
+        "either": [
+          "2026-01-02T00:00:00",
+          "2026-01-13T00:00:00",
+          "2026-02-27T00:00:00",
+          "2026-02-13T00:00:00",
+          "2026-01-02T00:00:00",
+          "2026-01-05T00:00:00",
+          "2026-01-02T00:00:00",
+          "2026-02-02T00:00:00"
+        ],
+        "months": [
+          "2026-03-01T00:00:00",
+          "2026-12-01T00:00:00",
+          "2026-12-31T00:00:00"
+        ],
+        "rare": [
+          "2028-02-29T00:00:00",
+          "2104-02-29T00:00:00",
+          "2032-02-29T00:00:00",
+          "2128-02-29T00:00:00",
+          null,
+          null,
+          null,
+          null
+        ],
+        "errors": {
+          "": "ValueError",
+          "* * * *": "ValueError",
+          "* * * * * *": "ValueError",
+          "60 * * * *": "ValueError",
+          "* 24 * * *": "ValueError",
+          "* * 0 * *": "ValueError",
+          "* * 32 * *": "ValueError",
+          "* * * 0 *": "ValueError",
+          "* * * 13 *": "ValueError",
+          "* * * * 8": "ValueError",
+          "5-1 * * * *": "ValueError",
+          "* * * * sat-mon": "ValueError",
+          "*/0 * * * *": "ValueError",
+          "*/-1 * * * *": "ValueError",
+          "1/ * * * *": "ValueError",
+          "1,,2 * * * *": "ValueError",
+          ",1 * * * *": "ValueError",
+          "1, * * * *": "ValueError",
+          "1- * * * *": "ValueError",
+          "-1 * * * *": "ValueError",
+          "a * * * *": "ValueError",
+          "jan * * * *": "ValueError",
+          "* * * mon *": "ValueError",
+          "1-2-3 * * * *": "ValueError",
+          "1/2/3 * * * *": "ValueError",
+          "1.5 * * * *": "ValueError",
+          "** * * * *": "ValueError",
+          "*-5 * * * *": "ValueError",
+          "+1 * * * *": "ValueError",
+          "* * * january *": "ValueError"
+        },
+        "tests": [
+          true,
+          true
+        ]
+      }
+    },
+    {
+      "name": "env-file-parser",
+      "tags": [
+        "feature",
+        "repo-docs",
+        "family:strict-spec",
+        "hard"
+      ],
+      "prompt": "Implement parse in envfile.py. docs/FORMAT.md describes the file format; follow it exactly. Add tests for the parts that are easy to get wrong to test_envfile.py.",
+      "files": {
+        "docs/FORMAT.md": "# Env files\n\n`parse(text, base=None)` returns a dict of names to strings. `base` holds variables that exist already, usually the\nprocess environment. They can be used in values but are not part of the result.\n\n## Lines\n\n- Blank lines and lines whose first visible character is `#` are skipped.\n- Everything else is `NAME=value`, optionally with `export` and at least one space or tab in front. Spaces and tabs\n  around the name, the `=` and the value are ignored.\n- A name is an ASCII letter or `_`, followed by ASCII letters, digits or `_`.\n- If a name is set twice, the last value wins.\n- `\\r\\n` counts as `\\n` everywhere, inside quotes too.\n\n## Values\n\n**Unquoted.** The rest of the line. A `#` starts a comment only when it is directly after a space or tab, so\n`A=b#c` is `b#c`, `A=#c` is `#c`, and both `A=b #c` and `A= #c` end before the `#`. A backslash is an ordinary\ncharacter, and so is a quote that is not the first character of the value.\n\n**In single quotes.** Exactly the text between the quotes, which may span lines. Nothing is special in it.\n\n**In double quotes.** May span lines. `\\n`, `\\t`, `\\\"`, `\\\\` and `\\$` stand for a newline, a tab, `\"`, `\\` and `$`.\nA backslash at the end of a line joins it with the next one: both the backslash and the newline disappear. A\nbackslash before anything else is an error.\n\nAfter a closing quote only spaces, tabs and a comment may follow on the line. That comment needs no space in front.\n\n## Variables\n\n`${NAME}` in an unquoted or double-quoted value is replaced by the value of `NAME`: the one set earlier in the file,\nelse the one in `base`. If there is neither, it is an error. `${NAME:-text}` gives `text` instead when `NAME` is not\nset or is empty; `text` runs to the next `}` and is taken as it is.\n\n- What is put in is final. It is not searched for variables, comments or escapes, and spaces in it are kept.\n- `\\$` in double quotes is a plain dollar sign and never starts a variable.\n- `$NAME` without braces is ordinary text. `${` that is not followed by one of the two forms above is an error.\n\n## Errors\n\nEvery error is an `EnvError` whose `line` is the number of the line the assignment starts on, counting from 1, even\nif the problem is further down in a quoted value. A line that is not an assignment, a bad name and a quote that is\nnever closed are errors too.\n",
+        "envfile.py": "class EnvError(ValueError):\n    def __init__(self, message, line):\n        super().__init__(f\"line {line}: {message}\")\n        self.line = line\n\n\ndef parse(text, base=None):\n    \"\"\"Parse an env file. See docs/FORMAT.md.\"\"\"\n    raise NotImplementedError\n",
+        "test_envfile.py": "import unittest\n\nfrom envfile import EnvError, parse\n\n\nclass EnvFileTest(unittest.TestCase):\n    def test_simple(self):\n        self.assertEqual(parse(\"# settings\\nHOST=localhost\\nexport PORT = 80 # web\\n\"), {\"HOST\": \"localhost\", \"PORT\": \"80\"})\n\n    def test_variables(self):\n        self.assertEqual(parse('A=1\\nB=\"${A}2\"\\n'), {\"A\": \"1\", \"B\": \"12\"})\n\n    def test_error_line(self):\n        with self.assertRaises(EnvError) as caught:\n            parse(\"A=1\\nB=${NOPE}\\n\")\n        self.assertEqual(caught.exception.line, 2)\n"
+      },
+      "reference": {
+        "envfile.py": "import re\n\nESCAPES = {\"n\": \"\\n\", \"t\": \"\\t\", '\"': '\"', \"\\\\\": \"\\\\\", \"$\": \"$\", \"\\n\": \"\"}\nASSIGNMENT = re.compile(r\"[ \\t]*(?:export[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \\t]*=\")\nVARIABLE = re.compile(r\"\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\\}\")\nAFTER_QUOTE = re.compile(r\"[ \\t]*(?:#[^\\n]*)?(?:\\n|\\Z)\")\n\n\nclass EnvError(ValueError):\n    def __init__(self, message, line):\n        super().__init__(f\"line {line}: {message}\")\n        self.line = line\n\n\ndef parse(text, base=None):\n    \"\"\"Parse an env file. See docs/FORMAT.md.\"\"\"\n    text, base, result, at = text.replace(\"\\r\\n\", \"\\n\"), base or {}, {}, 0\n\n    def variable(position):\n        match = VARIABLE.match(text, position)\n        if not match:\n            fail(\"bad variable\")\n        name, default = match.groups()\n        value = result.get(name, base.get(name))\n        if default is not None and not value:\n            value = default\n        if value is None:\n            fail(f\"{name} is not set\")\n        return value, match.end()\n\n    def fail(message):\n        raise EnvError(message, line)\n\n    while at < len(text):\n        line = text.count(\"\\n\", 0, at) + 1\n        end = text.find(\"\\n\", at)\n        end = len(text) if end < 0 else end\n        content = text[at:end].strip(\" \\t\")\n        if not content or content.startswith(\"#\"):\n            at = end + 1\n            continue\n        match = ASSIGNMENT.match(text, at)\n        if not match:\n            fail(\"expected NAME=value\")\n        name, start = match.group(1), match.end()\n        at = start\n        while text[at:at + 1] in (\" \", \"\\t\"):\n            at += 1\n        quote = text[at:at + 1]\n        out = []\n        if quote == \"'\":\n            close = text.find(\"'\", at + 1)\n            if close < 0:\n                fail(\"quote is never closed\")\n            out.append(text[at + 1:close])\n            at = close + 1\n        elif quote == '\"':\n            at += 1\n            while text[at:at + 1] != '\"':\n                char = text[at:at + 1]\n                if not char:\n                    fail(\"quote is never closed\")\n                if char == \"\\\\\":\n                    if text[at + 1:at + 2] not in ESCAPES:\n                        fail(\"unknown escape\")\n                    out.append(ESCAPES[text[at + 1]])\n                    at += 2\n                elif text.startswith(\"${\", at):\n                    value, at = variable(at)\n                    out.append(value)\n                else:\n                    out.append(char)\n                    at += 1\n            at += 1\n        else:\n            raw = text[start:end]\n            comment = re.search(r\"[ \\t]#\", raw)\n            stop = start + (comment.start() if comment else len(raw))\n            stop = max(at, start + len(text[start:stop].rstrip(\" \\t\")))\n            if comment and at > start + comment.start():\n                stop = at\n            while at < stop:\n                if text.startswith(\"${\", at):\n                    value, at = variable(at)\n                    out.append(value)\n                else:\n                    out.append(text[at])\n                    at += 1\n            at = end + 1\n        if quote in (\"'\", '\"') and quote:\n            match = AFTER_QUOTE.match(text, at)\n            if not match:\n                fail(\"text after the closing quote\")\n            at = match.end()\n        result[name] = \"\".join(out)\n    return result\n",
+        "test_envfile.py": "import unittest\n\nfrom envfile import EnvError, parse\n\n\nclass EnvFileTest(unittest.TestCase):\n    def test_simple(self):\n        self.assertEqual(parse(\"# settings\\nHOST=localhost\\nexport PORT = 80 # web\\n\"), {\"HOST\": \"localhost\", \"PORT\": \"80\"})\n\n    def test_variables(self):\n        self.assertEqual(parse('A=1\\nB=\"${A}2\"\\n'), {\"A\": \"1\", \"B\": \"12\"})\n\n    def test_error_line(self):\n        for bad in (\"B=${NOPE}\", 'B=\"x\\n${NOPE}\"', \"B='x\", 'B=\"\\\\q\"', \"B\", \"1B=2\", \"B='a' c\"):\n            with self.subTest(bad), self.assertRaises(EnvError) as caught:\n                parse(\"A=1\\n\" + bad + \"\\n\")\n            self.assertEqual(caught.exception.line, 2)\n\n    def test_comments(self):\n        self.assertEqual(parse(\"A=b#c\\nB=#c\\nC= #c\\nD='x'#c\"), {\"A\": \"b#c\", \"B\": \"#c\", \"C\": \"\", \"D\": \"x\"})\n\n    def test_values_are_final(self):\n        self.assertEqual(parse(\"A=' ${X} #'\\nB=${A}\\n\")[\"B\"], \" ${X} #\")\n\n    def test_defaults(self):\n        self.assertEqual(parse(\"A=${X:-a b}${Y:-z}\", {\"X\": \"\", \"Y\": \"y\"}), {\"A\": \"a by\"})\n\n    def test_double_quotes(self):\n        self.assertEqual(parse('A=\"a\\\\\\nb\\\\t\\\\${X}\\nc\"'), {\"A\": \"ab\\t${X}\\nc\"})\n"
+      },
+      "criteria": [
+        "parse follows every rule in docs/FORMAT.md.",
+        "test_envfile.py covers comments, quotes, variables and errors.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 40,
+        "model_turns": 50,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import io, json, unittest\nimport test_envfile\nfrom envfile import EnvError, parse\ndef run(text, base=None):\n    try:\n        return parse(text, base)\n    except EnvError as error:\n        return error.line\n    except Exception as error:\n        return \"raised \" + type(error).__name__\nsuite = unittest.defaultTestLoader.loadTestsFromModule(test_envfile)\nbase = {\"HOME\": \"/h\", \"EMPTY\": \"\", \"ODD\": \"a ${X} #b\"}\nout = {\n    \"lines\": [run(\"\"), run(\"\\n \\t\\n  # c\\nA=1\"), run(\"A=1\\nA=2\"), run(\"  export\\tA\\t=\\t1  \"), run(\"export=1\"), run(\"exportA=1\"),\n              run(\"A=\"), run(\"A=1\\r\\nB='x\\r\\ny'\\r\\n\"), run(\"_a1=x=y\"), run(\"A=1\\n\\nB=2\\n\")],\n    \"unquoted\": [run(\"A=b#c\"), run(\"A=#c\"), run(\"A=b #c\"), run(\"A= #c\"), run(\"A=b\\t#c\"), run(r\"A=a\\nb\\ \"), run(\"A=it's \\\"x\\\"\"),\n                 run(\"A=a  b\"), run(\"A=b # c # d\")],\n    \"single\": [run(\"A='a # ${X} \\\\n $'\"), run(\"A='a\\nb'  # c\\nB=1\"), run(\"A='x'#c\"), run(\"A=''\")],\n    \"double\": [run(r'A=\"a\\n\\t\\\"\\\\\\$b\"'), run('A=\"a\\\\\\nb\"'), run('A=\"a\\n # b\"\\nB=2'), run(r'A=\"\\${HOME}\"', base), run(r'A=\"\\\\${HOME}\"', base),\n               run('A=\"it\\'s\"'), run('A=\"$HOME $\"', base)],\n    \"variables\": [run(\"A=${HOME}/x\", base), run(\"HOME=1\\nA=${HOME}\", base), run(\"A=x${EMPTY}y\", base), run(\"A=${EMPTY:-d}\", base),\n                  run(\"A=${NO:-a b}c\"), run(\"A=${NO:-}\"), run(\"A=${HOME:-d}\", base), run(\"A=1\\nA=${A}2\"), run(\"A=$HOME\", base),\n                  run('A=\"${NO:-x$y\\\\n}\"'), run(\"A='${HOME}'\", base), run(\"A=\\nB=${A}\", {\"A\": \"base\"}), run(\"A=\\nB=${A:-d}\", {\"A\": \"base\"})],\n    \"final\": [run(\"A=${ODD}\", base), run('A=\"${ODD}\"', base), run(\"A=' p '\\nB=${A}\\nC=${B}#x\"), run(\"A='\\\\n\\\"'\\nB=\\\"${A}\\\"\")],\n    \"errors\": [run(\"A=1\\nB\"), run(\"A=1\\n1B=2\"), run(\"A-B=1\"), run(\"=1\"), run(\"A=1\\n\\nB='x\\ny\\n\"), run('A=1\\nB=\"x\\ny\\\\q\"'), run('A=\"x\\n\\n${NO}\"\\n'),\n               run('A=\"x\" y'), run(\"A='x'y\"), run(\"A=${NO}\"), run(\"A=${}\"), run(\"A=${1}\"), run(\"A=${HOME\", base), run(\"A=${HOME-x}\", base),\n               run('A=\"x'), run('A=\"x\\\\'), run(\"A='1'\\nB='\\n'\\nC=${NO}\"), run(\"export\"), run(\"\\u00e4=1\"), run(\"export A\"), run(\"A B=1\")],\n    \"base_untouched\": [base == {\"HOME\": \"/h\", \"EMPTY\": \"\", \"ODD\": \"a ${X} #b\"}],\n    \"tests\": [suite.countTestCases() > 3, unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()],\n}\nprint(json.dumps(out))\n"
+      ],
+      "expect": {
+        "lines": [
+          {},
+          {
+            "A": "1"
+          },
+          {
+            "A": "2"
+          },
+          {
+            "A": "1"
+          },
+          {
+            "export": "1"
+          },
+          {
+            "exportA": "1"
+          },
+          {
+            "A": ""
+          },
+          {
+            "A": "1",
+            "B": "x\ny"
+          },
+          {
+            "_a1": "x=y"
+          },
+          {
+            "A": "1",
+            "B": "2"
+          }
+        ],
+        "unquoted": [
+          {
+            "A": "b#c"
+          },
+          {
+            "A": "#c"
+          },
+          {
+            "A": "b"
+          },
+          {
+            "A": ""
+          },
+          {
+            "A": "b"
+          },
+          {
+            "A": "a\\nb\\"
+          },
+          {
+            "A": "it's \"x\""
+          },
+          {
+            "A": "a  b"
+          },
+          {
+            "A": "b"
+          }
+        ],
+        "single": [
+          {
+            "A": "a # ${X} \\n $"
+          },
+          {
+            "A": "a\nb",
+            "B": "1"
+          },
+          {
+            "A": "x"
+          },
+          {
+            "A": ""
+          }
+        ],
+        "double": [
+          {
+            "A": "a\n\t\"\\$b"
+          },
+          {
+            "A": "ab"
+          },
+          {
+            "A": "a\n # b",
+            "B": "2"
+          },
+          {
+            "A": "${HOME}"
+          },
+          {
+            "A": "\\/h"
+          },
+          {
+            "A": "it's"
+          },
+          {
+            "A": "$HOME $"
+          }
+        ],
+        "variables": [
+          {
+            "A": "/h/x"
+          },
+          {
+            "HOME": "1",
+            "A": "1"
+          },
+          {
+            "A": "xy"
+          },
+          {
+            "A": "d"
+          },
+          {
+            "A": "a bc"
+          },
+          {
+            "A": ""
+          },
+          {
+            "A": "/h"
+          },
+          {
+            "A": "12"
+          },
+          {
+            "A": "$HOME"
+          },
+          {
+            "A": "x$y\\n"
+          },
+          {
+            "A": "${HOME}"
+          },
+          {
+            "A": "",
+            "B": ""
+          },
+          {
+            "A": "",
+            "B": "d"
+          }
+        ],
+        "final": [
+          {
+            "A": "a ${X} #b"
+          },
+          {
+            "A": "a ${X} #b"
+          },
+          {
+            "A": " p ",
+            "B": " p ",
+            "C": " p #x"
+          },
+          {
+            "A": "\\n\"",
+            "B": "\\n\""
+          }
+        ],
+        "errors": [
+          2,
+          2,
+          1,
+          1,
+          3,
+          2,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          4,
+          1,
+          1,
+          1,
+          1
+        ],
+        "base_untouched": [
+          true
+        ],
+        "tests": [
+          true,
+          true
+        ]
+      }
+    },
+    {
+      "name": "ordered-async-map",
+      "tags": [
+        "feature",
+        "concurrency",
+        "family:strict-spec",
+        "hard"
+      ],
+      "prompt": "Implement map_ordered in amap.py exactly as its docstring describes, and add tests for failures and for stopping early to test_amap.py. Use only the standard library.",
+      "files": {
+        "amap.py": "async def map_ordered(func, items, limit):\n    \"\"\"Call the coroutine function func on every item, several at a time, and yield the results in the items' order.\n\n    An async generator. items is any iterable, possibly endless, and is read lazily.\n\n    - Up to limit calls run at the same time, and as many as allowed do: a new call starts as soon as the rules here\n      permit it while the caller is waiting for the next result. limit below 1 raises ValueError.\n    - An item is only taken from items when fewer than limit items are taken but not yet yielded. So a slow first\n      call holds back the ones after it, and results never pile up.\n    - If a call raises, the results of all items before it are still yielded, then its exception is raised. If\n      several calls raise, the one whose item comes first counts. Once a call has raised, no more items are taken.\n      An exception raised by items itself is treated like one from a call for the item at that place.\n    - However the generator ends (used up, an exception, aclose() or cancellation of the caller), no call is left\n      running: calls that are still running are cancelled, and have finished their cleanup before the generator is\n      done. When a call has raised, calls for later items may be cancelled at once; calls for earlier ones may not.\n    \"\"\"\n    raise NotImplementedError\n    yield\n",
+        "test_amap.py": "import asyncio\nimport unittest\n\nfrom amap import map_ordered\n\n\nclass MapTest(unittest.IsolatedAsyncioTestCase):\n    async def test_results_are_in_order(self):\n        async def work(number):\n            await asyncio.sleep(0.01 * (3 - number))\n            return number * 10\n\n        self.assertEqual([result async for result in map_ordered(work, range(4), 2)], [0, 10, 20, 30])\n"
+      },
+      "reference": {
+        "amap.py": "import asyncio\nfrom collections import deque\n\n\nasync def map_ordered(func, items, limit):\n    if limit < 1:\n        raise ValueError(\"limit must be at least 1\")\n    source, waiting, open_ended = iter(items), deque(), True\n\n    async def failed(error):\n        raise error\n\n    def has_failed():\n        return any(task.done() and (task.cancelled() or task.exception()) for task in waiting)\n\n    try:\n        while True:\n            while open_ended and len(waiting) < limit and not has_failed():\n                try:\n                    item = next(source)\n                except StopIteration:\n                    open_ended = False\n                    break\n                except Exception as error:\n                    open_ended = False\n                    waiting.append(asyncio.ensure_future(failed(error)))\n                    break\n                waiting.append(asyncio.ensure_future(func(item)))\n            if not waiting:\n                return\n            if has_failed():\n                open_ended = False\n            await asyncio.wait([waiting[0]])\n            result = waiting[0].result()\n            waiting.popleft()\n            yield result\n    finally:\n        for task in waiting:\n            task.cancel()\n        while running := [task for task in waiting if not task.done()]:\n            await asyncio.wait(running)\n        for task in waiting:\n            if not task.cancelled():\n                task.exception()  # Mark it as seen.\n",
+        "test_amap.py": "import asyncio\nimport unittest\n\nfrom amap import map_ordered\n\n\nclass MapTest(unittest.IsolatedAsyncioTestCase):\n    async def test_results_are_in_order(self):\n        async def work(number):\n            await asyncio.sleep(0.01 * (3 - number))\n            return number * 10\n\n        self.assertEqual([result async for result in map_ordered(work, range(4), 2)], [0, 10, 20, 30])\n\n    async def test_failure_after_earlier_results(self):\n        cleaned, got = [], []\n\n        async def work(number):\n            try:\n                await asyncio.sleep({0: 0.02, 1: 0, 2: 5}[number])\n            finally:\n                cleaned.append(number)\n            if number == 1:\n                raise KeyError(number)\n            return number\n\n        with self.assertRaises(KeyError):\n            async for result in map_ordered(work, range(3), 3):\n                got.append(result)\n        self.assertEqual((got, sorted(cleaned)), ([0], [0, 1, 2]))\n\n    async def test_stopping_early_cancels_calls(self):\n        cleaned = []\n\n        async def work(number):\n            try:\n                await asyncio.sleep(number * 5)\n            finally:\n                await asyncio.sleep(0)\n                cleaned.append(number)\n\n        results = map_ordered(work, range(9), 3)\n        await anext(results)\n        await results.aclose()\n        self.assertEqual(sorted(cleaned), [0, 1, 2])\n"
+      },
+      "criteria": [
+        "map_ordered follows every rule in its docstring.",
+        "test_amap.py tests failures and stopping early.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 40,
+        "model_turns": 50,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import asyncio, io, json, unittest\nimport test_amap\nfrom amap import map_ordered\nclass World:\n    \"\"\"Calls that finish when told to. Nothing here depends on real time. 200 items stand in for endless ones.\"\"\"\n    def __init__(self, count=200):\n        self.taken, self.running, self.most, self.cleaned, self.got = [], set(), 0, [], []\n        self.gates, self.count = {}, count\n    def items(self):\n        for number in range(self.count):\n            self.taken.append(number)\n            yield number\n    def gate(self, number):\n        return self.gates.setdefault(number, asyncio.get_running_loop().create_future())\n    async def work(self, number):\n        self.running.add(number)\n        self.most = max(self.most, len(self.running))\n        try:\n            return await self.gate(number)\n        finally:\n            await asyncio.sleep(0)\n            await asyncio.sleep(0)\n            self.running.discard(number)\n            self.cleaned.append(number)\n    def finish(self, number):\n        self.gate(number).set_result(number * 10)\n    def fail(self, number):\n        self.gate(number).set_exception(KeyError(number))\n    async def collect(self, limit, items=None):\n        async for result in map_ordered(self.work, self.items() if items is None else items, limit):\n            self.got.append(result)\nasync def settle():\n    for _ in range(50):\n        await asyncio.sleep(0)\nasync def ending(task):\n    try:\n        await asyncio.wait_for(task, 5)\n        return \"done\"\n    except asyncio.CancelledError:\n        return \"cancelled\"\n    except Exception as error:\n        return type(error).__name__ + str(error)\nasync def order():\n    world = World(5)\n    task = asyncio.ensure_future(world.collect(3))\n    await settle()\n    seen = [list(world.taken), sorted(world.running)]\n    world.finish(2), world.finish(1)\n    await settle()\n    seen += [list(world.got), list(world.taken)]\n    world.finish(0)\n    await settle()\n    seen += [list(world.got), list(world.taken), sorted(world.running)]\n    world.finish(4), world.finish(3)\n    return seen + [await ending(task), world.got, world.most]\nasync def lazy():\n    world = World()\n    results = map_ordered(world.work, world.items(), 2)\n    started = list(world.taken)\n    for number in range(6):\n        world.finish(number)\n    got = [await anext(results) for _ in range(3)]\n    await settle()\n    ahead = len(world.taken) - 3\n    await results.aclose()\n    return [started, got, ahead <= 2, sorted(world.cleaned) == world.taken, sorted(world.running)]\nasync def failure():\n    world = World()\n    task = asyncio.ensure_future(world.collect(4))\n    await settle()\n    world.fail(2)\n    await settle()\n    seen = [list(world.got), 0 in world.running and 1 in world.running, len(world.taken)]\n    world.finish(0)\n    await settle()\n    seen += [list(world.got), len(world.taken)]\n    world.finish(1)\n    return seen + [await ending(task), world.got, sorted(world.running), sorted(world.cleaned)]\nasync def two_failures():\n    world = World(4)\n    task = asyncio.ensure_future(world.collect(3))\n    await settle()\n    world.fail(1)\n    await settle()\n    world.fail(0)\n    return [await ending(task), world.got, sorted(world.running), len(world.taken)]\nasync def bad_items():\n    world = World()\n    def items():\n        yield 0\n        yield 1\n        raise OSError(\"disk\")\n    task = asyncio.ensure_future(world.collect(5, items()))\n    await settle()\n    seen = [sorted(world.running)]\n    world.finish(1), world.finish(0)\n    return seen + [await ending(task), world.got]\nasync def close():\n    world = World()\n    results = map_ordered(world.work, world.items(), 3)\n    world.finish(0)\n    first = await anext(results)\n    await results.aclose()\n    return [first, sorted(world.running), sorted(world.cleaned) == world.taken]\nasync def cancel():\n    world = World()\n    task = asyncio.ensure_future(world.collect(3))\n    await settle()\n    task.cancel()\n    return [await ending(task), sorted(world.running), sorted(world.cleaned)]\nasync def small():\n    async def one(limit):\n        async def double(number):\n            return number * 2\n        try:\n            return [result async for result in map_ordered(double, [1, 2, 3], limit)]\n        except ValueError:\n            return \"ValueError\"\n    async def nothing(number):\n        return None\n    world = World(0)\n    return [await one(1), await one(99), await one(0), await one(-1), [r async for r in map_ordered(nothing, [1, 2], 2)],\n            await ending(asyncio.ensure_future(world.collect(2))), world.got]\nasync def one_at_a_time():\n    world = World(3)\n    task = asyncio.ensure_future(world.collect(1))\n    for number in range(3):\n        await settle()\n        world.finish(number)\n    return [await ending(task), world.got, world.most]\nout = {}\nfor scenario in (order, lazy, failure, two_failures, bad_items, close, cancel, small, one_at_a_time):\n    try:\n        out[scenario.__name__] = asyncio.run(asyncio.wait_for(scenario(), 10))\n    except Exception as error:\n        out[scenario.__name__] = \"raised \" + type(error).__name__\nsuite = unittest.defaultTestLoader.loadTestsFromModule(test_amap)\nout[\"tests\"] = [suite.countTestCases() > 2, unittest.TextTestRunner(stream=io.StringIO()).run(suite).wasSuccessful()]\nprint(json.dumps(out))\n"
+      ],
+      "expect": {
+        "order": [
+          [
+            0,
+            1,
+            2
+          ],
+          [
+            0,
+            1,
+            2
+          ],
+          [],
+          [
+            0,
+            1,
+            2
+          ],
+          [
+            0,
+            10,
+            20
+          ],
+          [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          [
+            3,
+            4
+          ],
+          "done",
+          [
+            0,
+            10,
+            20,
+            30,
+            40
+          ],
+          3
+        ],
+        "lazy": [
+          [],
+          [
+            0,
+            10,
+            20
+          ],
+          true,
+          true,
+          []
+        ],
+        "failure": [
+          [],
+          true,
+          4,
+          [
+            0
+          ],
+          4,
+          "KeyError2",
+          [
+            0,
+            10
+          ],
+          [],
+          [
+            0,
+            1,
+            2,
+            3
+          ]
+        ],
+        "two_failures": [
+          "KeyError0",
+          [],
+          [],
+          3
+        ],
+        "bad_items": [
+          [
+            0,
+            1
+          ],
+          "OSErrordisk",
+          [
+            0,
+            10
+          ]
+        ],
+        "close": [
+          0,
+          [],
+          true
+        ],
+        "cancel": [
+          "cancelled",
+          [],
+          [
+            0,
+            1,
+            2
+          ]
+        ],
+        "small": [
+          [
+            2,
+            4,
+            6
+          ],
+          [
+            2,
+            4,
+            6
+          ],
+          "ValueError",
+          "ValueError",
+          [
+            null,
+            null
+          ],
+          "done",
+          []
+        ],
+        "one_at_a_time": [
+          "done",
+          [
+            0,
+            10,
+            20
+          ],
+          1
+        ],
+        "tests": [
+          true,
+          true
+        ]
+      }
+    },
+    {
+      "name": "note-file-versions",
+      "tags": [
+        "feature",
+        "migration",
+        "repo-docs",
+        "family:project-rules",
+        "hard"
+      ],
+      "prompt": "notes/storage.py only reads version 3 files. Make load open version 1 and 2 files too, and make save safe, as docs/FILES.md describes.",
+      "files": {
+        "docs/FILES.md": "# Note files\n\nA note file is JSON in UTF-8. `load(path)` always returns the data in the newest version, 3.\n\n## Version 1\n\n    {\"notes\": [{\"title\": \"Milk\", \"body\": \"2 l\", \"tags\": \"home, Shop\"}]}\n\nThere is no `version` field. `tags` is one string with commas between the tags. `body` and `tags` may be missing.\n\n## Version 2\n\n    {\"version\": 2, \"notes\": [{\"id\": 1, \"title\": \"Milk\", \"body\": \"2 l\", \"tags\": [\"home\", \"shop\"], \"created\": \"2024-05-01\"}]}\n\nFrom version 1:\n\n- Notes get the ids 1, 2, 3, ... in file order.\n- Tags are cut at the commas, stripped and made lower case. Empty tags and repeats are dropped; the first one stays.\n- A missing `body` becomes `\"\"`. `created` is `null`, because version 1 did not store it.\n\n## Version 3\n\n    {\"version\": 3, \"next_id\": 2, \"order\": [1], \"notes\": {\"1\": {\"title\": \"Milk\", \"body\": \"2 l\", \"tags\": [\"home\", \"shop\"], \"created_at\": \"2024-05-01T00:00:00Z\", \"archived\": false}}}\n\nFrom version 2:\n\n- `notes` is keyed by the id as a string, and the id leaves the note. `order` lists the ids as numbers, in file order.\n- `created` becomes `created_at`, midnight UTC, or stays `null`.\n- Version 2 marked archived notes with the tag `archived`. That becomes the `archived` field and the tag goes.\n- An old bug could give two notes the same id. The first keeps it. Each later one gets the next free id: one more than\n  the highest id used so far, counting all ids in the file.\n- `next_id` is one more than the highest id, or 1 without notes.\n\n## In every version\n\n- Fields this document does not mention, in the file or in a note, are kept as they are.\n- A file with a version above 3, or a version that is not one of these, raises `UnsupportedVersion`.\n- `load` never writes.\n\n## Saving\n\n`save(path, data)` writes version 3 data.\n\n- If anything goes wrong while saving, such as data JSON cannot hold, the old file is still there unharmed, and no\n  other file is left behind. A program that reads the file at any moment sees the old or the new content, never a\n  part.\n- When it replaces a file of an older version, it first keeps a copy of that file's exact bytes next to it, named\n  after the file and the version: `notes.json.v1.bak`. A backup that exists already is never overwritten.\n",
+        "notes/__init__.py": "",
+        "notes/storage.py": "import json\n\nVERSION = 3\n\n\nclass UnsupportedVersion(Exception):\n    pass\n\n\ndef load(path):\n    \"\"\"Read a note file. See docs/FILES.md.\"\"\"\n    with open(path, encoding=\"utf-8\") as file:\n        data = json.load(file)\n    if data.get(\"version\") != VERSION:\n        raise UnsupportedVersion(data.get(\"version\"))\n    return data\n\n\ndef save(path, data):\n    \"\"\"Write version 3 data. See docs/FILES.md.\"\"\"\n    with open(path, \"w\", encoding=\"utf-8\") as file:\n        json.dump(data, file, ensure_ascii=False, indent=2)\n",
+        "tests/__init__.py": "",
+        "tests/test_storage.py": "import json\nimport pathlib\nimport tempfile\nimport unittest\n\nfrom notes.storage import load, save\n\n\nclass StorageTest(unittest.TestCase):\n    def setUp(self):\n        directory = tempfile.TemporaryDirectory()\n        self.addCleanup(directory.cleanup)\n        self.path = pathlib.Path(directory.name, \"notes.json\")\n\n    def test_round_trip(self):\n        data = {\"version\": 3, \"next_id\": 1, \"order\": [], \"notes\": {}}\n        save(self.path, data)\n        self.assertEqual(load(self.path), data)\n\n    def test_version_2(self):\n        self.path.write_text(json.dumps({\"version\": 2, \"notes\": [\n            {\"id\": 4, \"title\": \"Milk\", \"body\": \"2 l\", \"tags\": [\"home\"], \"created\": \"2024-05-01\"}]}))\n        self.assertEqual(load(self.path), {\"version\": 3, \"next_id\": 5, \"order\": [4], \"notes\": {\"4\": {\n            \"title\": \"Milk\", \"body\": \"2 l\", \"tags\": [\"home\"], \"created_at\": \"2024-05-01T00:00:00Z\", \"archived\": False}}})\n"
+      },
+      "reference": {
+        "notes/storage.py": "import json\nimport os\nimport tempfile\n\nVERSION = 3\n\n\nclass UnsupportedVersion(Exception):\n    pass\n\n\ndef _version(data):\n    version = data.get(\"version\", 1)\n    if type(version) is not int or version not in (1, 2, 3) or (version == 1 and \"version\" in data):\n        raise UnsupportedVersion(version)\n    return version\n\n\ndef _to_2(data):\n    notes = []\n    for number, note in enumerate(data[\"notes\"], 1):\n        tags = [tag.strip().lower() for tag in note.get(\"tags\", \"\").split(\",\")]\n        notes.append({\"id\": number, **note, \"body\": note.get(\"body\", \"\"), \"created\": None,\n                      \"tags\": list(dict.fromkeys(tag for tag in tags if tag))})\n    return {**data, \"version\": 2, \"notes\": notes}\n\n\ndef _to_3(data):\n    highest = max((note[\"id\"] for note in data[\"notes\"]), default=0)\n    notes, order = {}, []\n    for note in data[\"notes\"]:\n        note = dict(note)\n        number = note.pop(\"id\")\n        if str(number) in notes:\n            number = highest = highest + 1\n        created = note.pop(\"created\", None)\n        note[\"created_at\"] = created and created + \"T00:00:00Z\"\n        note[\"archived\"] = \"archived\" in note[\"tags\"]\n        note[\"tags\"] = [tag for tag in note[\"tags\"] if tag != \"archived\"]\n        notes[str(number)] = note\n        order.append(number)\n    return {**data, \"version\": 3, \"next_id\": highest + 1, \"order\": order, \"notes\": notes}\n\n\ndef load(path):\n    \"\"\"Read a note file. See docs/FILES.md.\"\"\"\n    with open(path, encoding=\"utf-8\") as file:\n        data = json.load(file)\n    version = _version(data)\n    if version == 1:\n        data = _to_2(data)\n    if version < 3:\n        data = _to_3(data)\n    return data\n\n\ndef _backup(path):\n    \"\"\"Keep the bytes of an older version. Return the backup made, or None.\"\"\"\n    try:\n        with open(path, \"rb\") as file:\n            content = file.read()\n        version = _version(json.loads(content))\n    except (FileNotFoundError, ValueError, AttributeError, UnsupportedVersion):\n        return None\n    backup = f\"{path}.v{version}.bak\"\n    if version == VERSION or os.path.exists(backup):\n        return None\n    _write(backup, content)\n    return backup\n\n\ndef _write(path, content):\n    handle, temporary = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))\n    try:\n        with os.fdopen(handle, \"wb\") as file:\n            file.write(content)\n            file.flush()\n            os.fsync(file.fileno())\n        os.replace(temporary, path)\n    except BaseException:\n        os.unlink(temporary)\n        raise\n\n\ndef save(path, data):\n    \"\"\"Write version 3 data. See docs/FILES.md.\"\"\"\n    content = json.dumps(data, ensure_ascii=False, indent=2).encode(\"utf-8\")\n    backup = _backup(path)\n    try:\n        _write(path, content)\n    except BaseException:\n        if backup:\n            os.unlink(backup)\n        raise\n"
+      },
+      "criteria": [
+        "load opens versions 1, 2 and 3 as docs/FILES.md describes.",
+        "save never harms the old file, leaves nothing behind when it fails, and keeps the backups.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 50,
+        "model_turns": 60,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import json, os, pathlib, tempfile\nfrom notes.storage import UnsupportedVersion, load, save\nout = {}\ndef check(name):\n    def go(function):\n        with tempfile.TemporaryDirectory() as directory:\n            try:\n                out[name] = function(pathlib.Path(directory, \"notes.json\"))\n            except Exception as error:\n                out[name] = \"raised \" + type(error).__name__\n    return go\nV1 = {\"notes\": [{\"title\": \"Milk\", \"body\": \"2 l\", \"tags\": \"home, Shop,,HOME , shop\"}, {\"title\": \"\\u00c4pfel\", \"color\": \"red\"},\n                {\"title\": \"Old\", \"tags\": \" Archived , x\"}], \"theme\": \"dark\"}\nV2 = {\"version\": 2, \"theme\": {\"a\": 1}, \"notes\": [\n    {\"id\": 3, \"title\": \"a\", \"body\": \"\", \"tags\": [\"archived\", \"x\"], \"created\": \"2024-05-01\", \"pin\": True},\n    {\"id\": 7, \"title\": \"b\", \"body\": \"\", \"tags\": [], \"created\": None},\n    {\"id\": 3, \"title\": \"c\", \"body\": \"\", \"tags\": [\"y\"], \"created\": \"2023-01-02\"},\n    {\"id\": 3, \"title\": \"d\", \"body\": \"\", \"tags\": [\"not archived\"], \"created\": None},\n    {\"id\": 9, \"title\": \"e\", \"body\": \"\", \"tags\": [], \"created\": None}]}\nV3 = {\"version\": 3, \"next_id\": 2, \"order\": [1], \"notes\": {\"1\": {\"title\": \"\\u00e9\", \"body\": \"\", \"tags\": [\"archived\"], \"created_at\": None, \"archived\": False}}, \"x\": 1}\ndef put(path, data):\n    path.write_bytes(json.dumps(data).encode())\n    return path.read_bytes()\ndef names(path):\n    return sorted(item.name for item in path.parent.iterdir())\n@check(\"version_1\")\ndef _(path):\n    before = put(path, V1)\n    return [load(path), path.read_bytes() == before, names(path)]\n@check(\"version_2\")\ndef _(path):\n    put(path, V2)\n    return load(path)\n@check(\"version_3\")\ndef _(path):\n    put(path, V3)\n    return load(path) == V3\n@check(\"empty\")\ndef _(path):\n    result = []\n    for data in ({\"notes\": []}, {\"version\": 2, \"notes\": []}):\n        put(path, data)\n        result.append(load(path))\n    return result\n@check(\"unsupported\")\ndef _(path):\n    result = []\n    for version in (4, 0, \"2\", None):\n        before = put(path, {\"version\": version, \"notes\": []})\n        try:\n            load(path)\n            result.append(\"loaded\")\n        except UnsupportedVersion:\n            result.append(path.read_bytes() == before)\n    return result\n@check(\"backup\")\ndef _(path):\n    result = []\n    for version, data in ((1, V1), (2, V2)):\n        before = put(path, data)\n        save(path, load(path))\n        backup = path.with_name(f\"notes.json.v{version}.bak\")\n        result.append([backup.read_bytes() == before, names(path), load(path)[\"version\"]])\n        put(path, {**data, \"again\": 1})\n        save(str(path), load(path))\n        result.append([backup.read_bytes() == before, load(path)[\"again\"], names(path)])\n    save(path, V3)\n    return result + [names(path), load(path) == V3]\n@check(\"new_file\")\ndef _(path):\n    save(path, V3)\n    return [names(path), load(path) == V3]\n@check(\"bad_data\")\ndef _(path):\n    result = []\n    for data in (V3, V1):\n        before = put(path, data)\n        try:\n            save(path, {**V3, \"z\": {1, 2}})\n            result.append(\"saved\")\n        except TypeError:\n            result.append([path.read_bytes() == before, names(path)])\n    return result\n@check(\"never_partly_written\")\ndef _(path):\n    put(path, V3)\n    same = os.stat(path).st_ino\n    with open(path, \"rb\") as reader:  # A reader that has the old file open keeps seeing all of it.\n        save(path, {**V3, \"x\": 2})\n        return [json.loads(reader.read())[\"x\"], load(path)[\"x\"], os.stat(path).st_ino != same]\n@check(\"replace_fails\")\ndef _(path):\n    before = put(path, V1)\n    real = os.replace, os.rename\n    def broken(*args, **kwargs):\n        raise OSError(\"disk\")\n    data = load(path)\n    os.replace = os.rename = broken\n    try:\n        save(path, data)\n        return \"saved\"\n    except OSError:\n        return [path.read_bytes() == before, [name for name in names(path) if not name.endswith(\".bak\")]]\n    finally:\n        os.replace, os.rename = real\nprint(json.dumps(out))\n"
+      ],
+      "expect": {
+        "version_1": [
+          {
+            "notes": {
+              "1": {
+                "title": "Milk",
+                "body": "2 l",
+                "tags": [
+                  "home",
+                  "shop"
+                ],
+                "created_at": null,
+                "archived": false
+              },
+              "2": {
+                "title": "Äpfel",
+                "color": "red",
+                "body": "",
+                "tags": [],
+                "created_at": null,
+                "archived": false
+              },
+              "3": {
+                "title": "Old",
+                "tags": [
+                  "x"
+                ],
+                "body": "",
+                "created_at": null,
+                "archived": true
+              }
+            },
+            "theme": "dark",
+            "version": 3,
+            "next_id": 4,
+            "order": [
+              1,
+              2,
+              3
+            ]
+          },
+          true,
+          [
+            "notes.json"
+          ]
+        ],
+        "version_2": {
+          "version": 3,
+          "theme": {
+            "a": 1
+          },
+          "notes": {
+            "3": {
+              "title": "a",
+              "body": "",
+              "tags": [
+                "x"
+              ],
+              "pin": true,
+              "created_at": "2024-05-01T00:00:00Z",
+              "archived": true
+            },
+            "7": {
+              "title": "b",
+              "body": "",
+              "tags": [],
+              "created_at": null,
+              "archived": false
+            },
+            "10": {
+              "title": "c",
+              "body": "",
+              "tags": [
+                "y"
+              ],
+              "created_at": "2023-01-02T00:00:00Z",
+              "archived": false
+            },
+            "11": {
+              "title": "d",
+              "body": "",
+              "tags": [
+                "not archived"
+              ],
+              "created_at": null,
+              "archived": false
+            },
+            "9": {
+              "title": "e",
+              "body": "",
+              "tags": [],
+              "created_at": null,
+              "archived": false
+            }
+          },
+          "next_id": 12,
+          "order": [
+            3,
+            7,
+            10,
+            11,
+            9
+          ]
+        },
+        "version_3": true,
+        "empty": [
+          {
+            "notes": {},
+            "version": 3,
+            "next_id": 1,
+            "order": []
+          },
+          {
+            "version": 3,
+            "notes": {},
+            "next_id": 1,
+            "order": []
+          }
+        ],
+        "unsupported": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "backup": [
+          [
+            true,
+            [
+              "notes.json",
+              "notes.json.v1.bak"
+            ],
+            3
+          ],
+          [
+            true,
+            1,
+            [
+              "notes.json",
+              "notes.json.v1.bak"
+            ]
+          ],
+          [
+            true,
+            [
+              "notes.json",
+              "notes.json.v1.bak",
+              "notes.json.v2.bak"
+            ],
+            3
+          ],
+          [
+            true,
+            1,
+            [
+              "notes.json",
+              "notes.json.v1.bak",
+              "notes.json.v2.bak"
+            ]
+          ],
+          [
+            "notes.json",
+            "notes.json.v1.bak",
+            "notes.json.v2.bak"
+          ],
+          true
+        ],
+        "new_file": [
+          [
+            "notes.json"
+          ],
+          true
+        ],
+        "bad_data": [
+          [
+            true,
+            [
+              "notes.json"
+            ]
+          ],
+          [
+            true,
+            [
+              "notes.json"
+            ]
+          ]
+        ],
+        "never_partly_written": [
+          1,
+          2,
+          true
+        ],
+        "replace_fails": [
+          true,
+          [
+            "notes.json"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "report-query-count",
+      "tags": [
+        "refactor",
+        "performance",
+        "hard"
+      ],
+      "prompt": "The order report is too slow because it asks the database again for every order and every line. Rewrite order_report in shop/report.py so that it never runs more than 5 queries, however many orders there are, and returns exactly what it returns now for any data the schema in shop/db.py allows. Only change shop/report.py.",
+      "files": {
+        "shop/__init__.py": "",
+        "shop/db.py": "import sqlite3\n\nSCHEMA = \"\"\"\nCREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, referred_by INTEGER REFERENCES customers(id));\nCREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id), day TEXT NOT NULL);\nCREATE TABLE lines (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id),\n                    sku TEXT NOT NULL, quantity INTEGER NOT NULL);\nCREATE TABLE prices (sku TEXT NOT NULL, from_day TEXT NOT NULL, cents INTEGER NOT NULL, PRIMARY KEY (sku, from_day));\nCREATE TABLE refunds (id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id),\n                      cents INTEGER NOT NULL, reason TEXT);\n\"\"\"\n\n\nclass Database:\n    \"\"\"An SQLite database that counts its queries. At most 500 parameters fit in one query.\"\"\"\n\n    def __init__(self):\n        self.connection = sqlite3.connect(\":memory:\")\n        self.connection.executescript(SCHEMA)\n        self.queries = 0\n\n    def insert(self, table, *rows):\n        for row in rows:\n            self.connection.execute(f\"INSERT INTO {table} VALUES ({', '.join('?' * len(row))})\", row)\n\n    def query(self, sql, parameters=()):\n        if len(parameters) > 500:\n            raise ValueError(\"too many parameters\")\n        self.queries += 1\n        return self.connection.execute(sql, parameters).fetchall()\n",
+        "shop/report.py": "def order_report(db, first_day, last_day):\n    \"\"\"One dict for each order from first_day to last_day (both included), newest day first.\"\"\"\n    report = []\n    for order_id, customer_id, day in db.query(\n            \"SELECT id, customer_id, day FROM orders WHERE day BETWEEN ? AND ? ORDER BY day DESC, id\",\n            (first_day, last_day)):\n        customer = \"guest\"\n        referrer = None\n        if customer_id is not None:\n            [(customer, referred_by)] = db.query(\"SELECT name, referred_by FROM customers WHERE id = ?\", (customer_id,))\n            if referred_by is not None:\n                [(referrer,)] = db.query(\"SELECT name FROM customers WHERE id = ?\", (referred_by,))\n        items, total, unpriced = [], 0, []\n        for sku, quantity in db.query(\"SELECT sku, quantity FROM lines WHERE order_id = ? ORDER BY id\", (order_id,)):\n            price = db.query(\"SELECT cents FROM prices WHERE sku = ? AND from_day <= ? ORDER BY from_day DESC LIMIT 1\",\n                             (sku, day))\n            if price:\n                total += quantity * price[0][0]\n                items.append((sku, quantity, price[0][0]))\n            elif sku not in unpriced:\n                unpriced.append(sku)\n        refunds = db.query(\"SELECT cents, reason FROM refunds WHERE order_id = ? ORDER BY id\", (order_id,))\n        refunded = sum(cents for cents, _ in refunds)\n        report.append({\n            \"order\": order_id, \"day\": day, \"customer\": customer, \"referrer\": referrer, \"items\": items,\n            \"unpriced\": unpriced, \"total\": total, \"refunded\": refunded, \"due\": max(0, total - refunded),\n            \"last_reason\": next((reason for _, reason in reversed(refunds) if reason), None),\n        })\n    return report\n",
+        "tests/__init__.py": "",
+        "tests/test_report.py": "import unittest\n\nfrom shop.db import Database\nfrom shop.report import order_report\n\n\nclass ReportTest(unittest.TestCase):\n    def setUp(self):\n        self.db = Database()\n        self.db.insert(\"customers\", (1, \"Ada\", None), (2, \"Bob\", 1))\n        self.db.insert(\"orders\", *((number, 1 + number % 2, f\"2026-01-{number:02}\") for number in range(1, 21)))\n        self.db.insert(\"lines\", *((number, number, \"pen\", number) for number in range(1, 21)))\n        self.db.insert(\"prices\", (\"pen\", \"2025-01-01\", 100), (\"pen\", \"2026-01-10\", 120))\n\n    def test_content(self):\n        self.assertEqual(order_report(self.db, \"2026-01-09\", \"2026-01-10\"), [\n            {\"order\": 10, \"day\": \"2026-01-10\", \"customer\": \"Ada\", \"referrer\": None, \"items\": [(\"pen\", 10, 120)],\n             \"unpriced\": [], \"total\": 1200, \"refunded\": 0, \"due\": 1200, \"last_reason\": None},\n            {\"order\": 9, \"day\": \"2026-01-09\", \"customer\": \"Bob\", \"referrer\": \"Ada\", \"items\": [(\"pen\", 9, 100)],\n             \"unpriced\": [], \"total\": 900, \"refunded\": 0, \"due\": 900, \"last_reason\": None}])\n\n    def test_few_queries(self):\n        self.assertEqual(len(order_report(self.db, \"2026-01-01\", \"2026-01-31\")), 20)\n        self.assertLessEqual(self.db.queries, 5)\n"
+      },
+      "reference": {
+        "shop/report.py": "from collections import defaultdict\n\nSELECTED = \"SELECT id FROM orders WHERE day BETWEEN ? AND ?\"\n\n\ndef order_report(db, first_day, last_day):\n    \"\"\"One dict for each order from first_day to last_day (both included), newest day first.\"\"\"\n    days = (first_day, last_day)\n    orders = db.query(\"\"\"\n        SELECT orders.id, orders.day, customers.name, referrers.name FROM orders\n        LEFT JOIN customers ON customers.id = orders.customer_id\n        LEFT JOIN customers AS referrers ON referrers.id = customers.referred_by\n        WHERE orders.day BETWEEN ? AND ? ORDER BY orders.day DESC, orders.id\"\"\", days)\n    lines, refunds = defaultdict(list), defaultdict(list)\n    for order_id, *line in db.query(f\"\"\"\n            SELECT order_id, sku, quantity, (\n                SELECT cents FROM prices WHERE prices.sku = lines.sku AND from_day <= (\n                    SELECT day FROM orders WHERE orders.id = lines.order_id) ORDER BY from_day DESC LIMIT 1)\n            FROM lines WHERE order_id IN ({SELECTED}) ORDER BY id\"\"\", days):\n        lines[order_id].append(tuple(line))\n    for order_id, cents, reason in db.query(\n            f\"SELECT order_id, cents, reason FROM refunds WHERE order_id IN ({SELECTED}) ORDER BY id\", days):\n        refunds[order_id].append((cents, reason))\n    report = []\n    for order_id, day, customer, referrer in orders:\n        items = [line for line in lines[order_id] if line[2] is not None]\n        total = sum(quantity * cents for _, quantity, cents in items)\n        refunded = sum(cents for cents, _ in refunds[order_id])\n        report.append({\n            \"order\": order_id, \"day\": day, \"customer\": \"guest\" if customer is None else customer,\n            \"referrer\": referrer, \"items\": items,\n            \"unpriced\": list(dict.fromkeys(sku for sku, _, cents in lines[order_id] if cents is None)),\n            \"total\": total, \"refunded\": refunded, \"due\": max(0, total - refunded),\n            \"last_reason\": next((reason for _, reason in reversed(refunds[order_id]) if reason), None),\n        })\n    return report\n"
+      },
+      "criteria": [
+        "order_report runs at most 5 queries for any number of orders.",
+        "It returns exactly what the old version returned.",
+        "Only shop/report.py is changed.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 40,
+        "model_turns": 50,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import hashlib, json, pathlib, random\nfrom shop.db import Database\nfrom shop.report import order_report\ndef original(db, first_day, last_day):\n    \"\"\"One dict for each order from first_day to last_day (both included), newest day first.\"\"\"\n    report = []\n    for order_id, customer_id, day in db.query(\n            \"SELECT id, customer_id, day FROM orders WHERE day BETWEEN ? AND ? ORDER BY day DESC, id\",\n            (first_day, last_day)):\n        customer = \"guest\"\n        referrer = None\n        if customer_id is not None:\n            [(customer, referred_by)] = db.query(\"SELECT name, referred_by FROM customers WHERE id = ?\", (customer_id,))\n            if referred_by is not None:\n                [(referrer,)] = db.query(\"SELECT name FROM customers WHERE id = ?\", (referred_by,))\n        items, total, unpriced = [], 0, []\n        for sku, quantity in db.query(\"SELECT sku, quantity FROM lines WHERE order_id = ? ORDER BY id\", (order_id,)):\n            price = db.query(\"SELECT cents FROM prices WHERE sku = ? AND from_day <= ? ORDER BY from_day DESC LIMIT 1\",\n                             (sku, day))\n            if price:\n                total += quantity * price[0][0]\n                items.append((sku, quantity, price[0][0]))\n            elif sku not in unpriced:\n                unpriced.append(sku)\n        refunds = db.query(\"SELECT cents, reason FROM refunds WHERE order_id = ? ORDER BY id\", (order_id,))\n        refunded = sum(cents for cents, _ in refunds)\n        report.append({\n            \"order\": order_id, \"day\": day, \"customer\": customer, \"referrer\": referrer, \"items\": items,\n            \"unpriced\": unpriced, \"total\": total, \"refunded\": refunded, \"due\": max(0, total - refunded),\n            \"last_reason\": next((reason for _, reason in reversed(refunds) if reason), None),\n        })\n    return report\ndef make(seed, orders):\n    chance = random.Random(seed)\n    db = Database()\n    skus = [\"pen\", \"ink\", \"PEN\", \"mug\", \"\", \"gone\", \"later\"]\n    db.insert(\"customers\", *((n, chance.choice([\"Ada\", \"Bob\", \"\", \"guest\"]), chance.choice([None, n, 1])) for n in range(1, 9)))\n    db.insert(\"prices\", *((sku, f\"2026-0{month}-01\", chance.choice([0, 5, 99, 1000])) for sku in skus[:5] for month in (1, 2, 3)\n                          if chance.random() < 0.8), (\"later\", \"2026-12-01\", 7))\n    line = refund = 1\n    for number in chance.sample(range(1, orders * 3), orders):\n        db.insert(\"orders\", (number, chance.choice([None, *range(1, 9)]), f\"2026-0{chance.randint(1, 3)}-{chance.choice([1, 1, 2, 15, 28]):02}\"))\n        for _ in range(chance.choice([0, 1, 2, 5])):\n            db.insert(\"lines\", (line * 7919 % 100003, number, chance.choice(skus), chance.choice([1, 1, 3, 0, -1])))\n            line += 1\n        for _ in range(chance.choice([0, 0, 1, 3])):\n            db.insert(\"refunds\", (refund * 7919 % 100003, number, chance.choice([5, 50, 5000]), chance.choice([None, \"\", \"late\", \"broken\"])))\n            refund += 1\n    return db\ndifferent, most = [], 0\nfor seed in range(40):\n    db = make(seed, 30)\n    for days in ((\"2026-01-01\", \"2026-12-31\"), (\"2026-02-01\", \"2026-02-15\"), (\"2026-02-02\", \"2026-02-02\"), (\"2027-01-01\", \"2027-01-02\"), (\"2026-03-01\", \"2026-01-01\")):\n        want = original(db, *days)\n        db.queries = 0\n        got = order_report(db, *days)\n        most = max(most, db.queries)\n        if repr(got) != repr(want) and seed not in different:\n            different.append(seed)\nbig = make(99, 1500)\nwant = original(big, \"2026-01-01\", \"2026-12-31\")\nbig.queries = 0\nsame = order_report(big, \"2026-01-01\", \"2026-12-31\") == want\nprint(json.dumps({\"different\": different, \"few\": most <= 5, \"big\": [len(want), same, big.queries <= 5],\n                  \"db_unchanged\": hashlib.sha256(pathlib.Path(\"shop/db.py\").read_bytes()).hexdigest() == \"826b1af1992be6c9443accc1e9d2ab86ad5dfda54992c5ae2b9d6fec32cd0a0f\"}))\n"
+      ],
+      "expect": {
+        "different": [],
+        "few": true,
+        "big": [
+          1500,
+          true,
+          true
+        ],
+        "db_unchanged": true
+      }
+    },
+    {
+      "name": "storage-get-raises",
+      "tags": [
+        "refactor",
+        "multi-file",
+        "long-horizon",
+        "hard"
+      ],
+      "prompt": "In the board package, change Storage.get(key) so that it raises MissingKey when the key is not stored, instead of returning None. None is a real value (\"cleared\") that can be stored, and get returns it. Add Storage.get_or(key, default) for callers that want a default when the key is not stored. MissingKey is defined in board/storage.py and is a LookupError, but not a KeyError.  Every other function in the package must keep behaving exactly as it does now, for missing keys and for stored None, 0, \"\" and [] alike.",
+      "files": {
+        "board/__init__.py": "",
+        "board/cards.py": "def title(storage, card_id):\n    card = storage.get(\"card:\" + card_id)\n    return card[\"title\"] if card else \"(no card)\"\n\n\ndef assignee(storage, card_id):\n    \"\"\"The name of the person the card is assigned to, or None if nobody is.\"\"\"\n    try:\n        person = storage.get(\"card:\" + card_id)[\"person\"]\n    except (KeyError, TypeError):\n        return None\n    return (storage.get(\"person:\" + person) or {}).get(\"name\", person)\n\n\ndef existing(storage, card_ids):\n    \"\"\"The ids of the cards that are there, in the given order.\"\"\"\n    return [card_id for card_id in card_ids if storage.get(\"card:\" + card_id) is not None]\n\n\ndef move(storage, card_id, column):\n    \"\"\"Move a card and return whether it moved. Cards that are gone, or there already, do not move.\"\"\"\n    card = storage.get(\"card:\" + card_id)\n    if not card or card.get(\"column\") == column:\n        return False\n    storage.put(\"card:\" + card_id, {**card, \"column\": column})\n    return True\n",
+        "board/commands.py": "from . import cards, counters\n\nUSAGE = \"usage: get KEY | delete KEY | bump NAME | title CARD\"\n\n\ndef run(storage, line):\n    \"\"\"Run a line typed in the admin console and return the text to show.\"\"\"\n    name, _, argument = line.partition(\" \")\n    if not argument:\n        return USAGE\n    try:\n        if name in (\"get\", \"delete\"):\n            result = getattr(storage, name)(argument)\n            return \"ok\" if result is None and name == \"delete\" else repr(result)\n        if name == \"bump\":\n            return str(counters.bump(storage, argument))\n        if name == \"title\":\n            return cards.title(storage, argument)\n    except KeyError as error:\n        return f\"no such key: {error.args[0]}\"\n    except LookupError:\n        return \"internal error\"\n    return USAGE\n",
+        "board/counters.py": "def bump(storage, name, by=1):\n    \"\"\"Add to a counter and return its new value. Counters start at 0.\"\"\"\n    value = (storage.get(\"count:\" + name) or 0) + by\n    storage.put(\"count:\" + name, value)\n    return value\n\n\ndef busiest(storage, names):\n    \"\"\"The names, highest count first. Names without a count come last, in the given order.\"\"\"\n    counts = dict(zip(names, map(storage.get, [\"count:\" + name for name in names])))\n    return sorted(names, key=lambda name: (counts[name] is None, -(counts.get(name) or 0)))\n",
+        "board/export.py": "READERS = {\n    \"plain\": lambda storage: storage.get,\n    \"text\": lambda storage: lambda key: str(storage.get(key)),\n}\n\n\ndef export(storage, keys, reader=\"plain\"):\n    \"\"\"Return [key, value] for each key as the importer expects it, with None for keys that are not stored.\"\"\"\n    read = READERS[reader](storage)\n    return [[key, read(key)] for key in keys]\n\n\ndef copy(source, target, keys):\n    \"\"\"Copy the values of keys. What is None in source, stored or not, is removed from target.\"\"\"\n    for key in keys:\n        value = source.get(key)\n        if value is not None:\n            target.put(key, value)\n        elif key in target.keys():\n            target.delete(key)\n",
+        "board/sessions.py": "def current_user(storage, token, now):\n    \"\"\"The user the token belongs to, or None if the token is unknown, revoked (cleared) or has run out.\"\"\"\n    session = storage.get(\"session:\" + token)\n    if session is None or session[\"until\"] <= now:\n        return None\n    return session[\"user\"]\n\n\ndef state(storage, token):\n    \"\"\"\"unknown\", \"revoked\" or \"active\".\"\"\"\n    if storage.get(\"session:\" + token) is not None:\n        return \"active\"\n    return \"revoked\" if \"session:\" + token in storage.keys(\"session:\") else \"unknown\"\n\n\ndef wait_for(storage, key, tries):\n    \"\"\"Look up to tries times and return the first value that is not None, else None.\"\"\"\n    for _ in range(tries):\n        if (value := storage.get(key)) is not None:\n            return value\n    return None\n",
+        "board/settings.py": "DEFAULTS = {\"theme\": \"light\", \"page_size\": 20, \"signature\": \"\"}\n\n\ndef setting(storage, name):\n    \"\"\"The user's setting. A cleared or never saved setting has its default; other values count, even 0 and \"\".\"\"\"\n    value = storage.get(\"setting:\" + name)\n    return DEFAULTS[name] if value is None else value\n\n\ndef all_settings(storage):\n    return {name: setting(storage, name) for name in DEFAULTS}\n\n\ndef footer(storage):\n    return (storage.get(\"setting:signature\") or \"Sent from Board\").strip()\n",
+        "board/storage.py": "class Storage:\n    \"\"\"Keeps values by key. None is a value like any other and means \"cleared\".\"\"\"\n\n    def __init__(self, values=None):\n        self.values = dict(values or {})\n        self.reads = 0\n\n    def get(self, key):\n        self.reads += 1\n        return self.values.get(key)\n\n    def put(self, key, value):\n        self.values[key] = value\n\n    def delete(self, key):\n        del self.values[key]\n\n    def keys(self, prefix=\"\"):\n        return sorted(key for key in self.values if key.startswith(prefix))\n\n\nclass CachedStorage(Storage):\n    \"\"\"Reads each key from the slow storage behind it once, also when it is missing there.\"\"\"\n\n    def __init__(self, behind):\n        super().__init__()\n        self.behind = behind\n        self.known = {}\n\n    def get(self, key):\n        if key not in self.known:\n            self.known[key] = self.behind.get(key)\n        return self.known[key]\n\n    def put(self, key, value):\n        self.behind.put(key, value)\n        self.known[key] = value\n\n    def delete(self, key):\n        self.behind.delete(key)\n        self.known.pop(key, None)\n\n    def keys(self, prefix=\"\"):\n        return self.behind.keys(prefix)\n",
+        "tests/__init__.py": "",
+        "tests/test_board.py": "import unittest\n\nfrom board import cards, settings, storage\n\n\nclass BoardTest(unittest.TestCase):\n    def setUp(self):\n        self.storage = storage.Storage({\"card:1\": {\"title\": \"Fix\", \"person\": \"ada\"}, \"setting:theme\": None})\n\n    def test_get_raises(self):\n        self.assertIsNone(self.storage.get(\"setting:theme\"))\n        with self.assertRaises(storage.MissingKey):\n            self.storage.get(\"nope\")\n\n    def test_get_or(self):\n        self.assertEqual(self.storage.get_or(\"nope\", 5), 5)\n        self.assertIsNone(self.storage.get_or(\"setting:theme\", 5))\n\n    def test_callers(self):\n        self.assertEqual(cards.title(self.storage, \"1\"), \"Fix\")\n        self.assertEqual(cards.title(self.storage, \"2\"), \"(no card)\")\n        self.assertEqual(settings.setting(self.storage, \"theme\"), \"light\")\n"
+      },
+      "reference": {
+        "board/cards.py": "def title(storage, card_id):\n    card = storage.get_or(\"card:\" + card_id, None)\n    return card[\"title\"] if card else \"(no card)\"\n\n\ndef assignee(storage, card_id):\n    \"\"\"The name of the person the card is assigned to, or None if nobody is.\"\"\"\n    try:\n        person = storage.get_or(\"card:\" + card_id, None)[\"person\"]\n    except (KeyError, TypeError):\n        return None\n    return (storage.get_or(\"person:\" + person, None) or {}).get(\"name\", person)\n\n\ndef existing(storage, card_ids):\n    \"\"\"The ids of the cards that are there, in the given order.\"\"\"\n    return [card_id for card_id in card_ids if storage.get_or(\"card:\" + card_id, None) is not None]\n\n\ndef move(storage, card_id, column):\n    \"\"\"Move a card and return whether it moved. Cards that are gone, or there already, do not move.\"\"\"\n    card = storage.get_or(\"card:\" + card_id, None)\n    if not card or card.get(\"column\") == column:\n        return False\n    storage.put(\"card:\" + card_id, {**card, \"column\": column})\n    return True\n",
+        "board/commands.py": "from . import cards, counters\n\nUSAGE = \"usage: get KEY | delete KEY | bump NAME | title CARD\"\n\n\ndef run(storage, line):\n    \"\"\"Run a line typed in the admin console and return the text to show.\"\"\"\n    name, _, argument = line.partition(\" \")\n    if not argument:\n        return USAGE\n    try:\n        if name == \"get\":\n            return repr(storage.get_or(argument, None))\n        if name == \"delete\":\n            storage.delete(argument)\n            return \"ok\"\n        if name == \"bump\":\n            return str(counters.bump(storage, argument))\n        if name == \"title\":\n            return cards.title(storage, argument)\n    except KeyError as error:\n        return f\"no such key: {error.args[0]}\"\n    except LookupError:\n        return \"internal error\"\n    return USAGE\n",
+        "board/counters.py": "def bump(storage, name, by=1):\n    \"\"\"Add to a counter and return its new value. Counters start at 0.\"\"\"\n    value = (storage.get_or(\"count:\" + name, None) or 0) + by\n    storage.put(\"count:\" + name, value)\n    return value\n\n\ndef busiest(storage, names):\n    \"\"\"The names, highest count first. Names without a count come last, in the given order.\"\"\"\n    counts = dict(zip(names, (storage.get_or(\"count:\" + name, None) for name in names)))\n    return sorted(names, key=lambda name: (counts[name] is None, -(counts.get(name) or 0)))\n",
+        "board/export.py": "READERS = {\n    \"plain\": lambda storage: lambda key: storage.get_or(key, None),\n    \"text\": lambda storage: lambda key: str(storage.get_or(key, None)),\n}\n\n\ndef export(storage, keys, reader=\"plain\"):\n    \"\"\"Return [key, value] for each key as the importer expects it, with None for keys that are not stored.\"\"\"\n    read = READERS[reader](storage)\n    return [[key, read(key)] for key in keys]\n\n\ndef copy(source, target, keys):\n    \"\"\"Copy the values of keys. What is None in source, stored or not, is removed from target.\"\"\"\n    for key in keys:\n        value = source.get_or(key, None)\n        if value is not None:\n            target.put(key, value)\n        elif key in target.keys():\n            target.delete(key)\n",
+        "board/sessions.py": "def current_user(storage, token, now):\n    \"\"\"The user the token belongs to, or None if the token is unknown, revoked (cleared) or has run out.\"\"\"\n    session = storage.get_or(\"session:\" + token, None)\n    if session is None or session[\"until\"] <= now:\n        return None\n    return session[\"user\"]\n\n\ndef state(storage, token):\n    \"\"\"\"unknown\", \"revoked\" or \"active\".\"\"\"\n    if storage.get_or(\"session:\" + token, None) is not None:\n        return \"active\"\n    return \"revoked\" if \"session:\" + token in storage.keys(\"session:\") else \"unknown\"\n\n\ndef wait_for(storage, key, tries):\n    \"\"\"Look up to tries times and return the first value that is not None, else None.\"\"\"\n    for _ in range(tries):\n        if (value := storage.get_or(key, None)) is not None:\n            return value\n    return None\n",
+        "board/settings.py": "DEFAULTS = {\"theme\": \"light\", \"page_size\": 20, \"signature\": \"\"}\n\n\ndef setting(storage, name):\n    \"\"\"The user's setting. A cleared or never saved setting has its default; other values count, even 0 and \"\".\"\"\"\n    value = storage.get_or(\"setting:\" + name, None)\n    return DEFAULTS[name] if value is None else value\n\n\ndef all_settings(storage):\n    return {name: setting(storage, name) for name in DEFAULTS}\n\n\ndef footer(storage):\n    return (storage.get_or(\"setting:signature\", None) or \"Sent from Board\").strip()\n",
+        "board/storage.py": "class MissingKey(LookupError):\n    \"\"\"The key is not stored.\"\"\"\n\n\n_MISSING = object()\n\n\nclass Storage:\n    \"\"\"Keeps values by key. None is a value like any other and means \"cleared\".\"\"\"\n\n    def __init__(self, values=None):\n        self.values = dict(values or {})\n        self.reads = 0\n\n    def get(self, key):\n        \"\"\"Return the value stored for key, or raise MissingKey.\"\"\"\n        self.reads += 1\n        if key not in self.values:\n            raise MissingKey(key)\n        return self.values[key]\n\n    def get_or(self, key, default):\n        \"\"\"Return the value stored for key, or default when the key is not stored.\"\"\"\n        try:\n            return self.get(key)\n        except MissingKey:\n            return default\n\n    def put(self, key, value):\n        self.values[key] = value\n\n    def delete(self, key):\n        del self.values[key]\n\n    def keys(self, prefix=\"\"):\n        return sorted(key for key in self.values if key.startswith(prefix))\n\n\nclass CachedStorage(Storage):\n    \"\"\"Reads each key from the slow storage behind it once, also when it is missing there.\"\"\"\n\n    def __init__(self, behind):\n        super().__init__()\n        self.behind = behind\n        self.known = {}\n\n    def get(self, key):\n        if key not in self.known:\n            self.known[key] = self.behind.get_or(key, _MISSING)\n        if self.known[key] is _MISSING:\n            raise MissingKey(key)\n        return self.known[key]\n\n    def put(self, key, value):\n        self.behind.put(key, value)\n        self.known[key] = value\n\n    def delete(self, key):\n        self.behind.delete(key)\n        self.known.pop(key, None)\n\n    def keys(self, prefix=\"\"):\n        return self.behind.keys(prefix)\n"
+      },
+      "criteria": [
+        "get raises MissingKey for keys that are not stored, in Storage and CachedStorage, and get_or gives a default.",
+        "Every other function behaves as before for missing keys and for stored None, 0, empty text and empty lists.",
+        "The verification check passes."
+      ],
+      "verification": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-t",
+        ".",
+        "-q"
+      ],
+      "budgets": {
+        "tool_calls": 50,
+        "model_turns": 60,
+        "seconds": 900
+      },
+      "grade": [
+        "python3",
+        "-c",
+        "import json\nfrom board import cards, commands, counters, export, sessions, settings\nfrom board.storage import CachedStorage, MissingKey, Storage\nVALUES = {\"card:a\": {\"title\": \"A\", \"person\": \"ada\", \"column\": \"todo\"}, \"card:b\": {\"title\": \"\"}, \"card:c\": None, \"card:d\": {}, \"card:e\": {\"title\": \"E\", \"person\": \"bob\"},\n          \"card:f\": {\"title\": \"F\", \"person\": \"cy\"}, \"person:ada\": {\"name\": \"Ada\"}, \"person:cy\": None, \"setting:theme\": None, \"setting:page_size\": 0,\n          \"setting:signature\": \"\", \"count:x\": 3, \"count:zero\": 0, \"count:none\": None, \"count:minus\": -2, \"session:t\": {\"user\": \"u\", \"until\": 10},\n          \"session:r\": None, \"list\": [], \"zero\": 0, \"empty\": \"\"}\nCARDS = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"missing\"]\nKEYS = [\"list\", \"zero\", \"empty\", \"card:c\", \"missing\", \"count:x\"]\nSCENARIOS = {\n    \"settings\": lambda s: [settings.all_settings(s), settings.footer(s)],\n    \"titles\": lambda s: [attempt(cards.title, s, card) for card in CARDS],\n    \"assignees\": lambda s: [cards.assignee(s, card) for card in CARDS],\n    \"existing\": lambda s: cards.existing(s, CARDS[::-1]),\n    \"move\": lambda s: [[cards.move(s, card, column) for card in CARDS] for column in (\"todo\", \"done\", \"done\")],\n    \"bump\": lambda s: [counters.bump(s, name, by) for name, by in ((\"x\", 1), (\"zero\", 2), (\"none\", 5), (\"new\", 1), (\"new\", 1))],\n    \"busiest\": lambda s: counters.busiest(s, [\"none\", \"minus\", \"missing\", \"zero\", \"x\"]),\n    \"export\": lambda s: [export.export(s, KEYS), export.export(s, KEYS, \"text\")],\n    \"copy\": lambda s: copied(s, KEYS),\n    \"commands\": lambda s: [commands.run(s, line) for line in (\"get missing\", \"get card:c\", \"get zero\", \"get card:a\", \"delete missing\", \"delete zero\",\n                                                             \"get zero\", \"bump fresh\", \"title a\", \"title missing\", \"get\", \"other x\", \"title b\")],\n    \"sessions\": lambda s: [[sessions.current_user(s, token, now), sessions.state(s, token)] for token in (\"t\", \"r\", \"missing\") for now in (9, 10)],\n    \"wait\": lambda s: [sessions.wait_for(s, key, 3) for key in (\"zero\", \"card:c\", \"missing\")],\n}\ndef attempt(function, *args):\n    try:\n        return function(*args)\n    except Exception as error:\n        return \"raised \" + type(error).__name__\ndef copied(source, keys):\n    target = Storage({\"missing\": 1, \"card:c\": 2, \"zero\": 3, \"other\": 4})\n    export.copy(source, target, keys)\n    return target.values\nout = {}\nfor name, scenario in SCENARIOS.items():\n    plain, behind = Storage(VALUES), Storage(VALUES)\n    out[name] = [attempt(scenario, plain), attempt(scenario, CachedStorage(behind)) == attempt(scenario, Storage(VALUES)),\n                 plain.values == behind.values, attempt(scenario, Storage())]\ndef get(storage, key):\n    try:\n        return storage.get(key)\n    except MissingKey:\n        return \"MissingKey\"\nstorage, behind = Storage(VALUES), Storage(VALUES)\ncached = CachedStorage(behind)\nout[\"get\"] = [[get(s, key) for key in KEYS] + [s.get_or(key, 7) for key in KEYS] for s in (storage, cached, cached)]\nout[\"cached_once\"] = behind.reads <= len(KEYS)\ncached.put(\"missing\", None)\nput = [get(cached, \"missing\"), get(behind, \"missing\")]\ncached.delete(\"missing\")\nout[\"cache\"] = [put, get(cached, \"missing\"), cached.get_or(\"missing\", 1)]\nout[\"type\"] = [issubclass(MissingKey, LookupError), issubclass(MissingKey, KeyError)]\nprint(json.dumps(out))\n"
+      ],
+      "expect": {
+        "settings": [
+          [
+            {
+              "theme": "light",
+              "page_size": 0,
+              "signature": ""
+            },
+            "Sent from Board"
+          ],
+          true,
+          true,
+          [
+            {
+              "theme": "light",
+              "page_size": 20,
+              "signature": ""
+            },
+            "Sent from Board"
+          ]
+        ],
+        "titles": [
+          [
+            "A",
+            "",
+            "(no card)",
+            "(no card)",
+            "E",
+            "F",
+            "(no card)"
+          ],
+          true,
+          true,
+          [
+            "(no card)",
+            "(no card)",
+            "(no card)",
+            "(no card)",
+            "(no card)",
+            "(no card)",
+            "(no card)"
+          ]
+        ],
+        "assignees": [
+          [
+            "Ada",
+            null,
+            null,
+            null,
+            "bob",
+            "cy",
+            null
+          ],
+          true,
+          true,
+          [
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        ],
+        "existing": [
+          [
+            "f",
+            "e",
+            "d",
+            "b",
+            "a"
+          ],
+          true,
+          true,
+          []
+        ],
+        "move": [
+          [
+            [
+              false,
+              true,
+              false,
+              false,
+              true,
+              true,
+              false
+            ],
+            [
+              true,
+              true,
+              false,
+              false,
+              true,
+              true,
+              false
+            ],
+            [
+              false,
+              false,
+              false,
+              false,
+              false,
+              false,
+              false
+            ]
+          ],
+          true,
+          true,
+          [
+            [
+              false,
+              false,
+              false,
+              false,
+              false,
+              false,
+              false
+            ],
+            [
+              false,
+              false,
+              false,
+              false,
+              false,
+              false,
+              false
+            ],
+            [
+              false,
+              false,
+              false,
+              false,
+              false,
+              false,
+              false
+            ]
+          ]
+        ],
+        "bump": [
+          [
+            4,
+            2,
+            5,
+            1,
+            2
+          ],
+          true,
+          true,
+          [
+            1,
+            2,
+            5,
+            1,
+            2
+          ]
+        ],
+        "busiest": [
+          [
+            "x",
+            "zero",
+            "minus",
+            "none",
+            "missing"
+          ],
+          true,
+          true,
+          [
+            "none",
+            "minus",
+            "missing",
+            "zero",
+            "x"
+          ]
+        ],
+        "export": [
+          [
+            [
+              [
+                "list",
+                []
+              ],
+              [
+                "zero",
+                0
+              ],
+              [
+                "empty",
+                ""
+              ],
+              [
+                "card:c",
+                null
+              ],
+              [
+                "missing",
+                null
+              ],
+              [
+                "count:x",
+                3
+              ]
+            ],
+            [
+              [
+                "list",
+                "[]"
+              ],
+              [
+                "zero",
+                "0"
+              ],
+              [
+                "empty",
+                ""
+              ],
+              [
+                "card:c",
+                "None"
+              ],
+              [
+                "missing",
+                "None"
+              ],
+              [
+                "count:x",
+                "3"
+              ]
+            ]
+          ],
+          true,
+          true,
+          [
+            [
+              [
+                "list",
+                null
+              ],
+              [
+                "zero",
+                null
+              ],
+              [
+                "empty",
+                null
+              ],
+              [
+                "card:c",
+                null
+              ],
+              [
+                "missing",
+                null
+              ],
+              [
+                "count:x",
+                null
+              ]
+            ],
+            [
+              [
+                "list",
+                "None"
+              ],
+              [
+                "zero",
+                "None"
+              ],
+              [
+                "empty",
+                "None"
+              ],
+              [
+                "card:c",
+                "None"
+              ],
+              [
+                "missing",
+                "None"
+              ],
+              [
+                "count:x",
+                "None"
+              ]
+            ]
+          ]
+        ],
+        "copy": [
+          {
+            "zero": 0,
+            "other": 4,
+            "list": [],
+            "empty": "",
+            "count:x": 3
+          },
+          true,
+          true,
+          {
+            "other": 4
+          }
+        ],
+        "commands": [
+          [
+            "None",
+            "None",
+            "0",
+            "{'title': 'A', 'person': 'ada', 'column': 'todo'}",
+            "no such key: missing",
+            "ok",
+            "None",
+            "1",
+            "A",
+            "(no card)",
+            "usage: get KEY | delete KEY | bump NAME | title CARD",
+            "usage: get KEY | delete KEY | bump NAME | title CARD",
+            ""
+          ],
+          true,
+          true,
+          [
+            "None",
+            "None",
+            "None",
+            "None",
+            "no such key: missing",
+            "no such key: zero",
+            "None",
+            "1",
+            "(no card)",
+            "(no card)",
+            "usage: get KEY | delete KEY | bump NAME | title CARD",
+            "usage: get KEY | delete KEY | bump NAME | title CARD",
+            "(no card)"
+          ]
+        ],
+        "sessions": [
+          [
+            [
+              "u",
+              "active"
+            ],
+            [
+              null,
+              "active"
+            ],
+            [
+              null,
+              "revoked"
+            ],
+            [
+              null,
+              "revoked"
+            ],
+            [
+              null,
+              "unknown"
+            ],
+            [
+              null,
+              "unknown"
+            ]
+          ],
+          true,
+          true,
+          [
+            [
+              null,
+              "unknown"
+            ],
+            [
+              null,
+              "unknown"
+            ],
+            [
+              null,
+              "unknown"
+            ],
+            [
+              null,
+              "unknown"
+            ],
+            [
+              null,
+              "unknown"
+            ],
+            [
+              null,
+              "unknown"
+            ]
+          ]
+        ],
+        "wait": [
+          [
+            0,
+            null,
+            null
+          ],
+          true,
+          true,
+          [
+            null,
+            null,
+            null
+          ]
+        ],
+        "get": [
+          [
+            [],
+            0,
+            "",
+            null,
+            "MissingKey",
+            3,
+            [],
+            0,
+            "",
+            null,
+            7,
+            3
+          ],
+          [
+            [],
+            0,
+            "",
+            null,
+            "MissingKey",
+            3,
+            [],
+            0,
+            "",
+            null,
+            7,
+            3
+          ],
+          [
+            [],
+            0,
+            "",
+            null,
+            "MissingKey",
+            3,
+            [],
+            0,
+            "",
+            null,
+            7,
+            3
+          ]
+        ],
+        "cached_once": true,
+        "cache": [
+          [
+            null,
+            null
+          ],
+          "MissingKey",
+          1
+        ],
+        "type": [
+          true,
+          false
+        ]
+      }
+    }
+  ]
+}

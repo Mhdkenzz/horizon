@@ -71,6 +71,34 @@ def test_builtin_suites_are_valid():
             "family:cli-flag"} <= tags
 
 
+def test_hard_suite_is_separate_from_core():
+    hard = load_suite("hard")["tasks"]
+    assert len(hard) == 12 and all("hard" in task["tags"] and task.get("reference") for task in hard)
+    assert not {task["name"] for task in hard} & {task["name"] for task in load_suite("core")["tasks"]}
+    # Named checks, so a report can say what a failed attempt got wrong.
+    assert all(isinstance(task["expect"], dict) for task in hard)
+
+
+def test_hard_tasks_are_solvable_and_their_visible_check_fails_before_any_work(tmp_path, bubblewrap):  # noqa: F811
+    results = asyncio.run(check_suite(load_suite("hard"), workdir=tmp_path))
+    assert [item for item in results if not item["ok"] or item["check_passes_at_start"] is not False] == []
+
+
+# Solutions that satisfy the visible check but break a promise the repository's docs or docstrings make.
+@pytest.mark.parametrize("name,leave_out,missed", [
+    ("refund-operation", "payments/report.py", "totals"),
+    ("sms-channel", "notify/quiet.py", "night"),
+    ("one-cent-off", "billing/statement.py", "statement"),
+    ("storage-get-raises", "board/commands.py", "commands"),
+])
+def test_hard_grades_catch_unfinished_work_and_name_it(tmp_path, bubblewrap, name, leave_out, missed):  # noqa: F811
+    from horizon.evaluation import _failed_checks, _grade
+    [task] = select_tasks(load_suite("hard"), [name])["tasks"]
+    files = {**task["files"], **{path: body for path, body in task["reference"].items() if path != leave_out}}
+    reported, found, visible = asyncio.run(_grade(task, files, tmp_path / "repo"))
+    assert found and visible and missed in _failed_checks(reported, task["expect"])
+
+
 @pytest.mark.parametrize("name", ["core", "repair"])
 def test_builtin_suite_tasks_are_solvable_and_unsolved(tmp_path, bubblewrap, name):  # noqa: F811
     results = asyncio.run(check_suite(load_suite(name), workdir=tmp_path))
@@ -165,6 +193,7 @@ def test_code_under_test_cannot_grade_itself(tmp_path, bubblewrap, forgery):  # 
     report = asyncio.run(evaluate(suite, ["ollama:idle"], registry=Registry(), workdir=tmp_path))
     attempt = report["attempts"][0]
     assert attempt["graded"] is False and attempt["grade_error"] is None
+    assert attempt["failed_checks"] is None  # This grade reports a list, so it has no named checks.
 
 
 def test_verbose_graders_are_read_from_the_end_of_their_output(tmp_path, bubblewrap):  # noqa: F811
