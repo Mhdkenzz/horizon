@@ -739,6 +739,29 @@ def schema(name, description, properties, required):
         "type": "object", "properties": properties, "required": required, "additionalProperties": False}}}
 
 
+async def _run_edit(function, *args):
+    """Run a file edit in a worker thread. A thread cannot be cancelled, so the caller never returns before it ends.
+
+    Cancellation waits for the edit, however often it is repeated (Stop, then the run's time limit). The result
+    of an edit that finished is attached to the raised CancelledError, so the caller can still record it."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                continue
+        if not task.cancelled():
+            error = task.exception()
+            if error is None:
+                cancelled.finished_edit = task.result()
+            elif isinstance(error, (ValueError, OSError, subprocess.TimeoutExpired)):
+                cancelled.finished_edit = {"error": str(error)}
+        raise
+
+
 class CodingTools(Toolbox):
     def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
                  private_roots=(), readonly_binds=(), workspace_guard=None):
@@ -775,12 +798,7 @@ class CodingTools(Toolbox):
             if name in {"replace_text", "apply_patch"}:
                 edit = (self._replace, arguments["path"], arguments["before"], arguments["after"]
                         ) if name == "replace_text" else (self._apply, arguments["patch"])
-                task = asyncio.create_task(asyncio.to_thread(*edit))
-                try:
-                    return await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await asyncio.gather(task, return_exceptions=True)
-                    raise
+                return await _run_edit(*edit)
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:
                 bubblewrap = trusted_executable("bwrap")

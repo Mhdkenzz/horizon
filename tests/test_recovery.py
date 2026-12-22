@@ -381,6 +381,96 @@ def test_receipt_is_not_reused_after_this_run_overwrote_the_edit(tmp_path, repo)
     assert "a + b" in live.read_text(encoding="utf-8")
 
 
+def test_receipt_is_reused_when_an_unrelated_edit_left_the_change_in_place(tmp_path, repo):
+    ledger, begin, edit, live = _task_runtime(tmp_path, repo)
+    anchor, inserted = "    return a - b", "    # checked\n    return a - b"
+    first = begin()
+    edit(first, anchor, inserted)
+    ledger.finish(first, "incomplete")
+    second = begin(first)
+    edit(second, "def add(a, b):", "def add(a, b):  # sum")
+    assert edit(second, anchor, inserted).get("recovered")
+    assert live.read_text(encoding="utf-8").count("# checked") == 1
+
+
+def test_receipt_saved_under_an_older_path_spelling_is_still_matched(tmp_path, repo):
+    import hashlib
+    from horizon.ledger import encode
+    ledger, begin, edit, live = _task_runtime(tmp_path, repo)
+    anchor, inserted = "    return a - b", "    # checked\n    return a - b"
+    first = begin()
+    # Before paths had one spelling, the fingerprint was taken from the path exactly as the model wrote it.
+    args = {"path": "./calc.py", "before": anchor, "after": inserted}
+    step = ledger.begin_step(first, "tool", "replace_text", None, {
+        "path": "./calc.py", "fingerprint": hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()},
+        mutates=True)
+    live.write_text(live.read_text(encoding="utf-8").replace(anchor, inserted), encoding="utf-8")
+    ledger.finish_step(step, "succeeded", {"path": "calc.py"})
+    ledger.finish(first, "incomplete")
+    assert edit(begin(first), anchor, inserted).get("recovered")
+    assert live.read_text(encoding="utf-8").count("# checked") == 1
+
+
+def test_an_edit_outlives_repeated_cancellation_and_its_outcome_is_recorded(tmp_path, repo):
+    import asyncio
+    import threading
+    from horizon.coding import CodingTools
+    ledger, begin, _, live = _task_runtime(tmp_path, repo)
+    started, release = threading.Event(), threading.Event()
+
+    def slow_guard():
+        started.set()
+        assert release.wait(10)
+
+    async def go():
+        toolbox = CodingTools(live.parent, [], workspace_guard=slow_guard)
+        runtime = Runtime(ledger.store, toolbox, ScriptedProvider(lambda *_: text()))
+        run = begin()
+        call = asyncio.create_task(runtime._tool(run, "replace_text", {
+            "path": "calc.py", "before": "a - b", "after": "a + b"}, None, None, toolbox))
+        assert await asyncio.to_thread(started.wait, 10)
+        for _ in range(3):  # Stop, then the run's time limit, then shutdown.
+            call.cancel()
+            await asyncio.sleep(0.02)
+            assert not call.done()  # The run is not over while the file can still change.
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        return ledger.steps(run)[-1]
+
+    step = asyncio.run(go())
+    assert "a + b" in live.read_text(encoding="utf-8")
+    assert step["status"] == "succeeded" and step["result"]["path"] == "calc.py"
+
+
+def test_check_refuses_a_worktree_edited_while_it_waited_and_hashes_only_valid_requests(tmp_path, repo, monkeypatch):
+    import horizon.ledger as ledger_module
+    ledger, begin, _, live = _task_runtime(tmp_path, repo)
+    run = begin()
+    ledger.set_plan(run, ["Works"])
+    [criterion] = ledger.criteria(run)
+    command = ["true"]
+    monkeypatch.setattr(ledger, "criterion_command", lambda *_: command)
+    step = ledger.begin_step(run, "tool", "run_verification", None, {"criteria": [criterion["id"]], "command": command})
+    ledger.finish_step(step, "succeeded", {"workspace_stable": True,
+                                           "worktree_digest": ledger_module.worktree_digest(live.parent)})
+    hashes, original = [], ledger_module.worktree_digest
+    monkeypatch.setattr(ledger_module, "worktree_digest", lambda path: hashes.append(path) or original(path))
+    assert "error" in ledger.check(run, "missing", step, "n") and "error" in ledger.check(run, criterion["id"], "no", "n")
+    assert hashes == []
+
+    transaction = ledger.store._transaction
+
+    def edited_while_waiting(function):
+        live.write_text("changed\n", encoding="utf-8")
+        return transaction(function)
+    monkeypatch.setattr(ledger.store, "_transaction", edited_while_waiting)
+    assert "Workspace changed" in ledger.check(run, criterion["id"], step, "n")["error"]
+    with ledger.store._connection() as conn:
+        row = conn.execute("SELECT status,evidence FROM criteria WHERE id=?", (criterion["id"],)).fetchone()
+    assert (row["status"], row["evidence"]) == ("pending", None)
+
+
 def test_replace_text_runs_the_workspace_guard_off_the_event_loop(tmp_path, repo):
     import asyncio
     import threading

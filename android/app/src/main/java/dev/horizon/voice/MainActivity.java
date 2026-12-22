@@ -141,6 +141,8 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         @Override public void onReceive(Context context, Intent intent) {
             String action = intent == null ? null : intent.getAction();
             if (WakeWordService.ACTION_WAKE_DETECTED.equals(action)) {
+                // Sent just before the user turned listening off: do not open the microphone.
+                if (!prefs.getBoolean("wake_enabled", false)) return;
                 NotificationManager notifications = getSystemService(NotificationManager.class);
                 if (notifications != null) notifications.cancel(411);
                 if (intent.getBooleanExtra(EXTRA_WAKE_GREETING_SPOKEN, false)) {

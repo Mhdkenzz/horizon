@@ -57,6 +57,11 @@ CODEX_CONFIG = (
     'plugins={}',
 )
 CODEX_UPGRADE_DETAIL = "This Codex CLI does not support Horizon's tools. Update Codex."
+MODEL_UNAVAILABLE_DETAIL = "The selected model is unavailable to this Codex account."
+
+
+class ModelUnavailable(ProviderError):
+    """The account cannot use the model a request named."""
 
 
 def _rpc_error(error):
@@ -70,7 +75,7 @@ def _rpc_error(error):
     if any(term in message for term in ("unauthorized", "401", "refresh token", "sign in", "log in")):
         return ProviderError("Codex needs a valid ChatGPT sign-in. Reconnect in Providers.")
     if "model" in message and any(term in message for term in ("unsupported", "not supported", "not available", "access")):
-        return ProviderError("The selected model is unavailable to this Codex account.")
+        return ProviderError(MODEL_UNAVAILABLE_DETAIL)
     return ProviderError("Codex could not complete the request. Check your Codex connection in Providers.")
 
 
@@ -388,7 +393,12 @@ class Codex:
                             account = await server.request("account/read", {"refreshToken": False})
                             if (account.get("account") or {}).get("type") == "chatgpt":
                                 # An old CLI would show as connected but fail every chat, so check before advertising it.
-                                if not await self._dynamic_tools_supported(server, workdir):
+                                default_available = True
+                                try:
+                                    supported = await self._dynamic_tools_supported(server, workdir)
+                                except ModelUnavailable:
+                                    supported, default_available = True, False
+                                if not supported:
                                     status = self._profile(upgrade_required=True)
                                 else:
                                     status = self._profile(connected=True)
@@ -397,6 +407,8 @@ class Codex:
                                             await self._catalog(server, status)
                                     except (ProviderError, TimeoutError):
                                         pass
+                                    if not default_available and self.model == DEFAULT_MODEL:
+                                        status = await self._without_default(server, workdir, status)
                                     try:
                                         async with asyncio.timeout(8):
                                             limits = await server.request("account/rateLimits/read")
@@ -419,15 +431,28 @@ class Codex:
                 self._save_status(status)
             return self.status
 
-    async def _dynamic_tools_supported(self, server, workdir):
+    async def _without_default(self, server, workdir, status):
+        """The status when the account cannot use the CLI's default model: name a listed model that works, or say so."""
+        for model in sorted(status["models"], key=lambda name: name != status["model"])[:3]:
+            try:
+                if not await self._dynamic_tools_supported(server, workdir, model):
+                    return self._profile(upgrade_required=True)
+            except ModelUnavailable:
+                continue
+            return {**status, "model": model}
+        return {**self._profile(), "connection": "no_model",
+                "detail": "Connected to ChatGPT, but this account cannot use the default Codex model. "
+                          "Set HORIZON_CODEX_MODEL to a model it can use."}
+
+    async def _dynamic_tools_supported(self, server, workdir, model=DEFAULT_MODEL):
         """True when the CLI accepts a thread shaped exactly like a Horizon chat, and False when it rejects one.
 
         The probe sends the chat's thread parameters and one representative tool, and starts no turn. Account
-        limits, sign-in problems and an unavailable model say nothing about tool support, so they keep the
-        account connected. A
+        limits and sign-in problems say nothing about tool support, so they keep the account connected. A
+        model the account cannot use says nothing either, but it cannot run a chat: that raises ModelUnavailable. A
         timeout or lost connection is inconclusive: it raises, so the status is not advertised as connected.
         """
-        probe = self._thread_params("", DEFAULT_MODEL)
+        probe = self._thread_params("", model)
         probe["cwd"] = workdir
         probe["dynamicTools"] = [_dynamic_tool({"function": {
             "name": "support_probe", "description": "Checks that this Codex CLI accepts Horizon's tools.",
@@ -439,8 +464,9 @@ class Codex:
             message = str(exc)
             if "disconnected" in message:
                 raise TimeoutError from exc
-            return message.startswith(("Codex usage limit", "Codex needs a valid ChatGPT sign-in",
-                                       "The selected model is unavailable"))
+            if message == MODEL_UNAVAILABLE_DETAIL:
+                raise ModelUnavailable(message) from exc
+            return message.startswith(("Codex usage limit", "Codex needs a valid ChatGPT sign-in"))
         return True
 
     def _profile(self, *, connected=False, upgrade_required=False):
