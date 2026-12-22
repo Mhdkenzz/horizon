@@ -14,6 +14,16 @@ ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
 SUB = ["python3", "-c", "import calc; assert calc.sub(5, 3) == 2"]
 
 
+def fixing_add_first(respond):
+    """Fix the broken add() before the scripted turns: a run that changes no file cannot verify anything."""
+    def scripted(turn, messages, tools):
+        if turn == 1:
+            return use("replace_text", path="calc.py", before="def add(a, b):\n    return a - b",
+                       after="def add(a, b):\n    return a + b")
+        return respond(turn - 1, messages, tools)
+    return scripted
+
+
 def test_plan_items_accept_bound_checks_and_reject_bad_shapes():
     assert plan_items(["Adds numbers", {"description": "Subtracts", "check": SUB}]) == [
         "Adds numbers", {"description": "Subtracts", "check": SUB}]
@@ -64,7 +74,7 @@ def test_draft_plan_validates_provider_and_model_types(tmp_path):
 
 
 def test_criterion_bound_to_its_own_check_needs_that_check(tmp_path, repo, bubblewrap):  # noqa: F811
-    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a + b\n")
+    (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n\ndef sub(a, b):\n    return a + b\n")
     import subprocess
     from horizon.coding import ENV
     subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
@@ -96,7 +106,7 @@ def test_criterion_bound_to_its_own_check_needs_that_check(tmp_path, repo, bubbl
             return text("Subtraction is still broken.")
         return text("done")
 
-    provider = ScriptedProvider(respond)
+    provider = ScriptedProvider(fixing_add_first(respond))
     app = application(tmp_path, provider)
     with TestClient(app, base_url="http://127.0.0.1") as client:
         registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
@@ -157,7 +167,7 @@ def test_resume_keeps_each_criterions_own_check(tmp_path):
 
 
 def test_refused_mixed_verification_does_not_clear_existing_evidence(tmp_path, repo, bubblewrap):  # noqa: F811
-    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n")
+    (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n\ndef sub(a, b):\n    return a - b\n")
     import subprocess
     from horizon.coding import ENV
     subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
@@ -185,7 +195,7 @@ def test_refused_mixed_verification_does_not_clear_existing_evidence(tmp_path, r
             return use("check_criterion", criterion_id=subs, step_id=last["step_id"], note="exit 0")
         return text("done")
 
-    app = application(tmp_path, ScriptedProvider(respond))
+    app = application(tmp_path, ScriptedProvider(fixing_add_first(respond)))
     with TestClient(app, base_url="http://127.0.0.1") as client:
         registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
         task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
@@ -235,7 +245,7 @@ def _verify_run(tmp_path, repo, sub_body, script, profile=None, content="Make ad
     """Run a coding task with an unbound 'Adds numbers' criterion and a bound 'Subtracts numbers' one."""
     import subprocess
     from horizon.coding import ENV
-    (repo / "calc.py").write_text(f"def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return {sub_body}\n")
+    (repo / "calc.py").write_text(f"def add(a, b):\n    return a - b\n\ndef sub(a, b):\n    return {sub_body}\n")
     subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
                            "commit", "-qam", "sub"], env=ENV)
     seen = {"tools": [], "results": []}
@@ -247,12 +257,12 @@ def _verify_run(tmp_path, repo, sub_body, script, profile=None, content="Make ad
         criteria = json.JSONDecoder().raw_decode(system.split("Horizon saved checklist: ", 1)[1])[0]
         ids = {item["description"]: item["id"] for item in criteria}
         last = next((json.loads(item["content"]) for item in reversed(messages) if item.get("role") == "tool"), None)
-        if last is not None:
+        if turn > 1:  # Turn 1 sees only the result of the edit that fixes add().
             seen["results"].append(last)
         step = script(turn, ids, last)
         return step if step is not None else text("done")
 
-    provider = ScriptedProvider(respond)
+    provider = ScriptedProvider(fixing_add_first(respond))
     if profile is not None:
         provider.profile = profile
     with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:

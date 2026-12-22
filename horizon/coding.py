@@ -364,9 +364,9 @@ def _horizon_package_data_mask(package_dir, readonly_roots=("/usr",)):
     return str(evals) if any(evals.is_relative_to(root) for root in roots) else None
 
 
-def command_args(value):
+def command_args(value, longest=2000):
     if (not isinstance(value, list) or not 1 <= len(value) <= 40
-            or any(not isinstance(arg, str) or not arg or "\0" in arg or len(arg) > 2000 for arg in value)):
+            or any(not isinstance(arg, str) or not arg or "\0" in arg or len(arg) > longest for arg in value)):
         raise ValueError("Verification command must be a nonempty array of arguments")
     return value
 

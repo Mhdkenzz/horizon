@@ -183,6 +183,9 @@ class FakeLedger:
     def criterion_command(self, run_id, criterion):
         return ADD
 
+    def baseline(self, run_id):
+        return None
+
     def check(self, run_id, criterion_id, step_id, note):
         self.checked.append(criterion_id)
         reason = self.reject.get(criterion_id) if isinstance(self.reject, dict) else self.reject

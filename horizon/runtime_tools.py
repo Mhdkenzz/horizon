@@ -592,14 +592,17 @@ class ToolDispatch:
                     receipt_step_id=step, passed=passed)
             if passed:
                 # One-step verify: the passing run is the real evidence for criteria bound to this check.
-                verified = []
+                verified, refused = [], None
                 for item in named:
                     checked = await asyncio.to_thread(self.ledger.check, run_id, item["id"], step,
                                                        "Bound check passed (exit 0)") if item.get("check") else {}
                     if item.get("check") and "error" not in checked:
                         verified.append(item["id"])
+                    refused = checked.get("error") or refused
                 if verified:
                     result = {**result, "verified_criteria": verified}
+                if refused:
+                    result = {**result, "not_recorded": refused}
             return {**result, "step_id": step}
         # Skills are already paged and permission-checked. Never create a generic artifact that
         # could be reopened after the underlying skill is revoked.

@@ -16,18 +16,33 @@ The comparison lists, per model, the pass rate before and after over the tasks b
 
 Small local models are slow, so start with a subset: `--tag easy`, `--tag memory` or `--task trace-failing-test`. Use `--repeat 3` or more before trusting a difference of one or two tasks.
 
+## Choosing a suite
+
+| Suite | Tasks | Use it for |
+|---|---|---|
+| `core` (default) | 20 | Comparing with earlier reports, and small models. |
+| `hard` | 12 | Models that already pass `core`: only here can a new skill or harness change still show a gain. |
+| `repair` | 3 | A quick smoke test. |
+
+```bash
+horizon eval run --suite hard --target codex:YOUR_MODEL --repeat 3 --output hard.json
+horizon skills gate SKILL --suite hard --tags hard --target codex:YOUR_MODEL
+```
+
+`hard` has no `easy` tasks, which `skills gate` looks for by default, so pass `--tags hard` or a family. `eval run` runs one suite at a time, so `core` scores stay comparable. [Skill tests](#testing-skills) use both.
+
 ## What the report measures
 
 | Column | Meaning |
 |---|---|
 | Graded pass | Attempts whose hidden grade matched, out of attempts that could be graded. |
-| Run completed | Runs that finished with every criterion verified. |
+| Run completed | Runs that finished with every criterion verified. A run that changed no file never does, and a check that already passed at the start needs the model to confirm each criterion. |
 | False completions | Runs that claimed completion while the hidden grade failed. |
 | Not graded | Attempts the harness could not grade; never counted against the model. |
 | No tool calls | Runs where the model made no tool call at all, typically a model writing calls as plain text. |
 | Median s, tokens, model turns | Cost per attempt. |
 
-The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model).
+The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model). For `hard` tasks, `failed_checks` names the hidden checks an attempt missed.
 
 ## How the suite maps to the roadmap
 
@@ -83,16 +98,37 @@ Tests use the `core` and `hard` suites together when both are installed, so both
 | `log-levels` | feature, easy | Implement count_levels in logstats.py as its docstring describes. |
 | `build-order` | feature, hard | Implement build_order in deps.py as its docstring describes, and add tests for it. |
 
+## Hard tasks
+
+Each visible check fails before any work, so a run that does nothing cannot look finished. Passing it is not enough either: the hidden grade also checks what the prompt, docs and docstrings promise. Everything graded is written down in the task's repository.
+
+| Task | Tags | What makes it hard |
+|---|---|---|
+| `refund-operation` | feature, multi-file, repo-docs, family:project-rules, hard | Every promise in CONTRIBUTING.md, and the places that read payment states. |
+| `sms-channel` | feature, multi-file, repo-docs, family:project-rules, hard | The channel checklist, and splitting text by UTF-16 length. |
+| `test-interval-set` | tests, family:mutation-tests, hard | Tests that catch 26 planted bugs and still pass on a rewrite. |
+| `test-login-guard` | tests, family:mutation-tests, hard | Tests that catch 32 planted bugs in a lockout with a clock. |
+| `stale-customer-names` | bugfix, navigation, multi-file, family:root-cause, hard | All stale reads after all writes, without dropping other customers' cache. |
+| `one-cent-off` | bugfix, navigation, multi-file, repo-docs, family:root-cause, hard | Four documents that each round in their own wrong way. |
+| `cron-next-run` | feature, family:strict-spec, hard | Day-or-weekday rule, names, leap years, dates that never come. |
+| `env-file-parser` | feature, repo-docs, family:strict-spec, hard | Quotes, comments, escapes, variables, and error lines. |
+| `ordered-async-map` | feature, concurrency, family:strict-spec, hard | Lazy reading, order, cancellation and cleanup. |
+| `note-file-versions` | feature, migration, repo-docs, family:project-rules, hard | Migrating two old versions, safe saving, and backups. |
+| `report-query-count` | refactor, performance, hard | Same output from at most 5 queries for any data. |
+| `storage-get-raises` | refactor, multi-file, long-horizon, hard | Every caller keeps its behaviour, including indirect ones. |
+
+Tasks in the same family reward the same habit, so a skill learned on one can be tested on the others: `project-rules` (read the contributor docs first), `mutation-tests` (test every documented limit), `root-cause` (fix every place with the same fault) and `strict-spec` (go through the specification rule by rule).
+
 ## Suite format
 
 A suite is a JSON object with a `tasks` list. Each task has:
 
 - `name`, `prompt`, and `files` (relative path to text) for the starting repository.
 - `verification`: the check the model may run, as an argument list.
-- `grade` and `expect`: a hidden command whose last output line is JSON, and the value it must equal exactly.
+- `grade` and `expect`: a hidden command whose last output line is JSON, and the value it must equal exactly. Reporting an object of named checks lets reports list `failed_checks`.
 - Optional `criteria`, `budgets` and `sandbox`, as for any coding run.
 - Optional `tags`: category, difficulty (`easy`, `medium`, `hard`) and `family:NAME` for similar tasks.
-- Optional `reference`: files that solve the task. They are never shown to the model; `horizon eval check` uses them to prove the starting files fail the grade and the reference passes both the grade and the verification check.
+- Optional `reference`: files that solve the task. They are never shown to the model; `horizon eval check` uses them to prove the starting files fail the grade and the reference passes both the grade and the verification check. It also points out tasks whose verification check already passes before any work.
 - Optional `memories`: `{"kind": "preference" or "decision", "key": ..., "content": ...}` entries written to the attempt's isolated owner `MEMORY.md` before the run. Together they must fit in 2,000 characters.
 
 Grades run in the same Bubblewrap sandbox as verification, with a read-only workspace and a temporary `/tmp`.

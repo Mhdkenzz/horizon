@@ -188,6 +188,8 @@ horizon code start REPO_ID "Fix rounding and keep the API" --verify '["python3",
            {"description":"The public signature is unchanged","check":["python3","check_api.py"]}]'
 ```
 
+A passing check completes a run only when it says something about the work. A run that changed no file ends incomplete, unless it was not allowed to edit. If the check already passed before the work began, Horizon does not tick the checklist on its own: the model must compare its changes with each requirement and confirm them, and the run detail shows a warning. In both cases the answer is kept, labelled as not verified.
+
 A criterion bound to a check can only be verified by a passing run of that exact command. The run detail and **Tasks** show coverage warnings for criteria no approved command can verify.
 
 ### Verification sandbox
@@ -225,7 +227,7 @@ horizon eval run --target ollama:qwen3:4b-instruct --target openai:YOUR_MODEL --
 
 The default `core` suite has 20 tasks: bug fixes, features, refactors, test writing, navigating a package, following repository docs, and using saved memory. The original three tasks remain as `--suite repair`. Each attempt gets a fresh repository, database and worktree. A hidden grade command reports values as JSON, and Horizon compares them with the task's expected values outside the sandbox. The report lists graded passes, runs that claimed completion while the grade failed, attempts the harness could not grade, runs with no tool calls, and median time and tokens, then passes per task and per tag.
 
-To score a change, save a report before it and pass it as `--baseline` after it, or run `horizon eval compare old.json new.json`. Use `--task NAME` or `--tag TAG` for a quicker subset, `--no-memories` to leave out the memories some tasks seed, and `horizon eval check` to prove every task fails before its reference solution and passes after it. See [docs/EVALS.md](docs/EVALS.md) for the tasks and the suite format.
+To score a change, save a report before it and pass it as `--baseline` after it, or run `horizon eval compare old.json new.json`. Use `--suite hard` for twelve harder tasks when a model already passes the default suite, `--task NAME` or `--tag TAG` for a quicker subset, `--no-memories` to leave out the memories some tasks seed, and `horizon eval check` to prove every task fails before its reference solution and passes after it. See [docs/EVALS.md](docs/EVALS.md) for the tasks and the suite format.
 
 ### Comparing attempts
 
