@@ -159,6 +159,7 @@ public final class MainActivity extends Activity {
                 if (!prefs.getBoolean("wake_enabled", false)) return;
                 NotificationManager notifications = getSystemService(NotificationManager.class);
                 if (notifications != null) notifications.cancel(411);
+                prefs.edit().remove("wake_token").apply();
                 if (intent.getBooleanExtra(EXTRA_WAKE_GREETING_SPOKEN, false)) {
                     listenAfterWakeGreeting();
                 } else {
@@ -1134,7 +1135,9 @@ public final class MainActivity extends Activity {
     }
 
     private void handleWakeIntent(Intent intent) {
-        if (intent == null || !intent.getBooleanExtra(EXTRA_WAKE_WORD_TRIGGERED, false)) return;
+        String token = intent == null ? null : intent.getStringExtra(EXTRA_WAKE_WORD_TRIGGERED);
+        if (token == null || !prefs.getBoolean("wake_enabled", false) || !token.equals(prefs.getString("wake_token", null))) return;
+        prefs.edit().remove("wake_token").apply();
         boolean greetingSpoken = intent.getBooleanExtra(EXTRA_WAKE_GREETING_SPOKEN, false);
         intent.removeExtra(EXTRA_WAKE_WORD_TRIGGERED);
         intent.removeExtra(EXTRA_WAKE_GREETING_SPOKEN);

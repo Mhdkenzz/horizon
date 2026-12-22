@@ -247,7 +247,10 @@ public final class WakeWordService extends Service {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         if (wakeDetected) {
-            open.putExtra(MainActivity.EXTRA_WAKE_WORD_TRIGGERED, true);
+            // Arc's screen is exported, so it opens the microphone only for a token issued by a real detection.
+            String token = java.util.UUID.randomUUID().toString();
+            getSharedPreferences("settings", MODE_PRIVATE).edit().putString("wake_token", token).apply();
+            open.putExtra(MainActivity.EXTRA_WAKE_WORD_TRIGGERED, token);
             open.putExtra(MainActivity.EXTRA_WAKE_GREETING_SPOKEN, greetingSpoken);
         }
         return PendingIntent.getActivity(this, wakeDetected ? 3 : 2, open,
