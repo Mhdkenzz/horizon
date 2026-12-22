@@ -121,8 +121,9 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
     if previous:
         task += ("\n\n# Earlier review\nAn earlier review of this work reported the problems below, and the author has "
                  "answered. Check each against the current files: report it again only if it is still wrong, and drop "
-                 "it if it is fixed or the author shows the requirement does not ask for it. Add a new problem only "
-                 "if it is as certain.\n" + _clip(findings_text(previous), budget // 8)
+                 "it if it is fixed or the author shows the requirement does not ask for it. The earlier review may "
+                 "have been wrong, and a fix can break what worked: check that what the author changed in answer "
+                 "still meets every other requirement. Add a new problem only if it is as certain.\n" + _clip(findings_text(previous), budget // 8)
                  + "\n\nThe author's answer:\n" + _clip(reply, budget // 12))
     left = budget - len(task)
     sections, omitted = [], []

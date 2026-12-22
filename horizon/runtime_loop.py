@@ -429,7 +429,8 @@ class ConversationLoop:
                         auto_checked, nudges = False, 0
                         messages.append({"role": "user", "content": (
                             "The checks pass, but a separate review of your changes reported these problems:\n"
-                            + findings_text(found) + "\nCompare each with the files and the requirement. Fix those that "
+                            + findings_text(found) + "\nThe reviewer ran nothing and can be wrong. Compare each with the files and "
+                            "the requirement first, and check that a fix breaks no other requirement. Fix those that "
                             "are right, and every other place with the same fault, then run the verification again. If "
                             "one is wrong, change nothing for it and say why, quoting the requirement. Then give your "
                             "complete final answer.")})
