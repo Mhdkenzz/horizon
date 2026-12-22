@@ -25,6 +25,7 @@ public final class SlackTaskSessionTest {
         stopsPollingOnCancellationOrInterruption();
         distinguishesRejectedFromUnconfirmedPosts();
         settlesOversizedResults();
+        dropsLinksThatCrossTheResultLimit();
         AtomicLong ticks = new AtomicLong();
         List<State> progress = new ArrayList<>();
         Update result = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
@@ -179,6 +180,16 @@ public final class SlackTaskSessionTest {
             return fullRead();
         }, body -> { throw new AssertionError(); }, update -> {}, () -> false);
         check(recovered.cause == Cause.NO_ACK, "A subsequent full read can confirm there was no acknowledgment");
+
+        ticks.set(0);
+        List<State> progress = new ArrayList<>();
+        Update rejected = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000, () -> {
+            if (ticks.get() == 0) return new ReplyBatch(List.of(reply(PEER, ROOT, "ARC_ACCEPTED " + ID)), false, 0);
+            check(ticks.get() == 3000, "A first-page rejection ends the next poll without another retry");
+            throw new SlackTaskSession.ApiRejected("missing_scope");
+        }, body -> { throw new AssertionError(); }, update -> progress.add(update.state), () -> false);
+        check(progress.equals(List.of(State.ACCEPTED)) && rejected.cause == Cause.UNREADABLE_THREAD && ticks.get() == 3000,
+                "Keep progress from the partial read, then stop on permanent rejection of the first page");
     }
 
     private static void stopsPollingOnCancellationOrInterruption() {
@@ -263,6 +274,27 @@ public final class SlackTaskSessionTest {
                             return Update.problem(State.FAILED, ROOT, "Unverified observation", Cause.INVALID_RESULT);
                         }, update -> {}, () -> false, specs);
         check(invalid.cause == Cause.INVALID_RESULT, "Use the verifier's normal failure status");
+    }
+
+    private static void dropsLinksThatCrossTheResultLimit() {
+        String domain = "https://example.com";
+        String rest = ".au/report";
+        String marker = "\n\n[Result truncated]";
+        for (String[] cut : new String[][]{
+                {domain, rest}, {"<" + domain, rest + ">"}, {"<" + domain, rest + "|Full report>"},
+                {"<" + domain + rest + "|Full", " report>"},
+                {"&lt;" + domain + rest + "|Full", " report&gt;"},
+                {"[Report](" + domain + rest + "?q=[one", ",two])"}}) {
+            String prefix = "a".repeat(8192 - marker.length() - cut[0].length() - 1) + " ";
+            String text = prefix + cut[0] + cut[1] + " " + "a".repeat(100);
+            Update outcome = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError(); })
+                    .waitForReply(PEER, ROOT, ID, 30_000, () -> fullRead(reply(PEER, ROOT, "ARC_RESULT " + ID + "\n" + text)),
+                            body -> new Update(State.COMPLETED, ROOT, body), update -> {}, () -> false);
+            check(outcome.detail.equals(prefix + (cut[0].startsWith("[Report](") ? "[Report](" : "") + marker),
+                    "Truncation must back up to before the cut URL or Slack link");
+            check(ArcReplyFormat.parse(outcome.detail).styles.stream().noneMatch(style -> "link".equals(style.kind)),
+                    "No shortened URL may become clickable");
+        }
     }
 
     private static SlackTaskSession.Reply reply(String user, String root, String text) {

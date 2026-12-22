@@ -46,7 +46,48 @@ public final class DesktopPlacementTest {
         invalid("Move Cloudroom and ChatGPT to HDMI-1", cloud);
         check(!DesktopPlacement.matches("Put Cloudroom on HDMI-1 without fullscreen", List.of(new DesktopPlacement("Cloudroom", "HDMI-1", "fullscreen"))),
                 "Keep verifying explicit requests to avoid fullscreen");
+        overlappingNamesNeedDistinctPlacements();
+        joinedPlacementsAndModes();
         System.out.println("Desktop placement tests passed");
+    }
+
+    private static void overlappingNamesNeedDistinctPlacements() throws IOException {
+        String request = "Move Firefox and Firefox Developer Edition to HDMI-1";
+        DesktopPlacement firefox = new DesktopPlacement("Firefox", "HDMI-1", "windowed");
+        DesktopPlacement developer = new DesktopPlacement("Firefox Developer Edition", "HDMI-1", "windowed");
+        check(!DesktopPlacement.matches(request, List.of(firefox)), "Firefox alone cannot verify both requested apps");
+        check(DesktopPlacement.matches(request, List.of(developer, firefox))
+                        && DesktopPlacement.matches("Move Firefox Developer Edition and Firefox to HDMI-1", List.of(firefox, developer)),
+                "Use both exact matches regardless of request and reply order");
+        check(DesktopPlacement.matches(request, List.of(new DesktopPlacement("Mozilla Firefox Developer Edition", "HDMI-1", "windowed"),
+                        new DesktopPlacement("Mozilla Firefox", "HDMI-1", "windowed"))),
+                "Don't take a shared loose match when the first app has its own placement");
+        DesktopPlacement developerOnOtherDisplay = new DesktopPlacement("Firefox Developer Edition", "HDMI-2", "windowed");
+        check(!DesktopPlacement.matches("Move Firefox to HDMI-2; move Firefox Developer Edition to HDMI-1",
+                List.of(firefox, developerOnOtherDisplay)), "Do not use fuzzy matches to swap two exact app names");
+    }
+
+    private static void joinedPlacementsAndModes() throws IOException {
+        String request = "Move Firefox to HDMI-1 and put Calculator on the laptop screen";
+        DesktopPlacement firefox = new DesktopPlacement("Firefox", "HDMI-1", "windowed");
+        DesktopPlacement calculator = new DesktopPlacement("Calculator", "eDP-1", "windowed");
+        check(DesktopPlacement.matches(request, List.of(calculator, firefox)), "A joined put clause verifies both apps");
+        invalid(request, firefox);
+        invalid(request, calculator);
+
+        DesktopPlacement maximized = new DesktopPlacement("Chrome", "HDMI-1", "maximized");
+        DesktopPlacement windowed = new DesktopPlacement("Chrome", "HDMI-1", "windowed");
+        DesktopPlacement fullscreen = new DesktopPlacement("Chrome", "HDMI-1", "fullscreen");
+        for (String notMaximized : List.of("Move Chrome to HDMI-1 not maximized", "Unmaximize Chrome on HDMI-1",
+                "Move Chrome to HDMI-1 and unmaximize it")) {
+            check(!DesktopPlacement.matches(notMaximized, List.of(maximized))
+                            && DesktopPlacement.matches(notMaximized, List.of(windowed))
+                            && DesktopPlacement.matches(notMaximized, List.of(fullscreen)),
+                    "A negated maximized mode requires any other mode");
+        }
+        check(DesktopPlacement.matches("Move Chrome to HDMI-1 and maximize it", List.of(maximized))
+                        && !DesktopPlacement.matches("Move Chrome to HDMI-1 and maximize it", List.of(windowed)),
+                "A joined mode-only action still applies to the preceding app");
     }
 
     private static void invalid(String request, DesktopPlacement... placements) {

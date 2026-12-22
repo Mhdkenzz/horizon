@@ -179,6 +179,7 @@ final class ArcHarness {
                 }
                 String approved = String.join(" ", query);
                 return !QUERY.matcher(approved).matches() || privateRequest(approved)
+                        || ArcRoutingLearning.sensitiveText(approved)
                         || privateRequest(approved.replaceAll(WORD_BREAK, " ")) ? null : approved;
             default: return null;
         }

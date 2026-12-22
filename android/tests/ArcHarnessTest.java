@@ -14,6 +14,7 @@ public final class ArcHarnessTest {
         modelCanCombineResearchAndSpecs();
         researchQueriesDiscardPlannerAddedWords();
         researchQueriesKeepAuthorizedPunctuation();
+        researchQueriesRejectCredentials();
         removedArcWebRouteIsRejected();
         answersWithoutToolsAndReusesSpecs();
         rejectsInventedToolsAndUnsafeForwarding();
@@ -105,6 +106,19 @@ public final class ArcHarnessTest {
                 && !SlackTaskSession.publicChannelAllows("selected", "selected", "other", research)
                 && SlackTaskSession.publicChannelAllows("selected", "selected", "selected", research),
                 "Punctuated research still needs expanded consent in the selected public channel");
+    }
+
+    private static void researchQueriesRejectCredentials() {
+        String google = "AI" + "za" + "FAKE0".repeat(7);
+        for (String token : List.of("sk" + "-" + "fake".repeat(4),
+                "xox" + "b-" + "fake".repeat(4), "ghp" + "_" + "FAKE01".repeat(6),
+                "github" + "_pat_" + "F".repeat(22) + "_" + "0".repeat(59),
+                "xapp" + "-1-A000FAKE0-1234567890123-" + "0".repeat(64), google)) {
+            check(ArcRoutingLearning.sensitiveText("Sample (" + token + ")."), "Recognize the synthetic credential shape");
+            check(queriesFor("Find documentation for " + token, "documentation " + token).isEmpty(),
+                    "No approved query carrying a credential may reach Boris");
+        }
+        checkQuery("Find Python 3.12 docs alongside " + google, "Python 3.12 docs", "python 3.12 docs");
     }
 
     private static void checkQuery(String prompt, String input, String expected) {

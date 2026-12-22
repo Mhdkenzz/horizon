@@ -21,6 +21,10 @@ final class SlackTaskSession {
     private static final int RESULT_LIMIT = 8192;
     private static final String TRUNCATED = "\n\n[Result truncated]";
     private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
+    private static final Pattern RESULT_LINK = Pattern.compile(
+            "<https?://[^\\s|<>]+(?:\\|[^<>\\r\\n]*)?>?"
+                    + "|&lt;https?://(?:[^\\s|<>&]|&(?!gt;))++(?:\\|(?:[^<>\\r\\n&]|&(?!gt;))*+)?(?:&gt;|>)?"
+                    + "|\\bhttps?://[^\\s<>`]+", Pattern.CASE_INSENSITIVE);
     private static final Pattern POPULATION_REQUEST = Pattern.compile(
             "(?i)^(?:please )?(?:(?:ask|tell) boris to )?look up (?:the )?population of ([\\p{L}][\\p{L} .'-]{0,39}?)[?.!]?$",
             Pattern.UNICODE_CASE);
@@ -171,7 +175,15 @@ final class SlackTaskSession {
         }
         if (body.length() > RESULT_LIMIT) {
             int end = RESULT_LIMIT - TRUNCATED.length();
-            if (Character.isHighSurrogate(body.charAt(end - 1))) end--;
+            // Check the original URL: a cut host or path can still look like a valid link.
+            Matcher links = RESULT_LINK.matcher(body);
+            while (links.find() && links.start() < end) {
+                if (links.end() > end) {
+                    end = links.start();
+                    break;
+                }
+            }
+            if (end > 0 && Character.isHighSurrogate(body.charAt(end - 1))) end--;
             body = body.substring(0, end) + TRUNCATED;
         }
         return decodeSlackText(body);

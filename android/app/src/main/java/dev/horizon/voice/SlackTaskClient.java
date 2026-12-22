@@ -244,25 +244,24 @@ final class SlackTaskClient {
         String cursor = "";
         for (int page = 0; page < 3; page++) {
             if (SlackTaskSession.stopped(stop)) break;
-            JSONObject data;
             try {
-                data = slack.slackGet(base + (cursor.isEmpty() ? "" : "&cursor=" + enc(cursor)));
+                JSONObject data = slack.slackGet(base + (cursor.isEmpty() ? "" : "&cursor=" + enc(cursor)));
                 requireOk(data);
+                JSONArray messages = data.getJSONArray("messages");
+                for (int i = 0; i < messages.length(); i++) {
+                    JSONObject m = messages.getJSONObject(i);
+                    if (m.has("edited") || m.optBoolean("is_deleted")) continue;
+                    replies.add(new SlackTaskSession.Reply(m.optString("user"), m.optString("thread_ts"),
+                            m.optString("ts"), m.optString("text")));
+                }
+                JSONObject meta = data.optJSONObject("response_metadata");
+                cursor = meta == null || meta.isNull("next_cursor") ? "" : meta.optString("next_cursor");
+                if (cursor.isEmpty()) return new ReplyBatch(replies, !data.optBoolean("has_more"), 0);
             } catch (Exception failure) {
-                long retryAfterMs = SlackTaskSession.pollRetryAfter(failure);
-                if (page == 0 || retryAfterMs < 0) throw failure;
-                return new ReplyBatch(replies, false, retryAfterMs);
+                if (page == 0 || failure instanceof InterruptedException || Thread.currentThread().isInterrupted()) throw failure;
+                // A later page can't invalidate a reply already read. The next poll starts at page one.
+                return new ReplyBatch(replies, false, Math.max(0, SlackTaskSession.pollRetryAfter(failure)));
             }
-            JSONArray messages = data.getJSONArray("messages");
-            for (int i = 0; i < messages.length(); i++) {
-                JSONObject m = messages.getJSONObject(i);
-                if (m.has("edited") || m.optBoolean("is_deleted")) continue;
-                replies.add(new SlackTaskSession.Reply(m.optString("user"), m.optString("thread_ts"),
-                        m.optString("ts"), m.optString("text")));
-            }
-            JSONObject meta = data.optJSONObject("response_metadata");
-            cursor = meta == null || meta.isNull("next_cursor") ? "" : meta.optString("next_cursor");
-            if (cursor.isEmpty()) return new ReplyBatch(replies, !data.optBoolean("has_more"), 0);
         }
         return new ReplyBatch(replies, false, 0);
     }

@@ -16,11 +16,23 @@ public final class DesktopResultTest extends AndroidTestCase {
         assertEquals(State.FAILED, mismatch.state);
         assertTrue(mismatch.detail.contains("eDP-1"));
         assertTrue(mismatch.detail.contains("Requested: HDMI-1"));
-        assertEquals(State.FAILED, DesktopResult.observed(TASK_ID, "Done.", windowJob().request).state);
+        ArcOrchestrator.Update malformed = DesktopResult.observed(TASK_ID, "Done.", windowJob().request);
+        assertEquals(State.FAILED, malformed.state);
+        assertEquals(Cause.INVALID_RESULT, malformed.cause);
+        assertEquals("Hermes didn't return a verifiable final window layout. Check the laptop before retrying.", malformed.detail);
         assertEquals(State.FAILED, DesktopResult.observed(TASK_ID, placement("HDMI-1"),
                 "Move Cloudroom to HDMI-2").state);
         assertEquals(State.FAILED, DesktopResult.observed(TASK_ID, placement("HDMI-1"),
                 "Move Cloudroom to HDMI-1; move ChatGPT to eDP-1").state);
+    }
+
+    public void testUnmatchedAppWordingStillShowsTheReportedLayout() throws Exception {
+        String evidence = placement("HDMI-1").replace("Cloudroom", "Visual Studio Code");
+        ArcOrchestrator.Update result = DesktopResult.observed(TASK_ID, evidence, "Move VS Code to HDMI-1");
+        assertEquals(State.FAILED, result.state);
+        assertEquals(Cause.INVALID_RESULT, result.cause);
+        assertEquals("Hermes reported this layout, but Arc couldn't match it to your request. Check the laptop:\n"
+                + "Visual Studio Code is on HDMI-1 (windowed).", result.detail);
     }
 
     public void testDesktopAppResultMustMatchTheRequestedApp() {

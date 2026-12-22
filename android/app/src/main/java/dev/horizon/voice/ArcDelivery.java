@@ -10,6 +10,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static dev.horizon.voice.ArcOrchestrator.Capability;
+import static dev.horizon.voice.ArcOrchestrator.Cause;
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 
@@ -26,6 +27,8 @@ final class ArcDelivery {
     static final int SPEECH_LIMIT = 1200;
     static final String UNCHECKED_HEAD = "Boris replied (not yet source-checked):";
     static final String UNCHECKED_LABEL = UNCHECKED_HEAD + " ";
+    static final String UNMATCHED_LAYOUT_HEAD =
+            "Hermes reported this layout, but Arc couldn't match it to your request. Check the laptop:\n";
     static final String UNSUPPORTED_CURRENT =
             "Boris's reply didn't include enough source evidence for me to present this current claim as fact.";
     static final String UNVERIFIED_NOTE =
@@ -87,8 +90,11 @@ final class ArcDelivery {
      * {@code currentClaim} marks a turn asking for time-sensitive information.
      */
     static Shown immediate(ArcOrchestrator.Job job, Update update, boolean currentClaim) {
-        if (job == null || update == null || update.state != State.COMPLETED
-                || update.detail == null || update.detail.trim().isEmpty()) return null;
+        if (job == null || update == null || update.detail == null) return null;
+        // Show the observed layout even if the planner leaves it out of its answer.
+        if (job.capability == Capability.WINDOWS && update.state == State.FAILED && update.cause == Cause.INVALID_RESULT
+                && update.detail.startsWith(UNMATCHED_LAYOUT_HEAD)) return new Shown(job, update, update.detail);
+        if (update.state != State.COMPLETED || update.detail.trim().isEmpty()) return null;
         boolean boris = job.capability == Capability.CLOUD_LOOKUP;
         boolean unchecked = boris && (currentClaim || ArcRoutingLearning.isTimeSensitiveLookup(job.request));
         String head = unchecked ? UNCHECKED_HEAD : job.capability.desktop() ? "Hermes replied:" : "Boris replied:";

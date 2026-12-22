@@ -118,7 +118,7 @@ final class OpenRouterClient {
                         if (args.length() != 1 || !(args.opt("request") instanceof String)) throw new IOException("Invalid tool arguments");
                         input = args.getString("request");
                     } else if (args.length() != 0) throw new IOException("Unexpected tool arguments");
-                } catch (Exception invalidArgs) {
+                } catch (Exception | StackOverflowError invalidArgs) {
                     name = "";  // Malformed args must never become a valid no-argument call.
                 }
                 step[i] = new ArcHarness.Call(id, name, input);
@@ -195,7 +195,11 @@ final class OpenRouterClient {
             int code = connection.getResponseCode();
             if (code < 200 || code >= 300) throw new IOException("OpenRouter request failed (HTTP " + code + ")");
             try (InputStream stream = connection.getInputStream()) {
-                JSONObject choice = new JSONObject(read(stream)).getJSONArray("choices").getJSONObject(0);
+                String response = read(stream);
+                JSONObject parsed;
+                try { parsed = new JSONObject(response); }
+                catch (StackOverflowError invalid) { throw new IOException("Invalid OpenRouter response", invalid); }
+                JSONObject choice = parsed.getJSONArray("choices").getJSONObject(0);
                 if (choice.optString("finish_reason").matches("error|length|content_filter")) throw new IOException("OpenRouter generation did not finish");
                 return choice.getJSONObject("message");
             }
