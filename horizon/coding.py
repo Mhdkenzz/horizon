@@ -619,8 +619,14 @@ class Workspaces:
             return git(task["repository"], "diff", "--no-ext-diff", "--binary", task["base"], task["commit_id"], "--")
         return self._snapshot(task)[0]
 
+    def changes(self, task, context=3):
+        """The open task's diff against its base with ``context`` lines around each change, also mid-run."""
+        self.require_owned(task)
+        with self._snapshot_context(task, context=context) as snapshot:
+            return snapshot[0]
+
     @contextlib.contextmanager
-    def _snapshot_context(self, task, *, binary=False):
+    def _snapshot_context(self, task, *, binary=False, context=3):
         path = task["path"]
         if git(path, "rev-parse", "--verify", "HEAD").strip() != task["base"]:
             raise ValueError("Workspace HEAD changed outside Horizon")
@@ -642,7 +648,7 @@ class Workspaces:
                     alternate_object_directories=alternates)
             tree = git(path, "write-tree", index=index, object_directory=objects,
                        alternate_object_directories=alternates).strip()
-            diff = git(path, "diff", "--no-ext-diff", "--binary", task["base"], tree, "--",
+            diff = git(path, "diff", "--no-ext-diff", "--binary", f"--unified={context}", task["base"], tree, "--",
                        binary=binary, object_directory=objects, alternate_object_directories=alternates)
             yield diff, tree, objects, source_objects
 

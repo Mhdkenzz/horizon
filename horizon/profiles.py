@@ -34,7 +34,7 @@ KNOWN_TOOLS = frozenset({
     "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions", "stop_nudges", "idle_timeout", "keep_alive", "tools_allow"}
+          "instructions", "stop_nudges", "reviews", "idle_timeout", "keep_alive", "tools_allow"}
 MODES = {"chat", "coding"}
 
 
@@ -51,6 +51,7 @@ class ModelProfile:
     budgets: dict[str, dict[str, int]] = field(default_factory=dict)  # Defaults per mode, under user overrides.
     instructions: str = ""  # Extra system-prompt guidance.
     stop_nudges: int = 2  # Times a coding run may be sent back to work when it stops with criteria unverified.
+    reviews: int = 2  # Most reviews of finished coding work per run; each is one model call. 0 turns them off.
     tools_allow: tuple[str, ...] | None = None  # None keeps every tool permitted by the run.
     first_token_timeout: int | None = None  # LM Studio: cold load and wait for the first generated delta.
 
@@ -63,7 +64,7 @@ class ModelProfile:
                 "keep_alive": self.keep_alive, "context_tokens": self.context_tokens,
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
-                "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges,
+                "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
 
@@ -94,6 +95,7 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     size = model_billions(model)
     if size is not None and size <= SMALL_MODEL_BILLIONS:
         return replace(profile, name=f"{provider}-small", temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
+                       reviews=0,  # A small model's review is slow and mostly wrong, so it would undo good work.
                        tools_allow=SMALL_MODEL_TOOLS)
     return profile
 
@@ -130,6 +132,8 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: text_tool_calls must be true or false")
     if "stop_nudges" in entry and (type(entry["stop_nudges"]) is not int or entry["stop_nudges"] < 0):
         raise ValueError(f"{where}: stop_nudges must be a non-negative integer")
+    if "reviews" in entry and (type(entry["reviews"]) is not int or not 0 <= entry["reviews"] <= 5):
+        raise ValueError(f"{where}: reviews must be an integer from 0 to 5")
     if "instructions" in entry and not isinstance(entry["instructions"], str):
         raise ValueError(f"{where}: instructions must be text")
     if "tools_allow" in entry and entry["tools_allow"] is not None:

@@ -617,6 +617,10 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "text_tool_calls": sum(len(event["data"].get("tools", [])) for event in events
                                if event["kind"] == "text_tool_calls"),
         "tokens": tokens or None,
+        # Reviews of finished work: what each ended in, and their share of the tokens above.
+        "reviews": [event["data"].get("outcome") for event in events if event["kind"] == "completion_review"],
+        "review_tokens": sum(int((event["data"].get("usage") or {}).get("total_tokens") or 0) for event in events
+                             if event["kind"] == "model_step" and event["data"].get("phase") == "review"),
         # Seeded memories the run actually put in front of the model; None when the task seeds none.
         "memories_retrieved": len(runtime.memory_exposed) if seeded else None,
         "diff_lines": None if diff is None else sum(
@@ -696,6 +700,9 @@ def _row(mine) -> dict[str, Any]:
         # A run that claims completion while the hidden grade fails is the failure that matters most.
         "false_completions": sum(item["status"] == "completed" and not item["graded"]
                                  and not item.get("grade_error") for item in mine),
+        # The opposite mistake: right work the harness would not mark complete.
+        "missed_completions": sum(bool(item["graded"]) and item["status"] != "completed" for item in mine),
+        "median_review_tokens": _median([item["review_tokens"] for item in mine if "review_tokens" in item]),
         "grading_errors": sum(bool(item.get("grade_error")) for item in mine),
         # Provider outages and harness failures: not the model's fault, and they make a comparison inconclusive.
         "infra_failures": sum(bool(item.get("infra_failure")) for item in mine),
@@ -786,12 +793,13 @@ def _cell(row) -> str:
 
 def markdown(report) -> str:
     lines = [f"Suite: {report['suite']}", "",
-             "| Model | Graded pass | Run completed | False completions | Not graded | No tool calls | "
+             "| Model | Graded pass | Run completed | False completions | Right but not completed | Not graded | No tool calls | "
              "Text calls recovered | Median s | Median tokens |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for row in report["summary"]:
         lines.append(f"| {row['provider']}:{row['model']} | {row['graded_pass']}/{row['graded_attempts']} | "
-                     f"{row['completed']}/{row['attempts']} | {row['false_completions']} | {row['grading_errors']} | "
+                     f"{row['completed']}/{row['attempts']} | {row['false_completions']} | "
+                     f"{row.get('missed_completions', '-')} | {row['grading_errors']} | "
                      f"{row.get('no_tool_runs', '-')} | {row.get('text_tool_calls', '-')} | "
                      f"{row['median_seconds'] if row['median_seconds'] is not None else '-'} | "
                      f"{row['median_tokens'] if row['median_tokens'] is not None else '-'} |")

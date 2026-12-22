@@ -1285,12 +1285,12 @@ function handleRunEvent(event) {
   switch (event.kind) {
     case "run_started": setRunActivity({ title: "Working…", detail: d.model || state.model, status: "working" }); break;
     case "model_started": {
-      const phase = ({ plan: "Planning the task", act: "Thinking through your request", summarize_budget: "Preparing a final answer" })[d.phase] || "Thinking through your request";
+      const phase = ({ plan: "Planning the task", act: "Thinking through your request", review: "Reviewing the finished work", summarize_budget: "Preparing a final answer" })[d.phase] || "Thinking through your request";
       upsertActivityStep(d.step_id, { title: `${phase} · in progress`, detail: `${d.agent ? `${d.agent} · ` : ""}${d.model || state.model}. The model response is being generated.`, status: "working" });
       setRunActivity(null); break;
     }
     case "model_step": {
-      const phase = ({ plan: "Plan ready", act: "Thinking complete", summarize_budget: "Final answer ready" })[d.phase] || "Thinking complete";
+      const phase = ({ plan: "Plan ready", act: "Thinking complete", review: "Review finished", summarize_budget: "Final answer ready" })[d.phase] || "Thinking complete";
       const elapsed = Number.isFinite(Number(d.duration_ms)) ? ` · ${(Number(d.duration_ms) / 1000).toFixed(1)}s` : "";
       upsertActivityStep(d.step_id, { title: phase, detail: `${d.agent ? `${d.agent} · ` : ""}${d.model || state.model}${elapsed}`, status: "done" });
       setRunActivity(null); break;
