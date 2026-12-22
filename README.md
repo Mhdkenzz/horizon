@@ -33,6 +33,16 @@ Horizon freezes `SOUL.md`, `MEMORY.md` and `USER.md` from the owner state direct
 
 Revoked or changed skills are hidden immediately, even in existing conversations. The model can page the frozen directory by calling `load_skill` without a skill ID, or read a particular skill in pages by supplying its ID. A run request can narrow exposure with `tools_allow` and exclude skill IDs with `skills_deny`. Restrictions never add capabilities; the coding harness can still execute the checks the owner explicitly approved for the task.
 
+### Automatic skill tests
+
+Marking a run as succeeded drafts a skill. When Horizon has been idle for 10 minutes it tests each new draft: the eval tasks run without and with the skill, on your default model. A skill that helps waits under **Workspace → Skills → Ready for your approval** with its results. It becomes active only when you approve it (or run `horizon skill activate ID`). [docs/EVALS.md](docs/EVALS.md#testing-skills) explains the rule.
+
+A test uses the model you test with, so it spends Codex allowance or local GPU time: up to 3 attempts per task without skills, once per model and Horizon version, plus up to 3 per task for each skill. It pauses between tasks while you use Horizon.
+
+- `HORIZON_SKILL_TESTS=0` turns automatic tests off. `horizon skills test` then runs them when you choose.
+- `HORIZON_SKILL_TEST_TARGET=provider:model` picks another model.
+- `HORIZON_SKILL_TEST_SUITE` picks other tasks: built-in suites or JSON files, comma separated (default `core,hard`, skipping one that is not installed).
+
 ## Models
 
 Set provider configuration in the server's environment before launching. Provider secrets stay on the server. The browser receives model names and connection status.

@@ -9,7 +9,7 @@ motion.installSprings();
 const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
 const GOAL_SESSION_KEY = "horizon:goal-workflow";
-const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, runRefreshPending: new Set(), feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, lastTerminalRun: null, sharedSync: false, goalWorkflow: null, goalPostPending: false, slashOpen: false };
+const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, runRefreshPending: new Set(), feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, lastTerminalRun: null, sharedSync: false, goalWorkflow: null, goalPostPending: false, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
 const memoryNames = ["MEMORY.md", "USER.md"];
@@ -104,7 +104,7 @@ function buildShell() {
   const tasksTab = el("button", { class: "context-tab is-selected", id: "tab-tasks", role: "tab", "aria-selected": "true", "aria-controls": "context-body", type: "button" }, icon("check", 15), "Tasks");
   const filesTab = el("button", { class: "context-tab", id: "tab-files", role: "tab", "aria-selected": "false", "aria-controls": "context-body", type: "button" }, icon("folder", 15), "Files");
   const memoriesTab = el("button", { class: "context-tab", id: "tab-memory", role: "tab", "aria-selected": "false", "aria-controls": "context-body", type: "button" }, icon("brain", 15), "Memory");
-  const skillsTab = el("button", { class: "context-tab", id: "tab-skills", role: "tab", "aria-selected": "false", "aria-controls": "context-body", type: "button" }, icon("check", 15), "Skills");
+  const skillsTab = el("button", { class: "context-tab", id: "tab-skills", role: "tab", "aria-selected": "false", "aria-controls": "context-body", type: "button" }, icon("check", 15), "Skills", el("span", { class: "tab-count", hidden: true }));
   const tabInk = el("span", { class: "tab-ink", "aria-hidden": "true" });
   tabs.append(tabInk, tasksTab, filesTab, memoriesTab, skillsTab);
   const contextBody = el("div", { class: "context-body", id: "context-body", role: "tabpanel", tabindex: "0" });
@@ -886,13 +886,38 @@ async function submitOutcome(outcome) {
   } catch (error) { showNotice(`Could not save run feedback: ${error.message}`); }
   finally { if (state.completedRun?.id === run.id) { state.completedRun.busy = false; renderActivity(); } }
 }
+/** What the automatic test found, in words, or null for a skill that carries no result. */
+function skillTestResult(skill) {
+  let gate = null;
+  try { gate = JSON.parse(skill.gate || "null"); } catch { /* An unreadable record is shown as not tested. */ }
+  if (!gate) return skill.status === "draft" ? { text: state.skillTesting === skill.id ? "Testing now…" : "Not tested yet. Horizon tests new skills while it is idle." } : null;
+  const on = gate.target ? ` on ${gate.target}` : "";
+  if (gate.decision === "forced") return { text: "Activated without passing its test." };
+  if (gate.decision === "rejected") return { text: `Tested${on}: did not help. ${gate.reason}` };
+  if (gate.decision === "inconclusive") return { text: `Tested${on}: ${gate.reason}` };
+  if (!["passed", "activated"].includes(gate.decision) || !gate.comparison?.raw_after) return null;
+  const { raw_before: before, raw_after: after, fixed = [], median_seconds_before: slow, median_seconds_after: fast } = gate.comparison;
+  const details = [`${gate.with_skill_summary?.candidate_exposed ?? 0} attempts used it`];
+  if (typeof gate.luck === "number") details.push(`${gate.luck < .01 ? "under 1" : Math.round(gate.luck * 100)}% chance this is luck`);
+  if (slow && fast) details.push(`${Math.round(slow)}s → ${Math.round(fast)}s per task`);
+  return { passed: gate.decision === "passed", text: `Tested${on}: passes ${before[0]} → ${after[0]} of ${after[1]} attempts.`,
+    details: details.join(" · "), better: fixed.join(", "), worse: [...(gate.regressed ?? []), ...(gate.slipped ?? [])].join(", ") };
+}
+async function syncSkillTests() {
+  if (document.hidden) return;
+  const { waiting, testing } = await api.skillTests();
+  const count = ui.skillsTab.querySelector(".tab-count");
+  count.hidden = !waiting; count.textContent = String(waiting);
+  count.setAttribute("aria-label", `${waiting} waiting for approval`);
+  state.skillTesting = testing;
+}
 async function loadSkills(force = false) {
   if (state.contextTab !== "skills") return;
   if (state.skillsLoaded && !force) { renderContext(); return; }
   const token = ++state.contextToken;
   ui.contextBody.replaceChildren(el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading skills…"));
   try {
-    const [skills, episodePage] = await Promise.all([api.skills(), api.episodes()]);
+    const [skills, episodePage] = await Promise.all([api.skills(), api.episodes(), syncSkillTests().catch(() => {})]);
     if (token !== state.contextToken || state.contextTab !== "skills") return;
     const pageIds = new Set(episodePage.episodes.map(episode => episode.id));
     const sourceIds = [...new Set(skills.map(skill => skill.evidence_episode_id).filter(id => id && !pageIds.has(id)))];
@@ -928,14 +953,17 @@ async function loadMoreEpisodes() {
   }
 }
 function renderSkills() {
-  ui.contextBody.append(el("p", { class: "context-intro" }, "Skills are editable workflow advice. Drafts become active only when you choose Activate."));
+  ui.contextBody.append(el("p", { class: "context-intro" }, "Skills are editable workflow advice. Horizon tests new ones on its eval tasks. A skill becomes active only when you approve it."));
   const sourceById = new Map([...state.skillSourceEpisodes, ...state.episodes].map(episode => [episode.id, episode]));
-  for (const status of ["draft", "active", "paused"]) {
-    const items = state.skills.filter(skill => skill.status === status);
-    ui.contextBody.append(el("div", { class: "memory-list-heading" }, `${status.toUpperCase()} · ${items.length}`));
+  for (const group of ["ready", "draft", "active", "paused", "rejected"]) {
+    const status = group === "ready" ? "draft" : group;
+    const items = state.skills.filter(skill => skill.status === status
+      && (status !== "draft" || Boolean(skillTestResult(skill)?.passed) === (group === "ready")));
+    if (!items.length && ["ready", "rejected"].includes(group)) continue;
+    ui.contextBody.append(el("div", { class: "memory-list-heading" }, `${group === "ready" ? "READY FOR YOUR APPROVAL" : group.toUpperCase()} · ${items.length}`));
     if (!items.length) { ui.contextBody.append(el("p", { class: "skills-empty" }, status === "draft" ? "Successful runs you mark can create reviewable drafts." : `No ${status} skills.`)); continue; }
     for (const skill of items) {
-      const card = el("article", { class: "skill-card" });
+      const card = el("article", { class: `skill-card${group === "ready" ? " is-ready" : ""}` });
       if (skill.builtin) {
         card.append(el("strong", {}, skill.title), el("p", {}, skill.description),
           el("pre", { class: "tool-output skill-instructions" }, skill.instructions));
@@ -951,6 +979,9 @@ function renderSkills() {
       const episode = sourceById.get(skill.evidence_episode_id);
       card.append(el("label", {}, "Title", title), el("label", {}, "Description", description), el("label", {}, "Instructions", instructions));
       if (episode) card.append(el("p", { class: "skill-evidence" }, `Source: ${episode.goal || "Completed run"}`));
+      const test = skillTestResult(skill);
+      if (test) card.append(el("div", { class: "skill-test" }, el("p", {}, test.text), test.details ? el("p", {}, test.details) : null,
+        test.better ? el("p", {}, `Better: ${test.better}`) : null, test.worse ? el("p", {}, `Worse: ${test.worse}`) : null));
       const actions = el("div", { class: "skill-actions" });
       const save = el("button", { class: "small-primary", type: "button" }, "Save edits");
       save.addEventListener("click", async () => {
@@ -961,7 +992,11 @@ function renderSkills() {
         catch (error) { showNotice(`Could not save skill: ${error.message}`); save.disabled = false; title.disabled = description.disabled = instructions.disabled = false; }
       }); actions.append(save);
       if (status !== "active") {
-        const activate = el("button", { class: "text-action", type: "button" }, "Activate");
+        if (status === "draft") {
+          const reject = el("button", { class: "text-action", type: "button" }, "Reject");
+          reject.addEventListener("click", () => changeSkillStatus(skill.id, "rejected")); actions.append(reject);
+        }
+        const activate = el("button", { class: group === "ready" ? "small-primary" : "text-action", type: "button" }, group === "ready" ? "Approve" : "Activate");
         activate.addEventListener("click", () => changeSkillStatus(skill.id, "active")); actions.append(activate);
       } else {
         const pause = el("button", { class: "text-action", type: "button" }, "Pause");
@@ -1016,7 +1051,7 @@ async function changeSkillStatus(id, status) {
   catch (error) {
     // A skill that has not passed the eval gate for its current text is refused with 409; activating it
     // anyway needs a deliberate override.
-    if (status === "active" && error.status === 409 && window.confirm("This skill has not passed the eval gate. Activate it anyway? The override is recorded on the skill.")) {
+    if (status === "active" && error.status === 409 && window.confirm("This skill has not passed its test. Activate it anyway? The override is recorded on the skill.")) {
       try { await api.updateSkill(id, { status, force: true }); state.skillsLoaded = false; await loadSkills(true); return; }
       catch (forced) { showNotice(`Could not update skill status: ${forced.message}`); return; }
     }
@@ -1820,3 +1855,5 @@ async function syncWorkspace(force = false) {
 }
 init();
 window.setInterval(() => syncWorkspace().catch(() => {}), 3000);
+void syncSkillTests().catch(() => {});
+window.setInterval(() => syncSkillTests().catch(() => {}), 60000);
