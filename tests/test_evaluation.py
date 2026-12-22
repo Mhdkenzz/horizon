@@ -712,3 +712,26 @@ def test_grader_verdict_line_fits_the_output_tail():
     import re
     cap = int(re.search(r"LINE_CAP = 262144, 16384, (\d+)", evaluation._SUPERVISOR).group(1))
     assert cap + 64 < tools.OUTPUT_TAIL_BYTES
+
+
+@pytest.mark.parametrize("message, outage", [
+    ("Codex request timed out", True),
+    ("Codex usage limit reached. Check your allowance in Providers.", True),
+    ("Codex app server disconnected", True),
+    ("Codex needs a valid ChatGPT sign-in. Reconnect in Providers.", True),
+    ("Provider returned HTTP 503", True),
+    ("Codex returned an empty assistant response", False),
+    ("Provider returned HTTP 400", False),
+    ("", False),
+])
+def test_codex_outages_are_not_scored_as_model_failures(message, outage):
+    from horizon.evaluation import _infrastructure_error
+    assert _infrastructure_error(message) is outage
+
+
+def test_an_outage_after_a_passing_grade_counts_in_neither_total():
+    from horizon.evaluation import _row
+    row = _row([{"status": "completed", "graded": True, "grade_error": None},
+                {"status": "failed", "graded": True, "grade_error": "Infrastructure failure: Codex request timed out",
+                 "infra_failure": True}])
+    assert (row["graded_pass"], row["graded_attempts"], row["pass_rate"], row["infra_failures"]) == (1, 1, 1.0, 1)

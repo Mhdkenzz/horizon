@@ -7,7 +7,6 @@ import sqlite3
 import time
 import uuid
 from contextlib import nullcontext
-from pathlib import Path
 
 from .errors import RunBusyError
 from .coding import worktree_digest
@@ -585,7 +584,9 @@ class Ledger:
                 sharing[encode(command)] = sharing.get(encode(command), 0) + 1
         report, warnings = [], []
         run = self.store.get_run(run_id)
-        coding = bool(run) and run["mode"] == "coding"  # Other runs prove criteria with ordinary tool receipts.
+        inputs = self.inputs(run_id) or {}
+        # Other runs prove criteria with ordinary tool receipts. Judged by the policy that gates completion.
+        coding = bool(run) and RunPolicy.for_run(run["mode"], inputs.get("task_id"), inputs.get("config") or {}).verification
         for item, command in zip(criteria, commands):
             evidence = steps.get(item["evidence"]) if item.get("evidence") else None
             entry = {"criterion_id": item["id"], "description": item["description"], "status": item["status"],
@@ -609,6 +610,13 @@ class Ledger:
         return {"criteria": report, "warnings": warnings}
 
     def check(self, run_id, criterion_id, step_id, note):
+        """Mark a criterion verified by a receipt, if the worktree is still the one that receipt describes.
+
+        Hashing a large worktree is slow, so it runs after the write lock is released and only for a valid
+        request. An edit that lands while this waits for the lock is therefore seen, and the criterion goes back
+        to what it was. criteria() compares the two on every read, so nothing reads it as verified meanwhile."""
+        pending = {}
+
         def update(conn):
             criterion = conn.execute("SELECT * FROM criteria WHERE id=? AND run_id=?",
                                      (criterion_id, run_id)).fetchone()
@@ -633,15 +641,15 @@ class Ledger:
                 if json.loads(step["input"]).get("command") != self.criterion_command(run_id, saved):
                     return {"error": "This step ran a different command from the check bound to this criterion"}
             if inputs["task_id"]:
-                task = conn.execute("SELECT path FROM coding_tasks WHERE id=?", (inputs["task_id"],)).fetchone()
                 try:
-                    current_digest = worktree_digest(task["path"]) if task else None
                     receipt = json.loads(step["result"]) if step["result"] else {}
-                except (OSError, ValueError, TypeError):
-                    current_digest, receipt = None, {}
-                if (not current_digest or receipt.get("workspace_stable") is not True
-                        or receipt.get("worktree_digest") != current_digest):
+                except (ValueError, TypeError):
+                    receipt = {}
+                task = conn.execute("SELECT path FROM coding_tasks WHERE id=?", (inputs["task_id"],)).fetchone()
+                if not task or receipt.get("workspace_stable") is not True or not receipt.get("worktree_digest"):
                     return {"error": "Workspace changed since verification; run it again"}
+                pending.update(path=task["path"], digest=receipt["worktree_digest"],
+                               previous=(criterion["status"], criterion["evidence"], criterion["note"]))
             if coding and any(criterion_id in json.loads(row["input"]).get("criteria", []) for row in conn.execute(
                     "SELECT input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification'",
                     (run_id, step["seq"]))):
@@ -652,7 +660,19 @@ class Ledger:
             conn.execute("UPDATE criteria SET status='verified',evidence=?,note=? WHERE id=?",
                          (step_id, note, criterion_id))
             return {"verified": criterion_id, "evidence": step_id}
-        return self.store._transaction(update)
+        result = self.store._transaction(update)
+        if "error" in result or not pending:
+            return result
+        try:
+            current = worktree_digest(pending["path"])
+        except OSError:
+            current = None
+        if current == pending["digest"]:
+            return result
+        self.store._transaction(lambda conn: conn.execute(
+            "UPDATE criteria SET status=?,evidence=?,note=? WHERE id=? AND status='verified' AND evidence=?",
+            (*pending["previous"], criterion_id, step_id)))
+        return {"error": "Workspace changed since verification; run it again"}
 
     def detail(self, run_id):
         run = self.store.get_run(run_id)

@@ -83,7 +83,7 @@ class AfterRun:
 
     if TYPE_CHECKING:
         store: Store
-        ledger: Ledger | None
+        ledger: Ledger
 
     def _recall_for_run(self, run_id: str, content: str, repository_id: str | None, config: dict[str, Any]) -> str:
         """Search saved memories for this message. Blocking; call off the loop."""
@@ -131,11 +131,10 @@ class AfterRun:
         """Build a bounded prompt and return exactly the user text eligible as evidence. Blocking."""
         if self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS):
             return None
-        if self.ledger:
-            inputs = self.ledger.inputs(run_id)
-            parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None
-            if parent and parent["goal"] == content:
-                return None  # Resuming a run did not add a fresh user statement.
+        inputs = self.ledger.inputs(run_id)
+        parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None
+        if parent and parent["goal"] == content:
+            return None  # Resuming a run did not add a fresh user statement.
         history = self.store.recent_auto_memory_messages(conversation_id, run_id,
                                                           user_limit=EXTRACTION_HISTORY_USERS,
                                                           assistant_limit=EXTRACTION_HISTORY_ASSISTANTS)

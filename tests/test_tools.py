@@ -2,7 +2,6 @@ import asyncio
 import sys
 
 from horizon.tools import MAX_OUTPUT_BYTES, Toolbox
-from test_recovery import repo  # noqa: F401  (fixture)
 
 
 def call(toolbox, name, args):
@@ -38,6 +37,32 @@ def test_file_tools_are_workspace_scoped_and_hide_private_paths(tmp_path):
     written = call(box, "write_file", {"path": "nested/new.txt", "content": "new"})
     assert written["bytes_written"] == 3
     assert (root / "nested" / "new.txt").read_text(encoding="utf-8") == "new"
+
+
+def test_absolute_paths_inside_the_workspace_work_and_others_are_refused(tmp_path):
+    root = tmp_path / "workspace"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "note.txt").write_text("hello", encoding="utf-8")
+    (root / ".env").write_text("secret", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    sibling = tmp_path / "workspace-other"
+    sibling.mkdir()
+    (sibling / "note.txt").write_text("other", encoding="utf-8")
+    (root / "escape").symlink_to(outside)
+    box = Toolbox(root)
+
+    assert call(box, "list_files", {"path": str(root)})["entries"][0]["path"] == "pkg"
+    read = call(box, "read_file", {"path": str(root / "pkg" / "note.txt")})
+    assert read["path"] == "pkg/note.txt" and read["content"] == "hello"
+    assert call(box, "search_code", {"query": "hello", "path": str(root / "pkg")})["matches"][0]["path"] == "pkg/note.txt"
+    assert call(box, "write_file", {"path": str(root / "new.txt"), "content": "new"})["path"] == "new.txt"
+    assert (root / "new.txt").read_text(encoding="utf-8") == "new"
+    for path in ("/", str(tmp_path), str(outside), str(sibling / "note.txt"), f"{root}/../outside.txt",
+                 f"{root}/pkg/../../outside.txt", str(root / "escape"), str(root / ".env")):
+        assert "error" in call(box, "read_file", {"path": path}), path
+        assert "error" in call(box, "write_file", {"path": path, "content": "no"}), path
+    assert outside.read_text(encoding="utf-8") == "outside"
 
 
 def test_terminal_is_opt_in_and_argv_only(tmp_path):
@@ -169,7 +194,6 @@ def test_browser_proxy_forwards_plain_http_requests_and_responses(monkeypatch):
 
 
 def test_file_tools_refuse_path_swapped_to_symlink_after_check(tmp_path):
-    import pytest
     root = tmp_path / "ws"
     (root / "sub").mkdir(parents=True)
     (root / "sub" / "f.txt").write_text("inside", encoding="utf-8")
@@ -274,6 +298,19 @@ def test_apply_patch_refuses_hard_links_symlinks_and_protected_inodes(tmp_path, 
     assert "error" in asyncio.run(guarded.execute("apply_patch", {"patch": PATCH}))
     assert "return a - b" in (repo / "calc.py").read_text()
     assert "applied" in asyncio.run(box.execute("apply_patch", {"patch": PATCH}))
+
+
+def test_patch_naming_an_absolute_path_never_touches_the_live_file(tmp_path, repo):
+    import os
+    from horizon.coding import CodingTools
+    live = repo / "calc.py"
+    before = live.read_text()
+    os.utime(live, ns=(1_000_000_000, 1_000_000_000))
+    # "b/" followed by an absolute path makes git report the absolute path as the patch target.
+    patch = f"--- a/{live}\n+++ b/{live}\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
+    result = asyncio.run(CodingTools(repo, []).execute("apply_patch", {"patch": patch}))
+    assert "error" in result
+    assert live.read_text() == before and live.stat().st_mtime_ns == 1_000_000_000
 
 
 def test_browser_open_loads_plain_http_page_end_to_end(tmp_path, monkeypatch):

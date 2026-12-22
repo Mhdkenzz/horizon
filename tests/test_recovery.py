@@ -1,32 +1,16 @@
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from horizon.coding import ENV, Workspaces, git as horizon_git
+from horizon.coding import Workspaces, git as horizon_git
 from horizon.ledger import Ledger
 from horizon.runtime import Runtime
 from horizon.store import Store
 from horizon.tools import Toolbox
 
-from test_ade import ScriptedProvider, application, text
-
-
-def git(repository, *args):
-    return subprocess.check_output(["git", "-C", str(repository), *args], env=ENV, text=True).strip()
-
-
-@pytest.fixture
-def repo(tmp_path):
-    repository = tmp_path / "repo"
-    repository.mkdir()
-    git(repository, "init", "-q")
-    (repository / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    git(repository, "add", "calc.py")
-    git(repository, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "initial")
-    return repository
+from test_ade import ScriptedProvider, application, git, text
 
 
 def interrupted_run_with_unknown_write(tmp_path):
@@ -71,7 +55,7 @@ def test_resolution_api_and_cli_unblock_resume(tmp_path):
     provider = ScriptedProvider(lambda *_: text("finished"))
     app = application(tmp_path, provider)
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        ledger, store = app.state.ledger, app.state.store
+        ledger = app.state.ledger
         thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
         run = ledger.start(thread, "ollama", "test-model", "chat", "do task", {"budgets": {
             "tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
@@ -318,6 +302,185 @@ def test_receipts_from_another_task_are_not_reused(tmp_path, repo):
     assert calls == ["replace_text"] and not result.get("recovered")
 
 
+def test_absolute_path_edit_reuses_the_relative_receipt(tmp_path, repo):
+    import asyncio
+    from horizon.coding import CodingTools
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    conversation = store.create_conversation()["id"]
+    toolbox = CodingTools(task["path"], [])
+    runtime = Runtime(store, toolbox, ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+    edit = {"before": "a - b", "after": "a + b"}
+    first = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"])["id"]
+    done = asyncio.run(runtime._tool(first, "replace_text", {**edit, "path": task["path"] + "/calc.py"},
+                                     None, None, toolbox))
+    assert done["path"] == "calc.py" and ledger.steps(first)[-1]["input"]["path"] == "calc.py"
+    ledger.finish(first, "incomplete")
+    second = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=first)["id"]
+    again = asyncio.run(runtime._tool(second, "replace_text", {**edit, "path": "calc.py"}, None, None, toolbox))
+    assert again.get("recovered")
+
+
+def test_relative_alias_of_an_overwritten_file_is_not_recovered(tmp_path, repo):
+    import asyncio
+    from horizon.coding import CodingTools
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    conversation = store.create_conversation()["id"]
+    toolbox = CodingTools(task["path"], [])
+    runtime = Runtime(store, toolbox, ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+    live = Path(task["path"]) / "calc.py"
+    first = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"])["id"]
+    edit = {"before": "a - b", "after": "a + b"}
+    asyncio.run(runtime._tool(first, "replace_text", {**edit, "path": str(live)}, None, None, toolbox))
+    ledger.finish(first, "incomplete")
+    second = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=first)["id"]
+    asyncio.run(runtime._tool(second, "replace_text", {"before": "a + b", "after": "a * b", "path": "./calc.py"},
+                              None, None, toolbox))
+    ledger.finish(second, "incomplete")
+    third = ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=second)["id"]
+    again = asyncio.run(runtime._tool(third, "replace_text", {**edit, "path": str(live)}, None, None, toolbox))
+    # The second edit replaced the first, so the retry must run again rather than report the first as recovered.
+    assert not again.get("recovered") and "a * b" in live.read_text(encoding="utf-8")
+
+
+def _task_runtime(tmp_path, repo):
+    from horizon.coding import CodingTools
+    store = Store(tmp_path / "l.sqlite")
+    ledger = Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    conversation = store.create_conversation()["id"]
+    toolbox = CodingTools(task["path"], [])
+    runtime = Runtime(store, toolbox, ScriptedProvider(lambda *_: text()), workspaces=workspaces)
+
+    def begin(parent=None):
+        return ledger.start(conversation, "ollama", "m", "coding", "g", {}, task_id=task["id"], parent_id=parent)["id"]
+
+    def edit(run_id, before, after):
+        import asyncio
+        return asyncio.run(runtime._tool(run_id, "replace_text", {"path": "calc.py", "before": before, "after": after},
+                                         None, None, toolbox))
+    return ledger, begin, edit, Path(task["path"]) / "calc.py"
+
+
+def test_receipt_is_not_reused_after_this_run_overwrote_the_edit(tmp_path, repo):
+    ledger, begin, edit, live = _task_runtime(tmp_path, repo)
+    first = begin()
+    edit(first, "a - b", "a + b")
+    ledger.finish(first, "incomplete")
+    second = begin(first)
+    assert edit(second, "a - b", "a + b").get("recovered")  # still in place, so nothing is repeated
+    edit(second, "a + b", "a - b")
+    again = edit(second, "a - b", "a + b")
+    assert "error" not in again and not again.get("recovered")
+    assert "a + b" in live.read_text(encoding="utf-8")
+
+
+def test_receipt_is_reused_when_an_unrelated_edit_left_the_change_in_place(tmp_path, repo):
+    ledger, begin, edit, live = _task_runtime(tmp_path, repo)
+    anchor, inserted = "    return a - b", "    # checked\n    return a - b"
+    first = begin()
+    edit(first, anchor, inserted)
+    ledger.finish(first, "incomplete")
+    second = begin(first)
+    edit(second, "def add(a, b):", "def add(a, b):  # sum")
+    assert edit(second, anchor, inserted).get("recovered")
+    assert live.read_text(encoding="utf-8").count("# checked") == 1
+
+
+def test_receipt_saved_under_an_older_path_spelling_is_still_matched(tmp_path, repo):
+    import hashlib
+    from horizon.ledger import encode
+    ledger, begin, edit, live = _task_runtime(tmp_path, repo)
+    anchor, inserted = "    return a - b", "    # checked\n    return a - b"
+    first = begin()
+    # Before paths had one spelling, the fingerprint was taken from the path exactly as the model wrote it.
+    args = {"path": "./calc.py", "before": anchor, "after": inserted}
+    step = ledger.begin_step(first, "tool", "replace_text", None, {
+        "path": "./calc.py", "fingerprint": hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()},
+        mutates=True)
+    live.write_text(live.read_text(encoding="utf-8").replace(anchor, inserted), encoding="utf-8")
+    ledger.finish_step(step, "succeeded", {"path": "calc.py"})
+    ledger.finish(first, "incomplete")
+    assert edit(begin(first), anchor, inserted).get("recovered")
+    assert live.read_text(encoding="utf-8").count("# checked") == 1
+
+
+def test_an_edit_outlives_repeated_cancellation_and_its_outcome_is_recorded(tmp_path, repo):
+    import asyncio
+    import threading
+    from horizon.coding import CodingTools
+    ledger, begin, _, live = _task_runtime(tmp_path, repo)
+    started, release = threading.Event(), threading.Event()
+
+    def slow_guard():
+        started.set()
+        assert release.wait(10)
+
+    async def go():
+        toolbox = CodingTools(live.parent, [], workspace_guard=slow_guard)
+        runtime = Runtime(ledger.store, toolbox, ScriptedProvider(lambda *_: text()))
+        run = begin()
+        call = asyncio.create_task(runtime._tool(run, "replace_text", {
+            "path": "calc.py", "before": "a - b", "after": "a + b"}, None, None, toolbox))
+        assert await asyncio.to_thread(started.wait, 10)
+        for _ in range(3):  # Stop, then the run's time limit, then shutdown.
+            call.cancel()
+            await asyncio.sleep(0.02)
+            assert not call.done()  # The run is not over while the file can still change.
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        return ledger.steps(run)[-1]
+
+    step = asyncio.run(go())
+    assert "a + b" in live.read_text(encoding="utf-8")
+    assert step["status"] == "succeeded" and step["result"]["path"] == "calc.py"
+
+
+def test_check_refuses_a_worktree_edited_while_it_waited_and_hashes_only_valid_requests(tmp_path, repo, monkeypatch):
+    import horizon.ledger as ledger_module
+    ledger, begin, _, live = _task_runtime(tmp_path, repo)
+    run = begin()
+    ledger.set_plan(run, ["Works"])
+    [criterion] = ledger.criteria(run)
+    command = ["true"]
+    monkeypatch.setattr(ledger, "criterion_command", lambda *_: command)
+    step = ledger.begin_step(run, "tool", "run_verification", None, {"criteria": [criterion["id"]], "command": command})
+    ledger.finish_step(step, "succeeded", {"workspace_stable": True,
+                                           "worktree_digest": ledger_module.worktree_digest(live.parent)})
+    hashes, original = [], ledger_module.worktree_digest
+    monkeypatch.setattr(ledger_module, "worktree_digest", lambda path: hashes.append(path) or original(path))
+    assert "error" in ledger.check(run, "missing", step, "n") and "error" in ledger.check(run, criterion["id"], "no", "n")
+    assert hashes == []
+
+    transaction = ledger.store._transaction
+
+    def edited_while_waiting(function):
+        live.write_text("changed\n", encoding="utf-8")
+        return transaction(function)
+    monkeypatch.setattr(ledger.store, "_transaction", edited_while_waiting)
+    assert "Workspace changed" in ledger.check(run, criterion["id"], step, "n")["error"]
+    with ledger.store._connection() as conn:
+        row = conn.execute("SELECT status,evidence FROM criteria WHERE id=?", (criterion["id"],)).fetchone()
+    assert (row["status"], row["evidence"]) == ("pending", None)
+
+
+def test_replace_text_runs_the_workspace_guard_off_the_event_loop(tmp_path, repo):
+    import asyncio
+    import threading
+    from horizon.coding import CodingTools
+    threads = []
+    box = CodingTools(repo, [], workspace_guard=lambda: threads.append(threading.current_thread()))
+    result = asyncio.run(box.execute("replace_text", {"path": "calc.py", "before": "a - b", "after": "a + b"}))
+    assert "error" not in result and threads and threading.main_thread() not in threads
+
+
 def test_patch_receipt_records_quoted_and_plain_paths():
     from horizon.runtime import Runtime as R
     patch = ('diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n'
@@ -556,6 +719,24 @@ def test_cleanup_removes_only_old_decided_worktrees_and_keeps_data(tmp_path, rep
     assert workspaces.cleanup(7)["removed"] == []
     with pytest.raises(ValueError):
         workspaces.cleanup(-1)
+
+
+@pytest.mark.parametrize("name", [".env", "config/credentials.json", "private/notes.txt"])
+def test_cleanup_keeps_a_worktree_whose_private_files_cannot_be_archived(tmp_path, repo, name):
+    store = Store(tmp_path / "tasks.sqlite")
+    Ledger(store)
+    workspaces = Workspaces(store, tmp_path / "isolated")
+    task = workspaces.create(workspaces.register(repo)["id"])
+    private = Path(task["path"]) / name
+    private.parent.mkdir(exist_ok=True)
+    private.write_text("only copy", encoding="utf-8")
+    workspaces.decide(task["id"], "discarded")
+    _age(task, 30)
+
+    report = workspaces.cleanup(7)
+    assert report["removed"] == [] and report["archived"] == []
+    assert report["skipped"] == [{"task_id": task["id"], "reason": "has private files the archive cannot hold"}]
+    assert private.read_text(encoding="utf-8") == "only copy"
 
 
 def test_cleanup_archives_raw_diff_bytes_and_checks_against_base(tmp_path, repo):

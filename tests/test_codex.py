@@ -77,10 +77,15 @@ for line in sys.stdin:
         result = {"authUrl": "https://auth.openai.com/example", "loginId": "login"}
         emit({"method": "account/login/completed", "params": {"loginId": "login", "success": True}})
     elif method == "thread/start":
-        assert params["model"] == "gpt-test"
+        assert params.get("model", "gpt-test") == "gpt-test"
         assert params["ephemeral"] and params["environments"] == [] and params["approvalPolicy"] == "never"
         if os.environ.get("CODEX_TEST_NO_DYNAMIC") and "dynamicTools" in params:
             emit({"id": message["id"], "error": {"code": -32600, "message": "unknown field dynamicTools"}})
+            continue
+        if any(tool.get("name") == "horizon_support_probe" for tool in params.get("dynamicTools") or []):
+            # Horizon's status probe for dynamic-tool support: no thread is kept.
+            result = {"thread": {"id": "probe"}}
+            emit({"id": message["id"], "result": result})
             continue
         thread = f"thread-{len(threads)}"
         threads[thread] = params
@@ -98,17 +103,7 @@ for line in sys.stdin:
                 **event, "callId": "call-1", "namespace": None, "tool": "horizon_read_file",
                 "arguments": {"path": "example.txt"}}})
             continue
-        answer = "Ready"
-        if "outputSchema" in params:
-            if "tool probe" in text and "tool_call_id" not in text:
-                reply = {"content": "", "tool_calls": [
-                    {"name": "read_file", "arguments": json.dumps({"path": "example.txt"})}
-                ]}
-            else:
-                reply = {"content": "Workspace receipt received" if "tool_call_id" in text else "Ready",
-                         "tool_calls": []}
-            answer = json.dumps(reply)
-        finish(event, answer)
+        finish(event, "Ready")
         continue
     emit({"id": message["id"], "result": result})
 """)
@@ -118,6 +113,80 @@ for line in sys.stdin:
                                  "CODEX_API_KEY": "test-key", "HORIZON_GMAIL_REFRESH_TOKEN": "test-gmail",
                                  "HORIZON_GITHUB_NOTIFICATIONS_TOKEN": "test-github", **extra})
     return registry
+
+
+def _chat_starts(log):
+    """Thread starts for chats; the status probe's thread start is excluded."""
+    return [item for item in log if item.get("method") == "thread/start"
+            and any(tool.get("name") != "horizon_support_probe" for tool in item["params"].get("dynamicTools") or [])]
+
+
+def _probe_starts(log):
+    return [item for item in log if item.get("method") == "thread/start"
+            and [tool.get("name") for tool in item["params"].get("dynamicTools") or []] == ["horizon_support_probe"]]
+
+
+async def test_codex_status_probe_uses_the_chat_thread_shape(tmp_path, codex_registry):
+    status = await codex_registry.codex.describe(refresh=True)
+    assert status["connection"] == "connected"
+    log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
+    [probe] = _probe_starts(log)
+    params = probe["params"]
+    assert params["serviceTier"] == "default" and params["cwd"]
+    assert params["baseInstructions"] == "You are Horizon's assistant. Follow the developer instructions."
+    assert params["ephemeral"] and params["environments"] == [] and params["approvalPolicy"] == "never"
+
+
+@pytest.mark.parametrize("usable, connection, model", [({"gpt-test"}, "connected", "gpt-test"), (set(), "no_model", "")])
+async def test_codex_status_never_names_a_model_the_account_cannot_use(codex_registry, monkeypatch, usable,
+                                                                       connection, model):
+    from horizon.codex import DEFAULT_MODEL, ModelUnavailable
+    codex = codex_registry.codex
+
+    async def probe(server, workdir, name=DEFAULT_MODEL):
+        if name not in usable:
+            raise ModelUnavailable("unavailable")
+        return True
+    monkeypatch.setattr(codex, "_dynamic_tools_supported", probe)
+    status = await codex.describe(refresh=True)
+    assert (status["connection"], status["model"], status["configured"]) == (connection, model, bool(model))
+
+
+async def test_codex_login_does_not_clear_a_cached_upgrade_warning(codex_registry, monkeypatch):
+    codex = codex_registry.codex
+    codex._save_status(codex._profile(upgrade_required=True))
+    rechecks = []
+    original = codex._dynamic_tools_supported
+
+    async def spy(server, workdir):
+        rechecks.append(True)
+        return await original(server, workdir)
+    monkeypatch.setattr(codex, "_dynamic_tools_supported", spy)
+
+    assert await codex.start_login() == "https://auth.openai.com/example"
+    await codex._login
+    assert codex.login_status()["succeeded"]
+    # Sign-in does not advertise Codex by itself; the next status read re-checks the CLI first.
+    assert codex.status["connection"] == "upgrade_required" and not rechecks
+    assert (await codex.describe())["connection"] == "connected" and rechecks
+
+
+async def test_codex_inconclusive_probe_is_not_advertised_as_connected(codex_registry, monkeypatch):
+    codex = codex_registry.codex
+
+    class Disconnected:
+        async def request(self, method, params):
+            if method == "thread/start":
+                raise ProviderError("Codex app server disconnected")
+            return {"account": {"type": "chatgpt"}}
+
+    @asynccontextmanager
+    async def disconnected_server():
+        yield Disconnected(), "/tmp"
+
+    monkeypatch.setattr(codex, "app_server", disconnected_server)
+    status = await codex.describe(refresh=True)
+    assert not status["configured"] and status["connection"] == "unavailable"
 
 
 def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_registry):
@@ -155,7 +224,7 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
         assert client.get(f"/api/runs/{follow_up}").json()["run"]["status"] == "completed"
 
     log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
-    starts = [item for item in log if item.get("method") == "thread/start"]
+    starts = _chat_starts(log)
     native = [item for item in starts if "dynamicTools" in item["params"]]
     assert len(native) == 1
     turns = [item for item in log if item.get("method") == "turn/start"
@@ -173,24 +242,18 @@ def test_codex_chat_uses_saved_thread_model_and_horizon_tools(tmp_path, codex_re
     assert "sample" in answer["result"]["contentItems"][0]["text"] and answer["result"]["success"]
 
 
-@pytest.mark.parametrize("setting", [{"HORIZON_CODEX_NATIVE_TOOLS": "0"}, {"CODEX_TEST_NO_DYNAMIC": "1"}])
-def test_codex_falls_back_to_json_tool_replies(tmp_path, setting):
-    registry = _codex_registry(tmp_path, **setting)
+def test_codex_without_dynamic_tools_is_not_advertised_as_connected(tmp_path):
+    registry = _codex_registry(tmp_path, CODEX_TEST_NO_DYNAMIC="1")
     workspace = tmp_path / "workspace"
     app = create_app(tmp_path / "horizon.sqlite", workspace, registry=registry)
-    (workspace / "example.txt").write_text("sample")
     with TestClient(app, base_url="http://localhost") as client:
-        client.get("/api/config")
+        config = client.get("/api/config").json()
+        codex = next(provider for provider in config["providers"] if provider["id"] == "codex")
+        assert codex["connection"] == "upgrade_required" and not codex["configured"]
+        assert codex["models"] == [] and "Update Codex" in codex["detail"]
         conversation = client.post("/api/conversations", json={}).json()["conversation"]["id"]
-        client.put(f"/api/conversations/{conversation}/model", json={"provider": "codex", "model": "gpt-test"})
-        run_id = client.post(f"/api/conversations/{conversation}/runs", json={"content": "tool probe"}).json()["run"]["id"]
-        client.get(f"/api/runs/{run_id}/events").raise_for_status()
-        run = client.get(f"/api/runs/{run_id}").json()
-        assert run["run"]["status"] == "completed"
-        assert any(s["name"] == "read_file" and s["status"] == "succeeded" for s in run["steps"])
-        assert client.get(f"/api/conversations/{conversation}").json()["messages"][-1]["content"] == (
-            "Workspace receipt received")
-    assert registry.codex._native is False
+        response = client.put(f"/api/conversations/{conversation}/model", json={"provider": "codex", "model": "gpt-test"})
+        assert response.status_code == 422 and "Update Codex" in response.text
 
 
 def test_codex_reuses_thread_as_recalled_memory_appears_and_clears(tmp_path, codex_registry, monkeypatch):
@@ -218,7 +281,7 @@ def test_codex_reuses_thread_as_recalled_memory_appears_and_clears(tmp_path, cod
     assert not store.events(runs[2], kind="memories_recalled")
 
     log = [json.loads(line) for line in (tmp_path / "codex.log").read_text().splitlines()]
-    starts = [item for item in log if item.get("method") == "thread/start"]
+    starts = _chat_starts(log)
     [native] = [item for item in starts if "dynamicTools" in item["params"]]
     thread = f"thread-{starts.index(native)}"
     assert memory["content"] not in native["params"]["developerInstructions"]
@@ -323,24 +386,32 @@ async def test_codex_rate_limit_does_not_disable_native_tools():
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
     with pytest.raises(ProviderError, match="usage limit"):
         await codex._native_turn(RateLimited(), [{"role": "user", "content": "hello"}], tools, "model")
-    assert codex._native is None
 
 
-async def test_codex_falls_back_on_explicit_dynamic_tools_unsupported(monkeypatch):
-    from horizon.codex import Codex
+async def test_codex_reports_an_old_cli_without_dynamic_tools():
+    from horizon.codex import Codex, _rpc_error
 
     class Unsupported:
         async def request(self, method, params):
-            raise ProviderError("Dynamic tools are unsupported by this app server")
+            raise _rpc_error({"message": "unknown field dynamicTools"})
 
     codex = Codex({})
-    async def fallback(*args):
-        return {"role": "assistant", "content": "fallback", "tool_calls": []}
-
-    monkeypatch.setattr(codex, "_single_turn", fallback)
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
-    reply = await codex._native_turn(Unsupported(), [{"role": "user", "content": "hello"}], tools, "model")
-    assert reply["content"] == "fallback" and codex._native is False
+    with pytest.raises(ProviderError, match="Update Codex"):
+        await codex._native_turn(Unsupported(), [{"role": "user", "content": "hello"}], tools, "model")
+
+
+def test_retired_native_tools_setting_is_reported_not_ignored(caplog):
+    from horizon.codex import Codex
+
+    with caplog.at_level("WARNING", logger="horizon.codex"):
+        Codex({"HORIZON_CODEX_NATIVE_TOOLS": "0"})
+    assert "HORIZON_CODEX_NATIVE_TOOLS=0 is retired" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="horizon.codex"):
+        Codex({})
+    assert "retired" not in caplog.text
+
 
 
 async def test_codex_reaper_rechecks_idle_state_after_acquiring_lock():
@@ -609,23 +680,6 @@ def test_nonzero_exit_is_reported_to_codex_as_failure():
     assert _failed(json.dumps({"returncode": 1, "stdout": "1 failed"}))
     assert _failed(json.dumps({"timed_out": True})) and _failed(json.dumps({"outcome": "failed"}))
     assert not _failed(json.dumps({"returncode": 0, "stdout": "ok"})) and not _failed("plain text")
-
-
-async def test_json_fallback_decodes_long_arguments_before_clipping():
-    import asyncio
-
-    from horizon.codex import _reply, Codex
-    from horizon.providers import MAX_CONTENT_CHARS
-
-    patch = "x" * (MAX_CONTENT_CHARS + 5_000)
-    answer = json.dumps({"content": "", "tool_calls": [{"name": "apply_patch",
-                                                        "arguments": json.dumps({"patch": patch})}]})
-    session = _queued_session([
-        {"method": "item/completed", "params": {"turnId": "turn-1", "item": {"type": "agentMessage", "text": answer}}},
-        {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}])
-    reply = await asyncio.wait_for(Codex({})._collect(session, clip=False), 5)
-    calls = _reply(reply["content"], reply["usage"], [{"type": "function"}], "turn-1")["tool_calls"]
-    assert json.loads(calls[0]["function"]["arguments"])["patch"] == patch
 
 
 def test_codex_thread_reuse_requires_conversation_agent_and_instruction_identity():

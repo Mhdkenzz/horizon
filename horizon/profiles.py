@@ -83,7 +83,8 @@ def _builtin(provider: str, model: str) -> ModelProfile:
                                text_tool_calls=True,
                                budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
     elif provider == "lmstudio":
-        profile = ModelProfile("lmstudio")
+        profile = ModelProfile("lmstudio", text_tool_calls=True,
+                               budgets={"coding": {"seconds": 900, "model_turns": 40}})
     elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,

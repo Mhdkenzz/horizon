@@ -71,7 +71,7 @@ def test_gate_activates_on_gain_and_persists(monkeypatch):
     gate = json.loads(saved["gate"])
     assert gate["decision"] == "activated" and gate["baseline_summary"] and gate["with_skill_summary"]
     assert gate["skill_hash"] == start and gate["passes_gained"] == 3
-    assert [s["id"] for s in store.search_skills("parsers")] == ["s1"]
+    assert [s["id"] for s in store.list_skills(status="active")] == ["s1"]
 
 
 def test_gate_rejects_no_gain_and_regression(monkeypatch):
@@ -79,7 +79,7 @@ def test_gate_rejects_no_gain_and_regression(monkeypatch):
     seed_skill(store)
     result, _ = run_gate(monkeypatch, store, {"a": 1.0, "b": 0.0}, {"a": 1.0, "b": 0.0})
     assert result["decision"] == "rejected" and store.get_skill("s1")["status"] == "rejected"
-    assert store.search_skills("parsers") == []
+    assert store.list_skills(status="active") == []
     result, _ = run_gate(monkeypatch, store, {"a": 1.0, "b": 0.0}, {"a": 0.0, "b": 1.0})  # same rate, one regressed
     assert result["decision"] == "rejected"
     result, _ = run_gate(monkeypatch, store, {"a": 0.0, "b": 1.0}, {"a": 1.0, "b": 0.0}, max_regressions=1)

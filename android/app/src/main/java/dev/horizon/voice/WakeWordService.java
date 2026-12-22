@@ -43,10 +43,12 @@ public final class WakeWordService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile boolean stopRequested;
+    private boolean wakeCancelled;  // Main thread only. Stopped by the user or destroyed: a queued wake must not fire.
     private volatile AudioRecord recorder;
     private boolean workerStarted;
     private TextToSpeech tts;
     private boolean ttsReady;
+    private boolean ttsFailed;
     private boolean greetingPending;
     private boolean greetingFinished;
 
@@ -58,8 +60,9 @@ public final class WakeWordService extends Service {
                 ttsReady = true;
                 tts.setLanguage(Locale.getDefault());
                 if (greetingPending) speakWakeGreeting();
-            } else if (greetingPending) {
-                finishWakeGreeting(false);
+            } else {
+                ttsFailed = true;
+                if (greetingPending) finishWakeGreeting(false);
             }
         });
     }
@@ -70,6 +73,7 @@ public final class WakeWordService extends Service {
             getSharedPreferences("settings", MODE_PRIVATE).edit()
                     .putBoolean("wake_enabled", false).apply();
             stopRequested = true;
+            wakeCancelled = true;
             stopAudio();
             stopForeground(STOP_FOREGROUND_REMOVE);
             getSystemService(NotificationManager.class).cancel(EVENT_NOTIFICATION_ID);
@@ -163,6 +167,7 @@ public final class WakeWordService extends Service {
 
     private void postWakeDetected() {
         mainHandler.post(() -> {
+            if (wakeCancelled) return;
             greetingPending = true;
             speakWakeGreeting();
         });
@@ -170,6 +175,11 @@ public final class WakeWordService extends Service {
 
     private void speakWakeGreeting() {
         if (!greetingPending || greetingFinished) return;
+        if (ttsFailed) {
+            // Speech output never started, so no callback will come. Continue without the greeting.
+            finishWakeGreeting(false);
+            return;
+        }
         if (tts == null || !ttsReady) return;
         greetingPending = false;
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
@@ -188,7 +198,7 @@ public final class WakeWordService extends Service {
     }
 
     private void finishWakeGreeting(boolean spoken) {
-        if (greetingFinished) return;
+        if (greetingFinished || wakeCancelled) return;
         greetingFinished = true;
         NotificationManager notifications = getSystemService(NotificationManager.class);
         if (notifications != null) {
@@ -288,6 +298,7 @@ public final class WakeWordService extends Service {
 
     @Override public void onDestroy() {
         stopRequested = true;
+        wakeCancelled = true;
         stopAudio();
         getSharedPreferences("settings", MODE_PRIVATE).edit()
                 .putBoolean("wake_service_active", false).apply();

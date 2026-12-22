@@ -8,7 +8,6 @@ from horizon.ledger import Ledger
 from horizon.store import Store
 
 from test_ade import ScriptedProvider, application, finish, text, use
-from test_recovery import repo  # noqa: F401  (fixture)
 from test_ade import bubblewrap  # noqa: F401  (fixture)
 
 ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]

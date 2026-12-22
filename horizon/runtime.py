@@ -25,7 +25,7 @@ from .runtime_loop import AGENT_ROLES as AGENT_ROLES, MAX_ASSISTANT_CHARS as MAX
 from .runtime_loop import ConversationLoop, IncompleteRun
 from .runtime_prompt import PromptAssembly
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_json_value as _sanitize_json_value, _sanitize_text
-from .runtime_tools import ToolDispatch, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
+from .runtime_tools import ToolDispatch, _normalize_allow_web, _normalize_allow_writes, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
 from .runtime_verification import TaskVerification
 from .session_context import past_chat_scope
 from .store import Store
@@ -35,7 +35,7 @@ from .tools import Toolbox
 class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, AfterRun):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
 
-    def __init__(self, store: Any, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
+    def __init__(self, store: Store, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
                  auto_memory: bool | None = None, post_task_check: bool | None = None):
         # Automatic SQLite memory (extract after chats, recall by search) and the post-task check default to
         # HORIZON_AUTO_MEMORY / HORIZON_POST_TASK_CHECK; MEMORY.md and USER.md are owner-edited only.
@@ -46,10 +46,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self._after_run_slots: asyncio.Semaphore | None = None
         self._run_recall: dict[str, str] = {}
         self.toolbox = toolbox
-        if isinstance(store, Store) and store.owner_root and isinstance(toolbox, Toolbox):
+        if store.owner_root and isinstance(toolbox, Toolbox):
             toolbox.protect(store.owner_root / "SOUL.md")
         self.provider = provider
-        self.ledger = Ledger(store) if isinstance(store, Store) else None
+        self.ledger = Ledger(store)
         self.workspaces = workspaces
         self._turns: dict[str, int] = {}
         self._tool_uses: dict[str, int] = {}
@@ -79,19 +79,25 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         if task_id and self.workspaces is not None:
             self.workspaces.require_owned(task_id)
         active = self._active_conversations.get(conversation_id)
-        if not (self.ledger and request_id) and active and self._is_running(active):
+        if not request_id and active and self._is_running(active):
             raise RunBusyError("A run is already active for this conversation")
         selected = self._resolve_provider(provider_id, model)
         config = dict(config or {})
+        if "allow_web" in config:  # runtime entry: only an explicit True enables web (0, "false", ... are off)
+            config["allow_web"] = _normalize_allow_web(config["allow_web"])
+        if "allow_writes" in config:  # runtime entry: only an explicit True enables writes (0, "false", ... are off)
+            config["allow_writes"] = _normalize_allow_writes(config["allow_writes"])
+        if config.get("agent_profiles") and RunPolicy.for_run(mode, task_id, config).verification:
+            # Group members get read-only tools without run_verification or check_criterion, so a coding gate
+            # could never pass. Refused before the run is saved, so resume is refused the same way.
+            raise ValueError("Saved agent groups cannot run coding verification; start a separate coding conversation")
         grant = None
         if past_chat_search is not None:
             scope = past_chat_scope(past_chat_search)
-            if scope == "user" and (owner_authorized is not True or not self.ledger or mode != "chat"
+            if scope == "user" and (owner_authorized is not True or mode != "chat"
                     or config.get("agent_profiles") or config.get("agent_profile") or config.get("bound_agent")
                     or not self.store.allows_owner_history(conversation_id)):
                 raise ValueError("Owner-wide past-chat search requires an owner-authorized personal chat")
-            if not self.ledger:
-                raise ValueError("Past-chat search is unavailable in this store")
             grant = (conversation_id, scope, self.store.past_chat_boundary())
         for key, cap in (("tools_allow", len(KNOWN_TOOLS)), ("skills_deny", 200)):
             if key not in config:
@@ -124,27 +130,20 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             config["budgets"]["model_turns"] = max(config["budgets"]["model_turns"],
                                                      len(config["agent_profiles"]) + 1)
         config["run_budget_caps"] = dict(config["budgets"])
-        if self.ledger:
-            run, created = self.ledger.start(
-                conversation_id, selected.provider_id, selected.model, mode, content, config,
-                parent_id=parent_id, task_id=task_id, request_id=request_id,
-                request_fingerprint=request_fingerprint, expected_run_id=expected_run_id,
-                return_created=True, owner=self.owner)
-            if not created:
-                return run
-        else:
-            run = self.store.create_run(conversation_id, selected.model, mode=mode)
+        run, created = self.ledger.start(
+            conversation_id, selected.provider_id, selected.model, mode, content, config,
+            parent_id=parent_id, task_id=task_id, request_id=request_id,
+            request_fingerprint=request_fingerprint, expected_run_id=expected_run_id,
+            return_created=True, owner=self.owner)
+        if not created:
+            return run
         run_id = run["id"]
         if grant:
             self._past_chat_search_authorized[run_id] = grant
         self._active_conversations[conversation_id] = run_id
-        if not self.ledger:
-            self.store.add_message(conversation_id, "user", content)
-            self._event(run_id, "run_started", {"conversation_id": conversation_id, "mode": mode,
-                                               "provider": selected.provider_id, "model": selected.model})
         task = asyncio.create_task(self._run(run_id, conversation_id, content, mode, selected, config, task_id))
         self.tasks[run_id] = task
-        if self.ledger and (self._heartbeat is None or self._heartbeat.done()):
+        if self._heartbeat is None or self._heartbeat.done():
             self._heartbeat = asyncio.create_task(self._renew_leases())
         task.add_done_callback(lambda done, rid=run_id, cid=conversation_id: self._task_done(rid, cid, done))
         return run
@@ -208,8 +207,6 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
     def resume(self, run_id, *, read_only=False, web_off=False, member_profiles=None,
                past_chat_search=None, owner_authorized=False):
         ledger = self.ledger
-        if ledger is None:
-            raise ValueError("Only ledger-backed runs can resume")
         run, inputs = self.store.get_run(run_id), ledger.inputs(run_id)
         if not run or not inputs or run["status"] not in {"interrupted", "incomplete", "failed", "cancelled"}:
             raise ValueError("Only a stopped run with saved inputs can resume")
@@ -240,10 +237,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 if live is None:
                     raise ValueError(f"Agent profile {member['name']} no longer exists; start a new run instead")
                 saved = member.get("config") or {}
-                merged = {**saved, "allow_writes": bool(saved.get("allow_writes", True)) and live.get("allow_writes", True) is not False}
+                merged = {**saved, "allow_writes": saved.get("allow_writes", True) is True and live.get("allow_writes", True) is True}
                 web = [v for v in (saved.get("allow_web"), live.get("allow_web")) if v is not None]
-                if web:
-                    merged["allow_web"] = all(web)
+                if web:  # Saved and live values are both strict: only exactly True keeps web on.
+                    merged["allow_web"] = all(v is True for v in web)
                 members.append({**member, "config": merged})
             config["agent_profiles"] = members
         return self.start(run["conversation_id"], inputs["goal"], model=run["model"], mode=run["mode"],
@@ -290,14 +287,14 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         try:
             async with asyncio.timeout(config["budgets"]["seconds"]):
                 await prepare_provider(provider)
-                task = self._require_task_owned(task_id) if policy.verification and task_id else None
+                task = await asyncio.to_thread(self._require_task_owned, task_id) if policy.verification and task_id else None
                 project_path = task.get("path") if task else None
                 snapshot = await asyncio.to_thread(self._session_snapshot, conversation_id, project_path)
                 self._session_documents[run_id] = snapshot["documents"]
                 self._run_recall[run_id] = await asyncio.to_thread(
                     self._recall_for_run, run_id, content, task.get("repository_id") if task else None, config)
-                self._run_commitments[run_id] = (self.ledger.commitments(
-                    conversation_id, task_id=task_id, open_only=True, applicable=True) if self.ledger else [])
+                self._run_commitments[run_id] = self.ledger.commitments(
+                    conversation_id, task_id=task_id, open_only=True, applicable=True)
                 if task:
                     facts = []
                     if config.get("verification"):
@@ -306,7 +303,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                     config["_verification_memory"] = [fact for fact in facts if fact]
 
                 self._run_skills[run_id] = snapshot["skills"]
-                if self.ledger and policy.checklist:
+                if policy.checklist:
                     await self._plan(run_id, provider, content, config)
                 if config.get("agent_profiles"):
                     result = await self._run_profile_group(run_id, conversation_id, content, provider,
@@ -321,8 +318,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                         workspace_guard=lambda: self._require_task_owned(task["id"]))
                     result = await self._run_chat(run_id, conversation_id, content, provider, config, toolbox,
                                                  agent=config.get("bound_agent"))
-                if self._unverified_criteria(run_id, policy):
-                    raise IncompleteRun("One or more acceptance criteria lack successful verification")
+                # The loop settled the reply against one checklist snapshot, and nothing awaits between that
+                # publish and finishing the run, so the run ends on the same decision the reply was published under.
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
             self._schedule_after_run(run_id, conversation_id, provider, content, result,
@@ -348,14 +345,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None):
-        if self.ledger:
-            self.ledger.finish(run_id, status, error=error, episode=episode)
-        else:
-            self.store.update_run(run_id, status, error=error)
-            if episode and hasattr(self.store, "record_episode"):
-                run = self.store.get_run(run_id)
-                self.store.record_episode(run_id, run["conversation_id"], *episode)
-            self._event(run_id, f"run_{status}", {"status": status, **({"error": error} if error else {})})
+        self.ledger.finish(run_id, status, error=error, episode=episode)
         self._terminal_runs.add(run_id)
 
 
@@ -404,8 +394,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _skills_for_run(self, run_id: str) -> list[dict[str, str]]:
-        events = (self.store.events(run_id, kind="skill_used") if isinstance(self.store, Store)
-                  else [event for event in self.store.events(run_id) if event.get("kind") == "skill_used"])
+        events = self.store.events(run_id, kind="skill_used")
         return [{"id": str(item["id"]), "title": str(item.get("title", ""))}
                 for event in events
                 for item in event.get("data", {}).get("skills", [])

@@ -29,7 +29,7 @@ from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
 from .errors import RunBusyError
 from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, write_owner_document
-from .store import MemoryPromotionUnavailable, Store, skill_hash
+from .store import MemoryPromotionUnavailable, Store
 from .tools import Toolbox
 
 MAX_JSON_BYTES = 1_000_000

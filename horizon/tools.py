@@ -8,11 +8,10 @@ import os
 import signal
 import socket
 import stat
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote_plus, urlsplit, urlunsplit
 
 import httpx
 
@@ -46,13 +45,34 @@ def _normalize_public_url(raw_url: Any) -> str:
 _NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 
 
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")  # deprecated ::a.b.c.d form; never a public target
+
+# Platform endpoints that are "global" to Python but belong to the cloud host, not the internet. Azure's
+# WireServer/host agent at 168.63.129.16 serves guest configuration and must never be a fetch target.
+# The metadata services (169.254.169.254, Alibaba 100.100.100.200, AWS IPv6 fd00:ec2::254) are listed
+# explicitly so the rule does not depend on how a given Python version classifies them. The documentation
+# prefixes (RFC 3849 2001:db8::/32, RFC 9637 3fff::/20) are not routable and are denied as well.
+_DENIED_NETS = tuple(ipaddress.ip_network(net) for net in (
+    "168.63.129.16/32", "169.254.169.254/32", "100.100.100.200/32", "fd00:ec2::254/128",
+    "2001:db8::/32", "3fff::/20"))
+
+
 def is_public_address(address: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
-    """is_global plus NAT64 prefixes (which can translate to internal IPv4 hosts) and mapped-IPv4 checks."""
+    """is_global, minus multicast/link-local/loopback/private/reserved/unspecified (Python's is_global still
+    accepts multicast such as 224.0.0.1 and ff02::1), NAT64 prefixes (which can translate to internal IPv4
+    hosts), IPv4-compatible ::/96 addresses, cloud platform endpoints, documentation prefixes and mapped-IPv4
+    checks."""
+    if any(address in net for net in _DENIED_NETS):
+        return False
     if address.version == 6:
         if address.ipv4_mapped is not None:
             return is_public_address(address.ipv4_mapped)
-        if any(address in net for net in _NAT64):
+        if any(address in net for net in _NAT64) or address in _IPV4_COMPATIBLE:
             return False
+    if (address.is_multicast or address.is_loopback or address.is_link_local or address.is_private
+            or address.is_reserved or address.is_unspecified
+            or (address.version == 6 and address.is_site_local)):
+        return False
     return address.is_global
 
 
@@ -254,10 +274,27 @@ class Toolbox:
                  "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": False}}}
                 for name, description, props, required in tools]
 
+    def relative_path(self, raw: Any) -> Any:
+        """One spelling per path: an absolute path inside the workspace, or a relative alias such as ``./a.py``,
+        becomes the workspace-relative form ``a.py``. Anything else is returned unchanged.
+
+        Models are shown the workspace's absolute path and often repeat it. This only respells the path:
+        ``_path`` still decides whether it may be used.
+        """
+        if not isinstance(raw, str) or not raw or "\x00" in raw:
+            return raw
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            return candidate.as_posix()
+        try:
+            return candidate.relative_to(self.workspace).as_posix()
+        except ValueError:
+            return raw
+
     def _path(self, raw: str, *, allow_missing: bool = False) -> Path:
         if not isinstance(raw, str) or not raw or "\x00" in raw:
             raise ValueError("path must be a non-empty string")
-        candidate = Path(raw)
+        candidate = Path(self.relative_path(raw))
         if candidate.is_absolute() or ".." in candidate.parts:
             raise ValueError("path must stay within the workspace")
         if any(self._private_part(part) for part in candidate.parts if part not in ("", ".")):
@@ -366,25 +403,7 @@ class Toolbox:
 
     def _read_bytes(self, path: Path, limit: int = MAX_FILE_BYTES) -> bytes:
         """Read a regular file beneath the workspace through descriptors; fail if it exceeds the limit."""
-        parts = path.relative_to(self.workspace).parts
-        if not parts:
-            raise ValueError("path is not a file")
-        directory = self._walk_dir(parts[:-1])
-        try:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
-        finally:
-            os.close(directory)
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("path is not a file")
-            self._refuse_aliased(info)
-            if info.st_size > limit:
-                raise ValueError(f"file exceeds {limit} byte limit")
-            data = handle.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError(f"file exceeds {limit} byte limit")
-        return data
+        return self._read_snapshot(path, limit)[0]
 
     def _read_snapshot(self, path: Path, limit: int = MAX_FILE_BYTES):
         """Read a file and capture the opened inode identity used by conditional atomic edits."""

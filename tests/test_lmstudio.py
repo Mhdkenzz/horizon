@@ -391,9 +391,11 @@ async def test_first_runtime_turn_uses_detected_window_and_small_model_profile(t
     small = resolve_profile("lmstudio", model)
     assert small.name == "lmstudio-small" and small.instructions == SMALL_MODEL_GUIDANCE
     assert small.temperature == 0.2 and small.tools_allow == SMALL_MODEL_TOOLS
-    assert small.keep_alive is None and not small.text_tool_calls and not small.budgets
+    assert small.keep_alive is None and small.text_tool_calls
+    assert small.budgets == {"coding": {"seconds": 900, "model_turns": 40}}
     assert small.context_tokens is None and small.output_tokens is None
-    assert resolve_profile("lmstudio", "qwen/qwen3-32b").name == "lmstudio"
+    large = resolve_profile("lmstudio", "qwen/qwen3-32b")
+    assert large.name == "lmstudio" and large.text_tool_calls and large.budgets == small.budgets
 
     async def respond(writer, request):
         if request[0] == "GET":

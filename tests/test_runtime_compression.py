@@ -191,3 +191,21 @@ def test_bounded_prompt_fits_after_ollama_role_translation():
     bounded = _bound_protocol_messages(messages, budget=2400, measure=provider.prompt_size)
     assert provider.prompt_size(bounded) <= 2400
     assert any("Current question" in m["content"] for m in bounded if m["role"] == "user")
+
+
+def test_a_rejection_notice_does_not_displace_the_request_or_the_tool_results():
+    from horizon.runtime_loop import _rejection_notice
+
+    calls = [{"id": f"c{index}", "type": "function",
+              "function": {"name": "read_file", "arguments": json.dumps({"path": f"f{index}.txt"})}}
+             for index in range(3)]
+    results = [{"role": "tool", "tool_call_id": f"c{index}", "content": f"RESULT{index} " + "r" * 1800}
+               for index in range(3)]
+    notice = _rejection_notice([("write_file", "text-form changes run only in coding tasks")])
+    messages = [{"role": "system", "content": "sys"},
+                {"role": "user", "content": "CONSTRAINT: keep the API stable. " + "u" * 3000},
+                {"role": "assistant", "content": "", "tool_calls": calls}, *results, notice]
+    bounded = _bound_protocol_messages(messages, 8000)
+    assert [item["role"] for item in bounded].count("tool") == 3
+    assert any(item["role"] == "user" and "CONSTRAINT" in item["content"] for item in bounded)
+    assert any(item["role"] == "developer" and "write_file (" in item["content"] for item in bounded)

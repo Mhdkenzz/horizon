@@ -546,9 +546,9 @@ class Workspaces:
         """Remove worktrees of accepted or discarded tasks decided more than max_age_days ago.
 
         Never touches open, creating, failed or missing tasks, or a worktree with a running run. Removal
-        is non-forced. A worktree with ignored files or staged changes is skipped, since Git's own
-        snapshot cannot hold them. One with only unstaged or untracked edits has them saved as a patch under
-        ``<root>/archive/`` first. Tasks decided before this feature get their clock started on the first call.
+        is non-forced. A worktree with ignored files, staged changes or changed private files (such as .env) is
+        skipped, since the snapshot cannot hold them. One with only unstaged or untracked edits has them saved
+        as a patch under ``<root>/archive/`` first. Tasks decided before this feature get their clock started on the first call.
         """
         if max_age_days < 0:
             raise ValueError("Age must not be negative")
@@ -588,6 +588,12 @@ class Workspaces:
         lines = [line for line in status.splitlines() if line]
         if any(line.startswith("!!") or (line[0] not in " ?") for line in lines):
             report["skipped"].append({"task_id": task["id"], "reason": "has ignored files or staged changes"})
+            return
+        # The archive leaves private-looking names (.env, token files) out, so removal would lose them for good.
+        changed = git(owned, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
+                      binary=True).split(b"\0")
+        if any(Toolbox._private_part(os.fsdecode(part)) for entry in changed for part in entry[3:].split(b"/") if part):
+            report["skipped"].append({"task_id": task["id"], "reason": "has private files the archive cannot hold"})
             return
         force = False
         if lines:
@@ -733,6 +739,29 @@ def schema(name, description, properties, required):
         "type": "object", "properties": properties, "required": required, "additionalProperties": False}}}
 
 
+async def _run_edit(function, *args):
+    """Run a file edit in a worker thread. A thread cannot be cancelled, so the caller never returns before it ends.
+
+    Cancellation waits for the edit, however often it is repeated (Stop, then the run's time limit). The result
+    of an edit that finished is attached to the raised CancelledError, so the caller can still record it."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                continue
+        if not task.cancelled():
+            error = task.exception()
+            if error is None:
+                cancelled.finished_edit = task.result()
+            elif isinstance(error, (ValueError, OSError, subprocess.TimeoutExpired)):
+                cancelled.finished_edit = {"error": str(error)}
+        raise
+
+
 class CodingTools(Toolbox):
     def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
                  private_roots=(), readonly_binds=(), workspace_guard=None):
@@ -762,17 +791,14 @@ class CodingTools(Toolbox):
 
     async def execute(self, name, arguments):
         try:
-            if self.workspace_guard and name in {"replace_text", "apply_patch", "run_verification"}:
-                self.workspace_guard()
-            if name == "replace_text":
-                return self._replace(arguments["path"], arguments["before"], arguments["after"])
-            if name == "apply_patch":
-                task = asyncio.create_task(asyncio.to_thread(self._apply, arguments["patch"]))
-                try:
-                    return await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    await asyncio.gather(task, return_exceptions=True)
-                    raise
+            # The ownership guard runs several Git commands, so it stays off the event loop. Both edit tools run it
+            # themselves, right before they touch a file.
+            if self.workspace_guard and name == "run_verification":
+                await asyncio.to_thread(self.workspace_guard)
+            if name in {"replace_text", "apply_patch"}:
+                edit = (self._replace, arguments["path"], arguments["before"], arguments["after"]
+                        ) if name == "replace_text" else (self._apply, arguments["patch"])
+                return await _run_edit(*edit)
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:
                 bubblewrap = trusted_executable("bwrap")
@@ -821,7 +847,7 @@ class CodingTools(Toolbox):
                         if current != self.sandbox["mounts"]:
                             return {"error": "A sandbox mount changed since it was approved; nothing was run"}
                     if self.workspace_guard:
-                        self.workspace_guard()
+                        await asyncio.to_thread(self.workspace_guard)
                     result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                                 "PYTHONDONTWRITEBYTECODE": "1"},
                                                      timeout=self.verification_seconds, pass_fds=(fd, *self.extra_fds),
@@ -905,6 +931,9 @@ class CodingTools(Toolbox):
             added, deleted, path = entry.split("\t", 2)
             if not added.isdecimal() or not deleted.isdecimal() or not path:
                 raise ValueError("Patch must contain regular text file edits")
+            # Staging joins each path onto a scratch directory, and an absolute path would escape it to the live file.
+            if Path(path).is_absolute():
+                raise ValueError("Patch paths must be relative to the workspace")
             target = self._path(path, allow_missing=True)
             if target != self.workspace / path or (target.exists() and not target.is_file()):
                 raise ValueError("Patch paths must point to regular files")

@@ -4,7 +4,6 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -159,7 +158,7 @@ def test_deep_json_and_lone_surrogate_bodies_are_rejected(tmp_path):
     surrogate = client.post(conversation_url, content=b'{"title":"' + b"\\ud800" + b'"}',
                             headers={"content-type": "application/json"})
     assert too_deep.status_code == 422
-    assert surrogate.status_code == 422
+    assert surrogate.status_code == 422 and "lone surrogates" in surrogate.json()["detail"]
     assert app.state.store.list_conversations() == []
 
 
@@ -354,13 +353,18 @@ def test_legacy_memory_history_preserves_replacements_and_repo_fact_freshness(tm
     fact = store.add_memory("The route is stable", kind="fact", key="route", repository_id=repository["id"],
                             checked_at=now.isoformat(), expires_at=(now + timedelta(hours=1)).isoformat(),
                             repo_revision=head)
-    fact_edit = store.update_memory(fact["id"], "Changed without checking")
+    fact_edit = store.add_memory("Changed without checking", kind="fact", key="route", repository_id=repository["id"],
+                                 checked_at=now.isoformat(), expires_at=(now + timedelta(hours=1)).isoformat(),
+                                 repo_revision=head, supersedes_id=fact["id"])
+    with store._connection() as conn:  # A legacy edit cleared the fact's check time.
+        conn.execute("UPDATE memories SET checked_at=NULL WHERE id=?", (fact_edit["id"],))
     stale_edit = next(item for item in client.get("/api/memories", params={"q": "Changed"}).json()["memories"]
                       if item["id"] == fact_edit["id"])
     assert stale_edit["stale"] and stale_edit["stale_reason"] == "unknown_timestamp"
     preference = store.add_memory("Use the new route", kind="preference", key="route", repository_id=repository["id"],
                                   supersedes_id=fact_edit["id"])
-    successor = store.update_memory(preference["id"], "Use the stable route")
+    successor = store.add_memory("Use the stable route", kind="preference", key="route",
+                                 repository_id=repository["id"], supersedes_id=preference["id"])
     history = client.get("/api/memories").json()["memories"]
     by_id = {item["id"]: item for item in history}
     assert by_id[legacy["id"]]["kind"] == "note" and by_id[legacy["id"]]["key"] is None
@@ -536,13 +540,3 @@ def test_coding_run_preflight_rejects_invalid_inputs_before_task_creation(tmp_pa
         "content": "Make a code change", "mode": "coding", "verification": {"invalid": True}})
     assert response.status_code == 422
     assert client.get("/api/coding/tasks").json()["tasks"] == []
-
-
-def test_malformed_deep_or_lone_surrogate_json_is_a_client_error(tmp_path):
-    client, _ = setup_client(tmp_path)
-    nested = b'{"value":' + b"[" * 10000 + b"0" + b"]" * 10000 + b"}"
-    deep = client.post("/api/conversations", content=nested, headers={"Content-Type": "application/json"})
-    surrogate = client.post("/api/conversations", content=b'{"title":"\\ud800"}',
-                            headers={"Content-Type": "application/json"})
-    assert deep.status_code == 422
-    assert surrogate.status_code == 422 and "lone surrogates" in surrogate.json()["detail"]

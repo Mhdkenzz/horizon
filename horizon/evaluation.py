@@ -250,18 +250,11 @@ def _grade_command_problem(command):
     script path, and interpreter flags such as -u or -I."""
     if not isinstance(command, list) or len(command) < 2 or command[0] not in ("python", "python3"):
         return "grade must be a python3 command"
-    args, index = command[1:], 0
-    while index < len(args):
-        arg = args[index]
-        if arg in ("-c", "-m"):
-            return None if index + 1 < len(args) and args[index + 1] else f"{arg} needs an argument"
-        if arg in ("-W", "-X"):
-            index += 2
-            continue
-        if arg.startswith("-") and arg != "-":
-            index += 1
-            continue
-        return None if arg != "-" else "grade cannot read its program from standard input"
+    kind, target, _ = _grade_target(command)
+    if kind in ("-c", "-m"):
+        return None if target else f"{kind} needs an argument"
+    if kind == "script":
+        return None if target != "-" else "grade cannot read its program from standard input"
     return "grade needs -c code, -m module or a script path"
 
 
@@ -296,7 +289,7 @@ def _grade_target(command):
     while index < len(args):
         arg = args[index]
         if arg in ("-c", "-m"):
-            return arg, args[index + 1], index + 1
+            return arg, args[index + 1] if index + 1 < len(args) else None, index + 1
         if arg in ("-W", "-X"):
             index += 2
         elif arg.startswith("-") and arg != "-":
@@ -600,7 +593,8 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "error": detail["run"].get("error"),
         "criteria": len(detail["criteria"]),
         "criteria_verified": sum(item["status"] == "verified" for item in detail["criteria"]),
-        "graded": grade_ran and grading.get("returncode") == 0 and parsed and _same_json(reported, task["expect"]),
+        # An attempt cut short by an outage says nothing about the model either way, so it never counts as a pass.
+        "graded": not infra and grade_ran and grading.get("returncode") == 0 and parsed and _same_json(reported, task["expect"]),
         "grade_error": ("Infrastructure failure: " + str(run_error)[:200]) if infra else
                        None if grade_ran else (grading.get("error") or "Grading did not run"),
         "infra_failure": bool(infra) or not grade_ran,
@@ -622,7 +616,12 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
 
 
 _INFRA_ERROR = re.compile(r"Provider returned HTTP (?:408|425|429|5\d\d)\b|Provider request timed out|"
-                          r"Could not connect to provider|Provider response exceeded|Provider returned invalid JSON")
+                          r"Could not connect to provider|Provider response exceeded|Provider returned invalid JSON|"
+                          # Codex reports outages in its own words: no allowance, no sign-in, no working app server.
+                          r"Codex request timed out|Codex usage limit reached|Codex app server|"
+                          r"Could not start the Codex app server|Codex could not complete the request|"
+                          r"Codex needs a valid ChatGPT sign-in|Connect your ChatGPT account|Install Codex CLI|"
+                          r"This Codex CLI does not support")
 
 
 def _infrastructure_error(error) -> bool:
@@ -676,7 +675,7 @@ def _median(values):
 
 def _row(mine) -> dict[str, Any]:
     graded = sum(not item.get("grade_error") for item in mine)
-    passed = sum(item["graded"] for item in mine)
+    passed = sum(bool(item["graded"]) and not item.get("grade_error") for item in mine)
     return {
         "attempts": len(mine),
         # Attempts the harness could not grade are not counted against the model.
