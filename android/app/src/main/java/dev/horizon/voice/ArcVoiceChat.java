@@ -13,8 +13,9 @@ final class ArcVoiceChat {
     /** Listening attempts that hear nothing before the microphone rests. */
     static final int MAX_SILENT = 3;
 
-    private static final int MIN_CHUNK = 24;
+    private static final int MIN_CHUNK = 60;
     private static final int MAX_CHUNK = 160;
+    private static final float GAIN = 1.4f;
     private static final float QUIET = .01f;
 
     private ArcVoiceChat() { }
@@ -29,8 +30,8 @@ final class ArcVoiceChat {
     }
 
     /**
-     * Splits a reply into the pieces that are synthesized one at a time, so speech starts after the first sentence
-     * instead of the whole reply. Fragments join their neighbour; long sentences break at a comma or space.
+     * Splits a reply into the pieces that are spoken one at a time. A short sentence on its own sounds flat, so it
+     * joins its neighbour; long sentences break at a comma or space.
      */
     static List<String> sentences(String text) {
         List<String> parts = new ArrayList<>();
@@ -47,7 +48,10 @@ final class ArcVoiceChat {
             addBounded(parts, pending.toString());
             pending.setLength(0);
         }
-        if (pending.length() > 0) addBounded(parts, pending.toString());
+        if (pending.length() == 0) return parts;
+        int last = parts.size() - 1;
+        if (last >= 0 && parts.get(last).length() + 1 + pending.length() <= MAX_CHUNK) parts.set(last, parts.get(last) + " " + pending);
+        else addBounded(parts, pending.toString());
         return parts;
     }
 
@@ -62,24 +66,21 @@ final class ArcVoiceChat {
         if (!text.isEmpty()) parts.add(text);
     }
 
-    /**
-     * Converts a synthesized sentence for playback. The model pads each one with silence on both sides and
-     * speaks quietly, so this trims to a natural pause and raises the level without clipping.
-     */
-    static short[] playable(float[] samples, int rate) {
-        int start = 0, end = samples.length;
-        while (start < end && Math.abs(samples[start]) < QUIET) start++;
-        while (end > start && Math.abs(samples[end - 1]) < QUIET) end--;
-        if (start == end) return new short[0];
-        int margin = rate / 25;
-        start = Math.max(0, start - margin);
-        end = Math.min(samples.length, end + margin);
-        float peak = 0f;
-        for (int i = start; i < end; i++) peak = Math.max(peak, Math.abs(samples[i]));
-        float gain = Math.min(2.2f, .95f / peak);
-        short[] pcm = new short[end - start + rate / 6];
-        for (int i = start; i < end; i++) pcm[i - start] = (short) (samples[i] * gain * Short.MAX_VALUE);
+    /** Converts model audio for playback. Peaks bend instead of clipping. */
+    static short[] pcm(float[] samples, int from) {
+        short[] pcm = new short[samples.length - from];
+        for (int i = 0; i < pcm.length; i++) {
+            float value = samples[from + i] * GAIN, size = Math.abs(value);
+            if (size > .8f) value = Math.signum(value) * (.8f + .2f * (float) Math.tanh((size - .8f) / .2f));
+            pcm[i] = (short) (value * Short.MAX_VALUE);
+        }
         return pcm;
+    }
+
+    /** Where speech starts, less a short margin, or the length when all of it is quiet. */
+    static int speechStart(float[] samples, int margin) {
+        for (int i = 0; i < samples.length; i++) if (Math.abs(samples[i]) >= QUIET) return Math.max(0, i - margin);
+        return samples.length;
     }
 
     /** Loudness of one playback block as 0 to 1, for the avatar. */

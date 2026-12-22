@@ -76,7 +76,6 @@ public final class MainActivity extends Activity {
     private ChatMemoryStore memory;
     private SpeechRecognizer speech;
     private ArcVoice.Speech greeting;
-    private ArcVoice.Speech voiceSample;
     private TextView status;
     private TextView titleView;
     private ArcAvatarView avatar;
@@ -118,7 +117,6 @@ public final class MainActivity extends Activity {
     private Button sendButton;
     private Button micButton;
     private Button wakeWordButton;
-    private Button speakerButton;
 
     // Voice chat: Arc listens, answers aloud and listens again until the user ends it.
     private LinearLayout voicePanel;
@@ -320,13 +318,6 @@ public final class MainActivity extends Activity {
         setupContent.addView(save);
 
         setupContent.addView(section("Voice"));
-        speakerButton = button("");
-        speakerButton.setId(R.id.voice_speaker);
-        speakerButton.setOnClickListener(v -> chooseSpeaker());
-        updateSpeakerButton();
-        LinearLayout.LayoutParams speakerSize = new LinearLayout.LayoutParams(-1, -2);
-        speakerSize.bottomMargin = dp(9);
-        setupContent.addView(speakerButton, speakerSize);
         wakeWordButton = button("Wake word");
         wakeWordButton.setId(R.id.wake_word_toggle);
         wakeWordButton.setOnClickListener(v -> toggleWakeWord());
@@ -1130,7 +1121,6 @@ public final class MainActivity extends Activity {
             releaseSpeechAudioRoute();
             setStatus("");
         }
-        ArcVoice.stop(voiceSample);
         super.onStop();
     }
 
@@ -1563,30 +1553,6 @@ public final class MainActivity extends Activity {
         voiceState.setText(label);
         voiceOrb.setContentDescription(label.isEmpty() ? "Arc" : label);
         voiceCaption.setText(caption);
-    }
-
-    private void updateSpeakerButton() {
-        speakerButton.setText("Arc's voice: " + ArcVoice.NAMES[ArcVoice.speaker(this)]);
-    }
-
-    /** Tapping a name plays it, so the voice is chosen by ear. */
-    private void chooseSpeaker() {
-        int[] picked = {ArcVoice.speaker(this)};
-        new android.app.AlertDialog.Builder(this).setTitle("Arc's voice")
-                .setSingleChoiceItems(ArcVoice.NAMES, picked[0], (dialog, which) -> {
-                    picked[0] = which;
-                    if (ArcTaskService.isActive()) return;
-                    voiceSample = ArcVoice.speak(this, "Hi, I'm " + ArcVoice.NAMES[which]
-                            + ". This is how I'll sound when we talk.", which, () -> { });
-                })
-                .setPositiveButton("Use this voice", (dialog, which) -> {
-                    ArcVoice.setSpeaker(this, picked[0]);
-                    updateSpeakerButton();
-                    if (prefs.getBoolean("wake_enabled", false)) ArcVoice.prepareGreeting(this);
-                })
-                .setNegativeButton("Cancel", null)
-                .setOnDismissListener(dialog -> ArcVoice.stop(voiceSample))
-                .show();
     }
 
     private void setStatus(String value) {

@@ -86,7 +86,6 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertFalse(activity.findViewById(R.id.voice_chat_panel).isShown());
         getInstrumentation().runOnMainSync(activity.findViewById(R.id.setup_toggle)::performClick);
         assertFalse(start.isShown());
-        assertTrue(activity.findViewById(R.id.voice_speaker).isShown());
     }
 
     public void testSettingsOnlyOfferSlackForAgentHandoffs() throws Exception {
