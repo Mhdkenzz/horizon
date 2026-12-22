@@ -17,7 +17,7 @@ from .tools import Toolbox
 MAX_REVIEW_CHARS = 48_000  # About 14k tokens: a few percent of a typical coding run.
 MAX_FILE_CHARS = 16_000  # A changed file up to this size is shown whole, with its changes marked.
 MAX_SCANNED = 2_000  # Unchanged files read to find the ones the change affects.
-MAX_FINDINGS = 6
+MAX_FINDINGS = 10
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
 _COMMON = frozenset("self none true false return import from class else elif with this that then when raise except "
@@ -33,7 +33,9 @@ INSTRUCTIONS = (
     "tests, name documented behaviour that could break without any test failing, and tests that demand something "
     "undocumented.\n"
     "Report only problems you can prove from the text shown: a concrete input or situation, what the requirement "
-    "says must happen, and what happens instead. Do not report style, missing extra tests, optional improvements, "
+    "says must happen, and what happens instead. The situation must be one the task and its documents allow: input "
+    "that breaks the documented format or schema, or a contrived call the documents do not cover, proves nothing. "
+    "Do not report style, missing extra tests, optional improvements, "
     "guesses, or anything about code you cannot see. Most finished work is correct; an empty list is a good answer.\n"
     "Return only JSON: {\"problems\": [{\"requirement\": \"the rule, quoted\", \"where\": \"file and function\", "
     "\"proof\": \"input or situation, required result, actual result\"}]}")
