@@ -41,7 +41,7 @@ A test uses the model you test with, so it spends Codex allowance or local GPU t
 
 - `HORIZON_SKILL_TESTS=0` turns automatic tests off. `horizon skills test` then runs them when you choose.
 - `HORIZON_SKILL_TEST_TARGET=provider:model` picks another model.
-- `HORIZON_SKILL_TEST_SUITE` picks another built-in suite or a suite JSON file.
+- `HORIZON_SKILL_TEST_SUITE` picks other tasks: built-in suites or JSON files, comma separated (default `core,hard`, skipping one that is not installed).
 
 ## Models
 

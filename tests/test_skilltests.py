@@ -204,13 +204,25 @@ def test_target_and_suite_come_from_the_environment_or_the_default_model(store, 
         conn.execute("INSERT INTO app_preferences(key, value) VALUES ('model', ?)",
                      (json.dumps({"provider": "ollama", "model": "qwen3:4b"}),))
     tasks, target, key = skilltests.configuration(store)
-    assert target == "ollama:qwen3:4b" and tasks["name"] == SUITE["name"]
+    assert target == "ollama:qwen3:4b" and tasks["tasks"][:len(SUITE["tasks"])] == SUITE["tasks"]
     path = tmp_path / "hard.json"
     path.write_text(json.dumps(suite_for("ab")))
     monkeypatch.setenv("HORIZON_SKILL_TEST_SUITE", str(path))
     monkeypatch.setenv("HORIZON_SKILL_TEST_TARGET", "codex:m")
     tasks, target, other = skilltests.configuration(store)
     assert len(tasks["tasks"]) == 2 and target == "codex:m" and other != key
+    monkeypatch.setenv("HORIZON_SKILL_TEST_SUITE", f"core, {path}")
+    tasks = skilltests.configuration(store)[0]
+    assert tasks["name"] == "core+t" and len(tasks["tasks"]) == len(SUITE["tasks"]) + 2
+
+
+def test_default_suites_include_the_hard_one_once_it_is_installed(monkeypatch, tmp_path):
+    from horizon import evaluation
+    monkeypatch.setitem(evaluation.BUILTIN_SUITES, "hard", tmp_path / "hard.json")
+    (tmp_path / "hard.json").write_text(json.dumps({**suite_for("ab"), "name": "hard"}))
+    assert skilltests.load_suites()["name"] == "core+hard"
+    monkeypatch.delitem(evaluation.BUILTIN_SUITES, "hard")
+    assert skilltests.load_suites()["name"] == "core"
 
 
 # ---- the command and the worker ----

@@ -26,6 +26,8 @@ from .store import skill_hash
 log = logging.getLogger(__name__)
 
 REPEAT = 3
+# Easy enough for a small model to gain on, and hard enough for a strong one. A suite this version lacks is skipped.
+DEFAULT_SUITES = ("core", "hard")
 POLL_SECONDS = 60
 IDLE_MINUTES = 10  # no run for this long before a test starts or goes on
 SETTLE_MINUTES = 10  # a new draft may still be rewritten by the model or edited by the owner
@@ -74,15 +76,27 @@ def default_target(store: Any) -> str | None:
     return f"{picked['provider']}:{picked['model']}" if picked.get("provider") and picked.get("model") else None
 
 
+def load_suites(names: str | None = None) -> dict[str, Any]:
+    """One suite from a comma-separated list of built-in names or JSON files (default: DEFAULT_SUITES)."""
+    from .evaluation import BUILTIN_SUITES, load_suite
+    chosen = [name.strip() for name in (names or "").split(",") if name.strip()] \
+        or [name for name in DEFAULT_SUITES if name in BUILTIN_SUITES]
+    suites = [load_suite(name) for name in chosen]
+    if len(suites) == 1:
+        return suites[0]
+    return {"name": "+".join(str(suite.get("name", "custom")) for suite in suites),
+            "tasks": [task for suite in suites for task in suite["tasks"]]}
+
+
 def configuration(store: Any, target: str | None = None, suite: str | None = None) -> tuple[dict[str, Any], str, str]:
     """(suite, target, key) of an automatic test. The key changes with the tasks, the model or the repeats."""
-    from .evaluation import load_suite, parse_target
+    from .evaluation import parse_target, validate_suite
     from .skillgate import suite_key
     target = target or default_target(store)
     if not target:
         raise ValueError("No model to test with; pick a default model or set HORIZON_SKILL_TEST_TARGET")
     target = ":".join(parse_target(target))
-    tasks = load_suite(suite or os.environ.get("HORIZON_SKILL_TEST_SUITE", "").strip() or None)
+    tasks = validate_suite(load_suites(suite or os.environ.get("HORIZON_SKILL_TEST_SUITE")))
     return tasks, target, suite_key(tasks, target, REPEAT)
 
 

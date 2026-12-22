@@ -116,7 +116,8 @@ def parser():
     actions["test"].add_argument("skill", nargs="*", help="Skill ids or exact names (default: every untested draft)")
     actions["test"].add_argument("--target", metavar="PROVIDER:MODEL",
                                  help="Model to test with (default: HORIZON_SKILL_TEST_TARGET, else your default model)")
-    actions["test"].add_argument("--suite", help="Suite name or JSON file (default: HORIZON_SKILL_TEST_SUITE, else core)")
+    actions["test"].add_argument("--suite", help="Suite names or JSON files, comma separated "
+                                                    "(default: HORIZON_SKILL_TEST_SUITE, else core,hard)")
     actions["test"].add_argument("--when-idle", action="store_true",
                                  help="Hold the test while Horizon is running something for you")
     actions["gate"].add_argument("skill", help="Skill id or exact name")

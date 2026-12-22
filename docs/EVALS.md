@@ -56,7 +56,7 @@ Passing never activates a skill. It waits as a draft until the owner approves it
 
 Tasks the model does not always pass run first, and the test stops as soon as the skill can no longer pass. Finished tasks are kept in `skill-tests/` beside the database for 30 days, so an interrupted test resumes and later skills reuse the without-skill results for the same model and Horizon version. Because skills share those results, an unlucky without-skill run can flatter several skills; delete the folder to measure again.
 
-To test on harder tasks, add them to the core suite, or set `HORIZON_SKILL_TEST_SUITE` to another suite. Skills that had no room to improve are then tested again. `horizon skills gate SKILL --target ...` runs one test with your own settings.
+Tests use the `core` and `hard` suites together when both are installed, so both small and strong models have room to improve. Set `HORIZON_SKILL_TEST_SUITE` to a comma-separated list to change that. Inconclusive skills are tested again when the tasks change. The suites run in full, whatever their tags. `horizon skills gate SKILL --target ...` runs one test with your own settings; it defaults to `--tags easy`, so pass a tag the suite has, such as `--suite hard --tags hard`.
 
 ## Core tasks
 
