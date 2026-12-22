@@ -11,12 +11,15 @@ import subprocess
 from typing import Any
 from uuid import uuid4
 
-from .coding import CodingTools, git
-from .ledger import encode
+from .coding import CodingTools, git, worktree_digest
+from .ledger import ALREADY_PASSING, NOTHING_CHANGED, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
 from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
+
+
+CONFIRM_WITH = "the step_id for check_criterion is"  # In the note when only the model's confirmation is missing.
 
 
 def _fit_criteria_prompt(goal, budget):
@@ -196,6 +199,44 @@ class TaskVerification:
         return None
 
 
+    def _record_baseline(self, run_id, task, config, digest, facts):
+        """Save what was true before the model acts, so a pass that needed no work is not taken as proof of it."""
+        # A check run on edited files is not saved as a fact, so its result is read from the run's own event.
+        observed = [event["data"] for event in self.store.events(run_id, kind="repository_verification")]
+        passed = {item.get("command_id") for item in [*observed, *(fact.get("provenance") or {} for fact in facts)]
+                  if item.get("outcome") == "passed"}
+        commands = [config.get("verification"), *(item.get("check") for item in config.get("criteria") or []
+                                                  if isinstance(item, dict)),
+                    *(item["check"] for item in self.ledger.criteria(run_id))]
+        passing = {encode(argv): argv for argv in commands if argv and self._verification_identity(
+            task["repository_id"], argv, config.get("sandbox"))[0] in passed}
+        self._event(run_id, "workspace_baseline", {"digest": digest, "passing": list(passing.values())})
+
+
+    async def _unproven(self, run_id, unverified):
+        """Why passing checks still leave these criteria open, or None when a check is failing, stale or missing."""
+        def read():
+            baseline = self.ledger.baseline(run_id)
+            if not baseline or not unverified:
+                return None
+            digest = worktree_digest(self.workspaces.task(self.ledger.inputs(run_id)["task_id"])["path"])
+            latest = {criterion: step for step in self.ledger.steps(run_id) if step["name"] == "run_verification"
+                      for criterion in step["input"].get("criteria", [])}
+            for item in unverified:
+                step = latest.get(item["id"])
+                if not step or step["status"] != "succeeded" or step["result"].get("worktree_digest") != digest:
+                    return None
+            if digest == baseline["digest"]:
+                return NOTHING_CHANGED
+            if all(self.ledger.criterion_command(run_id, item) in baseline["passing"] for item in unverified):
+                return ALREADY_PASSING
+            return None
+        try:
+            return await asyncio.to_thread(read)
+        except OSError:
+            return None
+
+
     async def _criteria_gap(self, run_id, policy):
         """Why a run cannot complete yet, judged from one checklist snapshot read off the event loop.
 
@@ -249,7 +290,13 @@ class TaskVerification:
             return ("The harness ran the verification check for " + ", ".join(ids) +
                     " and it failed" + (": " + detail if detail else "") + ".")
         refusals = {}
+        # A person tied a criterion's own check to it, and the passing run has already recorded those.
+        shared = [item for item in group if not item.get("check")]
+        doubt = await self._unproven(run_id, shared)
         for item in group:
+            if doubt and item in shared:
+                refusals[item["id"]] = doubt
+                continue
             checked = await asyncio.to_thread(
                 ledger.check, run_id, item["id"], result["step_id"],
                 "Harness ran the bound verification check; it passed")
@@ -262,6 +309,12 @@ class TaskVerification:
         head = "The harness ran the verification check and it passed"
         if not refused:
             return f"{head} for {', '.join(verified)}."
+        if all(refusals.get(criterion) == NOTHING_CHANGED for criterion in refused):
+            return f"{head}. {NOTHING_CHANGED}. Do the work first. If the task needs no change, say why."
+        if doubt == ALREADY_PASSING and set(refused) == {item["id"] for item in shared}:
+            return (f"{head}. {ALREADY_PASSING}. Compare your changes with every requirement and finish anything "
+                    f"missing. If nothing is missing, {CONFIRM_WITH} {result['step_id']}, and each "
+                    "note must say which change meets that criterion.")
         reasons = "; ".join(f"{criterion} ({refusals.get(criterion, 'the ledger did not record it')})"
                             for criterion in refused)
         if not verified:

@@ -1,0 +1,241 @@
+"""A passing check completes a run only when it says something about the work that was done."""
+import subprocess
+
+import pytest
+from fastapi.testclient import TestClient
+
+from horizon.coding import ENV
+
+from test_ade import ScriptedProvider, application, finish, text, use
+from test_ade import bubblewrap  # noqa: F401  (fixture)
+from test_stop_nudge import conversation_replies, criterion_of, last_tool, nudges
+
+ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
+EDIT = dict(path="calc.py", before="return a + b", after="return b + a")
+
+
+@pytest.fixture
+def passing(repo, bubblewrap):  # noqa: F811
+    """A repository whose approved check already passes, as when a feature has no test yet."""
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    subprocess.check_call(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@localhost",
+                           "commit", "-qam", "works"], env=ENV)
+    return repo
+
+
+class Session:
+    """One coding task whose runs follow each other in the same conversation."""
+
+    def __init__(self, client, repo, provider):
+        self.client, self.provider = client, provider
+        registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        self.task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]["id"]
+        self.thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+
+    def run(self, respond, **payload):
+        self.script(respond)
+        response = self.client.post(f"/api/conversations/{self.thread}/runs", json={
+            "content": "Add a feature.", "mode": "coding", "task_id": self.task, "verification": ADD,
+            "criteria": ["Feature works"], **payload})
+        assert response.status_code == 200, response.text
+        return finish(self.client, response.json()["run"]["id"])
+
+    def resume(self, run, respond):
+        self.script(respond)
+        response = self.client.post(f"/api/runs/{run}/resume", json={})
+        assert response.status_code == 200, response.text
+        return finish(self.client, response.json()["run"]["id"])
+
+    def script(self, respond):
+        self.provider.requests.clear()  # Turns count from 1 in every run.
+        self.provider.respond = respond
+
+
+@pytest.fixture
+def session(tmp_path, passing):
+    provider = ScriptedProvider(None)
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        yield Session(client, passing, provider)
+
+
+def edit_then_stop(turn, *_):
+    return use("replace_text", **EDIT) if turn == 1 else text("Done.")
+
+
+def verify_and_link(first):
+    """Verify and link the criterion from turn ``first`` on, then stop."""
+    def respond(turn, messages, _):
+        if turn == first:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == first + 1:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=last_tool(messages)["step_id"],
+                       note="ok")
+        return text("Done.")
+    return respond
+
+
+def warnings_of(detail):
+    return {item["warning"] for item in detail["coverage"]["warnings"]}
+
+
+def test_doing_nothing_is_not_complete_although_the_check_passes(session):
+    detail = session.run(lambda *_: text("Done."))
+    assert detail["run"]["status"] == "incomplete" and "No files have changed" in detail["run"]["error"]
+    assert detail["criteria"][0]["status"] == "pending"
+    assert "No files have changed" in nudges(session.provider)[0]
+    reply = conversation_replies(session.client, detail["run"]["id"])[-1]
+    assert "not marked complete" in reply and reply.endswith("Answer, not verified:\nDone.")
+
+
+@pytest.mark.parametrize("criteria", [["Feature works"], [{"description": "Feature works", "check": ADD}]],
+                         ids=["shared-check", "own-check"])
+def test_the_model_cannot_verify_untouched_files_itself(session, criteria):
+    detail = session.run(verify_and_link(1), criteria=criteria)
+    assert detail["run"]["status"] == "incomplete" and "No files have changed" in detail["run"]["error"]
+    refused = [step for step in detail["steps"] if step["name"] == "check_criterion"]
+    assert "No files have changed" in refused[0]["result"]["error"]
+
+
+def test_an_edit_that_was_undone_is_no_change(session):
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("replace_text", **EDIT)
+        if turn == 2:
+            return use("replace_text", path=EDIT["path"], before=EDIT["after"], after=EDIT["before"])
+        return verify_and_link(3)(turn, messages, _)
+
+    detail = session.run(respond)
+    assert detail["run"]["status"] == "incomplete" and "No files have changed" in detail["run"]["error"]
+
+
+def test_harness_does_not_vouch_for_a_change_the_check_cannot_see(session):
+    detail = session.run(edit_then_stop)
+    assert detail["run"]["status"] == "incomplete" and "already passed before" in detail["run"]["error"]
+    assert detail["criteria"][0]["status"] == "pending"
+    assert "Answer, not verified:\nDone." in conversation_replies(session.client, detail["run"]["id"])[-1]
+
+
+def test_model_confirms_the_change_with_the_step_the_nudge_names(session):
+    def respond(turn, messages, _):
+        if turn == 3:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=nudged_step(session),
+                       note="add() was changed")
+        return edit_then_stop(turn)
+
+    detail = session.run(respond)
+    assert detail["run"]["status"] == "completed", detail["run"]
+    assert detail["criteria"][0]["note"] == "add() was changed"
+    assert "already_passing" in warnings_of(detail)
+    [linked] = [step for step in detail["steps"] if step["name"] == "check_criterion"]
+    assert "already passed before" in linked["result"]["warning"]
+
+
+def test_criterion_with_its_own_check_is_recorded_after_a_change(session):
+    detail = session.run(edit_then_stop, criteria=[{"description": "add() keeps working", "check": ADD}])
+    assert detail["run"]["status"] == "completed", detail["run"]
+    assert "already_passing" in warnings_of(detail)
+
+
+@pytest.mark.parametrize("limits", [{"allow_writes": False}, {"tools_allow": ["read_file", "run_verification"]}],
+                         ids=["read-only", "no-edit-tools"])
+def test_run_that_may_not_edit_is_not_asked_for_changes(session, limits):
+    runtime = session.client.app.state.runtime
+    start = runtime.start
+    runtime.start = lambda *args, config=None, **kw: start(*args, config={**(config or {}), **limits}, **kw)
+    detail = session.run(lambda *_: text("The check passes."))
+    assert detail["run"]["status"] == "completed", detail["run"]
+
+
+def test_resumed_run_counts_the_changes_made_before_it_stopped(session):
+    first = session.run(edit_then_stop)
+    assert first["run"]["status"] == "incomplete"
+    detail = session.resume(first["run"]["id"], verify_and_link(1))
+    assert detail["run"]["status"] == "completed", detail["run"]
+
+
+def test_follow_up_with_a_new_goal_needs_its_own_change(session):
+    def respond(turn, messages, _):
+        return edit_then_stop(turn) if turn == 1 else verify_and_link(2)(turn, messages, _)
+
+    first = session.run(respond)
+    assert first["run"]["status"] == "completed", first["run"]
+    detail = session.run(lambda *_: text("Done."), content="Now add another feature.", parent_id=first["run"]["id"])
+    assert detail["run"]["status"] == "incomplete" and "No files have changed" in detail["run"]["error"]
+    # The check ran on the first run's uncommitted edit, so its pass is known although no fact was saved.
+    [baseline] = session.client.app.state.store.events(detail["run"]["id"], kind="workspace_baseline")
+    assert baseline["data"]["passing"] == [ADD]
+
+
+def test_resumed_run_from_before_baselines_were_recorded_is_not_refused(session):
+    first = session.run(edit_then_stop)
+    session.client.app.state.store._transaction(
+        lambda conn: conn.execute("DELETE FROM events WHERE kind='workspace_baseline'"))
+    detail = session.resume(first["run"]["id"], lambda *_: text("Done."))
+    assert detail["run"]["status"] == "completed", detail["run"]
+
+
+def test_budget_end_keeps_an_answer_the_check_cannot_prove(session):
+    detail = session.run(edit_then_stop, budgets={"tool_calls": 1})
+    assert detail["run"]["status"] == "incomplete" and "already passed before" in detail["run"]["error"]
+    assert "Answer, not verified:\nDone." in conversation_replies(session.client, detail["run"]["id"])[-1]
+
+
+def test_a_pass_from_before_the_edit_is_reported_as_outdated(session):
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 2:
+            respond.step = last_tool(messages)["step_id"]
+            return use("replace_text", **EDIT)
+        if turn == 3:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=respond.step, note="ok")
+        return text("Done.")
+
+    detail = session.run(respond)
+    [linked] = [step for step in detail["steps"] if step["name"] == "check_criterion"]
+    assert "changed after this verification" in linked["result"]["error"]
+
+
+def nudged_step(session):
+    return nudges(session.provider)[0].split("step_id for check_criterion is ", 1)[1].split(",", 1)[0]
+
+
+def test_confirming_finished_work_does_not_need_spare_tool_budget(session):
+    """The last budgeted call was the check Codex chose to repeat; it must still be able to confirm."""
+    def respond(turn, messages, _):
+        if turn == 3:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 4:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=last_tool(messages)["step_id"],
+                       note="add() was changed")
+        return edit_then_stop(turn)
+
+    detail = session.run(respond, budgets={"tool_calls": 2})
+    assert detail["run"]["status"] == "completed", detail["run"]
+    assert "Call run_verification again only if you edit" in nudges(session.provider)[0]
+
+
+def test_spare_calls_only_confirm_and_still_end(session):
+    def respond(turn, messages, _):
+        return edit_then_stop(turn) if turn < 3 else use("read_file", path="calc.py")
+
+    detail = session.run(respond, budgets={"tool_calls": 2, "model_turns": 30})
+    reads = [step for step in detail["steps"] if step["name"] == "read_file"]
+    assert detail["run"]["status"] == "incomplete" and len(reads) == 1  # The second budgeted call; the rest are refused.
+    assert len(session.provider.requests) < 10
+
+
+def test_spare_calls_run_out(session):
+    def respond(turn, messages, _):
+        return edit_then_stop(turn) if turn < 3 else use("run_verification", criteria=[criterion_of(messages)])
+
+    detail = session.run(respond, budgets={"tool_calls": 2})
+    own = [step for step in detail["steps"] if step["name"] == "run_verification" and not step["input"].get("harness")]
+    assert detail["run"]["status"] == "incomplete" and len(own) == 3  # Two spare calls, then the last budgeted one.
+
+
+def test_nudge_still_asks_for_a_check_that_has_not_run(session):
+    other = ["python3", "-c", "import calc"]
+    session.run(edit_then_stop, criteria=["Feature works", "Docs match", {"description": "Imports", "check": other}])
+    nudge = nudges(session.provider)[0]
+    assert "step_id for check_criterion is" in nudge and "call run_verification once for each group" in nudge
