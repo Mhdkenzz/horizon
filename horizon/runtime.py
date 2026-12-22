@@ -282,7 +282,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                           config.get("bound_agent"), bool(config.get("agent_profiles")),
                           run_id if run_id in self._past_chat_search_authorized else None))
         policy = RunPolicy.for_run(mode, task_id, config)
-        config = {**config, "_policy": policy}
+        config = {**config, "_policy": policy,
+                  "_deadline": asyncio.get_running_loop().time() + config["budgets"]["seconds"]}
 
         try:
             async with asyncio.timeout(config["budgets"]["seconds"]):
