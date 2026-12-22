@@ -880,3 +880,15 @@ def test_small_model_guidance_matches_what_run_verification_accepts():
     from horizon.profiles import SMALL_MODEL_GUIDANCE
     assert "every criterion id" not in SMALL_MODEL_GUIDANCE
     assert "share one check" in SMALL_MODEL_GUIDANCE and "separate run_verification call" in SMALL_MODEL_GUIDANCE
+
+
+def test_text_call_to_a_tool_this_run_may_not_use_is_reported():
+    fetch = '<tool_call>{"name": "web_fetch", "arguments": {"url": "https://example.org/"}}</tool_call>'
+    for content in (fetch, '{"name": "web_fetch", "arguments": {"url": "https://example.org/"}}'):
+        rejected = []
+        assert parse_text_tool_calls(content, TOOLS, rejected=rejected, denied={"web_fetch"}) == ([], content)
+        assert rejected == [("web_fetch", "this tool is not available in this run")]
+    rejected = []
+    calls, remaining = parse_text_tool_calls(f"Found the bug in a.py.\n{fetch}", TOOLS, rejected=rejected,
+                                             denied={"web_fetch"}, strip_rejected=True)
+    assert calls == [] and remaining == "Found the bug in a.py." and len(rejected) == 1

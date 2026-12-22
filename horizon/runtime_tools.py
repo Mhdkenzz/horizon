@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import logging
 import re
@@ -13,7 +14,7 @@ from typing import Any
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import CodingTools, schema, worktree_digest
 from .tools import Toolbox
-from .ledger import MUTATING_TOOLS, encode
+from .ledger import MUTATING_TOOLS, RunInactive, encode
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
 
@@ -363,9 +364,48 @@ class ToolDispatch:
         return {"text": value[offset:end], "next_offset": end if end < len(value) else None}
 
 
+    @staticmethod
+    def _fingerprint(args):
+        return hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
+
+
+    def _same_call(self, args, fingerprint, recorded, toolbox):
+        """True when a saved step made this exact call. Receipts from before paths had one spelling were
+        fingerprinted with the path as the model wrote it (``./a.py``), so that spelling is tried too."""
+        if recorded.get("fingerprint") == fingerprint:
+            return True
+        spelled = recorded.get("path")
+        if (not isinstance(toolbox, Toolbox) or not isinstance(spelled, str) or spelled == args.get("path")
+                or toolbox.relative_path(spelled) != args.get("path")):
+            return False
+        return recorded.get("fingerprint") == self._fingerprint({**args, "path": spelled})
+
+
+    @staticmethod
+    def _edit_in_effect(name, args, toolbox):
+        """Whether the file already shows this edit, so running it again would change nothing or insert it twice.
+
+        Used once a later change to the same file makes the receipt alone inconclusive."""
+        if name not in {"write_file", "replace_text"} or not isinstance(toolbox, Toolbox):
+            return False  # A patch already applied no longer matches its context, so Git refuses it.
+        def plain(value):  # Edits keep the file's own line endings, so they are ignored here.
+            return value.replace("\r\n", "\n").replace("\r", "\n")
+        try:
+            current = plain(toolbox._read_bytes(toolbox._path(args["path"])).decode("utf-8"))
+        except (OSError, ValueError):
+            return False  # Let the tool itself report what is wrong with the file.
+        if name == "write_file":
+            return current == plain(args["content"])
+        before, after = plain(args["before"]), plain(args["after"])
+        if before not in current:
+            return after in current
+        # The excerpt is still there. The edit stands only if every copy sits inside the replacement, as when text
+        # was inserted next to an anchor. Otherwise it was undone and has to run again.
+        return before in after and after in current and before not in current.replace(after, "\0")
+
+
     async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None,
                     harness=False, denied_skills=frozenset()):
-        import hashlib
         if "path" in args and isinstance(toolbox, Toolbox):
             # One spelling per file, so receipts and recovery checks match however the model wrote the path.
             args = {**args, "path": toolbox.relative_path(args["path"])}
@@ -375,13 +415,13 @@ class ToolDispatch:
             inputs["harness"] = True
         mutates = name in MUTATING_TOOLS
         if mutates:
-            inputs["fingerprint"] = hashlib.sha256(encode(dict(sorted(args.items()))).encode()).hexdigest()
-            latest = None
+            inputs["fingerprint"] = self._fingerprint(args)
+            latest = replaced = None
             earlier = [step for origin in self.ledger.task_lineage(run_id)[:-1] for step in self.ledger.steps(origin)]
             # Only earlier runs supply receipts, but this run's own changes can overwrite what they recorded.
             history = earlier + self.ledger.steps(run_id)
             for index, old in enumerate(earlier):
-                if old["name"] != name or old["input"].get("fingerprint") != inputs["fingerprint"]:
+                if old["name"] != name or not self._same_call(args, inputs["fingerprint"], old["input"], toolbox):
                     continue
                 targets = self._mutating_targets(old["name"], old["input"])
                 overwritten = any(
@@ -389,10 +429,15 @@ class ToolDispatch:
                     self._targets_overlap(targets, self._mutating_targets(later["name"], later["input"]))
                     for later in history[index + 1:]
                 )
-                # A receipt is reusable only while no later successful mutation may have replaced its effect.
+                # A receipt is reusable on its own only while no later successful mutation may have replaced its effect.
+                if overwritten and old["status"] == "succeeded":
+                    replaced = old
                 if (not overwritten and (old["status"] == "succeeded" or
                                          (old.get("result") or {}).get("resolution") == "not_applied")):
                     latest = old
+            if latest is None and replaced is not None and await asyncio.to_thread(
+                    self._edit_in_effect, name, args, toolbox):
+                latest = replaced  # The later change left this edit in place.
             if latest is not None and latest["status"] == "succeeded":
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
@@ -475,6 +520,15 @@ class ToolDispatch:
                 call = {**args, "_argv": verification_command} if verification_command else args
                 result = await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
                                                   available_schemas=available_schemas)
+            except asyncio.CancelledError as exc:
+                finished = _sanitize_json_value(getattr(exc, "finished_edit", None), 0)
+                if isinstance(finished, dict) and not finished.get("uncertain"):
+                    # The edit ended before the run stopped, so its outcome is known and a resume can rely on it.
+                    try:
+                        self.ledger.finish_step(step, "failed" if finished.get("error") else "succeeded", finished)
+                    except RunInactive:
+                        pass
+                raise
             except Exception as exc:
                 if mutates:
                     # The durable running step becomes unknown; a resume must not repeat it.

@@ -593,7 +593,8 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "error": detail["run"].get("error"),
         "criteria": len(detail["criteria"]),
         "criteria_verified": sum(item["status"] == "verified" for item in detail["criteria"]),
-        "graded": grade_ran and grading.get("returncode") == 0 and parsed and _same_json(reported, task["expect"]),
+        # An attempt cut short by an outage says nothing about the model either way, so it never counts as a pass.
+        "graded": not infra and grade_ran and grading.get("returncode") == 0 and parsed and _same_json(reported, task["expect"]),
         "grade_error": ("Infrastructure failure: " + str(run_error)[:200]) if infra else
                        None if grade_ran else (grading.get("error") or "Grading did not run"),
         "infra_failure": bool(infra) or not grade_ran,
@@ -674,7 +675,7 @@ def _median(values):
 
 def _row(mine) -> dict[str, Any]:
     graded = sum(not item.get("grade_error") for item in mine)
-    passed = sum(item["graded"] for item in mine)
+    passed = sum(bool(item["graded"]) and not item.get("grade_error") for item in mine)
     return {
         "attempts": len(mine),
         # Attempts the harness could not grade are not counted against the model.

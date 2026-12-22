@@ -204,7 +204,60 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.finish(runtime, run)
         self.assertEqual(self.status(run), "completed")
         self.assertEqual(len(self.toolbox.executed), 16)
-        self.assertIn("2 were not run", json.dumps(provider.requests[1][0]))
+        self.assertIn("The last 2 were ignored", json.dumps(provider.requests[1][0]))
+
+    async def test_overflow_notice_is_sent_once_and_never_on_the_toolless_summary_turn(self):
+        calls = [{"id": f"c{index}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for index in range(18)]
+        provider = QueueProvider([assistant("", calls), assistant("", calls[:1]), assistant("done")])
+        runtime = Runtime(self.store, self.toolbox, provider)
+        await self.finish(runtime, runtime.start(self.c1, "Read", config={"budgets": {"tool_calls": 40}}))
+        sent = ["were ignored and have no results" in json.dumps(messages) for messages, _ in provider.requests]
+        self.assertEqual(sent, [False, True, False])
+
+        provider = QueueProvider([assistant("", calls), assistant("summary")])
+        runtime = Runtime(self.store, self.toolbox, provider)
+        await self.finish(runtime, runtime.start(self.c2, "Read", config={"budgets": {"tool_calls": 4}}))
+        self.assertIsNone(provider.requests[1][1])
+        self.assertNotIn("were ignored", json.dumps(provider.requests[1][0]))
+
+    def text_call_provider(self, *replies):
+        provider = QueueProvider([assistant(reply) if isinstance(reply, str) else reply for reply in replies])
+        provider.profile = SimpleNamespace(text_tool_calls=True, instructions="", budgets_for=lambda _mode: {})
+        return provider
+
+    async def test_text_call_to_a_denied_web_tool_is_refused_not_saved_as_the_answer(self):
+        raw = '<tool_call>{"name":"web_fetch","arguments":{"url":"https://example.org/"}}</tool_call>'
+        provider = self.text_call_provider(raw, "I cannot use the web here.")
+        runtime = Runtime(self.store, self.toolbox, provider)
+        run = runtime.start(self.c1, "Fetch it", config={"allow_writes": False})
+        await self.finish(runtime, run)
+        self.assertEqual(self.status(run), "completed")
+        self.assertIn("this tool is not available in this run", json.dumps(provider.requests[1][0]))
+        self.assertEqual(self.store.messages(self.c1)[-1]["content"], "I cannot use the web here.")
+
+    async def test_long_refused_text_call_still_gets_the_refusal_retry(self):
+        raw = ('<tool_call>' + json.dumps({"name": "write_file", "arguments": {"path": "a", "content": "x" * 9000}})
+               + '</tool_call>')
+        provider = self.text_call_provider(raw, "I cannot write files here.")
+        runtime = Runtime(self.store, self.toolbox, provider)
+        run = runtime.start(self.c1, "Write it")
+        await self.finish(runtime, run)
+        self.assertEqual((self.status(run), self.toolbox.executed), ("completed", []))
+        self.assertEqual(self.store.messages(self.c1)[-1]["content"], "I cannot write files here.")
+
+    async def test_findings_beside_a_tool_request_survive_an_exhausted_budget(self):
+        call = {"id": "c", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+        provider = self.text_call_provider(
+            assistant("", [call]),
+            'The bug is in a.py.\n<tool_call>{"name":"read_file","arguments":{"path":"b.py"}}</tool_call>')
+        runtime = Runtime(self.store, self.toolbox, provider)
+        run = runtime.start(self.c1, "Find the bug", config={"budgets": {"tool_calls": 1}})
+        await self.finish(runtime, run)
+        self.assertEqual(self.status(run), "incomplete")
+        saved = self.store.messages(self.c1)[-1]["content"]
+        self.assertIn("Partial answer, not verified:\nThe bug is in a.py.", saved)
+        self.assertNotIn("tool_call", saved)
 
     async def test_long_latest_user_request_is_kept_and_total_context_is_bounded(self):
         provider = QueueProvider([assistant("received")])

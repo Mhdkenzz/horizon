@@ -153,11 +153,15 @@ def _tagged_blocks(content: str) -> list[tuple[int, int, list[Any]]]:
     return blocks
 
 
-def _accept(found: list[tuple[str, dict[str, Any]]], mutating: set[str], sole: bool, coding_run: bool,
-             rejected: list[tuple[str, str]] | None) -> list[tuple[str, dict[str, Any]]]:
+def _accept(found: list[tuple[str, dict[str, Any]]], mutating: set[str], denied: set[str], sole: bool,
+            coding_run: bool, rejected: list[tuple[str, str]] | None) -> list[tuple[str, dict[str, Any]]]:
     """The calls that may run. A mutating call runs only in a coding task, and only as the whole reply."""
     accepted = []
     for name, arguments in found:
+        if name in denied:
+            if rejected is not None:
+                rejected.append((name, "this tool is not available in this run"))
+            continue
         if name in mutating and not (coding_run and sole):
             if rejected is not None:
                 rejected.append((name, "text-form changes run only in coding tasks" if not coding_run
@@ -169,11 +173,14 @@ def _accept(found: list[tuple[str, dict[str, Any]]], mutating: set[str], sole: b
 
 def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools: Iterable[str] = (),
                           coding_run: bool = False, rejected: list[tuple[str, str]] | None = None,
-                          any_tagged: bool = False) -> tuple[list[dict[str, Any]], str]:
+                          denied: Iterable[str] = (), any_tagged: bool = False, strip_rejected: bool = False
+                          ) -> tuple[list[dict[str, Any]], str]:
     """Return (OpenAI-style tool calls, the remaining text). No calls means the content stands as written.
 
     A call to one of mutating_tools runs only when coding_run is true and the reply is that call alone.
-    Each call that is not run is appended to rejected as (name, reason), for the caller to report.
+    Each call that is not run is appended to rejected as (name, reason), for the caller to report. That includes
+    calls to denied: tools that exist but are not exposed here. Calls to any other unexposed name stay inert text.
+    When every call was rejected the content is returned as written, or without those calls if strip_rejected.
     any_tagged also returns tagged calls to tools that are not exposed, so a reply that asks for one is seen.
     Those calls are for the caller to recognize only: a caller that has no tools to run must not dispatch them.
     """
@@ -183,6 +190,7 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
         return [], content
     exposed = set(tools)
     mutating = set(mutating_tools)
+    refused = set(denied) - exposed
     accepted: list[tuple[str, dict[str, Any]]] = []
     spans: list[tuple[int, int]] = []  # Blocks that held a call. Decided before any text is removed.
     blocks = _tagged_blocks(content)
@@ -192,10 +200,10 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
         sole = (len(blocks) == 1 and len(_calls(blocks[0][2])) == 1 and not content[:blocks[0][0]].strip()
                 and not content[blocks[0][1]:].strip())
         for start, end, values in blocks:
-            found = [call for call in _calls(values) if any_tagged or call[0] in exposed]
+            found = [call for call in _calls(values) if any_tagged or call[0] in exposed or call[0] in refused]
             if not found:  # Unexposed or unparsable tags stay in the text, inert.
                 continue
-            accepted += _accept(found, mutating, sole, coding_run, rejected)
+            accepted += _accept(found, mutating, refused, sole, coding_run, rejected)
             spans.append((start, end))  # A block that held a call leaves the text, whether or not it ran.
     else:
         fenced = _FENCED.match(content)
@@ -205,13 +213,13 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
             body = content.strip()
         # Only a reply that is nothing but JSON is a call; JSON mixed with prose is an answer.
         calls, complete_envelope = _envelope_calls(body)
-        found = [call for call in calls if call[0] in exposed]
-        accepted = _accept(found, mutating, complete_envelope and len(calls) == 1, coding_run, rejected)
-        spans = [(0, len(content))]  # The whole reply was the call.
+        found = [call for call in calls if call[0] in exposed or call[0] in refused]
+        accepted = _accept(found, mutating, refused, complete_envelope and len(calls) == 1, coding_run, rejected)
+        spans = [(0, len(content))] if found else []  # The whole reply was the call.
     calls = accepted[:MAX_TEXT_CALLS]
     if rejected is not None:
         rejected += [(name, f"no more than {MAX_TEXT_CALLS} calls run from one reply") for name, _ in accepted[MAX_TEXT_CALLS:]]
-    if not calls:
+    if not calls and not (strip_rejected and spans):
         return [], content
     pieces, kept = [], 0
     for start, end in spans:

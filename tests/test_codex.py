@@ -137,6 +137,21 @@ async def test_codex_status_probe_uses_the_chat_thread_shape(tmp_path, codex_reg
     assert params["ephemeral"] and params["environments"] == [] and params["approvalPolicy"] == "never"
 
 
+@pytest.mark.parametrize("usable, connection, model", [({"gpt-test"}, "connected", "gpt-test"), (set(), "no_model", "")])
+async def test_codex_status_never_names_a_model_the_account_cannot_use(codex_registry, monkeypatch, usable,
+                                                                       connection, model):
+    from horizon.codex import DEFAULT_MODEL, ModelUnavailable
+    codex = codex_registry.codex
+
+    async def probe(server, workdir, name=DEFAULT_MODEL):
+        if name not in usable:
+            raise ModelUnavailable("unavailable")
+        return True
+    monkeypatch.setattr(codex, "_dynamic_tools_supported", probe)
+    status = await codex.describe(refresh=True)
+    assert (status["connection"], status["model"], status["configured"]) == (connection, model, bool(model))
+
+
 async def test_codex_login_does_not_clear_a_cached_upgrade_warning(codex_registry, monkeypatch):
     codex = codex_registry.codex
     codex._save_status(codex._profile(upgrade_required=True))
