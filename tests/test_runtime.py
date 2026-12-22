@@ -101,7 +101,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["messages"][0]["content"], "stable")
         self.assertIn("live receipt", body["messages"][1]["content"])
         # qwen3:4b-instruct, the default, gets the small local model profile.
-        self.assertEqual(body["options"], {"num_ctx": 16384, "num_predict": 2048, "temperature": 0.2})
+        self.assertEqual(body["options"], {"num_ctx": 16384, "num_predict": 4096, "temperature": 0.2})
         self.assertEqual(result["tool_calls"][0]["function"]["arguments"], '{"path": "a.txt"}')
 
     async def test_openai_compatible_request_bounds_tokens_and_keeps_canonical_json(self):
