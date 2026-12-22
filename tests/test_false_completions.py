@@ -118,9 +118,8 @@ def test_harness_does_not_vouch_for_a_change_the_check_cannot_see(session):
 def test_model_confirms_the_change_with_the_step_the_nudge_names(session):
     def respond(turn, messages, _):
         if turn == 3:
-            [nudge] = nudges(session.provider)
-            step = nudge.split("step_id for check_criterion is ", 1)[1].split(",", 1)[0]
-            return use("check_criterion", criterion_id=criterion_of(messages), step_id=step, note="add() was changed")
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=nudged_step(session),
+                       note="add() was changed")
         return edit_then_stop(turn)
 
     detail = session.run(respond)
@@ -195,3 +194,48 @@ def test_a_pass_from_before_the_edit_is_reported_as_outdated(session):
     detail = session.run(respond)
     [linked] = [step for step in detail["steps"] if step["name"] == "check_criterion"]
     assert "changed after this verification" in linked["result"]["error"]
+
+
+def nudged_step(session):
+    return nudges(session.provider)[0].split("step_id for check_criterion is ", 1)[1].split(",", 1)[0]
+
+
+def test_confirming_finished_work_does_not_need_spare_tool_budget(session):
+    """The last budgeted call was the check Codex chose to repeat; it must still be able to confirm."""
+    def respond(turn, messages, _):
+        if turn == 3:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 4:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=last_tool(messages)["step_id"],
+                       note="add() was changed")
+        return edit_then_stop(turn)
+
+    detail = session.run(respond, budgets={"tool_calls": 2})
+    assert detail["run"]["status"] == "completed", detail["run"]
+    assert "Call run_verification again only if you edit" in nudges(session.provider)[0]
+
+
+def test_spare_calls_only_confirm_and_still_end(session):
+    def respond(turn, messages, _):
+        return edit_then_stop(turn) if turn < 3 else use("read_file", path="calc.py")
+
+    detail = session.run(respond, budgets={"tool_calls": 2, "model_turns": 30})
+    reads = [step for step in detail["steps"] if step["name"] == "read_file"]
+    assert detail["run"]["status"] == "incomplete" and len(reads) == 1  # The second budgeted call; the rest are refused.
+    assert len(session.provider.requests) < 10
+
+
+def test_spare_calls_run_out(session):
+    def respond(turn, messages, _):
+        return edit_then_stop(turn) if turn < 3 else use("run_verification", criteria=[criterion_of(messages)])
+
+    detail = session.run(respond, budgets={"tool_calls": 2})
+    own = [step for step in detail["steps"] if step["name"] == "run_verification" and not step["input"].get("harness")]
+    assert detail["run"]["status"] == "incomplete" and len(own) == 3  # Two spare calls, then the last budgeted one.
+
+
+def test_nudge_still_asks_for_a_check_that_has_not_run(session):
+    other = ["python3", "-c", "import calc"]
+    session.run(edit_then_stop, criteria=["Feature works", "Docs match", {"description": "Imports", "check": other}])
+    nudge = nudges(session.provider)[0]
+    assert "step_id for check_criterion is" in nudge and "call run_verification once for each group" in nudge

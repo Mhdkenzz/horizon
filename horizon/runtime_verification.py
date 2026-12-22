@@ -19,6 +19,9 @@ from .runtime_support import _safe_error
 from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
 
 
+CONFIRM_WITH = "the step_id for check_criterion is"  # In the note when only the model's confirmation is missing.
+
+
 def _fit_criteria_prompt(goal, budget):
     """The criteria request clipped so its serialized size, escaping included, fits ``budget``."""
     prompt = _criteria_prompt(goal)
@@ -310,7 +313,7 @@ class TaskVerification:
             return f"{head}. {NOTHING_CHANGED}. Do the work first. If the task needs no change, say why."
         if doubt == ALREADY_PASSING and set(refused) == {item["id"] for item in shared}:
             return (f"{head}. {ALREADY_PASSING}. Compare your changes with every requirement and finish anything "
-                    f"missing. If nothing is missing, the step_id for check_criterion is {result['step_id']}, and each "
+                    f"missing. If nothing is missing, {CONFIRM_WITH} {result['step_id']}, and each "
                     "note must say which change meets that criterion.")
         reasons = "; ".join(f"{criterion} ({refusals.get(criterion, 'the ledger did not record it')})"
                             for criterion in refused)

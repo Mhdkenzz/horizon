@@ -21,6 +21,7 @@ from .runtime_prompt import developer_context
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
                             _validate_arguments, _web_allowed)
+from .runtime_verification import CONFIRM_WITH
 from .textcalls import parse_text_tool_calls
 
 
@@ -265,6 +266,7 @@ class ConversationLoop:
         turn_notice = None  # Said once, on the next turn, so it never describes an older reply as the last one.
         denied = KNOWN_TOOLS - definitions.keys()  # Real tools this run may not use, so a call to one is refused.
         auto_checked = False
+        spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
             turn_messages = list(messages)
@@ -382,15 +384,20 @@ class ConversationLoop:
                         nudges += 1
                         listing = "; ".join(f"{item['id']}: {item['description'][:160]}" for item in checkable[:8])
                         # Criteria bound to different checks cannot share one call, so each check gets its own.
-                        calls = "; ".join("[" + ", ".join(ids) + "]"
-                                          for ids in _check_groups(self.ledger, run_id, checkable))
+                        groups = _check_groups(self.ledger, run_id, checkable)
+                        calls = "; ".join("[" + ", ".join(ids) + "]" for ids in groups)
+                        steps = (". Do not finish yet. Finish the fix if needed, then call run_verification once for each "
+                                 "group of criteria that share a check, naming only that group's criterion ids: " + calls +
+                                 (", then call check_criterion for each with the step_id of the "
+                                  "successful run_verification result" if "check_criterion" in definitions else ""))
+                        if CONFIRM_WITH in note and len(groups) == 1 and "check_criterion" in definitions:
+                            # The check just passed on these files, so only the model's own confirmation is missing.
+                            spare_calls = len(checkable) + 1
+                            steps = (". Do not finish yet. Call check_criterion for each with that step_id. "
+                                     "Call run_verification again only if you edit a file first")
                         nudge = {"role": "user", "content": (
                             (note + " " if note else "") +
-                            "You stopped, but these acceptance criteria are not verified yet: " + listing +
-                            ". Do not finish yet. Finish the fix if needed, then call run_verification once for each "
-                            "group of criteria that share a check, naming only that group's criterion ids: " + calls +
-                            (", then call check_criterion for each with the step_id of the "
-                            "successful run_verification result" if "check_criterion" in definitions else "") +
+                            "You stopped, but these acceptance criteria are not verified yet: " + listing + steps +
                             ". If you cannot get them verified, do not say the task is done: state plainly "
                             "what failed and that the task is not complete.")}
                         messages.append(nudge)
@@ -415,13 +422,20 @@ class ConversationLoop:
                 used = self._tool_uses.get(run_id, 0)
                 member_used = self._member_tool_uses.get(member_key, 0)
                 run_tool_limit = config.get("run_budget_caps", config["budgets"])["tool_calls"]
-                if (calls_used > max_calls or
-                        (used >= run_tool_limit or member_used >= config["budgets"]["tool_calls"])):
+                spare = spare_calls > 0 and name in {"run_verification", "check_criterion"}
+                if spare:
+                    max_calls += 1
+                if (calls_used > max_calls or (not spare and
+                        (used >= run_tool_limit or member_used >= config["budgets"]["tool_calls"]))):
                     result = {"error": "Tool call limit reached"}
                     limit_refused = True
+                    spare_calls = max(0, spare_calls - 1)  # So a model that keeps asking for other tools still ends.
                 else:
-                    self._tool_uses[run_id] = used + 1
-                    self._member_tool_uses[member_key] = member_used + 1
+                    if spare:
+                        spare_calls -= 1
+                    else:
+                        self._tool_uses[run_id] = used + 1
+                        self._member_tool_uses[member_key] = member_used + 1
                     args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
@@ -486,7 +500,7 @@ class ConversationLoop:
             if rejected_text:
                 # The model is told which text-form calls were not run, so it does not wait for their results.
                 messages.append(_rejection_notice(rejected_text))
-            if (calls_used >= max_calls or
+            if not spare_calls and (calls_used >= max_calls or
                     (self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
                      or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"])):
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
