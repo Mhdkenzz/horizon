@@ -351,14 +351,29 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
     # Take previous turns as units. A short reply is not useful without its question; an
     # oversized turn contributes to the summary instead of leaving orphaned text or tool calls.
     boundaries = [0] + [i for i, group in enumerate(groups) if i and group[0].get("role") == "user"] + [len(groups)]
-    for start, end in reversed(list(zip(boundaries, boundaries[1:]))):
-        pending = [i for i in range(start, end) if i not in selected_indexes]
-        indexes = selected_indexes.union(pending)
+    def fitting(indexes):
         candidate = system + preamble + [message for index, group in enumerate(groups) if index in indexes
                                         for message in group]
-        if len(candidate) <= message_cap and size(candidate) <= selection_budget:
+        return candidate if len(candidate) <= message_cap and size(candidate) <= selection_budget else None
+
+    for start, end in reversed(list(zip(boundaries, boundaries[1:]))):
+        pending = [i for i in range(start, end) if i not in selected_indexes]
+        candidate = fitting(selected_indexes.union(pending))
+        if candidate is not None:
             selected_indexes.update(pending)
             current = candidate
+            continue
+        if not any(groups[i][0].get("tool_calls") for i in pending):
+            continue
+        # A long run is one turn, and dropping all of it would make the model repeat its work. Keep its request and
+        # as many of the newest exchanges as fit. Nothing older is taken, so the history has a single gap.
+        for index in ([start] if start in pending else []) + [i for i in reversed(pending) if i != start]:
+            candidate = fitting(selected_indexes | {index})
+            if candidate is None:
+                break
+            selected_indexes.add(index)
+            current = candidate
+        break
     entries = saved + summarize_omitted_turns(groups, selected_indexes)
     if entries:
         summary = render_summary(entries, lambda text: size(current + [
