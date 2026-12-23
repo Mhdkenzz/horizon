@@ -169,9 +169,11 @@ def _():
     wait(rid="voice_chat_end")
     time.sleep(5)
     shot("voice-chat")
+    sh("input keyevent 61")
+    sh("input text hidden")
     if find(rid="voice_chat_end"):
         tap(wait(rid="voice_chat_end"))
-    wait(rid="message_input")
+    assert "hidden" not in wait(rid="message_input")["text"], "a hardware keyboard typed into the chat behind"
 
 
 @case("Voice saved its greeting")
