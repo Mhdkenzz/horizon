@@ -61,7 +61,13 @@ final class ArcInbox {
     static String research(List<String> messages) {
         List<String> rest = new ArrayList<>();
         for (String message : messages) if (!ArcHarness.liveLaptopRequest(message)) rest.add(message);
-        return String.join("\n", rest.isEmpty() ? messages : rest);
+        String text = String.join("\n", rest.isEmpty() ? messages : rest);
+        if (!ArcHarness.liveLaptopRequest(text)) return text;
+        // A laptop question split over messages: "what's my laptop at", "temp wise".
+        rest.clear();
+        for (String message : messages) if (ArcRoutingLearning.isCurrentResearch(message)) rest.add(message);
+        String current = String.join("\n", rest);
+        return rest.isEmpty() || ArcHarness.liveLaptopRequest(current) ? text : current;
     }
 
     static boolean greeting(String text) {

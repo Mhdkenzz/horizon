@@ -77,7 +77,8 @@ final class ArcHarness {
     private static final Pattern LIVE_STATUS = Pattern.compile("(?i)\\b(?:running|online|awake|powered on|temperature|temps?|overheat\\w*|hot|thermal|health)\\b");
     private static final Pattern REPAIR_YES = Pattern.compile("(?i)^(?:(?:yes|yeah|yep|sure)(?:[,.]? (?:please|(?:please )?(?:ask|tell) hermes(?: to fix it)?|go ahead))?|(?:please )?(?:ask|tell) hermes to fix it)[.!]?$");
 
-    static boolean privateRequest(String prompt) { return PRIVATE.matcher(prompt).find(); }
+    // Messages sent in a row are joined by line breaks, which must not split "my appointments".
+    static boolean privateRequest(String prompt) { return PRIVATE.matcher(QUERY_SPACE.matcher(prompt).replaceAll(" ")).find(); }
     static boolean liveLaptopRequest(String prompt) { return LAPTOP.matcher(prompt).find() && LIVE_STATUS.matcher(prompt).find(); }
     static boolean approvesRepair(String prompt) { return REPAIR_YES.matcher(prompt.trim()).matches(); }
 
@@ -104,7 +105,7 @@ final class ArcHarness {
     static String run(List<String> messages, Set<Tool> available, Planner planner, Executor executor,
                       BooleanSupplier stop, Observer observer, Supplier<List<String>> added) {
         List<String> asked = new ArrayList<>(messages);
-        int additions = 0;
+        int additions = 0, dropped = 0;
         List<Result> results = new ArrayList<>();
         Set<String> attempted = new HashSet<>();
         Set<Tool> uncertain = new HashSet<>();
@@ -113,6 +114,7 @@ final class ArcHarness {
             Step step;
             try { step = planner.decide(Collections.unmodifiableList(new ArrayList<>(results))); }
             catch (Exception failure) {
+                if (stop.getAsBoolean()) return cancelled(results);
                 observer.result(new Result(null, null, Update.problem(State.FAILED, "", "Arc couldn't reach its planner.", Cause.MODEL_UNAVAILABLE)));
                 return withResults(results, "I couldn't reach my model just now. " + Cause.MODEL_UNAVAILABLE.next);
             }
@@ -127,9 +129,25 @@ final class ArcHarness {
                 continue;
             }
             if (step.answer != null && !step.answer.trim().isEmpty()) return step.answer.trim();
-            if (step.calls.isEmpty() || results.size() + step.calls.size() > MAX_CALLS) break;
-            for (Call call : step.calls) {
+            if (step.calls.isEmpty() || results.size() - dropped + step.calls.size() > MAX_CALLS) break;
+            for (int i = 0; i < step.calls.size(); i++) {
                 if (stop.getAsBoolean()) return cancelled(results);
+                Call call = step.calls.get(i);
+                // The call before this one may have taken minutes, and the user may have changed their mind since.
+                more = i > 0 && additions < MAX_ADDITIONS ? added.get() : Collections.emptyList();
+                if (!more.isEmpty()) {
+                    additions++;
+                    asked.addAll(more);
+                    // Every call needs a result before the model can be asked again.
+                    for (Call unsent : step.calls.subList(i, step.calls.size())) {
+                        results.add(new Result(unsent, Tool.named(unsent.tool), Update.problem(State.CANCELLED, "",
+                                "Not sent, because the user added something first. Decide again from their latest message.", Cause.TOOL_POLICY)));
+                        dropped++;
+                    }
+                    planner.heard(more);
+                    round--;
+                    break;
+                }
                 Tool tool = Tool.named(call.tool);
                 Update update;
                 String input = approvedInput(tool, call.input, asked);

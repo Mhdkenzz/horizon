@@ -23,6 +23,7 @@ public final class ArcHarnessTest {
         replansAfterFailureWithoutRepeating();
         failureLogAndConsent();
         cancellationBlocksRemainingCalls();
+        correctionStopsTheNextCall();
         executorFailureIsNotSuccess();
         System.out.println("Arc harness tests passed");
     }
@@ -266,6 +267,33 @@ public final class ArcHarnessTest {
                 }, cancel::get);
         check(calls.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP)), "Queued calls must not dispatch after cancellation");
         check(reply.startsWith("Okay, I stopped.") && reply.contains("Stopped by Boris"), "Report the real stop outcome");
+    }
+
+    private static void correctionStopsTheNextCall() {
+        List<ArcHarness.Tool> calls = new ArrayList<>();
+        List<String> waiting = new ArrayList<>(), heard = new ArrayList<>();
+        ArcHarness.Planner planner = new ArcHarness.Planner() {
+            @Override public ArcHarness.Step decide(List<ArcHarness.Result> results) {
+                if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", "the best 1B model"),
+                        new ArcHarness.Call("2", "hermes_specs", ""));
+                check(results.size() == 2 && results.get(1).call.id.equals("2") && results.get(1).update.state == State.CANCELLED,
+                        "The model learns the second call wasn't sent");
+                return ArcHarness.Step.answer("Okay, I left the laptop alone.");
+            }
+            @Override public void heard(List<String> messages) { heard.addAll(messages); }
+        };
+        String reply = ArcHarness.run(List.of("What's the best 1B model and can I make one on my laptop?"),
+                EnumSet.allOf(ArcHarness.Tool.class), planner, (tool, input) -> {
+                    calls.add(tool);
+                    waiting.add("don't check the laptop");
+                    return Update.of(State.COMPLETED, "Found one.");
+                }, () -> false, result -> { }, () -> {
+                    List<String> taken = new ArrayList<>(waiting);
+                    waiting.clear();
+                    return taken;
+                });
+        check(calls.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP)), "A correction during one call stops the next");
+        check(heard.equals(List.of("don't check the laptop")) && reply.startsWith("Okay, I left"), "and the model decides again");
     }
 
     private static void executorFailureIsNotSuccess() {

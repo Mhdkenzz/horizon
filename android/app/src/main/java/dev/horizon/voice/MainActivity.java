@@ -408,9 +408,10 @@ public final class MainActivity extends Activity {
             if (ArcTaskService.speaking() != null) ArcTaskService.hush(this);
             else ArcTaskService.cancel(this);
         });
-        composerAction.addView(stopButton, new FrameLayout.LayoutParams(-1, -1));
         composerAction.addView(micButton, new FrameLayout.LayoutParams(-1, -1));
         composerAction.addView(sendButton, new FrameLayout.LayoutParams(-1, -1));
+        // Beside Send, so a half-written message never hides it.
+        composer.addView(stopButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
         composer.addView(composerAction, new LinearLayout.LayoutParams(dp(48), dp(48)));
         chatFooter.addView(composer, new LinearLayout.LayoutParams(-1, -2));
         updateComposerAction(false);
@@ -465,16 +466,17 @@ public final class MainActivity extends Activity {
 
     private void updateComposerAction(boolean animate) {
         boolean hasDraft = !questionField.getText().toString().trim().isEmpty();
-        // With nothing typed there is nothing to send, so the same spot stops Arc while it works.
-        Button show = hasDraft ? sendButton : ArcTaskService.isActive() ? stopButton : micButton;
-        boolean changed = false;
-        for (Button button : new Button[]{sendButton, stopButton, micButton}) {
-            if (button == show) continue;
-            changed |= button.getVisibility() == View.VISIBLE;
-            button.setVisibility(View.GONE);
-        }
-        show.setVisibility(View.VISIBLE);
-        if (changed && animate) ArcMotion.popIn(show, hasDraft);
+        boolean busy = ArcTaskService.isActive();
+        show(stopButton, busy, animate);
+        show(sendButton, hasDraft, animate);
+        show(micButton, !busy && !hasDraft, animate);
+        ((View) sendButton.getParent()).setVisibility(busy && !hasDraft ? View.GONE : View.VISIBLE);
+    }
+
+    private static void show(Button button, boolean visible, boolean animate) {
+        if (visible == (button.getVisibility() == View.VISIBLE)) return;
+        button.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible && animate) ArcMotion.popIn(button, true);
     }
 
     @TargetApi(30)
@@ -606,9 +608,14 @@ public final class MainActivity extends Activity {
                 : busy ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
         SharedPreferences journal = ArcTaskService.journal(this);
         setStatus(busy ? "" :
-                journal.getBoolean("in_flight", false) ? "I got interrupted. If that was a laptop request, check there before asking again."
+                journal.getBoolean("in_flight", false) ? interrupted(journal.getString(ArcTaskService.HANDED_OFF, ""))
                 : journal.getBoolean("service_failed", false) ? "Android wouldn't let me start that. Try again?" : "Ready");
         if (follow && !settingsOpen) scrollToLatest(false);
+    }
+
+    private static String interrupted(String handedTo) {
+        return handedTo.isEmpty() ? "I got interrupted. If that was a laptop request, check there before asking again."
+                : "I got interrupted after messaging " + handedTo + ". Check Slack before asking again.";
     }
 
     /** The end of the chat while Arc works: "Seen", then typing dots, with each new step shown briefly in their place. */

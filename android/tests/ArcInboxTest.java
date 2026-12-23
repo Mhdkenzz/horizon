@@ -38,6 +38,9 @@ public final class ArcInboxTest {
             equal(List.of(alone), joining(List.of(), alone, "best 1B model?"), "answer alone: " + alone);
             equal(List.of(), joining(List.of(alone), "best 1B model?"), "nothing joins: " + alone);
         }
+        equal("latest python release", ArcInbox.research(List.of("what's my laptop at", "temperature wise", "latest python release")),
+                "nor when the laptop question itself is split");
+        check(ArcHarness.privateRequest("what are my\nappointments"), "splitting a private request over messages doesn't hide it");
         equal("latest python release", ArcInbox.research(List.of("is my laptop hot", "latest python release")),
                 "a laptop question doesn't switch off the checks on research beside it");
     }
@@ -91,6 +94,12 @@ public final class ArcInboxTest {
             check(!ArcDelivery.standsAlone(weak, shown), "keep the result beside: " + weak);
         }
         check(!ArcDelivery.standsAlone(good, List.of()), "nothing to replace");
+        check(!ArcDelivery.standsAlone("Done. [python.org](https://www.python.org/downloads)", shown), "a link alone doesn't carry the answer");
+        ArcOrchestrator.Job health = new ArcOrchestrator.Job(ArcOrchestrator.Capability.LAPTOP_HEALTH, "laptop temp");
+        List<ArcDelivery.Shown> temp = List.of(ArcDelivery.immediate(health,
+                Update.of(State.COMPLETED, "The laptop's on and reachable. The CPU is at 61.0 °C."), false, false));
+        check(ArcDelivery.standsAlone("Your laptop's at 61°C, so it's fine.", temp), "the reading is still there");
+        check(!ArcDelivery.standsAlone("Done.", temp), "the reading would be lost");
         String old = "Boris replied (not yet source-checked): (latest python) " + "word ".repeat(400);
         check(ArcDelivery.clipKeepingLabel(old, 1200, "…").startsWith("Boris replied (not yet source-checked): (latest python) …"),
                 "chats saved by earlier versions keep their labels");
@@ -104,6 +113,10 @@ public final class ArcInboxTest {
             equal("", ArcDelivery.suggestionIn(bad), "no button for: " + bad);
         }
         equal("a >> b", ArcDelivery.withoutSuggestion("a >> b"), "leave ordinary text alone");
+        equal("It's 48.", ArcDelivery.withoutOffer("It's 48. Let me know if you need anything else."), "drop a stock offer of help");
+        for (String keep : List.of("Let me know which laptop you mean.", "Ask your boss. They'll let me know.")) {
+            equal(keep, ArcDelivery.withoutOffer(keep), "keep: " + keep);
+        }
     }
 
     private static List<String> joining(List<String> answering, String... waiting) {

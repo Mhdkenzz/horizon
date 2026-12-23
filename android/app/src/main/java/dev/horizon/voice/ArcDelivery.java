@@ -191,7 +191,8 @@ final class ArcDelivery {
 
     /**
      * Whether the finished reply can take the place of the results shown while it was being written. It must answer in
-     * its own right, every result must have been a success, and a Boris result's source link must have survived.
+     * its own right and carry over what each result said, every result must have been a success, and a Boris result's
+     * source link must have survived.
      */
     static boolean standsAlone(String reply, List<Shown> shown) {
         if (shown.isEmpty() || reply == null) return false;
@@ -201,7 +202,7 @@ final class ArcDelivery {
         // "As shown above" would point at nothing.
         if (text.isEmpty() || text.matches("(?is).*\\b(?:above|already (?:shown|seen))\\b.*")) return false;
         for (Shown result : shown) {
-            if (result.update.state != State.COMPLETED) return false;
+            if (result.update.state != State.COMPLETED || !carriesOver(text, result.update.detail)) return false;
             if (!result.fromBoris()) continue;
             boolean cited = false, kept = false;
             Matcher links = LINK.matcher(result.update.detail);
@@ -213,6 +214,32 @@ final class ArcDelivery {
         }
         return true;
     }
+
+    /** Whether a reply repeats enough of a result's own words and numbers to replace it; "Done." doesn't. */
+    private static boolean carriesOver(String reply, String detail) {
+        java.util.Set<String> facts = facts(detail), kept = facts(reply);
+        int found = 0;
+        for (String fact : facts) if (kept.contains(fact)) found++;
+        return found >= Math.min(4, (facts.size() + 3) / 4);
+    }
+
+    private static java.util.Set<String> facts(String text) {
+        java.util.Set<String> facts = new java.util.HashSet<>();
+        // A link and the site name it's shown as say where, not what.
+        String said = LINK.matcher(text).replaceAll(" ").replaceAll("\\[[\\w-]+(?:\\.[\\w-]+)+]", " ");
+        Matcher words = FACT.matcher(said.toLowerCase(java.util.Locale.ROOT));
+        while (words.find()) facts.add(words.group().replaceFirst("(?<=\\d)\\.0+$", ""));
+        return facts;
+    }
+
+    // Numbers, and words long enough to mean something.
+    private static final Pattern FACT = Pattern.compile("\\d+(?:[.,:]\\d+)*|\\p{L}{4,}");
+
+    private static final Pattern OFFER = Pattern.compile("(?is)(?<=[.!?…)])\\s+(?:just |and )?(?:let me know|feel free|tell me if you|"
+            + "if you(?:'d like| want| need| have)[^.!?]*,? (?:let me know|just ask))[^.!?\\n]*[.!?]?\\s*$");
+
+    /** Drops a closing "Let me know if you need anything else", which models add even when asked not to. */
+    static String withoutOffer(String answer) { return OFFER.matcher(answer).replaceFirst(""); }
 
     private static final Pattern SUGGESTION = Pattern.compile("\\n\\s*>>\\s*([^\\n]*)\\s*$");
 
