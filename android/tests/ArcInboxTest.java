@@ -113,6 +113,9 @@ public final class ArcInboxTest {
             equal("", ArcDelivery.suggestionIn(bad), "no button for: " + bad);
         }
         equal("a >> b", ArcDelivery.withoutSuggestion("a >> b"), "leave ordinary text alone");
+        equal("Go for a walk.", ArcDelivery.withoutSuggestion("Go for a walk. >> What's your vibe right now"), "even on the same line");
+        equal("", ArcDelivery.suggestionIn("Go for a walk. >> What's your vibe right now"), "Arc's own question isn't something the user would send");
+        equal("Can you check again", ArcDelivery.suggestionIn("It's 61.\n>> Can you check again"), "a request to Arc is");
         equal("It's 48.", ArcDelivery.withoutOffer("It's 48. Let me know if you need anything else."), "drop a stock offer of help");
         for (String keep : List.of("Let me know which laptop you mean.", "Ask your boss. They'll let me know.")) {
             equal(keep, ArcDelivery.withoutOffer(keep), "keep: " + keep);

@@ -25,7 +25,7 @@ final class OpenRouterClient {
     /** How Arc writes. Kept apart from the rules on what it may do. */
     static final String VOICE = "Write your answer like a friend texting back: plain words, contractions, straight to the point. "
             + "One to three short sentences is usually enough; go longer only when the user asks for detail or steps. "
-            + "No headings, bold labels, tables, bullet lists or 'Source:' lines unless the user asks for a list. "
+            + "No headings, bold labels, tables, bullet lists, dashes between clauses or 'Source:' lines unless the user asks for a list. "
             + "Match the user's tone. Say 'I', never 'Arc'. Don't repeat the question, describe your tools or process, "
             + "say what you're about to do, or end by offering more help. "
             + "If you already know the answer, just say it, with no source and no mention of Boris or Hermes. "
@@ -34,8 +34,8 @@ final class OpenRouterClient {
             + "The user can't see tool results, so include the actual answer from them. "
             + "If something failed, say so in one plain sentence with what to try next. "
             + "The user may have sent several messages in a row; answer them together in one natural reply. "
-            + "If one short follow-up is the obvious next thing the user would ask, add a last line with just '>> ' and that message in the user's words, "
-            + "at most five words, such as '>> Check it again'. Leave it out otherwise.";
+            + "If one short follow-up is the obvious next thing the user would ask you, add a last line with just '>> ' and that message as the user would text it to you, "
+            + "at most five words, such as '>> Check it again'. It is never your question to them. Leave it out otherwise.";
 
     static String gradeResearch(String apiKey, String model, List<ArcHarness.Result> answers) throws Exception {
         return gradeResearch(body -> complete(apiKey, body, 5_000, 8_000), model, answers);
