@@ -93,7 +93,7 @@ class Skip(Exception):
 
 
 def busy():
-    return any(n["resource-id"].endswith("/thinking_indicator") or n["content-desc"] == "Cancel Arc task" for n in nodes())
+    return any(n["resource-id"].endswith("/thinking_indicator") or n["content-desc"] == "Stop" for n in nodes())
 
 
 def wait_idle(seconds=130):
@@ -150,6 +150,22 @@ def _():
     return ok.group(0)
 
 
+@case("New chat, recorded")
+def _():
+    video = subprocess.Popen(["adb", "shell", "screenrecord --bit-rate 6000000 --time-limit 150 /sdcard/chat.mp4"])
+    try:
+        out = sh(f"am instrument -w -r -e class {PKG}.ArcChatFlowTest {PKG}.test/android.test.InstrumentationTestRunner")
+    finally:
+        sh("pkill -INT screenrecord")
+        video.wait(20)
+        adb("pull", "/sdcard/chat.mp4", f"{OUT}/chat.mp4")
+    with open(f"{OUT}/chat.txt", "w") as f:
+        f.write(out)
+    ok = re.search(r"OK \((\d+) tests\)", out)
+    assert ok, "failed: " + ", ".join(re.findall(r"Error in (\w+)", out)) + out[-400:]
+    return ok.group(0)
+
+
 @case("Reply formatting, long reply and jump to latest")
 def _():
     sh(f"am force-stop {PKG}")
@@ -177,7 +193,7 @@ def _():
 @case("Request without a key explains what to do")
 def _():
     send("Hello there")
-    wait(text="Set an OpenRouter API key")
+    wait(text="I need an OpenRouter key")
 
 
 @case("Show Arc failures and learning")
@@ -217,7 +233,7 @@ for tool in ("iptables", "ip6tables"):
 def _():
     send("First slow question")
     time.sleep(6)
-    n = find(desc="Cancel Arc task")
+    n = find(desc="Stop")
     if not n:
         raise Skip("no Cancel while the model is thinking")
     start = time.time()
