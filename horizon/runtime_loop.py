@@ -13,6 +13,7 @@ from . import webtools
 from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
+from .completion_review import findings_text
 from .ledger import MUTATING_TOOLS, budgets_for, encode
 from .profiles import KNOWN_TOOLS
 from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
@@ -126,6 +127,14 @@ def _check_groups(ledger, run_id, unverified):
         if command:
             groups.setdefault(encode(command), []).append(item["id"])
     return list(groups.values())
+
+
+def _review_reason(findings):
+    """Why unsettled review findings keep a run from completing, or None when there are none."""
+    if not findings:
+        return None
+    return "The checks pass, but a separate review reports problems: " + "; ".join(
+        f"{item['where'] or 'unknown place'}: {item['proof'][:300]}".rstrip(".") for item in findings)
 
 
 class ConversationLoop:
@@ -313,6 +322,8 @@ class ConversationLoop:
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
         repeats = _RepeatedCalls()
         cut_replies = 0
+        reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
+        findings: list[dict[str, str]] = []  # What the last review reported and no later one has cleared.
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
             turn_messages = list(messages)
@@ -469,8 +480,24 @@ class ConversationLoop:
                         unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
                                                for item in unverified if item not in checkable)
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
-                self._settle_reply(run_id, conversation_id, agent, recorded, reason,
-                                   unproven=await self._unproven(run_id, unverified))
+                if reason is None and reviews < review_limit:
+                    reviews += 1
+                    found = await self._review_work(run_id, provider, config, agent, findings,
+                                                    assistant_message["content"])
+                    findings = findings if found is None else found
+                    if found and reviews < review_limit:
+                        # The fix needs its own check, so the harness may verify once more and nudge again.
+                        auto_checked, nudges = False, 0
+                        messages.append({"role": "user", "content": (
+                            "The checks pass, but a separate review of your changes reported these problems:\n"
+                            + findings_text(found) + "\nCompare each with the files and the requirement. Fix those that "
+                            "are right, and every other place with the same fault, then run the verification again. If "
+                            "one is wrong, change nothing for it and say why, quoting the requirement. Then give your "
+                            "complete final answer.")})
+                        continue
+                self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),
+                                   unproven=await self._unproven(run_id, unverified) if reason
+                                   else _review_reason(findings))
                 return assistant_message["content"]
             for call in tool_calls:
                 activity_id = f"tool-{uuid4().hex}"
@@ -608,8 +635,12 @@ class ConversationLoop:
                     auto_checked = True
                     await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
                     reason, unverified = await self._criteria_gap(run_id, policy)
-                self._settle_reply(run_id, conversation_id, agent, final_message, reason,
-                                   unproven=await self._unproven(run_id, unverified))
+                if reason is None and reviews < review_limit:
+                    found = await self._review_work(run_id, provider, config, agent, findings, final_message["content"])
+                    findings = findings if found is None else found
+                self._settle_reply(run_id, conversation_id, agent, final_message, reason or _review_reason(findings),
+                                   unproven=await self._unproven(run_id, unverified) if reason
+                                   else _review_reason(findings))
                 return final_message["content"]
 
 
