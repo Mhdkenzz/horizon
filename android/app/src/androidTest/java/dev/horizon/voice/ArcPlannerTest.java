@@ -24,6 +24,7 @@ public final class ArcPlannerTest extends AndroidTestCase {
             assertTrue(policy.contains("Never claim sources agree without source-backed evidence"));
             if (requests.getAndIncrement() == 0) {
                 assertEquals(2, body.getJSONArray("tools").length());
+                assertTrue(body.getJSONObject("provider").getBoolean("require_parameters"));
                 return new JSONObject().put("role", "assistant").put("tool_calls", new JSONArray()
                         .put(call("boris", "boris_lookup", "{\"request\":\"best 1B model\"}"))
                         .put(call("hermes", "hermes_specs", "{}")));
@@ -45,6 +46,29 @@ public final class ArcPlannerTest extends AndroidTestCase {
                 : Update.problem(State.TIMED_OUT, "42.01", "No acknowledgment", Cause.NO_ACK), () -> false);
         assertEquals(2, requests.get());
         assertTrue(answer.contains("couldn't confirm"));
+    }
+
+    public void testPlannerWithoutToolsOmitsToolParameters() throws Exception {
+        ArcHarness.Planner planner = OpenRouterClient.planner(body -> {
+            assertFalse(body.has("tools"));
+            assertFalse(body.has("provider"));
+            return new JSONObject().put("content", "Direct answer.");
+        }, "test-model", "A question", null, Collections.emptySet(), "");
+        assertEquals("Direct answer.", planner.decide(Collections.emptyList()).answer);
+    }
+
+    public void testDeepToolArgumentsAreInvalid() throws Exception {
+        StringBuilder arguments = new StringBuilder("{\"nested\":");
+        for (int i = 0; i < 20_000; i++) arguments.append('[');
+        arguments.append('0');
+        for (int i = 0; i < 20_000; i++) arguments.append(']');
+        arguments.append('}');
+        ArcHarness.Planner planner = OpenRouterClient.planner(body -> new JSONObject().put("tool_calls", new JSONArray()
+                        .put(call("hermes", "hermes_specs", arguments.toString()))), "test-model", "Read my laptop specs",
+                null, EnumSet.of(ArcHarness.Tool.HERMES_SPECS), "");
+        ArcHarness.Step step = planner.decide(Collections.emptyList());
+        assertEquals(1, step.calls.size());
+        assertEquals("", step.calls.get(0).tool);
     }
 
     public void testHardwareReplyRequiresTypedEvidence() {
@@ -70,7 +94,7 @@ public final class ArcPlannerTest extends AndroidTestCase {
                 assertFalse(body.has("tools"));
                 JSONArray messages = body.getJSONArray("messages");
                 String policy = messages.getJSONObject(0).getString("content");
-                assertTrue(policy.contains("You cannot browse or fetch sources"));
+                assertTrue(policy.contains("You cannot open links"));
                 JSONArray candidates = new JSONArray(messages.getJSONObject(1).getString("content"));
                 JSONObject answer = candidates.getJSONObject(0);
                 assertEquals(query, answer.getString("question"));
@@ -97,7 +121,7 @@ public final class ArcPlannerTest extends AndroidTestCase {
         String grade = OpenRouterClient.gradeResearch(body -> {
             assertFalse(body.has("tools"));
             String policy = body.getJSONArray("messages").getJSONObject(0).getString("content");
-            assertTrue(policy.contains("You cannot browse or fetch sources"));
+            assertTrue(policy.contains("You cannot open links"));
             assertFalse(policy.contains("web_search"));
             assertFalse(policy.contains("web_fetch"));
             return new JSONObject().put("content", "NA");
