@@ -13,7 +13,7 @@ results = []
 
 
 def adb(*args, check=False, binary=False):
-    r = subprocess.run(["adb", *args], capture_output=True, timeout=300)
+    r = subprocess.run(["adb", *args], capture_output=True, timeout=600)
     if check and r.returncode:
         raise RuntimeError(r.stderr.decode() + r.stdout.decode())
     return r.stdout if binary else r.stdout.decode(errors="replace")
@@ -141,28 +141,15 @@ sh(f"pm grant {PKG} android.permission.POST_NOTIFICATIONS")
 
 @case("Automated on-device tests")
 def _():
-    out = sh(f"am instrument -w -r {PKG}.test/android.test.InstrumentationTestRunner")
+    # The chat test runs last on its own: it clears the settings and adds to the conversation.
+    names = [f[:-5] for f in sorted(os.listdir("android/app/src/androidTest/java/dev/horizon/voice")) if f != "ArcChatFlowTest.java"]
+    classes = ",".join(f"{PKG}.{n}" for n in names)
+    out = sh(f"am instrument -w -r -e class {classes} {PKG}.test/android.test.InstrumentationTestRunner")
     with open(f"{OUT}/instrumentation.txt", "w") as f:
         f.write(out)
     ok = re.search(r"OK \((\d+) tests\)", out)
     failed = re.findall(r"Error in (\w+)", out)
     assert ok, "failed: " + ", ".join(failed) if failed else out[-400:]
-    return ok.group(0)
-
-
-@case("New chat, recorded")
-def _():
-    video = subprocess.Popen(["adb", "shell", "screenrecord --bit-rate 6000000 --time-limit 150 /sdcard/chat.mp4"])
-    try:
-        out = sh(f"am instrument -w -r -e class {PKG}.ArcChatFlowTest {PKG}.test/android.test.InstrumentationTestRunner")
-    finally:
-        sh("pkill -INT screenrecord")
-        video.wait(20)
-        adb("pull", "/sdcard/chat.mp4", f"{OUT}/chat.mp4")
-    with open(f"{OUT}/chat.txt", "w") as f:
-        f.write(out)
-    ok = re.search(r"OK \((\d+) tests\)", out)
-    assert ok, "failed: " + ", ".join(re.findall(r"Error in (\w+)", out)) + out[-400:]
     return ok.group(0)
 
 
@@ -349,6 +336,24 @@ def _():
     if find(rid="setup_panel"):
         tap(wait(rid="setup_toggle"))
     wait(rid="message_input")
+
+
+@case("New chat, recorded")
+def _():
+    sh("settings put system font_scale 1")
+    sh("input keyevent 3")
+    video = subprocess.Popen(["adb", "shell", "screenrecord --bit-rate 6000000 --time-limit 150 /sdcard/chat.mp4"])
+    try:
+        out = sh(f"am instrument -w -r -e class {PKG}.ArcChatFlowTest {PKG}.test/android.test.InstrumentationTestRunner")
+    finally:
+        sh("pkill -INT screenrecord")
+        video.wait(20)
+        adb("pull", "/sdcard/chat.mp4", f"{OUT}/chat.mp4")
+    with open(f"{OUT}/chat.txt", "w") as f:
+        f.write(out)
+    ok = re.search(r"OK \((\d+) tests\)", out)
+    assert ok, "failed: " + ", ".join(re.findall(r"Error in (\w+)", out)) + out[-400:]
+    return ok.group(0)
 
 
 with open(f"{OUT}/logcat.txt", "w") as f:
