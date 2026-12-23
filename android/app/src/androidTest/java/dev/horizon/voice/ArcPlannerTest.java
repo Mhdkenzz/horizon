@@ -94,7 +94,7 @@ public final class ArcPlannerTest extends AndroidTestCase {
                 assertFalse(body.has("tools"));
                 JSONArray messages = body.getJSONArray("messages");
                 String policy = messages.getJSONObject(0).getString("content");
-                assertTrue(policy.contains("You cannot browse or fetch sources"));
+                assertTrue(policy.contains("You cannot open links"));
                 JSONArray candidates = new JSONArray(messages.getJSONObject(1).getString("content"));
                 JSONObject answer = candidates.getJSONObject(0);
                 assertEquals(query, answer.getString("question"));
@@ -121,7 +121,7 @@ public final class ArcPlannerTest extends AndroidTestCase {
         String grade = OpenRouterClient.gradeResearch(body -> {
             assertFalse(body.has("tools"));
             String policy = body.getJSONArray("messages").getJSONObject(0).getString("content");
-            assertTrue(policy.contains("You cannot browse or fetch sources"));
+            assertTrue(policy.contains("You cannot open links"));
             assertFalse(policy.contains("web_search"));
             assertFalse(policy.contains("web_fetch"));
             return new JSONObject().put("content", "NA");

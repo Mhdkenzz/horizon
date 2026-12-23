@@ -99,6 +99,12 @@ final class ArcVoice {
     static void stop(Speech speech) {
         if (speech == null || speech.done) return;
         speech.cancelled = true;
+        // Silence what is already buffered, so a microphone opened next doesn't hear it.
+        AudioTrack track = speech.track;
+        if (track != null) {
+            try { track.pause(); }
+            catch (IllegalStateException released) { /* It has already gone quiet. */ }
+        }
         speech.finish();
     }
 
@@ -130,6 +136,7 @@ final class ArcVoice {
         private final Listener listener;
         private final BlockingQueue<Sound> queue = new ArrayBlockingQueue<>(256);
         private volatile boolean cancelled;
+        private volatile AudioTrack track;  // While playing.
         private boolean done;             // Main thread only.
         private TextToSpeech systemVoice; // Main thread only.
 
@@ -342,6 +349,7 @@ final class ArcVoice {
                                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                             .setBufferSizeInBytes(bytes).setTransferMode(AudioTrack.MODE_STREAM).build();
                     buffered = track.getBufferSizeInFrames();
+                    speech.track = track;
                     track.play();
                 }
                 if (sound.text != null) MAIN.post(() -> { if (!speech.done) speech.listener.onSentence(sound.text); });
@@ -354,6 +362,7 @@ final class ArcVoice {
         } finally {
             speech.cancelled = true;  // Unblocks synthesis if playback ended early.
             level = 0f;
+            speech.track = null;
             if (track != null) track.release();
             audio.abandonAudioFocusRequest(focus);
             MAIN.post(speech::finish);
@@ -366,6 +375,7 @@ final class ArcVoice {
             int count = Math.min(block, pcm.length - at);
             level = ArcVoiceChat.level(pcm, at, count);
             int written = track.write(pcm, at, count, AudioTrack.WRITE_BLOCKING);
+            if (speech.cancelled) return;
             if (written <= 0) throw new IllegalStateException("Audio output failed (" + written + ").");
             at += written;
         }
