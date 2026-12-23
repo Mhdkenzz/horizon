@@ -22,6 +22,7 @@ from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
 
 MIN_REVIEW_SECONDS = 30  # With less than this left, a run ends on its checks alone.
 CONFIRM_WITH = "the step_id for check_criterion is"  # In the note when only the model's confirmation is missing.
+SHARED_PASS = "The shared check passed, but its exit status alone does not verify multiple requirements"
 
 
 def _fit_criteria_prompt(goal, budget):
@@ -215,7 +216,7 @@ class TaskVerification:
         self._event(run_id, "workspace_baseline", {"digest": digest, "passing": list(passing.values())})
 
 
-    async def _unproven(self, run_id, unverified):
+    async def _unproven(self, run_id, unverified, *, confirm_shared_checks=False):
         """Why passing checks still leave these criteria open, or None when a check is failing, stale or missing."""
         def read():
             baseline = self.ledger.baseline(run_id)
@@ -232,6 +233,14 @@ class TaskVerification:
                 return NOTHING_CHANGED
             if all(self.ledger.criterion_command(run_id, item) in baseline["passing"] for item in unverified):
                 return ALREADY_PASSING
+            if confirm_shared_checks:
+                receipts: dict[str, int] = {}
+                for item in unverified:
+                    step = latest[item["id"]]
+                    if not item.get("check") and step["input"].get("harness"):
+                        receipts[step["id"]] = receipts.get(step["id"], 0) + 1
+                if any(count > 1 for count in receipts.values()):
+                    return SHARED_PASS
             return None
         try:
             return await asyncio.to_thread(read)
@@ -292,7 +301,8 @@ class TaskVerification:
         return findings
 
 
-    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:
+    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config, *,
+                              confirm_shared_checks=False) -> str:
         """Run the approved check once for the unverified criteria and record it through the ledger.
 
         Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
@@ -333,7 +343,7 @@ class TaskVerification:
         refusals = {}
         # A person tied a criterion's own check to it, and the passing run has already recorded those.
         shared = [item for item in group if not item.get("check")]
-        doubt = await self._unproven(run_id, shared)
+        doubt = await self._unproven(run_id, shared, confirm_shared_checks=confirm_shared_checks)
         for item in group:
             if doubt and item in shared:
                 refusals[item["id"]] = doubt
@@ -352,7 +362,14 @@ class TaskVerification:
             return f"{head} for {', '.join(verified)}."
         if all(refusals.get(criterion) == NOTHING_CHANGED for criterion in refused):
             return f"{head}. {NOTHING_CHANGED}. Do the work first. If the task needs no change, say why."
-        if doubt == ALREADY_PASSING and set(refused) == {item["id"] for item in shared}:
+        if doubt in (ALREADY_PASSING, SHARED_PASS) and set(refused) == {item["id"] for item in shared}:
+            if confirm_shared_checks:
+                reason = doubt if doubt == SHARED_PASS else f"{head}. {doubt}"
+                return (f"{reason}. Compare the files with the full request and any referenced requirements, "
+                        "not just the checklist. Identify what the check actually exercises and what the files show "
+                        "for anything it misses. Fix any gaps first. If the work is done, "
+                        f"{CONFIRM_WITH} {result['step_id']}, and each note must cite that criterion's evidence. "
+                        "If you cannot finish or verify a requirement, reply 'Incomplete:' and say which one and why.")
             return (f"{head}. {ALREADY_PASSING}. Compare your changes with every requirement and finish anything "
                     f"missing. If nothing is missing, {CONFIRM_WITH} {result['step_id']}, and each "
                     "note must say which change meets that criterion.")

@@ -23,7 +23,8 @@ SMALL_MODEL_GUIDANCE = (
     "need a separate run_verification call per check. A passing run_verification of a criterion's own check "
     "verifies that criterion by itself; call check_criterion with the step_id from the latest successful "
     "result only for criteria it does not report as verified, and verify again after any edit. "
-    "Finish with a one-line summary and no tool call.")
+    "Finish with a one-line summary and no tool call. If you stop with work or verification still missing, "
+    "start the summary with 'Incomplete:' and say what is missing.")
 
 # The few coding tools a small model needs; every extra schema costs it context and turns. There is no
 # apply_patch: small models rarely write a valid diff, and resend the same broken one.
@@ -65,6 +66,7 @@ class ModelProfile:
     review_seconds: int = 300  # The longest one review may take.
     tools_allow: tuple[str, ...] | None = None  # None keeps every tool permitted by the run.
     first_token_timeout: int | None = None  # LM Studio: cold load and wait for the first generated delta.
+    confirm_shared_checks: bool = False  # Don't auto-sign off several requirements from one fallback check.
 
     def budgets_for(self, mode: str) -> dict[str, int]:
         return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))
@@ -110,6 +112,7 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     if size is not None and size <= SMALL_MODEL_BILLIONS:
         return replace(profile, name=f"{provider}-small", temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
                        reviews=0,  # A small model's review is slow and mostly wrong, so it would undo good work.
+                       confirm_shared_checks=True,
                        tools_allow=SMALL_MODEL_TOOLS)
     return profile
 
