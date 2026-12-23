@@ -110,6 +110,7 @@ def test_faults_are_valid_python_and_skip_wording():
     changed = [(fault.line, fault.now) for fault in found]
     assert (1, 'def f(name, limit: "int" = 4):') in changed
     assert (4, "if not name:") in changed and (4, "if not name or len(name) >= limit:") in changed
+    assert (6, "return list((x.strip() for x in name if x)), é") in changed
     assert (6, "return sorted(x for x in name if x), é") in changed and (3, "pass") in changed
     assert not any(line in (2, 5) for line, _ in changed)
 

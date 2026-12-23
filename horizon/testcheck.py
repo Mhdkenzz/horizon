@@ -61,7 +61,10 @@ def _changes(node: ast.AST) -> Iterator[ast.AST]:
     elif isinstance(node, ast.Call):
         plain = [value for value in node.args if not isinstance(value, ast.Starred)]
         if len(plain) == len(node.args) and plain and isinstance(node.func, ast.Name) and node.func.id[:1].islower():
-            yield from plain  # sorted(x) becomes x; max(a, b) becomes a, and b.
+            if node.func.id == "sorted":  # As a list still, or any test would notice the type and not the order.
+                yield ast.Call(ast.Name("list"), plain[:1], [])
+            else:
+                yield from plain  # int(x) becomes x; max(a, b) becomes a, and b.
         elif not node.args and not node.keywords and isinstance(node.func, ast.Attribute):
             yield node.func.value  # name.strip() becomes name.
 
