@@ -438,7 +438,7 @@ class Codex:
                 windows = _rate_windows(await server.request("account/rateLimits/read"))
         except TimeoutError:
             raise ProviderError("Codex request timed out") from None
-        if not windows:
+        if not windows or any(not window["used_percent"] >= 0 for window in windows):  # NaN fails this too
             raise ProviderError("Codex did not report its usage")
         return windows
 

@@ -893,6 +893,7 @@ def test_live_receipts_can_change_without_reusing_withdrawn_guidance():
 
 async def test_usage_is_read_fresh_and_fails_when_missing(codex_registry, monkeypatch):
     assert (await codex_registry.codex.usage())[0]["used_percent"] == 20
-    monkeypatch.setattr("horizon.codex._rate_windows", lambda limits: [])
-    with pytest.raises(ProviderError, match="did not report its usage"):
-        await codex_registry.codex.usage()
+    for windows in ([], [{"used_percent": 5}, {"used_percent": -1}], [{"used_percent": float("nan")}]):
+        monkeypatch.setattr("horizon.codex._rate_windows", lambda limits: windows)
+        with pytest.raises(ProviderError, match="did not report its usage"):
+            await codex_registry.codex.usage()
