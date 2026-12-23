@@ -148,7 +148,10 @@ class ConversationLoop:
                 "run_verification with ids of criteria that share one check; use separate calls for different "
                 "checks. A passing run verifies criteria with their own check; check_criterion with the latest "
                 "step_id is for the others. A check that passed before your changes does not prove them, so compare "
-                "your changes with each requirement first. Use standard git diff format and unique before/after excerpts."))
+                "your changes with each requirement first. Use unique before/after excerpts in edits. When the task is "
+                "to write tests, take the documentation one rule at a time: its ordinary case, both sides of each limit, "
+                "empty and unknown input, repeated calls, and what is kept or reset afterwards. Use only documented "
+                "names in tests."))
 
         dynamic = developer_context(sections)
         if dynamic:
