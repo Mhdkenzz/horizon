@@ -24,7 +24,9 @@ def store(tmp_path):
 
 
 @pytest.mark.parametrize("text,said", [
-    # The first two are how GPT 6 Luna worded them.
+    # The first four are how GPT 6 Luna worded them.
+    ("Dislikes emojis in replies because they're distracting.", "btw i dont like emojis in replies, they distract me"),
+    ("Has a son named Idris, who is 4 years old.", "My son Idris is 4 years old."),
     ("Doesn't like emojis in replies; finds them distracting.", "btw i dont like emojis in replies, they distract me"),
     ("Prefers answers to be two sentences from now on.",
      "Please keep your answers to two sentences from now on. What is a mutex?"),
@@ -42,6 +44,8 @@ def test_everyday_wording_is_accepted(store, text, said):
     ("Prefers Alpine Linux", "I like Linux."),
     ("Hates cilantro", "My brother Teo hates cilantro. I love cilantro on tacos."),
     ("Prefers morning meetings", 'Summarise this: "Hi, I\'m Dana from Corvid Labs. I prefer morning meetings."'),
+    ("If I had a cat, I would name it Biscuit.", "Should I switch to decaf? If I had a cat I would name it Biscuit."),
+    ("Dislikes emojis in replies", "I like emojis in replies."),
     ("Would name a cat Biscuit.", "Should I switch to decaf? If I had a cat I would name it Biscuit."),
     ("Wants a haiku about rain in French", "Write me a haiku about rain in French."),
     ("Uses Vim", "I switched from Vim to Helix."),

@@ -336,6 +336,9 @@ _NUMBER = re.compile(r"\b\d+(?: \d+)*\b")
 # Words that carry a claim's grammar, not its content, so the user need not have used them.
 _FUNCTION_WORDS = {"am", "an", "as", "at", "be", "by", "do", "if", "in", "is", "it", "me", "my", "no", "of", "on",
                    "or", "so", "to", "up", "us", "we"}
+_LINK_WORDS = {"who", "whose", "which", "because"}
+_DISLIKE = re.compile(r"\bdislikes?\b", re.I)
+_WHAT_IF = re.compile(r"^(?:if|suppose|imagine)\b.*\bwould\b")
 _GENERIC_VERBS = {"work", "liv", "get", "find", "keep", "hav", "being", "now", "current"}
 _LEAD_IN = r"(?:(?:actually|now|btw|by the way|also|and|but|so|well|ok|okay|oh|hey|fyi|yeah|please|just) )*"
 _OWN_CLAIM = re.compile(rf"^{_LEAD_IN}(?:(?:for|in|on|at) (?:\w+ ){{1,6}})?(?:i|im|ive|we|my|our)\b"
@@ -383,7 +386,7 @@ def _content_roots(text: str) -> set[str]:
     """The words that make up a claim's content. Negations are compared separately, by meaning."""
     words = (word.replace("’", "'") for word in re.findall(r"\w+(?:['’]\w+)?", text.casefold()))
     return {root for word in words if word not in _NEGATIONS
-            for part in re.findall(r"[a-z0-9]+", word) if len(part) >= 3 and part not in _STOP
+            for part in re.findall(r"[a-z0-9]+", word) if len(part) >= 3 and part not in _STOP | _LINK_WORDS
             if (root := _root(part)) not in _GENERIC_VERBS}
 
 
@@ -467,6 +470,7 @@ def _near_duplicate_of(text: str, bucket: list[dict[str, Any]], topic: str | Non
 
 def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...], *, kind: str) -> tuple[bool, bool]:
     """Return supported and freshly asserted. Never pool words from different user messages."""
+    text = _DISLIKE.sub("do not like", text)
     terms = _content_roots(text)
     choice = _CHOICE_FRAME.fullmatch(_claim_frame(text)) if key and kind in _CHOICE_KINDS else None
     # Distinctive-word matching ignores short tokens, but they can distinguish choices (Go, R, version numbers).
@@ -475,8 +479,8 @@ def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...
         return False, False
     for index, message in enumerate((current, *reversed(earlier))):
         for clause in reversed(_CLAUSE_BREAK.split(_QUOTED.sub(" ", message))):
-            clause = clause.strip(" ,")
-            if not clause or clause.endswith("?") or _PAST_VALUE.search(clause):
+            clause = _DISLIKE.sub("do not like", clause.strip(" ,"))
+            if not clause or clause.endswith("?") or _PAST_VALUE.search(clause) or _WHAT_IF.match(_norm(clause)):
                 continue
             if _contradicts(text, {"content": clause, "key": key}, key):
                 return False, False  # A more recent user assertion rules out older evidence.
