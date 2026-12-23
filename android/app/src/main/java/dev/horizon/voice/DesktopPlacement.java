@@ -76,7 +76,7 @@ final class DesktopPlacement {
             boolean fullscreen = !notFullscreen && modes.matches(".*\\b" + FULLSCREEN + "\\b.*");
 
             for (String target : clause.substring(start, end).split(",\\s*(?:and\\s+)?|\\s+and\\s+", -1)) {
-                String name = target.trim().replaceFirst("[.!?]+$", "").replaceFirst("^the ", "");
+                String name = target.trim().replaceFirst("[.!?]+$", "").replaceFirst("^(?:the|my) ", "");
                 if (GENERIC_APP.matcher(name).matches()) throw new IOException();
                 name = name.replaceFirst("(?:['’]s)? (?:apps?|windows?)$", "").replaceAll("^[\"“]|[\"”]$", "");
                 if (name.isEmpty()) throw new IOException();

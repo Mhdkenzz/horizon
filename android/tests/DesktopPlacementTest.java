@@ -22,6 +22,8 @@ public final class DesktopPlacementTest {
 
         check(DesktopPlacement.matches("Move the chrome window to HDMI-1", List.of(new DesktopPlacement("Google Chrome", "hdmi-1", "maximized"))),
                 "A whole-word short name can match a reported app name");
+        check(DesktopPlacement.matches("Move my Calculator window to HDMI-1", List.of(calculator)), "A possessive is not part of the app name");
+        invalid("Move my window to HDMI-1", calculator);
         String chromeWithChat = "Move the Chrome window with ChatGPT to HDMI-1";
         invalid(chromeWithChat, new DesktopPlacement("Chrome", "HDMI-1", "windowed"));
         invalid(chromeWithChat, new DesktopPlacement("ChatGPT Desktop", "HDMI-1", "windowed"));
