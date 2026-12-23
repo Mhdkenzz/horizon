@@ -1,0 +1,13 @@
+- PASS: Automated on-device tests. OK (24 tests)
+- PASS: Reply formatting, long reply and jump to latest. 
+- PASS: Empty message cannot be sent. 
+- PASS: Request without a key explains what to do. 
+- PASS: Show Arc failures and learning. 
+- PASS: Settings save a key. 
+- SKIP: Cancel in the app. no Cancel while the model is thinking
+- SKIP: Cancel from the notification. no Cancel in the notification while the model is thinking
+- PASS: Rotate, back and leave during a request; it finishes and is saved. last texts: You: Third slow question / Arc: Arc couldn't finish planning. Check the OpenRouter connection and selected tool-capable model. / Message Arc
+- PASS: Wake word on, off and fast taps. after 7 taps running=True, button='Turn off wake word'
+- PASS: Microphone permission removed while wake word is on. 
+- PASS: Large text and dark mode. 
+commit 79e85574249a4419bdc248759b28fbf7a8b3b866
