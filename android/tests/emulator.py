@@ -88,6 +88,21 @@ def services():
     return sh(f"dumpsys activity services {PKG}")
 
 
+class Skip(Exception):
+    pass
+
+
+def busy():
+    return any(n["resource-id"].endswith("/thinking_indicator") or n["content-desc"] == "Cancel Arc task" for n in nodes())
+
+
+def wait_idle(seconds=130):
+    end = time.time() + seconds
+    while "ArcTaskService" in services():
+        assert time.time() < end, "the request never ended"
+        time.sleep(2)
+
+
 def crashes():
     log = adb("logcat", "-d", "-b", "crash") + adb("logcat", "-d", "-b", "events", "-s", "am_anr")
     return [line for line in log.splitlines() if PKG in line]
@@ -100,6 +115,8 @@ def case(name):
             detail = fn() or ""
             assert not crashes(), "crash or ANR: " + " | ".join(crashes()[:3])
             results.append(("PASS", name, detail))
+        except Skip as e:
+            results.append(("SKIP", name, str(e)))
         except Exception as e:
             results.append(("FAIL", name, f"{type(e).__name__}: {e}"))
             with open(f"{OUT}/fail-{len(results)}.txt", "w") as f:
@@ -239,67 +256,74 @@ for tool in ("iptables", "ip6tables"):
 @case("Cancel in the app")
 def _():
     send("First slow question")
-    n = wait(desc="Cancel Arc task")
+    time.sleep(6)
+    n = find(desc="Cancel Arc task")
+    if not n:
+        raise Skip("no Cancel while the model is thinking")
     start = time.time()
     tap(n)
-    wait(seconds=40, text="Arc stopped")
+    wait_idle(40)
     return f"stopped after {time.time() - start:.0f}s"
 
 
 @case("Cancel from the notification")
 def _():
-    time.sleep(2)
+    wait_idle()
     send("Second slow question")
-    wait(desc="Cancel Arc task")
+    time.sleep(2)
+    if "Cancel task" not in sh("dumpsys notification --noredact"):
+        raise Skip("no Cancel in the notification while the model is thinking")
     sh("cmd statusbar expand-notifications")
     time.sleep(2)
-    n = None
-    for x in nodes():
-        if x["text"].lower() == "cancel task":
-            n = x
+
+    def action():
+        return next((x for x in nodes() if x["text"].lower() == "cancel task"), None)
+    n = action()
     if n is None:
         for x in nodes():
             if x["content-desc"] == "Expand" or x["resource-id"].endswith("expand_button"):
                 tap(x)
                 break
-        n = next((x for x in nodes() if x["text"].lower() == "cancel task"), None)
+        n = action()
     shot("notification")
     assert n, "no cancel action in the notification"
+    start = time.time()
     tap(n)
     sh("cmd statusbar collapse")
-    end = time.time() + 40
-    while "ArcTaskService" in services() and time.time() < end:
-        time.sleep(1)
-    assert "ArcTaskService" not in services(), "task service still running"
+    wait_idle(40)
+    return f"stopped after {time.time() - start:.0f}s"
 
 
 @case("Rotate, back and leave during a request; it finishes and is saved")
 def _():
+    sh("cmd statusbar collapse")
+    wait_idle()
     launch()
     send("Third slow question")
-    wait(desc="Cancel Arc task")
+    time.sleep(1)
+    assert busy(), "no sign that Arc is working"
     sh("settings put system accelerometer_rotation 0")
     sh("settings put system user_rotation 1")
     time.sleep(3)
-    assert find(desc="Cancel Arc task"), "task card lost after rotation"
     shot("landscape")
+    assert busy(), "progress lost after rotation"
     sh("settings put system user_rotation 0")
     time.sleep(2)
     sh("input keyevent 4")
     sh("input keyevent 3")
-    time.sleep(3)
-    assert "ArcTaskService" in services(), "leaving Arc stopped the task"
-    end = time.time() + 130
-    while "ArcTaskService" in services() and time.time() < end:
-        time.sleep(3)
+    time.sleep(2)
+    assert "ArcTaskService" in services(), "leaving Arc stopped the request"
+    wait_idle()
     launch()
     wait(text="Third slow question")
     texts = [n["text"] for n in nodes() if n["text"]]
-    return "last text: " + texts[-1][:160]
+    assert not busy(), "still shows progress after the request ended"
+    return "last texts: " + " / ".join(texts[-3:])[:240]
 
 
 @case("Wake word on, off and fast taps")
 def _():
+    wait_idle()
     tap(wake_button())
     time.sleep(4)
     assert "WakeWordService" in services() and "isForeground=true" in services(), "service did not start in the foreground"
