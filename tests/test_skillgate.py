@@ -5,7 +5,7 @@ import pytest
 
 from horizon import skillgate
 from horizon.cli import main, parser
-from horizon.evaluation import load_suite
+from horizon.evaluation import _tasks_hash, load_suite
 from horizon.learning import MODEL_PROVENANCE, improve_draft, propose_skill
 from horizon.store import Store, skill_gate_valid, skill_hash, skill_test_passed
 
@@ -101,7 +101,7 @@ def test_gate_min_gain_and_cached_baseline(monkeypatch, tmp_path):
     store, _, _ = make_store()
     seed_skill(store)
     path = tmp_path / "base.json"
-    path.write_text(json.dumps(report({"a": 0.0, "b": 1.0})))
+    path.write_text(json.dumps({**report({"a": 0.0, "b": 1.0}), "tasks_hash": _tasks_hash(suite_for("ab")["tasks"])}))
     calls = []
 
     async def fake(suite, targets, **options):
@@ -171,12 +171,15 @@ def test_ungraded_attempts_do_not_drop_out_of_the_pass_rate(monkeypatch):
 
 @pytest.mark.parametrize("change,problem", [({"repeat": 2}, "repeat"), ({"tasks": ["a"]}, "task set"),
                                             ({"extra_skills": ["x"]}, "extra skills"),
-                                            ({"skills": False}, "skills setting"), ({"summary": []}, "no results")])
+                                            ({"skills": False}, "skills setting"), ({"summary": []}, "no results"),
+                                            ({"tasks_hash": "x"}, "different contents"),
+                                            ({"tasks_hash": None}, "does not record")])
 def test_cached_baseline_must_measure_the_same_thing(monkeypatch, tmp_path, change, problem):
     store, _, _ = make_store()
     seed_skill(store)
     path = tmp_path / "base.json"
-    path.write_text(json.dumps({**report({"a": 0.0, "b": 1.0}), **change}))
+    path.write_text(json.dumps({**report({"a": 0.0, "b": 1.0}), "tasks_hash": _tasks_hash(suite_for("ab")["tasks"]),
+                                **change}))
 
     async def fake(*args, **options):
         raise AssertionError("must not run")

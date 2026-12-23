@@ -45,6 +45,10 @@ USAGE_RETRY_SECONDS = 30
 USAGE_WAIT_HOURS = 6  # outlasts the 5-hour window; a full weekly one ends the test instead, to be tried again later
 
 
+class DefaultModelChanged(Exception):
+    """The owner picked another default model while an automatic test was going."""
+
+
 def _enabled() -> bool:
     return os.environ.get("HORIZON_SKILL_TESTS", "1").strip().lower() not in {"0", "false", "no", "off"}
 
@@ -197,6 +201,7 @@ def _prune(directory: Path) -> None:
 async def run_tests(store: Any, skills=(), *, target=None, suite=None, when_idle=False, report=print) -> int:
     """Test these skills, or every untested draft. Returns 0 once each has a result, 1 if one could not run."""
     from .skillgate import gate_skill
+    following = default_target(store) if when_idle and not target else None
     tasks, target, key = configuration(store, target, suite)
     directory = cache_directory(store)
     limit = max_usage()
@@ -206,11 +211,21 @@ async def run_tests(store: Any, skills=(), *, target=None, suite=None, when_idle
         while when_idle and await asyncio.to_thread(user_active, store):
             await asyncio.sleep(HOLD_CHECK_SECONDS)
 
+    async def same_model():
+        now = await asyncio.to_thread(default_target, store) if following else None
+        if now and now != following:  # None: it could not be read just now
+            raise DefaultModelChanged
+
+    async def read_usage():
+        await same_model()  # a wait for Codex ends once the owner picks another model
+        return await codex.usage()
+
     async def ready():
         await idle()
         if codex:
-            await wait_for_usage(codex.usage, limit, report)
+            await wait_for_usage(read_usage, limit, report)
             await idle()  # the owner may have come back during a long wait
+        await same_model()
 
     # A plain kill skips cleanup and leaves temporary repositories behind; unwind as Ctrl+C does.
     try:
@@ -227,6 +242,9 @@ async def run_tests(store: Any, skills=(), *, target=None, suite=None, when_idle
             try:
                 result = await gate_skill(store, ident, tasks, target, tags=None, repeat=REPEAT, jobs=1,
                                           cache_dir=directory, ready=ready)
+            except DefaultModelChanged:  # the server's next check starts it again with the new model
+                report("The default model changed, so the test stopped. It will start again with the new one.")
+                return failed
             except ValueError as exc:  # edited, approved or removed meanwhile
                 report(f"{ident}: not tested: {exc}")
                 failed = 1

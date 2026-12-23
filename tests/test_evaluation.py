@@ -752,6 +752,14 @@ def test_grader_verdict_line_fits_the_output_tail():
     ("Provider returned HTTP 503", True),
     ("Provider sent nothing for 300 seconds", True),
     ("LM Studio first-token deadline exceeded (300s)", True),
+    ("LM Studio returned invalid SSE JSON", True),
+    ("LM Studio returned invalid tool-call deltas", False),
+    ("Provider returned HTTP 401", True),
+    ("Provider stream ended before done", True),
+    ("Provider error: error parsing tool call", False),
+    ("The selected model is unavailable to this Codex account.", True),
+    ("Codex returned an invalid protocol response", True),
+    ("Codex sign-in is starting. Try again in a moment.", True),
     ("LM Studio stream idle timeout (60s without generation)", True),
     ("Codex returned an empty assistant response", False),
     ("Provider returned HTTP 400", False),
@@ -788,3 +796,20 @@ def test_ready_holds_each_attempt_and_its_error_stops_the_rest(monkeypatch):
     with pytest.raises(ValueError, match="usage unknown"):
         asyncio.run(evaluation.evaluate(load_suite(), ["fake:m"], registry=Registry(), jobs=2, ready=ready))
     assert len(ran) == 1 and finished == ran
+
+
+def test_a_loaded_skill_counts_as_seen_when_the_next_reply_never_arrives(tmp_path, monkeypatch):
+    from horizon.providers import ProviderError
+    from horizon.runtime import Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    async def fail(*args):
+        raise ProviderError("Provider reached its output limit without producing a final answer")
+
+    monkeypatch.setattr(Runtime, "_complete", fail)
+    runtime = evaluation._EvaluationRuntime(Store(tmp_path / "e.sqlite3"), Toolbox(tmp_path / "chat"), Registry())
+    page = {"role": "tool", "name": "load_skill", "content": json.dumps({"skill_id": "candidate", "text": "a rule"})}
+    with pytest.raises(ProviderError):
+        asyncio.run(runtime._complete("r", None, [page], None, {}, "act"))
+    assert runtime.skills_exposed == {"candidate"}

@@ -455,5 +455,26 @@ def test_only_python_changes_discard_saved_results(tmp_path):
 
 def test_editing_a_models_instructions_discards_saved_results():
     from horizon.profiles import ModelProfile
-    first, second = (ModelProfile("p", instructions=text_).describe() for text_ in ("a", "b"))
-    assert first != second and "instructions_hash" not in ModelProfile("p").describe()
+    first, second = (ModelProfile("p", instructions=text_) for text_ in ("a", "b"))
+    assert first.identity() != second.identity()
+    assert first.describe() == second.describe()  # shown in the app and in reports, so it gives nothing away
+
+
+def test_picking_another_default_model_ends_the_wait_for_codex(monkeypatch, store, tmp_path, no_waiting):
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps(suite_for("ab")))
+    picks, said = ["codex:m", "codex:m", "codex:m", None, "ollama:local"], []
+    monkeypatch.setattr(skilltests, "default_target", lambda _: picks.pop(0))
+
+    async def usage(self):
+        return [{"used_percent": 80}]
+
+    async def fake(suite, targets, **options):
+        await options["ready"]()
+        raise AssertionError("must not run")
+
+    monkeypatch.setattr(Codex, "usage", usage)
+    monkeypatch.setattr(skillgate, "evaluate", fake)
+    ident = draft(store)
+    assert asyncio.run(skilltests.run_tests(store, [ident], suite=str(path), when_idle=True, report=said.append)) == 0
+    assert not picks and "default model changed" in said[-1] and store.get_skill(ident)["gate"] is None

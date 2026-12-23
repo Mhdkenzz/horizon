@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import re
 import os
@@ -522,8 +523,7 @@ class _EvaluationRuntime(Runtime):
 
     async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
                         instructions_hash=None):
-        response = await super()._complete(run_id, provider, messages, tools, config, phase, agent, instructions_hash)
-        for message in messages:
+        for message in messages:  # Before the call, so a reply that never arrives does not hide what was sent.
             content = message.get("content", "")
             if self.seeded and message.get("role") == "developer" and "MEMORY.md (" in content:
                 self.memory_exposed.update(index for index, line in enumerate(self.seeded) if line in content)
@@ -535,7 +535,7 @@ class _EvaluationRuntime(Runtime):
                 if (isinstance(page, dict) and isinstance(page.get("skill_id"), str)
                         and isinstance(page.get("text"), str) and page["text"].strip()):
                     self.skills_exposed.add(page["skill_id"])
-        return response
+        return await super()._complete(run_id, provider, messages, tools, config, phase, agent, instructions_hash)
 
 
 async def _attempt(task, provider_id, model, registry, root: Path, memories=True, skills=True,
@@ -636,7 +636,13 @@ _INFRA_ERROR = re.compile(r"Provider returned HTTP (?:408|425|429|5\d\d)\b|Provi
                           r"Codex request timed out|Codex usage limit reached|Codex app server|"
                           r"Could not start the Codex app server|Codex could not complete the request|"
                           r"Codex needs a valid ChatGPT sign-in|Connect your ChatGPT account|Install Codex CLI|"
-                          r"This Codex CLI does not support")
+                          r"This Codex CLI does not support|Codex sign-in|ChatGPT sign-in failed|"
+                          r"The selected model is unavailable to this Codex account|"
+                          r"Codex returned an invalid (?:or oversized )?protocol|"
+                          # The server refused the request or broke off its reply. "Provider error:" is left out: a server
+                          # may word a model's malformed tool call that way.
+                          r"Provider returned HTTP 40[134]\b|Provider stream ended before done|"
+                          r"LM Studio returned invalid SSE JSON|LM Studio did not return an SSE chat stream")
 
 
 def _infrastructure_error(error) -> bool:
@@ -668,7 +674,12 @@ def _revision() -> str | None:
         return None
 
 
-async def _profile(registry, provider_id, model):
+def _tasks_hash(tasks) -> str:
+    """Tells whether a saved report ran these exact tasks, not just tasks with the same names."""
+    return hashlib.sha256(json.dumps(tasks, sort_keys=True).encode()).hexdigest()
+
+
+async def _profile(registry, provider_id, model, *, identity=False):
     """The settings the target runs with, taken when an attempt starts, so a report shows what produced it."""
     try:
         provider = registry.resolve(provider_id, model)
@@ -681,7 +692,7 @@ async def _profile(registry, provider_id, model):
     # The provider's effective limits, which a caller's timeout can override, not just the profile's.
     effective = {key: getattr(provider, key) for key in ("timeout", "context_tokens", "output_tokens")
                  if isinstance(getattr(provider, key, None), int)}
-    return {**profile.describe(), **effective}
+    return {**(profile.identity() if identity else profile.describe()), **effective}
 
 
 def _median(values):
@@ -792,7 +803,7 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
         })
     return {"suite": suite.get("name", "custom"),
             "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "horizon_revision": _revision(), "repeat": repeat, "memories": memories,
+            "horizon_revision": _revision(), "tasks_hash": _tasks_hash(suite["tasks"]), "repeat": repeat, "memories": memories,
             "skills": skills, "extra_skills": [item["title"] for item in extra_skills], "jobs": jobs,
             "tasks": [task["name"] for task in suite["tasks"]],
             "summary": summary, "attempts": attempts}

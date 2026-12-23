@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .store import skill_hash
-from .evaluation import _median, _profile, compare, evaluate, parse_target, select_tasks, validate_suite
+from .evaluation import _median, _profile, _tasks_hash, compare, evaluate, parse_target, select_tasks, validate_suite
 
 
 def find_skill(store: Any, ident: str) -> dict[str, Any] | None:
@@ -113,7 +113,8 @@ def _summary(report: dict[str, Any], name: str) -> dict[str, Any] | None:
     return next((row for row in report.get("summary", []) if f"{row.get('provider')}:{row.get('model')}" == name), None)
 
 
-def check_baseline(baseline: Any, name: str, task_names: list[str], repeat: int, settings: dict[str, Any]) -> None:
+def check_baseline(baseline: Any, name: str, task_names: list[str], repeat: int, settings: dict[str, Any],
+                   tasks_hash: str) -> None:
     """A cached baseline only counts if it measured the same thing: target, tasks, repeat and settings, and
     no candidate (extra) skill."""
     problems = []
@@ -126,6 +127,10 @@ def check_baseline(baseline: Any, name: str, task_names: list[str], repeat: int,
             problems.append(f"it used repeat={baseline.get('repeat')}, not {repeat}")
         if set(baseline.get("tasks", [])) != set(task_names):
             problems.append("its task set differs from this gate's tasks")
+        elif not baseline.get("tasks_hash"):
+            problems.append("it does not record what its tasks contained; run the baseline again")
+        elif baseline["tasks_hash"] != tasks_hash:
+            problems.append("its tasks have the same names but different contents")
         if baseline.get("extra_skills"):
             problems.append("it was run with extra skills; the baseline must run without the candidate")
         for key, value in settings.items():
@@ -276,7 +281,8 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
     if isinstance(baseline, (str, Path)):
         baseline = json.loads(Path(baseline).read_text(encoding="utf-8"))
     if baseline is not None:
-        check_baseline(baseline, name, list(tasks), repeat, {"skills": True, "memories": True})
+        check_baseline(baseline, name, list(tasks), repeat, {"skills": True, "memories": True},
+                       _tasks_hash(suite["tasks"]))
     candidate = {"name": skill["title"], "description": skill["description"], "instructions": skill["instructions"]}
     full = {"graded_attempts": repeat, "graded_pass": repeat}
 
@@ -324,7 +330,7 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
     facts: dict[str, Any] = {"passes_gained": None, "luck": None, "regressed": [], "slipped": []}
     try:
         measure = _Measure(suite, name, repeat, jobs, registry, cache_dir, ready,
-                           await _profile(registry, provider, model) if cache_dir else None)
+                           await _profile(registry, provider, model, identity=True) if cache_dir else None)
         found = None
         base_parts: list[dict[str, Any]] = [] if baseline is None else [baseline]
         for group in [] if baseline is not None else measure.groups(list(tasks.values())):

@@ -65,10 +65,12 @@ class ModelProfile:
                 "keep_alive": self.keep_alive, "context_tokens": self.context_tokens,
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
-                "instructions": bool(self.instructions),
-                **({"instructions_hash": hashlib.sha256(self.instructions.encode()).hexdigest()[:12]}
-                   if self.instructions else {}), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
+                "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
+
+    def identity(self) -> dict[str, Any]:
+        """``describe`` plus a hash of the instructions, to tell saved results apart. Not shown to anyone."""
+        return {**self.describe(), "instructions": hashlib.sha256(self.instructions.encode()).hexdigest()}
 
 
 # Parameter counts in local model IDs, such as qwen3:4b-instruct or qwen/qwen3-4b.
