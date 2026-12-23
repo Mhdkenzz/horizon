@@ -24,7 +24,11 @@ def store(tmp_path):
 
 
 @pytest.mark.parametrize("text,said", [
-    # The first six are how GPT 6 Luna worded them.
+    # The first eight are how GPT 6 Luna worded them.
+    ("We chose Postgres for the plant tracker app because SQLite kept locking.",
+     "We decided on Postgres for the plant tracker app because SQLite kept locking."),
+    ("Prefers answers to be no more than two sentences.",
+     "Please keep your answers to two sentences from now on. What is a mutex?"),
     ("Prefers answers limited to two sentences.",
      "Please keep your answers to two sentences from now on. What is a mutex?"),
     ("The recipe app is being built with Flutter, not React Native.",
