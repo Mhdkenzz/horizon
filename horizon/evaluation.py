@@ -72,7 +72,7 @@ HARNESS_STEPS = {"repository_verification_precheck"}
 
 
 def load_suite(path=None) -> dict[str, Any]:
-    """Load a built-in suite by name ("core", "hard", "repair") or a suite JSON file by path."""
+    """Load a built-in suite by name ("core", "hard", "holdout", "repair") or a suite JSON file by path."""
     path = BUILTIN_SUITES.get(path, path) if isinstance(path, str) else path
     return validate_suite(json.loads(Path(path or BUILTIN_SUITE).read_text(encoding="utf-8")))
 

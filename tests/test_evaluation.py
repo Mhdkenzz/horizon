@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -7,6 +8,8 @@ from horizon.providers import ProviderRegistry
 from horizon.evaluation import (check_suite, compare, comparison_markdown, evaluate, load_suite, markdown,
                                 parse_target, select_tasks)
 from test_ade import bubblewrap, text, use  # noqa: F401  (fixture)
+
+HOLDOUT_WRONG = json.loads((Path(__file__).parent / "holdout_wrong.json").read_text(encoding="utf-8"))
 
 
 class Agent:
@@ -82,6 +85,29 @@ def test_hard_suite_is_separate_from_core():
 def test_hard_tasks_are_solvable_and_their_visible_check_fails_before_any_work(tmp_path, bubblewrap):  # noqa: F811
     results = asyncio.run(check_suite(load_suite("hard"), workdir=tmp_path))
     assert [item for item in results if not item["ok"] or item["check_passes_at_start"] is not False] == []
+
+
+def test_holdout_suite_is_kept_apart():
+    from horizon.skilltests import DEFAULT_SUITES
+    holdout = load_suite("holdout")["tasks"]
+    assert all("hard" in task["tags"] and task.get("reference") and isinstance(task["expect"], dict) for task in holdout)
+    assert not {task["name"] for task in holdout} & {task["name"] for suite in ("core", "hard")
+                                                     for task in load_suite(suite)["tasks"]}
+    assert "holdout" not in DEFAULT_SUITES
+    assert set(HOLDOUT_WRONG) == {task["name"] for task in holdout}
+
+
+@pytest.mark.parametrize("name", sorted(HOLDOUT_WRONG))
+def test_holdout_task_is_solvable_and_its_grade_catches_plausible_mistakes(tmp_path, bubblewrap, name):  # noqa: F811
+    from horizon.evaluation import _failed_checks, _grade
+    suite = select_tasks(load_suite("holdout"), [name])
+    [result] = asyncio.run(check_suite(suite, workdir=tmp_path / "check"))
+    assert result["ok"] and result["check_passes_at_start"] is False, result
+    [task] = suite["tasks"]
+    for label, files in HOLDOUT_WRONG[name].items():
+        reported, found, visible = asyncio.run(
+            _grade(task, {**task["files"], **task["reference"], **files}, tmp_path / label))
+        assert found and visible and _failed_checks(reported, task["expect"]), label
 
 
 # Solutions that satisfy the visible check but break a promise the repository's docs or docstrings make.

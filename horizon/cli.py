@@ -92,7 +92,7 @@ def parser():
     actions["run"].add_argument("--target", action="append", required=True, metavar="PROVIDER:MODEL",
                                 help="Model to evaluate, e.g. ollama:qwen3:4b-instruct. Repeat to compare.")
     for action in ("run", "check"):
-        actions[action].add_argument("--suite", help="Built-in suite name (core, hard, repair) or a suite JSON file. "
+        actions[action].add_argument("--suite", help="Built-in suite name (core, hard, holdout, repair) or a suite JSON file. "
                                                      "Defaults to core.")
         actions[action].add_argument("--task", action="append", help="Only this task. Repeat for more.")
         actions[action].add_argument("--tag", "--tags", dest="tag", action="append", nargs="+", metavar="TAG",

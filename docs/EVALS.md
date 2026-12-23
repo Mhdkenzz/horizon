@@ -22,6 +22,7 @@ Small local models are slow, so start with a subset: `--tag easy`, `--tag memory
 |---|---|---|
 | `core` (default) | 20 | Comparing with earlier reports, and small models. |
 | `hard` | 12 | Models that already pass `core`: only here can a new skill or harness change still show a gain. |
+| `holdout` | 3 | Checking that a finished change helps on tasks it was not tuned on. |
 | `repair` | 3 | A quick smoke test. |
 
 ```bash
@@ -119,6 +120,18 @@ Each visible check fails before any work, so a run that does nothing cannot look
 | `storage-get-raises` | refactor, multi-file, long-horizon, hard | Every caller keeps its behaviour, including indirect ones. |
 
 Tasks in the same family reward the same habit, so a skill learned on one can be tested on the others: `project-rules` (read the contributor docs first), `mutation-tests` (test every documented limit), `root-cause` (fix every place with the same fault) and `strict-spec` (go through the specification rule by rule).
+
+## Holdout tasks
+
+`holdout` is as strict as `hard`, but covers other kinds of work and is kept apart. Use it to confirm a change that is already finished. Don't read its failures to decide what to change, and don't write prompts, skills or checks from them: once a suite has been tuned on, a better score on it proves little. Skill tests don't use it.
+
+| Task | Tags | What makes it hard |
+|---|---|---|
+| `merge-two-branches` | integration, family:reconcile, hard | Two teams' changes that also clash where there is no conflict marker. |
+| `review-the-patch` | review, family:find-defects, hard | Every regression a patch introduces, at the right line, with no false alarms. |
+| `safe-archive-import` | security, family:untrusted-input, hard | A policy for untrusted ZIP files, and nothing left behind after a refusal. |
+
+`tests/holdout_wrong.json` holds plausible wrong solutions that pass each task's visible check; the tests prove the hidden grade catches them.
 
 ## Suite format
 
