@@ -84,6 +84,31 @@ def test_problem_goes_back_to_the_author_and_the_fix_is_reviewed(tmp_path, repo,
     assert len(checks) == 2  # The edit made the first pass stale, so the harness checked again.
 
 
+def test_repair_handoff_keeps_guidance_and_findings_but_drops_old_tool_results(tmp_path, repo, bubblewrap):  # noqa: F811
+    def respond(turn, messages, tools):
+        if turn == 1:
+            return use("read_file", path="calc.py")
+        if turn == 2:
+            return use("apply_patch", patch=PATCH)
+        if turn == 3:
+            return text("Answer 3.")
+        assert turn == 4
+        assert tools
+        assert "Complete the task." in "\n".join(item.get("content", "") for item in messages
+                                                        if item.get("role") == "user")
+        assert "add(0.5, 0.5)" in messages[-1]["content"]
+        assert "Confirmed, Disputed, or Inconclusive" in messages[-1]["content"]
+        assert any("Coding task guidance" in item.get("content", "") for item in messages
+                   if item.get("role") in {"system", "developer"})
+        assert not any(item.get("role") == "tool" or item.get("tool_calls") for item in messages)
+        return text("Answer 4. Confirmed: the requirement and source show the issue.")
+
+    provider = Reviewed(respond, verdict(PROBLEM), verdict())
+    detail = run(tmp_path, repo, provider)
+    assert detail["run"]["status"] == "completed", detail["run"]
+    assert detail["outcomes"] == ["problems", "clean"]
+
+
 def test_fix_that_breaks_the_check_is_caught_without_the_author_running_it(tmp_path, repo, bubblewrap):  # noqa: F811
     def respond(turn, messages, _):
         if turn == 3:
@@ -114,9 +139,34 @@ def test_author_can_talk_the_reviewer_out_of_a_wrong_problem(tmp_path, repo, bub
 
 @pytest.mark.parametrize("broken", [RuntimeError("offline"), text("Looks good to me"), text('{"problems": [{"where": "x"}]}')],
                          ids=["outage", "not-json", "no-proof"])
-def test_failed_review_does_not_fail_checked_work(tmp_path, repo, bubblewrap, broken):  # noqa: F811
+def test_failed_review_keeps_checked_work_incomplete(tmp_path, repo, bubblewrap, broken):  # noqa: F811
     detail = run(tmp_path, repo, Reviewed(author, broken))
-    assert detail["run"]["status"] == "completed" and detail["outcomes"] == ["skipped"]
+    assert detail["run"]["status"] == "incomplete" and detail["outcomes"] == ["skipped"]
+    assert "Completion review did not run" in detail["run"]["error"]
+
+
+def test_failed_check_detail_includes_stream_tails():
+    from horizon.runtime_verification import _verification_detail
+
+    detail = _verification_detail({"stdout": "stdout prefix", "stdout_tail": "stdout final error",
+                                  "stderr": "stderr prefix", "stderr_tail": "stderr final error"})
+    assert "stdout final error" in detail and "stderr final error" in detail
+    assert "stdout prefix" not in detail and "stderr prefix" not in detail
+
+
+def test_second_review_is_not_clean_if_author_evidence_would_be_clipped(tmp_path, repo, bubblewrap):  # noqa: F811
+    def respond(turn, *_):
+        if turn == 1:
+            return use("apply_patch", patch=PATCH)
+        if turn == 2:
+            return text("Answer 2.")
+        return text("Disputed: " + "evidence " * 600)
+
+    provider = Reviewed(respond, verdict(PROBLEM), verdict())
+    detail = run(tmp_path, repo, provider)
+    assert detail["run"]["status"] == "incomplete" and detail["outcomes"] == ["problems", "skipped"]
+    assert "exceeds the second-review context limit" in detail["run"]["error"]
+    assert len(provider.reviews) == 1
 
 
 def test_failed_second_review_does_not_clear_the_first(tmp_path, repo, bubblewrap):  # noqa: F811
@@ -128,7 +178,7 @@ def test_no_review_when_off_unverified_or_out_of_turns(tmp_path, repo, bubblewra
     for name, provider, payload, status in [
             ("off", Reviewed(author, limit=0), {}, "completed"),
             ("unverified", Reviewed(lambda *_: text("Done.")), {}, "incomplete"),
-            ("turns", Reviewed(author), {"budgets": {"model_turns": 2}}, "completed")]:
+            ("turns", Reviewed(author), {"budgets": {"model_turns": 2}}, "incomplete")]:
         (tmp_path / name).mkdir()
         detail = run(tmp_path / name, repo, provider, **payload)
         assert detail["run"]["status"] == status and not provider.reviews, name

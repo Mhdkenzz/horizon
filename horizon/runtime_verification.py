@@ -12,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from .coding import CodingTools, git, worktree_digest
-from .completion_review import parse_review, review_prompt
+from .completion_review import INSTRUCTIONS, MAX_REVIEW_CHARS, parse_review, review_prompt
 from .ledger import ALREADY_PASSING, NOTHING_CHANGED, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
@@ -54,6 +54,16 @@ def _extract_criteria(goal, raw):
 def _fallback_criteria(goal):
     return list(dict.fromkeys(part.strip()[:350] for part in re.split(r"(?<=[.!?])\s+|\n+", goal)
                               if part.strip()))[:6]
+
+
+def _verification_detail(result):
+    if not isinstance(result, dict):
+        return ""
+    stdout = result.get("stdout_tail") or result.get("stdout") or ""
+    stderr = result.get("stderr_tail") or result.get("stderr") or ""
+    if stdout and stderr:
+        return (f"stdout tail: {str(stdout)[-270:]}\nstderr tail: {str(stderr)[-270:]}")[-600:]
+    return str(stdout or stderr or result.get("error") or "")[-600:]
 
 
 class TaskVerification:
@@ -255,10 +265,10 @@ class TaskVerification:
 
 
     async def _review_work(self, run_id, provider, config, agent, previous, reply):
-        """Ask a fresh model call what the passing checks missed. Returns its findings, or None if it did not run.
+        """Ask a fresh model call what the passing checks missed; an unavailable review makes the run incomplete.
 
-        A review can only hold a run back. Its failure never fails work whose checks passed, so it is recorded
-        and the run goes on."""
+        A review can only hold a run back. When a review is enabled, it must run and parse successfully before
+        checked work can complete."""
         def skip(why):
             self._event(run_id, "completion_review", {"agent": agent, "outcome": "skipped", "reason": why})
 
@@ -267,26 +277,31 @@ class TaskVerification:
                 return None  # The run may not edit, or its changes cannot be told from earlier ones.
             inputs = self.ledger.inputs(run_id)
             task = self.workspaces.task(inputs["task_id"])
+            review_budget = self._context_budget(run_id, config, provider)
+            budget = min(review_budget, MAX_REVIEW_CHARS) - len(INSTRUCTIONS) - 400
+            if previous and len(reply) > max(0, budget // 12):
+                raise ValueError("The author's review response exceeds the second-review context limit")
             return review_prompt(task["path"], lambda lines: self.workspaces.changes(task, lines), inputs["goal"],
                                  [item["description"] for item in self.ledger.criteria(run_id)],
-                                 self._context_budget(run_id, config, provider), previous=previous, reply=reply)
+                                 review_budget, previous=previous, reply=reply)
 
         left = config["_deadline"] - asyncio.get_running_loop().time() - 10
         turns = min(config.get("run_budget_caps", config["budgets"])["model_turns"], config["budgets"]["model_turns"])
         if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
-            skip("The run has no time or model turns left for a review")
-            return None
+            reason = "The run has no time or model turns left for a review"
+            skip(reason)
+            raise RuntimeError(reason)
         try:
             prompt = await asyncio.to_thread(prepare)
             if prompt is None:
-                skip("No change could be reviewed")
-                return None
+                raise ValueError("No change could be reviewed")
             response = await asyncio.wait_for(
                 self._complete(run_id, provider, prompt, None, config, "review", agent), min(REVIEW_SECONDS, left))
             findings = parse_review(response.get("content") if isinstance(response, dict) else None)
         except Exception as exc:
-            skip(_safe_error(exc))
-            return None
+            reason = _safe_error(exc)
+            skip(reason)
+            raise RuntimeError(reason) from exc
         self._event(run_id, "completion_review", {"agent": agent, "outcome": "problems" if findings else "clean",
                                                   "findings": findings})
         return findings
@@ -325,9 +340,7 @@ class TaskVerification:
         self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
                                 _truncate_result(result), "done" if passed else "failed")
         if not passed:
-            detail = ""
-            if isinstance(result, dict):
-                detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
+            detail = _verification_detail(result)
             return ("The harness ran the verification check for " + ", ".join(ids) +
                     " and it failed" + (": " + detail if detail else "") + ".")
         refusals = {}

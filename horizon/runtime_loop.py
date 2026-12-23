@@ -17,7 +17,7 @@ from .completion_review import findings_text
 from .ledger import MUTATING_TOOLS, budgets_for, encode
 from .profiles import KNOWN_TOOLS
 from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
-from .runtime_compression import _omit_tool_exchanges, _serialized_size
+from .runtime_compression import EPHEMERAL_TOOLS, _omit_tool_exchanges, _serialized_size
 from .runtime_prompt import developer_context
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
@@ -85,12 +85,51 @@ def _check_groups(ledger, run_id, unverified):
     return list(groups.values())
 
 
+def _repair_handoff(messages, skill_responses, visible_ids):
+    """Keep task/instruction context and non-reconstructable reference results, not the old tool transcript."""
+    active_skill_calls = {call_id for call_id, ids in skill_responses.items() if ids <= visible_ids}
+    last_answer = next((index for index in range(len(messages) - 1, -1, -1)
+                        if messages[index].get("role") == "assistant" and not messages[index].get("tool_calls")), None)
+    kept = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        role = message.get("role")
+        calls = message.get("tool_calls") or []
+        if role == "assistant" and calls:
+            group = [message]
+            index += 1
+            while index < len(messages) and messages[index].get("role") == "tool":
+                group.append(messages[index])
+                index += 1
+            retain = any(
+                (call.get("id") in active_skill_calls or
+                 isinstance(call.get("function"), dict) and
+                 call["function"].get("name") in EPHEMERAL_TOOLS - {"load_skill"})
+                for call in calls if isinstance(call, dict)
+            )
+            if retain:
+                kept.extend(group)
+            continue
+        if role in {"system", "developer", "user"} or index == last_answer:
+            kept.append(message)
+        index += 1
+    return kept
+
+
 def _review_reason(findings):
     """Why unsettled review findings keep a run from completing, or None when there are none."""
     if not findings:
         return None
     return "The checks pass, but a separate review reports problems: " + "; ".join(
         f"{item['where'] or 'unknown place'}: {item['proof'][:300]}".rstrip(".") for item in findings)
+
+
+def _review_failure_reason(exc, findings):
+    reason = "Completion review did not run: " + _safe_error(exc)
+    if findings:
+        reason += "; earlier findings remain unsettled: " + _review_reason(findings)
+    return reason
 
 
 class ConversationLoop:
@@ -421,19 +460,39 @@ class ConversationLoop:
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
                 if reason is None and reviews < review_limit:
                     reviews += 1
-                    found = await self._review_work(run_id, provider, config, agent, findings,
-                                                    assistant_message["content"])
+                    try:
+                        found = await self._review_work(run_id, provider, config, agent, findings,
+                                                        assistant_message["content"])
+                    except Exception as exc:
+                        self._settle_reply(run_id, conversation_id, agent, recorded,
+                                           _review_failure_reason(exc, findings))
+                        return assistant_message["content"]
                     findings = findings if found is None else found
                     if found and reviews < review_limit:
                         # The fix needs its own check, so the harness may verify once more and nudge again.
                         auto_checked, nudges = False, 0
+                        messages = _repair_handoff(messages, skill_responses, visible_ids)
+                        messages.append({"role": "developer", "content": (
+                            "Repair handoff: prior assistant and ordinary tool exchanges were omitted. The original "
+                            "request, project guidance, current checklist and receipts, and retained reference results "
+                            "remain authoritative. Re-read files as needed.")})
+                        instructions = [{"role": item["role"], "content": item.get("content", "")}
+                                        for item in messages if item.get("role") in {"system", "developer"}]
+                        instructions_hash = hashlib.sha256(json.dumps(
+                            instructions, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+                        ).encode("utf-8")).hexdigest()
                         messages.append({"role": "user", "content": (
                             "The checks pass, but a separate review of your changes reported these problems:\n"
-                            + findings_text(found) + "\nCompare each with the files and the requirement. Fix those that "
-                            "are right, and every other place with the same fault, with all edits in one reply where "
-                            "you can. If one is wrong, change nothing for it and say why, quoting the requirement. "
-                            "Then give your complete final answer without running the verification or checking "
-                            "criteria yourself: Horizon runs the check on the final files, and tells you if it fails.")})
+                            + findings_text(found) + "\nBefore editing, independently compare every finding with the "
+                            "requirement and current files; "
+                            "the reviewer's assertion alone is not proof. In your complete final answer, give each finding "
+                            "a Confirmed, Disputed, or Inconclusive disposition with concise evidence. Fix only findings "
+                            "you independently confirm, and every other place with the same fault, in this one repair "
+                            "round. For a disputed finding, state the exact premise the requirement or current code "
+                            "refutes and leave it unchanged. If you cannot establish whether it is right, say Inconclusive; "
+                            "failure to reproduce is not proof it is wrong, and do not edit or waive it. Then give your "
+                            "complete final answer without running the verification or checking criteria yourself: "
+                            "Horizon runs the check on the final files, and tells you if it fails.")})
                         continue
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),
                                    unproven=await self._unproven(run_id, unverified) if reason
@@ -575,7 +634,13 @@ class ConversationLoop:
                     await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
                     reason, unverified = await self._criteria_gap(run_id, policy)
                 if reason is None and reviews < review_limit:
-                    found = await self._review_work(run_id, provider, config, agent, findings, final_message["content"])
+                    try:
+                        found = await self._review_work(run_id, provider, config, agent, findings,
+                                                        final_message["content"])
+                    except Exception as exc:
+                        self._settle_reply(run_id, conversation_id, agent, final_message,
+                                           _review_failure_reason(exc, findings))
+                        return final_message["content"]
                     findings = findings if found is None else found
                 self._settle_reply(run_id, conversation_id, agent, final_message, reason or _review_reason(findings),
                                    unproven=await self._unproven(run_id, unverified) if reason
