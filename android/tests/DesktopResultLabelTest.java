@@ -15,12 +15,13 @@ public final class DesktopResultLabelTest {
         }
         String dualGpu = "NVIDIA GeForce RTX 4070 Laptop GPU / Intel® Iris® Xe Graphics [Tiger Lake-LP GT2 Integrated Graphics]";
         for (String key : List.of("cpu", "gpu")) {
-            for (String label : List.of(dualGpu, "A".repeat(160))) {
+            for (String label : List.of(dualGpu, "Intel UHD Graphics 630; NVIDIA GeForce GTX 1650 Mobile / Max-Q", "A".repeat(160))) {
                 if (!label.equals(DesktopResultLabel.checked(key, label))) throw new AssertionError("Changed " + key + ": " + label);
             }
             rejects(key, "A".repeat(161));
         }
         rejects("app", dualGpu);
+        rejects("app", "Calculator; Clock");
         rejects("actual_display", "A".repeat(81));
         System.out.println("Desktop result label tests passed");
     }

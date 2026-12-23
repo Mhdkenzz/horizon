@@ -19,6 +19,7 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 /** A Slack delivery receipt is not an agent receipt. Only the expected peer can settle its job. */
 final class SlackTaskSession {
     private static final int RESULT_LIMIT = 8192;
+    private static final int QUESTION_LIMIT = 500;
     private static final String TRUNCATED = "\n\n[Result truncated]";
     private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern RESULT_LINK = Pattern.compile(
@@ -84,6 +85,7 @@ final class SlackTaskSession {
                         ArcOrchestrator.Job job) {
         Pattern plainAnswer = populationAnswer(job);
         String resultHeader = "ARC_RESULT " + id;
+        Pattern statusHeader = Pattern.compile("(ARC_(?:RESULT|CLARIFY|BLOCKED|ACCEPTED|RUNNING) " + Pattern.quote(id) + ") ");
         long deadline = clock.getAsLong() + timeoutMs;
         boolean accepted = false;
         boolean running = false;
@@ -118,10 +120,11 @@ final class SlackTaskSession {
                 int newline = text.indexOf('\n');
                 String header = (newline < 0 ? text : text.substring(0, newline)).trim();
                 String body = newline < 0 ? "" : text.substring(newline + 1).trim();
-                // Slack's rich-text fallback can flatten the line break after the result header.
-                if (root.equals(reply.thread) && header.startsWith(resultHeader + " ")) {
-                    header = resultHeader;
-                    body = text.substring(resultHeader.length()).trim();
+                // Slack's rich-text fallback can flatten the line break after a status header.
+                Matcher flattened = statusHeader.matcher(text);
+                if (root.equals(reply.thread) && flattened.lookingAt()) {
+                    header = flattened.group(1);
+                    body = text.substring(header.length()).trim();
                 }
                 if (("ARC_ACCEPTED " + id).equals(header) && !accepted) {
                     accepted = true;
@@ -134,7 +137,7 @@ final class SlackTaskSession {
                 } else if (("ARC_BLOCKED " + id).equals(header)) {
                     return Update.problem(State.BLOCKED, root, "The agent reported that it could not complete the task.", Cause.AGENT_BLOCKED);
                 } else if (("ARC_CLARIFY " + id).equals(header)) {
-                    return Update.clarification(root, "The agent needs more detail. Restate the exact target and desired result.");
+                    return Update.clarification(root, clarification(body));
                 } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
                     if (plainAnswer != null && text.length() <= RESULT_LIMIT
                             && plainAnswer.matcher(text.replace('’', '\'')).find()) {
@@ -163,6 +166,14 @@ final class SlackTaskSession {
                 : replied ? "The agent replied in Slack but did not return a usable result."
                 : "Sent to Slack, but acceptance was not confirmed. Check the thread before retrying.",
                 accepted || replied ? Cause.NO_RESULT : Cause.NO_ACK);
+    }
+
+    private static String clarification(String body) {
+        String question = decodeSlackEntities(body).replaceAll("\\s+", " ").trim();
+        if (question.isEmpty() || question.length() > QUESTION_LIMIT) {
+            return "The agent needs more detail. Restate the exact target and desired result.";
+        }
+        return "The agent needs more detail: " + question;
     }
 
     private static String resultBody(ArcOrchestrator.Job job, String body) {
