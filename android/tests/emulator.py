@@ -136,6 +136,7 @@ sh("input keyevent 82")
 adb("install", "-r", f"{APK}/debug/app-debug.apk", check=True)
 adb("install", "-r", f"{APK}/androidTest/debug/app-debug-androidTest.apk", check=True)
 sh(f"pm grant {PKG} android.permission.RECORD_AUDIO")
+sh(f"pm grant {PKG} android.permission.BLUETOOTH_CONNECT")
 sh(f"pm grant {PKG} android.permission.POST_NOTIFICATIONS")
 
 
