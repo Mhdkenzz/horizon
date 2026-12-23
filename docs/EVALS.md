@@ -38,11 +38,12 @@ horizon skills gate SKILL --suite hard --tags hard --target codex:YOUR_MODEL
 | Graded pass | Attempts whose hidden grade matched, out of attempts that could be graded. |
 | Run completed | Runs that finished with every criterion verified. A run that changed no file never does, and a check that already passed at the start needs the model to confirm each criterion. |
 | False completions | Runs that claimed completion while the hidden grade failed. |
+| Right but not completed | Runs whose hidden grade passed but that did not end as completed: the opposite mistake. |
 | Not graded | Attempts the harness could not grade; never counted against the model. |
 | No tool calls | Runs where the model made no tool call at all, typically a model writing calls as plain text. |
 | Median s, tokens, model turns | Cost per attempt. |
 
-The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model). For `hard` tasks, `failed_checks` names the hidden checks an attempt missed.
+The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model). `reviews` lists how each review of finished work ended (`clean`, `problems` or `skipped`), and `review_tokens` is what they cost. For `hard` tasks, `failed_checks` names the hidden checks an attempt missed.
 
 ## How the suite maps to the roadmap
 
