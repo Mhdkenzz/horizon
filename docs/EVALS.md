@@ -70,9 +70,11 @@ Passing never activates a skill. It waits as a draft until the owner approves it
 | inconclusive, unused | The model never loaded it (or too rarely) on these tasks. | Same. You can still activate it yourself. |
 | inconclusive, outage | The provider failed or timed out, after 3 tries. | Tested again after 6 hours, then at growing intervals. |
 
-Tasks the model does not always pass run first, and the test stops as soon as the skill can no longer pass. Finished tasks are kept in `skill-tests/` beside the database for 30 days, so an interrupted test resumes and later skills reuse the without-skill results for the same model and Horizon version. Because skills share those results, an unlucky without-skill run can flatter several skills; delete the folder to measure again.
+Tasks the model does not always pass run first, and the test stops as soon as the skill can no longer pass. Finished tasks are kept in `skill-tests/` beside the database for 30 days, so an interrupted test resumes and later skills reuse the without-skill results for the same model and the same Horizon Python code (app, web and docs updates don't count as a change). Because skills share those results, an unlucky without-skill run can flatter several skills; delete the folder to measure again.
 
 Tests use the `core` and `hard` suites together when both are installed, so both small and strong models have room to improve. Set `HORIZON_SKILL_TEST_SUITE` to a comma-separated list to change that. Inconclusive skills are tested again when the tasks change. The suites run in full, whatever their tags. `horizon skills gate SKILL --target ...` runs one test with your own settings; it defaults to `--tags easy`, so pass a tag the suite has, such as `--suite hard --tags hard`.
+
+With a Codex model, a test waits before each run while any Codex usage window is at or above `HORIZON_SKILL_TEST_MAX_USAGE` (default 75%), then goes on by itself. If usage cannot be read, the test stops and finished tasks are kept.
 
 ## Core tasks
 

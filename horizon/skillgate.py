@@ -16,12 +16,11 @@ import hashlib
 import json
 import math
 from fractions import Fraction
-from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 from .store import skill_hash
-from .evaluation import _median, _profile, _revision, compare, evaluate, parse_target, select_tasks, validate_suite
+from .evaluation import _median, _profile, compare, evaluate, parse_target, select_tasks, validate_suite
 
 
 def find_skill(store: Any, ident: str) -> dict[str, Any] | None:
@@ -161,11 +160,12 @@ def suite_key(suite: dict[str, Any], target: str, repeat: int) -> str:
     return hashlib.sha256(json.dumps([suite["tasks"], target, repeat], sort_keys=True).encode()).hexdigest()
 
 
-def _version() -> str:
-    try:
-        return metadata.version("horizon-harness")
-    except metadata.PackageNotFoundError:
-        return "unknown"
+def _harness(package: Path = Path(__file__).resolve().parent) -> str:
+    """Identifies the Python code that runs a test. An app, web or docs commit leaves it, and saved results, alone."""
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*.py")):
+        digest.update(json.dumps([path.relative_to(package).as_posix(), path.read_text(encoding="utf-8")]).encode())
+    return digest.hexdigest()
 
 
 class _Measure:
@@ -176,7 +176,7 @@ class _Measure:
         self.suite, self.name, self.repeat, self.jobs = suite, name, repeat, jobs
         self.registry, self.ready = registry, ready
         self.cache = Path(cache_dir) if cache_dir else None
-        self.identity = [_revision() or _version(), name, repeat, profile]
+        self.identity = [_harness(), name, repeat, profile]
         # Enough tasks at once to keep every job busy, and no more, so there are many points to stop at.
         self.size = max(1, math.ceil(jobs / repeat))
 
@@ -219,10 +219,8 @@ class _Measure:
                 break
             if attempt:
                 await asyncio.sleep(INFRA_RETRY_SECONDS)
-            if self.ready:
-                await self.ready()
             report = await evaluate({**self.suite, "tasks": missing}, [self.name], registry=self.registry,
-                                    repeat=self.repeat, jobs=self.jobs,
+                                    repeat=self.repeat, jobs=self.jobs, ready=self.ready,
                                     **({"extra_skills": [skill]} if skill else {}))
             rows = _summary(report, self.name)["by_task"]
             last = attempt == INFRA_TRIES - 1
@@ -251,7 +249,7 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
 
     ``baseline`` is an earlier report (dict or JSON path) for the same target, tasks and repeat, run without
     the candidate; it replaces the without-skill run. ``cache_dir`` keeps finished tasks for later tests.
-    ``ready`` is awaited before each group of tasks, so a caller can hold the test while the machine is busy.
+    ``ready`` is awaited before each attempt, so a caller can hold the test while the machine is busy.
     The decision is written only if the skill's text and status are unchanged since the gate started.
     Returns ``{"decision", "reason", "skill", "gate"}``.
     """

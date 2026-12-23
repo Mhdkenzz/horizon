@@ -8,6 +8,7 @@ file named by HORIZON_MODEL_PROFILES are tried before the built-in ones, so any 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -64,7 +65,9 @@ class ModelProfile:
                 "keep_alive": self.keep_alive, "context_tokens": self.context_tokens,
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
-                "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
+                "instructions": bool(self.instructions),
+                **({"instructions_hash": hashlib.sha256(self.instructions.encode()).hexdigest()[:12]}
+                   if self.instructions else {}), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
 

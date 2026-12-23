@@ -11,6 +11,8 @@ import pytest
 
 from horizon import skillgate, skilltests
 from horizon.cli import main
+from horizon.codex import Codex
+from horizon.providers import ProviderError
 from horizon.skillgate import luck
 from horizon.store import Store, skill_hash, skill_test_passed
 from test_ade import bubblewrap, text, use  # noqa: F401  (fixture)
@@ -356,3 +358,102 @@ def test_a_helpful_skill_passes_a_real_test(tmp_path, bubblewrap, store):  # noq
     assert result["decision"] == "passed", result["reason"]
     assert result["gate"]["with_skill_summary"]["candidate_exposed"] == 3 and result["gate"]["luck"] == 0.05
     assert store.get_skill(ident)["status"] == "draft"
+
+
+# ---- Codex usage limit ----
+
+def usage_reader(*readings):
+    """Returns each reading in turn: percentages, or None for a failed read."""
+    left = list(readings)
+
+    async def read():
+        used = left.pop(0)
+        if used is None:
+            raise ProviderError("Codex request timed out")
+        return [{"used_percent": percent} for percent in used]
+
+    read.left = left
+    return read
+
+
+@pytest.fixture
+def no_waiting(monkeypatch):
+    slept = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(skilltests.asyncio, "sleep", sleep)
+    return slept
+
+
+def test_tests_wait_while_any_usage_window_is_at_the_limit(no_waiting):
+    said, read = [], usage_reader([80, 10], [10, 75], [74.9, 10])
+    asyncio.run(skilltests.wait_for_usage(read, 75, said.append))
+    assert not read.left and no_waiting == [skilltests.USAGE_CHECK_SECONDS] * 2
+    assert said == ["Codex usage is at 80%; waiting until it is below 75%."]
+
+
+def test_unknown_usage_is_never_treated_as_unused(no_waiting):
+    asyncio.run(skilltests.wait_for_usage(usage_reader(None, None, [1]), 75))
+    with pytest.raises(ValueError, match="Could not read Codex usage"):
+        asyncio.run(skilltests.wait_for_usage(usage_reader(None, None, None), 75))
+
+
+def test_a_window_that_stays_full_ends_the_test(no_waiting):
+    async def full():
+        return [{"used_percent": 100}]
+
+    with pytest.raises(ValueError, match="for 6 hours"):
+        asyncio.run(skilltests.wait_for_usage(full, 75, lambda _: None))
+    assert sum(no_waiting) == 6 * 3600
+
+
+@pytest.mark.parametrize("target, limit, checks", [("codex:m", "", True), ("codex:m", "100", False), ("ollama:m", "", False)])
+def test_only_codex_tests_check_usage_and_do_so_before_every_attempt(monkeypatch, store, tmp_path, target, limit, checks):
+    monkeypatch.setenv("HORIZON_SKILL_TEST_MAX_USAGE", limit)
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps(suite_for("ab")))
+    order = []
+
+    async def usage(self):
+        order.append("usage")
+        return [{"used_percent": 5}]
+
+    async def fake(suite, targets, **options):
+        for _ in range(options["repeat"] * len(suite["tasks"])):
+            await options["ready"]()
+            order.append("run")
+        extra = options.get("extra_skills")
+        data = report({task["name"]: 1 if extra else 0 for task in suite["tasks"]}, repeat=options["repeat"],
+                      extra=["x"] if extra else ())
+        data["summary"][0]["provider"], data["summary"][0]["model"] = target.split(":")
+        return data
+
+    monkeypatch.setattr(Codex, "usage", usage)
+    monkeypatch.setattr(skillgate, "evaluate", fake)
+    ident = draft(store)
+    assert asyncio.run(skilltests.run_tests(store, [ident], target=target, suite=str(path), report=lambda _: None)) == 0
+    assert order == (["usage", "run"] if checks else ["run"]) * 12
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "101", "nan", "most"])
+def test_a_bad_usage_limit_is_refused(monkeypatch, value):
+    monkeypatch.setenv("HORIZON_SKILL_TEST_MAX_USAGE", value)
+    with pytest.raises(ValueError, match="HORIZON_SKILL_TEST_MAX_USAGE"):
+        skilltests.max_usage()
+
+
+def test_only_python_changes_discard_saved_results(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1")
+    first = skillgate._harness(tmp_path)
+    (tmp_path / "notes.md").write_text("new")
+    assert skillgate._harness(tmp_path) == first
+    (tmp_path / "a.py").write_text("x = 2")
+    assert skillgate._harness(tmp_path) != first
+
+
+def test_editing_a_models_instructions_discards_saved_results():
+    from horizon.profiles import ModelProfile
+    first, second = (ModelProfile("p", instructions=text_).describe() for text_ in ("a", "b"))
+    assert first != second and "instructions_hash" not in ModelProfile("p").describe()

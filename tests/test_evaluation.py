@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from horizon import evaluation
 from horizon.providers import ProviderRegistry
 from horizon.evaluation import (check_suite, compare, comparison_markdown, evaluate, load_suite, markdown,
                                 parse_target, select_tasks)
@@ -749,6 +750,9 @@ def test_grader_verdict_line_fits_the_output_tail():
     ("Codex app server disconnected", True),
     ("Codex needs a valid ChatGPT sign-in. Reconnect in Providers.", True),
     ("Provider returned HTTP 503", True),
+    ("Provider sent nothing for 300 seconds", True),
+    ("LM Studio first-token deadline exceeded (300s)", True),
+    ("LM Studio stream idle timeout (60s without generation)", True),
     ("Codex returned an empty assistant response", False),
     ("Provider returned HTTP 400", False),
     ("", False),
@@ -764,3 +768,23 @@ def test_an_outage_after_a_passing_grade_counts_in_neither_total():
                 {"status": "failed", "graded": True, "grade_error": "Infrastructure failure: Codex request timed out",
                  "infra_failure": True}])
     assert (row["graded_pass"], row["graded_attempts"], row["pass_rate"], row["infra_failures"]) == (1, 1, 1.0, 1)
+
+
+def test_ready_holds_each_attempt_and_its_error_stops_the_rest(monkeypatch):
+    ran, finished = [], []
+
+    async def attempt(task, *args, **options):
+        ran.append(task["name"])
+        try:
+            await asyncio.sleep(60)
+        finally:
+            finished.append(task["name"])
+
+    async def ready():
+        if ran:
+            raise ValueError("usage unknown")
+
+    monkeypatch.setattr(evaluation, "_attempt", attempt)
+    with pytest.raises(ValueError, match="usage unknown"):
+        asyncio.run(evaluation.evaluate(load_suite(), ["fake:m"], registry=Registry(), jobs=2, ready=ready))
+    assert len(ran) == 1 and finished == ran
