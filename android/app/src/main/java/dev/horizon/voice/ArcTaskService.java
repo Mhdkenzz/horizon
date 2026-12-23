@@ -61,6 +61,10 @@ public final class ArcTaskService extends Service {
     private static volatile List<ArcInbox.Item> current = Collections.emptyList();
     private static final List<ArcInbox.Item> inbox = new CopyOnWriteArrayList<>();
     private static final String INBOX = "inbox_v1";
+    // Whether the database holds the current messages. Until then they stay in the journal, so a crash can't lose them.
+    private static volatile boolean currentSaved;
+    // Who the active turn has messaged, to warn about asking twice if Android kills Arc before the answer.
+    static final String HANDED_OFF = "handed_off";
     // How long Arc waits for the rest of a thought before it starts, and at most while the user is still typing.
     private static final long SETTLE_MS = 700, TYPING_MS = 1500, MAX_SETTLE_MS = 6000;
     private static volatile long typedAt;
@@ -76,6 +80,8 @@ public final class ArcTaskService extends Service {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
+    // The thread waiting for the model, if any. Guarded by cancelled.
+    private Thread thinker;
     // Agent results already saved to this turn. Only the worker thread touches it.
     private final List<ArcDelivery.Shown> delivered = new ArrayList<>();
     // True while the turn asks for latest, current or today's information, whether or not it is graded, so a Boris
@@ -169,7 +175,12 @@ public final class ArcTaskService extends Service {
     }
 
     private static void saveInbox(Context context) {
-        journal(context).edit().putString(INBOX, ArcInbox.join(inbox)).apply();
+        synchronized (inbox) {
+            List<ArcInbox.Item> unsaved = new ArrayList<>();
+            if (!currentSaved) unsaved.addAll(current);
+            unsaved.addAll(inbox);
+            journal(context).edit().putString(INBOX, ArcInbox.join(unsaved)).apply();
+        }
     }
 
     /** @param voiceChat the answer will be heard in a live conversation, so it is phrased for speech */
@@ -180,11 +191,13 @@ public final class ArcTaskService extends Service {
         step = "";
         activeTurn = UUID.randomUUID().toString();
         current = Collections.singletonList(new ArcInbox.Item(prompt, System.currentTimeMillis()));
+        currentSaved = false;
         inbox.clear();
         try {
             context.startForegroundService(new Intent(context, ArcTaskService.class)
                     .putExtra("turn", activeTurn).putExtra("prompt", prompt)
                     .putExtra("voice_chat", voiceChat));
+            saveInbox(context);
             return true;
         } catch (RuntimeException unavailable) {
             active = false;
@@ -222,7 +235,7 @@ public final class ArcTaskService extends Service {
                 if (ending) stopSelf(startId);
                 else if (intent.getData() != null && activeTurn.equals(intent.getData().getSchemeSpecificPart())) {
                     if (CANCEL.equals(intent.getAction())) {
-                        cancelled.set(true);
+                        stopWork();
                         step = STOPPING;
                         changed();
                     }
@@ -262,7 +275,7 @@ public final class ArcTaskService extends Service {
         }
         String turnId = activeTurn;
         boolean interrupted = journal.getBoolean("in_flight", false);
-        journal.edit().putBoolean("in_flight", true).putBoolean("service_failed", false).apply();
+        journal.edit().putBoolean("in_flight", true).putBoolean("service_failed", false).remove(HANDED_OFF).apply();
         worker.execute(() -> {
             if (interrupted) record("HARNESS", Update.problem(State.FAILED, "", "", Cause.INTERRUPTED));
             execute(turnId, voiceChat);
@@ -305,6 +318,30 @@ public final class ArcTaskService extends Service {
 
     private boolean handledLocally(String text) { return ArcDelegationSkills.localOverride(text, loadLessons()) != null; }
 
+    /** Stops the turn, ending a model request in progress instead of waiting for it. */
+    private void stopWork() {
+        synchronized (cancelled) {
+            cancelled.set(true);
+            if (thinker != null) thinker.interrupt();
+        }
+    }
+
+    /** Runs a model request that {@link #stopWork} may interrupt. Agent handoffs watch the flag themselves. */
+    private <T> T thinking(java.util.concurrent.Callable<T> request) throws Exception {
+        synchronized (cancelled) {
+            if (cancelled.get()) throw new InterruptedException();
+            thinker = Thread.currentThread();
+        }
+        try { return request.call(); }
+        finally {
+            synchronized (cancelled) {
+                thinker = null;
+                // The interrupt was for that request only; saving the turn still has to work.
+                if (cancelled.get()) Thread.interrupted();
+            }
+        }
+    }
+
     private void step(String doing) {
         if (!cancelled.get() && !doing.equals(step)) {
             stepAt = SystemClock.elapsedRealtime();
@@ -341,6 +378,8 @@ public final class ArcTaskService extends Service {
             boolean liveLaptop = ArcHarness.liveLaptopRequest(prompt);
             ChatMemoryStore.Turn turn = memory.beginTurn(ArcInbox.texts(messages), privateTurn || liveLaptop ? "arc-private" : "openrouter",
                     System.currentTimeMillis(), turnId);
+            currentSaved = true;
+            saveInbox(this);
             try {
                 if (approval) {
                     reply = repairThread.isEmpty() ? "There's nothing waiting on a yes from you right now."
@@ -397,7 +436,7 @@ public final class ArcTaskService extends Service {
             reply = "I couldn't save that. If it was something on the laptop, check there before asking again.";
             spoken = ArcDelivery.speakable(reply);
         }
-        journal.edit().putBoolean("in_flight", false).apply();
+        journal.edit().putBoolean("in_flight", false).remove(HANDED_OFF).apply();
         String finalReply = spoken;
         boolean finalSaved = saved;
         main.post(() -> {
@@ -464,10 +503,13 @@ public final class ArcTaskService extends Service {
 
             @Override public ArcHarness.Step decide(List<ArcHarness.Result> results) throws Exception {
                 step("");
-                ArcHarness.Step next = planner.decide(results);
+                // An earlier answer that was dropped because the user added something doesn't count.
+                finishedAnswer[0] = false;
+                suggestion = "";
+                ArcHarness.Step next = thinking(() -> planner.decide(results));
                 if (next.answer != null) {
                     suggestion = ArcDelivery.suggestionIn(next.answer);
-                    next = ArcHarness.Step.answer(ArcDelivery.withoutSuggestion(next.answer));
+                    next = ArcHarness.Step.answer(ArcDelivery.withoutOffer(ArcDelivery.withoutSuggestion(next.answer)));
                 }
                 finishedAnswer[0] = next.answer != null && !next.answer.trim().isEmpty();
                 return next;
@@ -518,7 +560,7 @@ public final class ArcTaskService extends Service {
             String before = learning.snapshot();
             if (!outcomes.isEmpty()) step("Reading over what Boris found");
             grades[0] = learning.learn(question, outcomes,
-                    answers -> OpenRouterClient.gradeResearch(key, model, answers), System.currentTimeMillis());
+                    answers -> thinking(() -> OpenRouterClient.gradeResearch(key, model, answers)), System.currentTimeMillis());
             String after = learning.snapshot();
             if (!cancelled.get() && learningTarget.equals(learningBinding(settings)) && !before.equals(after)) {
                 saveObject(LEARNING, learningTarget, after);
@@ -529,7 +571,11 @@ public final class ArcTaskService extends Service {
         boolean uncheckedShown = ArcDelivery.hasUnchecked(delivered);
         rawFallback = !finishedAnswer[0] || cancelled.get();
         answered = !rawFallback;
-        if (!uncheckedShown && !currentResearch && !lookups.isEmpty() && !ArcDelivery.borisShown(delivered)
+        if (cancelled.get() && finishedAnswer[0] && !uncheckedShown
+                && (currentResearch || !lookups.isEmpty() && ArcRoutingLearning.asksForPresentFacts(question))) {
+            // Stopped before the answer passed the check it needs, so it isn't shown or read out.
+            reply = "Okay, I stopped before I could check that answer.";
+        } else if (!uncheckedShown && !currentResearch && !lookups.isEmpty() && !ArcDelivery.borisShown(delivered)
                 && ArcRoutingLearning.asksForPresentFacts(question) && finishedAnswer[0] && !cancelled.get()) {
             // A live-fact question Boris returned nothing for: no unchecked summary, only the gate's message and
             // each step's final status.
@@ -606,6 +652,9 @@ public final class ArcTaskService extends Service {
         Update result;
         try {
             result = delegate(job, update -> {
+                if (update.state == State.SENT) {
+                    journal.edit().putString(HANDED_OFF, job.capability.desktop() ? "Hermes" : "Boris").apply();
+                }
                 if (!update.terminal()) step(job.capability.doing());
             }, cancelled::get);
         } catch (Exception failed) {
@@ -802,6 +851,7 @@ public final class ArcTaskService extends Service {
         List<ArcInbox.Item> batch = ArcInbox.joining(Collections.emptyList(), inbox, this::handledLocally, false);
         // A new ID first, so stopping speech can't close the turn that follows, nor can an old Cancel button.
         activeTurn = UUID.randomUUID().toString();
+        currentSaved = false;
         current = batch;
         speaking = null;
         main.removeCallbacks(speechLimit);
@@ -834,7 +884,7 @@ public final class ArcTaskService extends Service {
     }
 
     @Override public void onTimeout(int startId, int foregroundServiceType) {
-        cancelled.set(true);
+        stopWork();
         end();
     }
 

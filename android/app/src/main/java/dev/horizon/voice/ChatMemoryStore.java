@@ -40,6 +40,9 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
     static final String LOCAL_ROUTE = "arc-local";
     // Role for model-history-only rows: recalled as Arc's reply, never shown in the transcript.
     static final String RECALL_ROLE = "recall";
+    // An agent result whose content the final reply took over: kept, but no longer shown.
+    static final String REPLACED_ROLE = "replaced";
+    private static final String ON_SCREEN = "role NOT IN ('" + RECALL_ROLE + "', '" + REPLACED_ROLE + "')";
     private static final int MAX_SEARCH_TERMS = 10;
 
     private static final Pattern WORD_PATTERN = Pattern.compile("[\\p{L}\\p{N}]{2,}");
@@ -261,13 +264,13 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         // The latest turn is always shown in full: its final reply leaves out results already shown earlier in the
         // turn, so none of them may fall outside the transcript window. The budget applies only to older turns.
         String latestTurn = null;
-        Cursor latest = db.rawQuery("SELECT turn_id FROM messages WHERE role<>'" + RECALL_ROLE + "' ORDER BY _id DESC LIMIT 1", null);
+        Cursor latest = db.rawQuery("SELECT turn_id FROM messages WHERE " + ON_SCREEN + " ORDER BY _id DESC LIMIT 1", null);
         try {
             if (latest.moveToFirst()) latestTurn = latest.getString(0);
         } finally {
             latest.close();
         }
-        return readMessages(db, "SELECT turn_id, role, content, route, created_at FROM messages WHERE role<>'" + RECALL_ROLE + "' "
+        return readMessages(db, "SELECT turn_id, role, content, route, created_at FROM messages WHERE " + ON_SCREEN + " "
                 + "ORDER BY _id DESC LIMIT 80", null, MAX_RECENT_UI_CHARS, latestTurn);
     }
 
@@ -290,16 +293,16 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
     }
 
     /**
-     * Saves a final reply that already says everything the agents' results did, in their place, so the conversation
-     * keeps one answer instead of the same answer twice. Both happen together or not at all.
+     * Saves a final reply that already says what the agents' results did, so the conversation shows one answer instead
+     * of the same answer twice. The results stay in the database but leave the transcript. Both happen or neither.
      */
     synchronized void completeTurnReplacingResults(Turn turn, String visible, String recall, long nowMillis) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            String[] shown = {turn.turnId, LOCAL_ROUTE};
-            db.execSQL("DELETE FROM messages_fts WHERE rowid IN (SELECT _id FROM messages WHERE turn_id=? AND route=?)", shown);
-            db.delete("messages", "turn_id=? AND route=?", shown);
+            ContentValues hidden = new ContentValues();
+            hidden.put("role", REPLACED_ROLE);
+            db.update("messages", hidden, "turn_id=? AND route=?", new String[]{turn.turnId, LOCAL_ROUTE});
             completeTurn(turn, visible, recall, nowMillis);
             db.setTransactionSuccessful();
         } finally {
