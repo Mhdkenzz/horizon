@@ -192,6 +192,8 @@ A passing check completes a run only when it says something about the work. A ru
 
 When every check passes, a fresh model call reviews the diff against each requirement and the files around it. The model gets one chance to fix what the review can prove, or to explain why it is wrong, and a second review decides. A run whose problems are not settled ends incomplete, with its answer kept and the problems listed. This costs one extra model call for clean work and two, plus the fix, otherwise. A review that fails or finds no time is skipped and never fails a run by itself. Local models of 9B and below skip it. Set `"reviews"` in the file named by `HORIZON_MODEL_PROFILES` to change the limit for a model (default 2; 0 turns reviews off), and `"review_seconds"` for the longest one review may take (default 300, 900 for local models).
 
+When several requirements share one check, models of 9B and below must confirm each requirement themselves; a pass alone does not verify them. Set `"confirm_shared_checks"` to `true` or `false` in the same file to change this for a model.
+
 A criterion bound to a check can only be verified by a passing run of that exact command. The run detail and **Tasks** show coverage warnings for criteria no approved command can verify.
 
 ### Verification sandbox

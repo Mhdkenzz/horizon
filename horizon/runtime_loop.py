@@ -450,9 +450,9 @@ class ConversationLoop:
                 messages.append(_rejection_notice(rejected_text))
                 continue
             if not tool_calls:
-                if confirm_shared:
-                    self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 reason, unverified = await self._criteria_gap(run_id, policy)
+                if confirm_shared and (nudges or not unverified):
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if unverified:
                     # Give the model a second chance before the run is failed for unverified criteria.
                     if not auto_checked and isinstance(toolbox, CodingTools):
@@ -498,6 +498,8 @@ class ConversationLoop:
                         unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
                                                for item in unverified if item not in checkable)
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
+                if confirm_shared:  # Said before any nudge, and no nudge was left to send.
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if reason is None and reviews < review_limit:
                     reviews += 1
                     found = await self._review_work(run_id, provider, config, agent, findings,

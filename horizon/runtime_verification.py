@@ -234,12 +234,10 @@ class TaskVerification:
             if all(self.ledger.criterion_command(run_id, item) in baseline["passing"] for item in unverified):
                 return ALREADY_PASSING
             if confirm_shared_checks:
-                receipts: dict[str, int] = {}
-                for item in unverified:
-                    step = latest[item["id"]]
-                    if not item.get("check") and step["input"].get("harness"):
-                        receipts[step["id"]] = receipts.get(step["id"], 0) + 1
-                if any(count > 1 for count in receipts.values()):
+                # Requirements the model has confirmed count too: the last open one is no better proven by the pass.
+                commands = [self.ledger.criterion_command(run_id, item) for item in self.ledger.criteria(run_id)]
+                if any(not item.get("check") and latest[item["id"]]["input"].get("harness")
+                       and commands.count(self.ledger.criterion_command(run_id, item)) > 1 for item in unverified):
                     return SHARED_PASS
             return None
         try:

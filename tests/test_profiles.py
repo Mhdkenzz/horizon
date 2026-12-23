@@ -33,6 +33,14 @@ def test_builtin_profiles_fit_the_kind_of_model():
     assert small.budgets_for("chat") == {"seconds": 900}
 
 
+def test_only_small_models_confirm_shared_checks_unless_overridden(tmp_path):
+    assert resolve_profile("ollama", "qwen3:4b").describe()["confirm_shared_checks"] is True
+    assert resolve_profile("ollama", "qwen3:32b").describe()["confirm_shared_checks"] is False
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "ollama", "confirm_shared_checks": False}]))
+    assert not resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)}).confirm_shared_checks
+
+
 def test_stop_nudges_default_to_two_and_can_be_overridden(tmp_path):
     assert resolve_profile("ollama", "qwen3:4b").stop_nudges == 2
     path = tmp_path / "profiles.json"
@@ -61,6 +69,7 @@ def test_profile_file_overrides_builtin_settings(tmp_path):
     ({"provider": "ollama", "budgets": {"chat": {"tool_calls": 999}}}, "tool_calls"),
     ({"provider": "ollama", "budgets": {"room": {}}}, "budgets"),
     ({"provider": "ollama", "stop_nudges": -1}, "stop_nudges"),
+    ({"provider": "ollama", "confirm_shared_checks": 1}, "confirm_shared_checks"),
 ])
 def test_bad_profile_files_are_rejected(tmp_path, entry, message):
     path = tmp_path / "profiles.json"

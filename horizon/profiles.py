@@ -44,7 +44,7 @@ KNOWN_TOOLS = frozenset({
     "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions", "stop_nudges", "reviews", "review_seconds",
+          "instructions", "stop_nudges", "reviews", "review_seconds", "confirm_shared_checks",
           "idle_timeout", "keep_alive", "tools_allow"}
 MODES = {"chat", "coding"}
 
@@ -78,6 +78,7 @@ class ModelProfile:
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
                 "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
+                "confirm_shared_checks": self.confirm_shared_checks,
                 "review_seconds": self.review_seconds,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
@@ -145,8 +146,9 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: idle_timeout must not be longer than timeout")
     if "first_token_timeout" in entry and "timeout" in entry and entry["first_token_timeout"] > entry["timeout"]:
         raise ValueError(f"{where}: first_token_timeout must not be longer than timeout")
-    if "text_tool_calls" in entry and type(entry["text_tool_calls"]) is not bool:
-        raise ValueError(f"{where}: text_tool_calls must be true or false")
+    for key in ("text_tool_calls", "confirm_shared_checks"):
+        if key in entry and type(entry[key]) is not bool:
+            raise ValueError(f"{where}: {key} must be true or false")
     if "stop_nudges" in entry and (type(entry["stop_nudges"]) is not int or entry["stop_nudges"] < 0):
         raise ValueError(f"{where}: stop_nudges must be a non-negative integer")
     if "reviews" in entry and (type(entry["reviews"]) is not int or not 0 <= entry["reviews"] <= 5):

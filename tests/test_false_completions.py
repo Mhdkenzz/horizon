@@ -146,6 +146,21 @@ def test_small_model_nudge_asks_what_the_already_green_check_covers(session):
     assert "feature is not covered" in detail["run"]["error"]
 
 
+def test_small_model_saying_incomplete_early_is_sent_back_to_finish(session):
+    session.provider.profile = resolve_profile("ollama", "local:4b")
+
+    def respond(turn, messages, tools):
+        if turn == 1:
+            return text("Incomplete: add() has not been edited yet.")
+        if turn == 2:
+            return use("replace_text", **EDIT)
+        return verify_and_link(3)(turn, messages, tools)
+
+    detail = session.run(respond)
+    assert len(nudges(session.provider)) == 1
+    assert detail["run"]["status"] == "completed" and len(session.provider.requests) == 5
+
+
 @pytest.mark.parametrize("tool_calls", [3, 10], ids=["budget-summary", "ordinary-stop"])
 def test_small_model_can_report_incomplete_even_after_linking_a_pass(session, tool_calls):
     session.provider.profile = resolve_profile("ollama", "local:4b")

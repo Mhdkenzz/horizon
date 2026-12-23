@@ -156,6 +156,33 @@ def test_small_model_shared_pass_does_not_auto_verify_multiple_requirements(tmp_
     assert len(provider.requests) == (4 if path == "stop" else 2)
 
 
+def test_small_model_confirming_one_requirement_does_not_sign_off_the_other(tmp_path, repo, bubblewrap):
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("replace_text", path="calc.py", before="a - b", after="a + b")
+        if turn == 2:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 3:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=last_tool(messages)["step_id"],
+                       note="add() adds.")
+        return text("All done.")
+
+    provider = ScriptedProvider(respond)
+    provider.profile = resolve_profile("ollama", "local:4b")
+    detail, _ = run_provider_with_events(tmp_path, repo, provider, criteria=["Addition works", "Subtraction works"])
+    assert [item["status"] for item in detail["criteria"]] == ["verified", "pending"]
+    assert detail["run"]["status"] == "incomplete" and "shared check" in detail["run"]["error"]
+
+
+def test_small_model_saying_incomplete_stands_when_the_check_passes(tmp_path, repo, bubblewrap):
+    provider = ScriptedProvider(lambda turn, *_: use("replace_text", path="calc.py", before="a - b", after="a + b")
+                                if turn == 1 else text("Incomplete: rounding is missing."))
+    provider.profile = resolve_profile("ollama", "local:4b")
+    detail, _ = run_provider_with_events(tmp_path, repo, provider, criteria=["Addition works"])
+    assert detail["run"]["status"] == "incomplete" and "rounding is missing" in detail["run"]["error"]
+    assert len(provider.requests) == 2
+
+
 def test_small_model_can_use_the_shared_receipt_without_rerunning_the_check(tmp_path, repo, bubblewrap):
     def respond(turn, messages, _):
         if turn == 1:
