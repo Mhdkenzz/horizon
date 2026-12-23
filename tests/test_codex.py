@@ -757,12 +757,33 @@ async def test_token_usage_counts_every_update_once():
     session = _queued_session([update(100, 100), update(150, 250), answer, done])
     reply = await asyncio.wait_for(Codex({})._collect(session), 5)
     # Both requests count; the prompt size is the latest request's, for Runtime's chars-per-token estimate.
-    assert reply["usage"] == {"prompt_tokens": 140, "completion_tokens": 20, "total_tokens": 250}
+    assert reply["usage"] == {"prompt_tokens": 140, "completion_tokens": 20, "total_tokens": 250, "requests": 2}
     session.turn_id = "turn-1"
     for message in (update(60, 310), answer, done):
         session.queue.put_nowait(message)
     reply = await asyncio.wait_for(Codex({})._collect(session), 5)
     assert reply["usage"]["total_tokens"] == 60  # Only what this reply spent.
+
+
+def test_cached_tokens_are_reported_per_reply_and_only_when_codex_sends_them():
+    from horizon.codex import _absorb_usage, _take_usage
+
+    def counts(total, cached):
+        return {"inputTokens": total - 10, "cachedInputTokens": cached, "outputTokens": 10, "totalTokens": total}
+
+    session = _queued_session([])
+    _absorb_usage(session, {"last": counts(100, 0), "total": counts(100, 0)})
+    assert _take_usage(session, 90)["cached_tokens"] == 0  # Codex said none, which is not the same as not saying.
+    _absorb_usage(session, {"last": counts(150, 80), "total": counts(250, 80)})
+    _absorb_usage(session, {"last": counts(150, 80), "total": counts(250, 80)})  # A repeat is not a request.
+    _absorb_usage(session, {"last": counts(200, 140), "total": counts(450, 220)})
+    usage = _take_usage(session, 190)
+    assert (usage["total_tokens"], usage["cached_tokens"], usage["requests"]) == (350, 220, 2)
+
+    session = _queued_session([])
+    _absorb_usage(session, {"last": counts(100, 40)})  # Without a running total, the updates are added up.
+    _absorb_usage(session, {"last": counts(120, 90)})
+    assert _take_usage(session, 110)["cached_tokens"] == 130
 
 
 async def test_identical_runs_never_share_a_codex_thread():

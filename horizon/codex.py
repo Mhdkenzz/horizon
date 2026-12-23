@@ -223,6 +223,7 @@ class _Session:
     owner: str | None = None  # The run and agent prefix of the Horizon call ids this thread answers.
     seen: dict = field(default_factory=dict)  # Codex's running token totals for this thread.
     reported: dict = field(default_factory=dict)  # Those totals as of the last reply.
+    requests: int = 0  # Model requests since the last reply.
     resumed: bool = False  # The current turn continued by answering Codex's tool calls.
     used_at: float = field(default_factory=time.monotonic)
     busy: bool = False
@@ -966,6 +967,7 @@ def _context_update(before, after):
 
 
 USAGE_KEYS = ("inputTokens", "outputTokens", "totalTokens")
+CACHED_KEY = "cachedInputTokens"  # Part of inputTokens. Optional: older Codex builds may not send it.
 
 
 def _absorb_usage(session, usage):
@@ -976,11 +978,19 @@ def _absorb_usage(session, usage):
     """
     last = usage.get("last") if isinstance(usage.get("last"), dict) else {}
     total = usage.get("total") if isinstance(usage.get("total"), dict) else None
+    before = session.seen
     if total is not None and all(type(total.get(key)) is int for key in USAGE_KEYS):
         session.seen = {key: total[key] for key in USAGE_KEYS}
+        if type(total.get(CACHED_KEY)) is int:
+            session.seen[CACHED_KEY] = total[CACHED_KEY]
     elif last:
-        session.seen = {key: session.seen.get(key, 0) + (last.get(key) if type(last.get(key)) is int else 0)
+        session.seen = {key: before.get(key, 0) + (last.get(key) if type(last.get(key)) is int else 0)
                         for key in USAGE_KEYS}
+        if type(last.get(CACHED_KEY)) is int:
+            session.seen[CACHED_KEY] = before.get(CACHED_KEY, 0) + last[CACHED_KEY]
+    # An update that repeats the same total is not another request.
+    if session.seen.get("totalTokens", 0) > before.get("totalTokens", 0):
+        session.requests += 1
     source = last or total or {}
     return source.get("inputTokens") if type(source.get("inputTokens")) is int else None
 
@@ -990,12 +1000,17 @@ def _take_usage(session, prompt):
 
     ``prompt_tokens`` is the latest request's input, not a sum, because Runtime learns characters per
     token from it; ``completion_tokens`` and ``total_tokens`` are the deltas the evaluation adds up.
+    ``cached_tokens`` is the part of that total Codex read from its cache, left out when Codex does not say.
+    ``requests`` is how many model requests the reply took: Codex can make several before it answers.
     """
     delta = {key: session.seen.get(key, 0) - session.reported.get(key, 0) for key in USAGE_KEYS}
+    cached = (session.seen[CACHED_KEY] - session.reported.get(CACHED_KEY, 0)) if CACHED_KEY in session.seen else None
+    requests, session.requests = session.requests, 0
     session.reported = dict(session.seen)
     if not session.seen:
         return {}
-    usage = {"completion_tokens": delta["outputTokens"], "total_tokens": delta["totalTokens"]}
+    usage = {"completion_tokens": delta["outputTokens"], "total_tokens": delta["totalTokens"],
+             "cached_tokens": cached, "requests": requests}
     if prompt is not None:
         usage["prompt_tokens"] = prompt
     return _usage(usage)
