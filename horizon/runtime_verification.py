@@ -11,17 +11,20 @@ import subprocess
 from typing import Any
 from uuid import uuid4
 
-from .coding import CodingTools, git, worktree_digest
-from .completion_review import parse_review, review_prompt
+from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
+from .completion_review import _split_diff, parse_review, review_prompt
 from .ledger import ALREADY_PASSING, NOTHING_CHANGED, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
 from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
+from .testcheck import is_test, tested_sources
 
 
 REVIEW_SECONDS = 300  # The longest one review may take.
 MIN_REVIEW_SECONDS = 30  # With less than this left, a run ends on its checks alone.
+MAX_GAP_FILES = 2  # Tested files tried for gaps, those named like the tests first.
+MIN_GAP_SECONDS, MIN_GAP_CALLS = 90, 6  # What must be left to close the gaps, or they are not looked for.
 CONFIRM_WITH = "the step_id for check_criterion is"  # In the note when only the model's confirmation is missing.
 
 
@@ -290,6 +293,48 @@ class TaskVerification:
         self._event(run_id, "completion_review", {"agent": agent, "outcome": "problems" if findings else "clean",
                                                   "findings": findings})
         return findings
+
+
+    async def _test_gaps(self, run_id, conversation_id, agent, toolbox, config) -> str | None:
+        """When the whole change is tests, what to tell their author about faults in the tested files they miss.
+
+        Models rarely call check_tests by themselves. Like a review, it never fails work whose checks passed."""
+        def prepare():
+            if self.ledger.baseline(run_id) is None:
+                return []  # The run may not edit, or its changes cannot be told from earlier ones.
+            task = self.workspaces.task(self.ledger.inputs(run_id)["task_id"])
+            changed = list(_split_diff(self.workspaces.changes(task)))
+            if not changed or not all(is_test(name) for name in changed):
+                return []
+            return tested_sources(toolbox.workspace, [name for name in changed if name.endswith(".py")])[:MAX_GAP_FILES]
+
+        budgets = config.get("run_budget_caps", config["budgets"])
+        try:
+            sources = await asyncio.to_thread(prepare)
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+        missed = []
+        for path in sources:
+            left = config["_deadline"] - asyncio.get_running_loop().time()
+            if (left < FAULT_SECONDS + MIN_GAP_SECONDS
+                    or self._turns.get(run_id, 0) + MIN_GAP_CALLS > min(budgets["model_turns"], config["budgets"]["model_turns"])
+                    or self._tool_uses.get(run_id, 0) + MIN_GAP_CALLS > min(budgets["tool_calls"], config["budgets"]["tool_calls"])):
+                break  # Finding gaps helps only while there is room to close them.
+            activity_id, call_id = f"tool-{uuid4().hex}", f"harness-{uuid4().hex}"
+            self._event(run_id, "tool_started", {"activity_id": activity_id, "agent": agent, "tool_call_id": call_id,
+                                                 "tool": "check_tests", "arguments": {"path": path}, "harness": True})
+            result = await self._tool(run_id, "check_tests", {"path": path}, conversation_id, agent, toolbox, harness=True)
+            self._tool_result_event(run_id, agent, activity_id, call_id, "check_tests", result, _truncate_result(result),
+                                    "failed" if result.get("error") else "done")
+            if result.get("missed"):
+                more = result.get("missed_not_shown", 0)
+                missed.append(f"{path}:\n" + "\n".join(result["missed"]) + (f"\n({more} more not shown)" if more else ""))
+        if not missed:
+            return None
+        return ("The checks pass, but your tests miss things. Each line below is one small fault that Horizon put into a "
+                "copy of the tested file, as it was => with the fault. No test failed for any of them.\n"
+                + "\n\n".join(missed) + "\n\n" + CLOSE_GAPS + " Remove any test of a name or detail the documentation "
+                "does not mention. Then run the verification again and give your complete final answer.")
 
 
     async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:

@@ -26,8 +26,12 @@ MAX_DIFF = 1_000_000
 MAX_FAULTS = 250  # Deliberate faults check_tests tries in one call, a few at a time, for at most this long.
 FAULT_WORKERS = 4
 FAULT_SECONDS = 90
-FAULT_LIMITS = {"memory_mb": 2048}  # A fault can turn a loop into an endless one that eats memory.
+FAULT_MEMORY_MB = (2048, 8192)  # A fault can make a loop endless and eat memory. The larger is for checks that need it.
 MAX_FAULT_LISTING = 2_600  # Characters, so the list reaches the model whole.
+CLOSE_GAPS = (
+    "For each missed fault, find an input where the documentation promises a result that the fault changes, and test "
+    "that. Skip a fault that changes nothing documented: tests must not depend on such details. These faults are "
+    "samples, so test the other documented rules, limits and unusual cases too.")
 
 
 def _local_git_overrides(path):
@@ -752,6 +756,16 @@ def schema(name, description, properties, required):
         "type": "object", "properties": properties, "required": required, "additionalProperties": False}}}
 
 
+def _fault_workers(memory_mb):
+    """How many faulty runs fit in half the memory that is free now, so that they cannot starve the computer."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            free = next(int(line.split()[1]) // 1024 for line in handle if line.startswith("MemAvailable:"))
+    except (OSError, ValueError, StopIteration):
+        return 1
+    return max(1, min(FAULT_WORKERS, free // 2 // memory_mb))
+
+
 async def _run_edit(function, *args):
     """Run a file edit in a worker thread. A thread cannot be cancelled, so the caller never returns before it ends.
 
@@ -803,8 +817,8 @@ class CodingTools(Toolbox):
                                 ["criteria"]))
             tools.append(schema("check_tests", "Find out what your tests miss. Makes small faults in a Python source "
                                 "file, one at a time and never in the real file, runs the approved check on each and "
-                                "lists the faults no test noticed. Use it after writing or changing tests, with the "
-                                "file they test as path. It verifies no criterion.",
+                                "lists the faults no test noticed. Use it after writing or changing tests. path is the "
+                                "source file they test, never a test file. It verifies no criterion.",
                                 {"path": {"type": "string"}, "start_line": {"type": "integer", "minimum": 1}}, ["path"]))
         return tools
 
@@ -830,7 +844,7 @@ class CodingTools(Toolbox):
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}
 
-    async def _sandboxed(self, command, timeout, *, overlay=None, masks=None):
+    async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None):
         """Run an approved check in the sandbox. ``overlay`` (file, workspace path) shows that file in place of the
         workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times."""
         bubblewrap = trusted_executable("bwrap")
@@ -873,7 +887,7 @@ class CodingTools(Toolbox):
             # Bubblewrap reports a command's exit separately from setup and exec failures.
             fd = status_file.fileno()
             argv.extend(["--json-status-fd", str(fd), "--", *command])
-            limits = {**(FAULT_LIMITS if overlay else {}),
+            limits = {**({"memory_mb": memory_mb} if memory_mb else {}),
                       **{name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}}
             # Recheck immediately before process launch. A concurrent host change after this scan
             # remains a TOCTOU risk until Bubblewrap opens each bind source.
@@ -908,10 +922,14 @@ class CodingTools(Toolbox):
         target = self._path(path)
         if target != self.workspace / path or not target.is_file() or target.suffix != ".py":
             return {"error": "path must be a Python file in the workspace: the source file the tests exercise"}
+        if testcheck.is_test(path):
+            sources = await asyncio.to_thread(testcheck.tested_sources, self.workspace, [path])
+            return {"error": "This is a test file. Give the source file it tests"
+                             + (": " + ", ".join(sources[:5]) if sources else "")}
         if not commands:
             return {"error": "No approved check to run"}
         raw = await asyncio.to_thread(self._read_bytes, target)
-        found = await asyncio.to_thread(testcheck.faults, raw, start_line)
+        found = await asyncio.to_thread(testcheck.faults, raw, start_line, MAX_FAULTS)
         if not found:
             return {"error": "Nothing to change in this file from that line on"}
         scratch = self.sandbox.get("workspace") == "scratch"
@@ -920,50 +938,62 @@ class CodingTools(Toolbox):
         deadline = clock() + FAULT_SECONDS
 
         with tempfile.TemporaryDirectory(prefix="horizon-faults-") as directory:
-            async def passes(content, number, seconds):
-                """True if every check passes with this content, False if one notices, None if it could not run."""
+            async def outcome(content, number, seconds, memory_mb):
+                """How the checks end with this content: passed, noticed, slow, or unknown when they could not run."""
                 file = Path(directory) / f"{number}.py"
                 file.write_bytes(content)
                 shutil.copymode(target, file)
                 try:
                     for command in commands:
-                        result = await self._sandboxed(command, seconds, overlay=(file, path), masks=masks)
+                        left = deadline - clock()
+                        if left <= 0:
+                            return "unknown"
+                        result = await self._sandboxed(command, min(seconds, left), overlay=(file, path), masks=masks,
+                                                       memory_mb=memory_mb)
                         if result.get("timed_out"):
-                            return False
+                            return "slow" if seconds <= left else "unknown"
                         if not result.get("command_completed"):
-                            return None
+                            return "unknown"
                         if result["returncode"]:
-                            return False
-                    return True
+                            return "noticed"
+                    return "passed"
                 except (ValueError, OSError):
-                    return None
+                    return "unknown"
                 finally:
                     file.unlink()
 
-            began = clock()
-            if await passes(raw, "original", self.verification_seconds) is not True:
-                return {"error": "The approved check does not pass on the unchanged files yet. Get run_verification "
-                                 "to pass first"}
-            # Enough for a slow run; an endless loop is stopped soon and counts as noticed.
-            seconds = min(self.verification_seconds, 2 + 5 * (clock() - began))
+            for memory_mb in FAULT_MEMORY_MB:
+                began = clock()
+                unchanged = await outcome(raw, "original", self.verification_seconds, memory_mb)
+                took = clock() - began
+                if unchanged == "passed":
+                    break
+            else:
+                return {"error": "The approved check does not pass on the unchanged files here, within "
+                                 f"{FAULT_SECONDS} seconds and {FAULT_MEMORY_MB[-1] // 1024} GB of memory. If "
+                                 "run_verification fails too, fix that first. If it passes, this check is too large for "
+                                 "check_tests: carry on without it"}
+            # Enough for a slow run, while an endless loop is stopped soon.
+            seconds = min(self.verification_seconds, 2 + 5 * took)
             queue = iter(enumerate(found[:MAX_FAULTS]))
             outcomes = {}
 
             async def work():
                 for number, fault in queue:
-                    if clock() > deadline:
+                    if clock() >= deadline:
                         return
                     content = fault.applied(raw)
                     if content is not None:
-                        outcomes[number] = await passes(content, number, seconds)
+                        outcomes[number] = await outcome(content, number, seconds, memory_mb)
 
             async with asyncio.TaskGroup() as group:
-                for _ in range(FAULT_WORKERS):
+                for _ in range(_fault_workers(memory_mb)):
                     group.create_task(work())
-        tried = [number for number, outcome in sorted(outcomes.items()) if outcome is not None]
+        tried = [number for number, ended in sorted(outcomes.items()) if ended != "unknown"]
         if not tried:
-            return {"error": "The faults could not be tried"}
-        missed = [found[number] for number in tried if outcomes[number]]
+            return {"error": "No fault could be tried in time: this check is too slow for check_tests. Carry on without it"}
+        missed = [found[number] for number in tried if outcomes[number] == "passed"]
+        slow = sum(outcomes[number] == "slow" for number in tried)
         listing, used = [], 0
         for fault in missed:
             entry = f"line {fault.line}: {fault.was}  =>  {fault.now}"
@@ -971,17 +1001,18 @@ class CodingTools(Toolbox):
                 break
             listing.append(entry)
             used += len(entry) + 6
-        result = {"path": path, "faults_tried": len(tried), "noticed": len(tried) - len(missed), "missed": listing}
+        result = {"path": path, "faults_tried": len(tried), "noticed": len(tried) - len(missed) - slow, "missed": listing}
+        if slow:
+            result["stopped_as_too_slow"] = slow  # Usually an endless loop, which the check would notice too.
+        # Continue where the list or the trying stopped, but always past the first line, so that a caller gets on.
+        rest = missed[len(listing):] + found[tried[-1] + 1:]
         if len(listing) < len(missed):
             result["missed_not_shown"] = len(missed) - len(listing)
-        rest = found[max(outcomes) + 1:]
-        if rest:
-            result["next_start_line"] = rest[0].line
+        later = [fault.line for fault in rest if fault.line > found[0].line]
+        if later:
+            result["next_start_line"] = min(later)
         if missed:
-            result["next"] = (
-                "For each missed fault, find an input where the documentation promises a result that the fault changes, "
-                "and test that. Skip a fault that changes nothing documented: tests must not depend on such details. "
-                "These faults are samples, so test the other documented rules, limits and unusual cases too.")
+            result["next"] = CLOSE_GAPS
         return result
 
     def _replace(self, path, before, after):

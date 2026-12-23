@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from horizon import coding
+from horizon import coding, testcheck
 from horizon.coding import CodingTools, worktree_digest
-from horizon.testcheck import faults
+from horizon.testcheck import faults, is_test
 from test_ade import bubblewrap, text, use  # noqa: F401
 from test_completion_review import Reviewed, author, run, verdict
 from test_stop_nudge import criterion_of, last_tool
@@ -83,6 +83,55 @@ def test_an_endless_loop_counts_as_noticed_and_does_not_hang(tmp_path, bubblewra
     result = check(folder)
     assert time.monotonic() - began < 15
     assert not any("count -= 1  =>  pass" in item for item in result["missed"]), result
+    assert result["stopped_as_too_slow"] >= 1
+
+
+def test_a_slow_check_stops_at_the_time_limit_and_says_so(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(coding, "FAULT_SECONDS", 1)
+    began = time.monotonic()
+    result = check(project(tmp_path, "import time\ntime.sleep(8)\n"))
+    assert time.monotonic() - began < 6 and "carry on without it" in result["error"]
+
+
+def test_a_check_that_reserves_much_memory_still_works(tmp_path, bubblewrap):  # noqa: F811
+    result = check(project(tmp_path, "import mmap\nmmap.mmap(-1, 3 << 30)\n" + WEAK))
+    assert result.get("missed"), result
+
+
+def test_a_list_too_long_to_show_says_where_to_continue(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(coding, "MAX_FAULT_LISTING", 90)
+    result = check(project(tmp_path, WEAK))
+    assert result["missed_not_shown"] > 0
+    shown = [int(item.split(":")[0][5:]) for item in result["missed"]]
+    assert result["next_start_line"] >= max(shown)
+
+
+def test_one_line_with_too_many_faults_does_not_stop_the_caller(tmp_path, bubblewrap, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(coding, "MAX_FAULTS", 3)
+    source = "TABLE = [1, 2, 3, 4, 5, 6]\nLIMIT = 3\nMORE = 4\n"
+    assert check(project(tmp_path, "import prices\n", source))["next_start_line"] == 2
+
+
+def test_a_change_late_in_a_long_line_is_tried_and_shown():
+    line = "result = " + " + ".join(f"value_{number}" for number in range(20)) + " if total > limit else 0\n"
+    late = [fault for fault in faults(line.encode()) if "total >= limit" in fault.now]
+    assert late and "total > limit" in late[0].was and len(late[0].now) < 130
+    assert all(fault.was != fault.now for fault in faults(line.encode()))
+
+
+def test_old_mac_line_endings_show_one_line():
+    assert ("a = 1", "a = 2") in [(fault.was, fault.now) for fault in faults(b"a = 1\rb = 5\r")]
+
+
+def test_a_large_file_is_searched_only_as_far_as_needed():
+    raw = b"value = 1\n" * 50_000
+    assert len(faults(raw, limit=250)) < 260
+    assert faults(raw, start_line=49_999, limit=250)[0].line == 49_999
+
+
+def test_deep_nesting_has_its_own_error():
+    with pytest.raises(ValueError, match="nested"):
+        faults(b"x = " + b" + ".join([b"1"] * 5_000) + b"\n")
 
 
 @pytest.mark.parametrize("path, tests, message", [
@@ -134,3 +183,74 @@ def test_a_run_can_use_it_but_it_proves_no_criterion(tmp_path, repo, bubblewrap)
     assert seen[0]["faults_tried"] >= 1 and "returncode" not in seen[0], seen
     assert "error" in seen[1]  # Only the approved check on the real files is evidence.
     assert detail["run"]["status"] == "completed"  # Horizon ran that check itself.
+
+
+def new_file(path, *lines):
+    return "\n".join([f"diff --git a/{path} b/{path}", "new file mode 100644", "--- /dev/null", f"+++ b/{path}",
+                      f"@@ -0,0 +1,{len(lines)} @@", *("+" + line for line in lines)]) + "\n"
+
+
+TESTS = new_file("test_calc.py", "import calc", "assert calc.add(2, 3) == 5")
+
+
+@pytest.fixture
+def fixed_repo(repo):  # noqa: F811
+    (repo / "calc.py").write_text("def add(a, b, scale=1):\n    return (a + b) * scale\n", encoding="utf-8")
+    subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fix"], check=True)
+    return repo
+
+
+def gap_messages(provider):
+    return [item["content"] for item in provider.requests[-1]
+            if item["role"] == "user" and "your tests miss things" in item["content"]]
+
+
+def test_horizon_sends_the_gaps_in_new_tests_back_once_before_the_review(tmp_path, fixed_repo, bubblewrap):  # noqa: F811
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("apply_patch", patch=TESTS)
+        if turn == 2:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 3:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=last_tool(messages)["step_id"], note="ok")
+        if turn == 5:
+            assert "(a + b) // scale" in messages[-1]["content"] and "calc.py:" in messages[-1]["content"]
+            return use("replace_text", path="test_calc.py", before="== 5", after="== 5 and calc.add(1, 1, 2) == 4")
+        if turn == 6:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 7:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=last_tool(messages)["step_id"], note="ok")
+        return text(f"Answer {turn}.")
+
+    provider = Reviewed(respond, verdict())
+    detail = run(tmp_path, fixed_repo, provider)
+    own = [step for step in detail["steps"] if step["name"] == "check_tests"]
+    assert len(own) == 1 and own[0]["input"].get("harness"), detail["steps"]
+    assert len(gap_messages(provider)) == 1 and len(provider.reviews) == 1
+    assert detail["run"]["status"] == "completed" and detail["replies"][-1] == "Answer 8."
+
+
+def test_other_work_is_not_tried_for_gaps(tmp_path, repo, bubblewrap):  # noqa: F811
+    provider = Reviewed(author, verdict())
+    detail = run(tmp_path, repo, provider)
+    assert detail["run"]["status"] == "completed" and not gap_messages(provider)
+    assert not any(step["name"] == "check_tests" for step in detail["steps"])
+
+
+def test_a_test_file_is_refused_and_its_source_named(tmp_path, bubblewrap):  # noqa: F811
+    folder = project(tmp_path, WEAK)
+    (folder / "test_prices.py").write_text(WEAK, encoding="utf-8")
+    assert check(folder, path="test_prices.py")["error"].endswith("source file it tests: prices.py")
+
+
+def test_finding_the_files_that_tests_import(tmp_path):
+    for name in ("src/shop/__init__.py", "src/shop/cart.py", "src/shop/tax.py", "tests/helper.py", "util.py"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("", encoding="utf-8")
+    (tmp_path / "tests/test_tax.py").write_text(
+        "import json, util\nfrom shop import cart, tax\nfrom .helper import x\nfrom ... import outside\n", encoding="utf-8")
+    found = testcheck.tested_sources(tmp_path, ["tests/test_tax.py", "tests/missing.py"])
+    assert found[0] == "src/shop/tax.py" and set(found) == {
+        "src/shop/tax.py", "src/shop/cart.py", "src/shop/__init__.py", "util.py"}
+    assert is_test("tests/helper.py") and is_test("a/cart_test.py") and is_test("conftest.py")
+    assert not is_test("latest_prices.py") and not is_test("contest.py")

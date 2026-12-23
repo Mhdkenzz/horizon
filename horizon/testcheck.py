@@ -7,15 +7,58 @@ from __future__ import annotations
 
 import ast
 import copy
-from collections.abc import Iterator
+import os
+from collections.abc import Iterable, Iterator
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-MAX_SHOWN = 110  # Characters of code shown on each side of a fault.
+MAX_SHOWN = 110  # Characters of code shown before and after a fault.
+MAX_FOUND = 5_000  # One statement, such as a long table, can hold more faults than anyone would try.
 
 _COMPARE = {ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt, ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
             ast.In: ast.NotIn, ast.NotIn: ast.In, ast.Is: ast.IsNot, ast.IsNot: ast.Is}
 _ARITHMETIC = {ast.Add: ast.Sub, ast.Sub: ast.Add, ast.Mult: ast.FloorDiv, ast.Div: ast.Mult, ast.FloorDiv: ast.Mult,
                ast.Mod: ast.FloorDiv}
+
+
+def is_test(path: str) -> bool:
+    """Whether a workspace path is a test or a helper of tests, by the usual names."""
+    name = PurePosixPath(path)
+    return (name.name.startswith("test_") or name.stem.endswith("_test") or name.name == "conftest.py"
+            or any(part in ("test", "tests") for part in name.parts[:-1]))
+
+
+def tested_sources(root: Path, tests: Iterable[str]) -> list[str]:
+    """The workspace's own Python files that these test files import, those named like a test first."""
+    found: dict[str, bool] = {}
+    for test in tests:
+        try:
+            tree = ast.parse((root / test).read_bytes())
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            continue
+        folder = PurePosixPath(test).parent
+        bases = [PurePosixPath("."), PurePosixPath("src"), folder]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [(bases, item.name) for item in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                # "from package import module" can name a file too.
+                start = [folder.joinpath(*[".."] * (node.level - 1))] if node.level else bases
+                own = [node.module] if node.module else []
+                modules = [(start, ".".join([*own, item.name])) for item in node.names] + [(start, name) for name in own]
+            else:
+                continue
+            for places, module in modules:
+                for place in places:
+                    stem = place.joinpath(*module.split("."))
+                    options = [os.path.normpath(item) for item in (f"{stem}.py", stem / "__init__.py")]
+                    path = next((item for item in options if not item.startswith("..") and (root / item).is_file()), None)
+                    if path:
+                        if not is_test(path):
+                            named = PurePosixPath(path).stem in PurePosixPath(test).stem
+                            found[path] = found.get(path, False) or named
+                        break
+    return sorted(found, key=lambda path: not found[path])
 
 
 class Fault(NamedTuple):
@@ -69,16 +112,35 @@ def _changes(node: ast.AST) -> Iterator[ast.AST]:
             yield node.func.value  # name.strip() becomes name.
 
 
-def _shown(text: str) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= MAX_SHOWN else text[:MAX_SHOWN - 3] + "..."
+def _shown(was: str, now: str) -> tuple[str, str]:
+    """Both versions of a line, cut to the part around where they differ when it is long."""
+    was, now = " ".join(was.split()), " ".join(now.split())
+    if max(len(was), len(now)) <= MAX_SHOWN:
+        return was, now
+    same = len(os.path.commonprefix([was, now]))
+    start = 0 if same < MAX_SHOWN // 2 else same - MAX_SHOWN // 3
+
+    def cut(text: str) -> str:
+        end = start + MAX_SHOWN
+        return ("..." if start else "") + text[start:end] + ("..." if end < len(text) else "")
+
+    return cut(was), cut(now)
 
 
-def _candidates(tree: ast.Module) -> Iterator[tuple[ast.AST, str]]:
-    """Every node to change and its replacement as source text."""
+def _candidates(tree: ast.Module, start_line: int, limit: int) -> Iterator[tuple[ast.AST, str]]:
+    """Nodes to change and their replacements as source text, statement by statement from ``start_line`` on. Stops at
+    the first statement with a fault after the one that brings them past ``limit``, so a caller knows where to go on."""
     pending: list[ast.AST] = [tree]
+    given = 0
+    enough = None
     while pending:
         node = pending.pop()
+        if getattr(node, "end_lineno", start_line) < start_line:
+            continue
+        if given > MAX_FOUND or enough is not None and given > enough and isinstance(node, ast.stmt):
+            return
+        if given > limit and enough is None and isinstance(node, ast.stmt):
+            enough = given
         if isinstance(node, (ast.JoinedStr, ast.Import, ast.ImportFrom, ast.Raise, ast.Assert)):
             continue  # Wording, imports and which message an error carries are rarely documented.
         if isinstance(node, ast.If) and ast.unparse(node.test).startswith("__name__ =="):
@@ -90,26 +152,31 @@ def _candidates(tree: ast.Module) -> Iterator[tuple[ast.AST, str]]:
             children = []
         elif isinstance(node, ast.AnnAssign):
             children = [node.value] if node.value else []
-        pending.extend(children)
-        for change in _changes(node):
-            yield node, f"({ast.unparse(change)})"
+        pending.extend(reversed(children))
+        found = [(node, f"({ast.unparse(change)})") for change in _changes(node)]
         if isinstance(node, (ast.If, ast.While)) and not isinstance(node.test, ast.Constant):
-            yield node.test, "(False)"  # The guarded case is never handled.
+            found.append((node.test, "(False)"))  # The guarded case is never handled.
         elif isinstance(node, ast.comprehension):
-            for test in node.ifs:
-                yield test, "(True)"
+            found.extend((test, "(True)") for test in node.ifs)
         elif isinstance(node, (ast.Assign, ast.AugAssign, ast.Delete)) or (
                 isinstance(node, ast.Expr) and not isinstance(node.value, (ast.Constant, ast.Yield, ast.YieldFrom))):
-            yield node, "pass"  # The step is forgotten.
+            found.append((node, "pass"))  # The step is forgotten.
+        for target, replacement in found:
+            if target.lineno >= start_line:  # type: ignore[attr-defined]
+                given += 1
+                yield target, replacement
 
 
-def faults(raw: bytes, start_line: int = 1) -> list[Fault]:
-    """The faults to try in a UTF-8 Python file from ``start_line`` on, in line order. ValueError if not Python."""
+def faults(raw: bytes, start_line: int = 1, limit: int = MAX_FOUND) -> list[Fault]:
+    """The faults to try in a UTF-8 Python file from ``start_line`` on, in line order. ``limit`` stops the search soon
+    after that many. ValueError if the file is not Python."""
     try:
-        tree = ast.parse(raw)
         raw.decode("utf-8")
-        candidates = list(_candidates(tree))
-    except (SyntaxError, ValueError, RecursionError) as exc:
+        tree = ast.parse(raw)
+        candidates = list(_candidates(tree, start_line, limit))
+    except RecursionError:
+        raise ValueError("The file has an expression too deeply nested to change") from None
+    except (SyntaxError, ValueError) as exc:
         raise ValueError(f"The file is not valid UTF-8 Python: {exc}") from None
     starts = [0]
     for line in raw.splitlines(keepends=True):
@@ -118,16 +185,13 @@ def faults(raw: bytes, start_line: int = 1) -> list[Fault]:
         starts[0] = 3  # Python counts columns after a byte order mark.
     found = {}
     for node, replacement in candidates:
-        line = node.lineno  # type: ignore[attr-defined]
-        if line < start_line:
-            continue
-        begin = starts[line - 1] + node.col_offset  # type: ignore[attr-defined]
-        end = starts[node.end_lineno - 1] + node.end_col_offset  # type: ignore[attr-defined]
+        first, last = node.lineno, node.end_lineno  # type: ignore[attr-defined]
+        begin = starts[first - 1] + node.col_offset  # type: ignore[attr-defined]
+        end = starts[last - 1] + node.end_col_offset  # type: ignore[attr-defined]
         # The rest of the line is shown too: "0 becomes 1" alone does not say where.
-        before, after = raw[starts[line - 1]:begin].decode("utf-8"), raw[end:].split(b"\n", 1)[0].decode("utf-8")
-        now = replacement if replacement == "pass" else replacement[1:-1]
-        fault = Fault(line, _shown(before + raw[begin:end].decode("utf-8") + after), _shown(before + now + after),
-                      begin, end, replacement.encode("utf-8"))
-        if fault.was != fault.now:
-            found[begin, end, replacement] = fault
-    return sorted(found.values())
+        before, after = raw[starts[first - 1]:begin].decode("utf-8"), raw[end:starts[last]].decode("utf-8")
+        old, new = raw[begin:end].decode("utf-8"), replacement if replacement == "pass" else replacement[1:-1]
+        if old != new:
+            found[begin, end, replacement] = Fault(first, *_shown(before + old + after, before + new + after),
+                                                   begin, end, replacement.encode("utf-8"))
+    return sorted(found.values(), key=lambda fault: (fault.begin, fault.end, fault.replacement))
