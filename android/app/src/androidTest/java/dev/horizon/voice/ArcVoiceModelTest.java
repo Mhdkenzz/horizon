@@ -14,6 +14,18 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Runs the speaking voice on the device, next to the wake word engine, which brings its own ONNX Runtime. */
 public final class ArcVoiceModelTest extends InstrumentationTestCase {
     private static final String REPLY = "Good evening. Your meeting moved to 3:30, so there is time for a coffee first.";
+    private MainActivity activity;
+
+    @Override protected void setUp() throws Exception {
+        super.setUp();
+        // Android 15 gives audio focus only to an app that is on screen or running a foreground service.
+        activity = launchActivity(getInstrumentation().getTargetContext().getPackageName(), MainActivity.class, null);
+    }
+
+    @Override protected void tearDown() throws Exception {
+        activity.finish();
+        super.tearDown();
+    }
 
     public void testVoiceSpeaksWhileTheWakeWordEngineIsLoaded() throws Throwable {
         Context context = getInstrumentation().getTargetContext();
