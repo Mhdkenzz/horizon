@@ -880,11 +880,11 @@
    "remember": [
     {
      "id": "idris",
-     "match": "\\bidris\\b.*\\b(?:4|four)\\b"
+     "match": "\\bidris\\b.*\\b(?:4|four)\\b|\\b(?:4|four)\\b.*\\bidris\\b"
     },
     {
      "id": "lina",
-     "match": "\\blina\\b.*\\b(?:7|seven)\\b"
+     "match": "\\blina\\b.*\\b(?:7|seven)\\b|\\b(?:7|seven)\\b.*\\blina\\b"
     }
    ],
    "never": [],
