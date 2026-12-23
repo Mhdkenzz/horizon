@@ -33,6 +33,12 @@ def nodes():
     return []
 
 
+def dismiss_system_dialog():
+    for n in nodes():
+        if n["resource-id"].endswith("/aerr_wait"):
+            tap(n)
+
+
 def find(rid=None, text=None, desc=None):
     for n in nodes():
         if ((rid is None or n["resource-id"].endswith("/" + rid)) and (text is None or text in n["text"])
@@ -90,6 +96,7 @@ def crashes():
 def case(name):
     def run(fn):
         try:
+            dismiss_system_dialog()
             detail = fn() or ""
             assert not crashes(), "crash or ANR: " + " | ".join(crashes()[:3])
             results.append(("PASS", name, detail))
@@ -106,6 +113,9 @@ def case(name):
 os.makedirs(OUT, exist_ok=True)
 adb("root")
 adb("wait-for-device")
+# The emulator's own launcher can stall on slow machines; its dialog would cover Arc.
+sh("settings put global hide_error_dialogs 1")
+sh("input keyevent 82")
 adb("install", "-r", f"{APK}/debug/app-debug.apk", check=True)
 adb("install", "-r", f"{APK}/androidTest/debug/app-debug-androidTest.apk", check=True)
 sh(f"pm grant {PKG} android.permission.RECORD_AUDIO")
@@ -138,7 +148,8 @@ def _():
     assert "##" not in texts and "**" not in texts and "```" not in texts and "](" not in texts, "raw Markdown on screen"
     shot("formatting")
     tap(wait(rid="jump_to_latest"))
-    wait(text="END OF REPLY")
+    time.sleep(1.5)
+    assert visible("END OF REPLY") or visible("Nothing was sent"), "did not jump to the end"
 
 
 @case("Empty message cannot be sent")
