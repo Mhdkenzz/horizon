@@ -30,11 +30,11 @@ def test_ordinary_facts_still_pass(text):
     assert not looks_unsafe(text)
 
 
-def test_project_items_without_a_repository_are_dropped_and_empty_tokens_are_not_duplicates():
+def test_project_items_without_a_repository_stay_unbound_and_empty_tokens_are_not_duplicates():
     from horizon.memory import is_near_duplicate
     store = AutoStore()
-    assert store_auto_memories(store, [{"text": "Uses Postgres", "kind": "fact", "scope": "project"}]) == []
-    assert not store.memories
+    [unbound] = store_auto_memories(store, [{"text": "Uses Postgres", "kind": "fact", "scope": "project"}])
+    assert (unbound["scope"], unbound.get("repository_id")) == ("project", None)
     [saved] = store_auto_memories(store, [{"text": "Uses Postgres", "kind": "fact", "scope": "project"}],
                                   repository_id="repo-1")
     assert saved["scope"] == "project"
@@ -189,7 +189,8 @@ def test_project_scoped_preference_without_repository_is_stored_at_user_scope():
         {"text": "Prefers tabs over spaces", "kind": "preference", "scope": "project"},
         {"text": "Deploys on Fridays", "kind": "decision", "scope": "project"},
         {"text": "Uses Postgres", "kind": "fact", "scope": "project"}])
-    assert [(m["content"], m["scope"]) for m in saved] == [("Prefers tabs over spaces", "user")]
+    assert [(m["content"], m["scope"]) for m in saved] == [
+        ("Prefers tabs over spaces", "user"), ("Deploys on Fridays", "project"), ("Uses Postgres", "project")]
 
 
 @pytest.mark.parametrize("fine", [
