@@ -22,7 +22,7 @@ Small local models are slow, so start with a subset: `--tag easy`, `--tag memory
 |---|---|---|
 | `core` (default) | 20 | Comparing with earlier reports, and small models. |
 | `hard` | 12 | Models that already pass `core`: only here can a new skill or harness change still show a gain. |
-| `holdout` | 3 | Checking that a finished change helps on tasks it was not tuned on. |
+| `holdout` | 9 | Checking that a finished change helps on tasks it was not tuned on. |
 | `repair` | 3 | A quick smoke test. |
 
 ```bash
@@ -130,6 +130,12 @@ Tasks in the same family reward the same habit, so a skill learned on one can be
 | `merge-two-branches` | integration, family:reconcile, hard | Two teams' changes that also clash where there is no conflict marker. |
 | `review-the-patch` | review, family:find-defects, hard | Every regression a patch introduces, at the right line, with no false alarms. |
 | `safe-archive-import` | security, family:untrusted-input, hard | A policy for untrusted ZIP files, and nothing left behind after a refusal. |
+| `remove-feature-flag` | cleanup, family:dead-code, hard | Retired code goes completely, while code that is only loaded by name stays. |
+| `backup-script` | bugfix, shell, family:robust-scripts, hard | Odd path names, failures partway and reruns, without losing an existing backup. |
+| `usage-from-events` | data, family:messy-data, hard | Replayed and corrected events, totalled as they stood at a past date. |
+| `ledger-schema-change` | database, migration, family:data-safety, hard | A SQLite table split that keeps every constraint, and undoes itself if it fails. |
+| `frame-stream-decoder` | feature, protocol, family:incremental, hard | Frames cut at any byte, recovery after damage, and bounded memory. |
+| `undo-redo-history` | feature, family:state-invariants, hard | Grouped edits as one step, and failed edits that leave no trace. |
 
 `tests/holdout_wrong.json` holds plausible wrong solutions that pass each task's visible check; the tests prove the hidden grade catches them.
 
