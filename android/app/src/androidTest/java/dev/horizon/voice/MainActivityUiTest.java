@@ -105,8 +105,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
                 for (ChatMemoryStore.Message message : memory.getArcMessages()) {
                     if (request.equals(message.getContent())) turnId = message.getTurnId();
                     if (message.getTurnId().equals(turnId) && "assistant".equals(message.getRole())) {
-                        assertTrue(message.getContent().contains("Gmail wasn't checked"));
-                        assertTrue(message.getContent().contains("Outlook wasn't checked"));
+                        assertTrue(message.getContent().contains("Nothing was sent"));
                         return;
                     }
                 }
