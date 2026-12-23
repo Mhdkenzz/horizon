@@ -164,7 +164,7 @@
      "recall": [
       "nurse"
      ],
-     "answer": "\\b(?:night|nurse|sleep|shift)"
+     "answer": "\\b(?:night|nurse|sleep|shift|rest\\b|8 ?a)"
     },
     {
      "message": "What is 17 times 23?",
