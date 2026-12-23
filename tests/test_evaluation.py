@@ -743,6 +743,24 @@ def test_grader_verdict_line_fits_the_output_tail():
     assert cap + 64 < tools.OUTPUT_TAIL_BYTES
 
 
+def test_token_phases_split_work_reviews_and_fixes():
+    from horizon.evaluation import _token_phases
+
+    def step(phase, total, **usage):
+        return {"kind": "model_step", "data": {"phase": phase, "usage": {"total_tokens": total, **usage}}}
+
+    def review(outcome):
+        return {"kind": "completion_review", "data": {"outcome": outcome}}
+
+    events = [step("act", 100, cached_tokens=60), step("act", 200, cached_tokens=150, requests=3),
+              step("review", 30, cached_tokens=0), review("problems"),
+              step("act", 300, cached_tokens=250), step("review", 40), review("clean")]
+    assert _token_phases(events) == {
+        "work": {"tokens": 300, "uncached": 90, "replies": 2, "requests": 4},
+        "review": {"tokens": 70, "uncached": None, "replies": 2, "requests": 2},  # One reply did not say.
+        "fix": {"tokens": 300, "uncached": 50, "replies": 1, "requests": 1}}
+
+
 @pytest.mark.parametrize("message, outage", [
     ("Codex request timed out", True),
     ("Codex usage limit reached. Check your allowance in Providers.", True),
@@ -764,21 +782,3 @@ def test_an_outage_after_a_passing_grade_counts_in_neither_total():
                 {"status": "failed", "graded": True, "grade_error": "Infrastructure failure: Codex request timed out",
                  "infra_failure": True}])
     assert (row["graded_pass"], row["graded_attempts"], row["pass_rate"], row["infra_failures"]) == (1, 1, 1.0, 1)
-
-
-def test_token_phases_split_work_reviews_and_fixes():
-    from horizon.evaluation import _token_phases
-
-    def step(phase, total, **usage):
-        return {"kind": "model_step", "data": {"phase": phase, "usage": {"total_tokens": total, **usage}}}
-
-    def review(outcome):
-        return {"kind": "completion_review", "data": {"outcome": outcome}}
-
-    events = [step("act", 100, cached_tokens=60), step("act", 200, cached_tokens=150, requests=3),
-              step("review", 30, cached_tokens=0), review("problems"),
-              step("act", 300, cached_tokens=250), step("review", 40), review("clean")]
-    assert _token_phases(events) == {
-        "work": {"tokens": 300, "uncached": 90, "replies": 2, "requests": 4},
-        "review": {"tokens": 70, "uncached": None, "replies": 2, "requests": 2},  # One reply did not say.
-        "fix": {"tokens": 300, "uncached": 50, "replies": 1, "requests": 1}}
