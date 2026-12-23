@@ -702,6 +702,8 @@ def test_codex_thread_reuse_requires_conversation_agent_and_instruction_identity
 
     assert provider._resume(history, [], "model", binding, _instructions_hash(system))[0] is session
     session.busy = False
+    assert provider._resume(history, [], "model", binding,
+                            _instructions_hash(system + "\nrepair handoff"))[0] is None
     assert provider._resume(history, [], "model", ("conversation-2", "reviewer", "reviewer"),
                             _instructions_hash(system))[0] is None
     assert provider._resume(history, [], "model", ("conversation-1", "other-agent", "other-agent"),
@@ -770,7 +772,7 @@ async def test_reply_without_tools_tells_codex_not_to_try_its_own(monkeypatch):
 
     from horizon.codex import Codex
 
-    sent = {}
+    starts = []
 
     class Server:
         closed = True
@@ -782,7 +784,8 @@ async def test_reply_without_tools_tells_codex_not_to_try_its_own(monkeypatch):
             pass
 
         async def request(self, method, params=None):
-            sent[method] = params
+            if method == "thread/start":
+                starts.append(params)
             return {"thread": {"id": "t"}, "turn": {"id": "turn-1"}}
 
     async def collect(session):
@@ -790,9 +793,45 @@ async def test_reply_without_tools_tells_codex_not_to_try_its_own(monkeypatch):
 
     codex = Codex({})
     monkeypatch.setattr(codex, "_collect", collect)
-    await codex._single_turn(Server(), [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "x"}], "m")
-    instructions = sent["thread/start"]["developerInstructions"]
+    history = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "read"},
+               {"role": "assistant", "content": "", "tool_calls": [
+                   {"id": "call-1", "function": {"name": "read_file", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "call-1", "content": "file contents"},
+               {"role": "user", "content": "answer from that"}]
+    await codex._single_turn(Server(), history, "m")
+    instructions = starts[-1]["developerInstructions"]
     assert instructions.startswith("Be brief.") and "No tools are available" in instructions
+
+
+async def test_toolless_json_reply_without_tool_history_gets_no_extra_note(monkeypatch):
+    import asyncio
+
+    from horizon.codex import Codex
+
+    starts = []
+
+    class Server:
+        closed = True
+
+        def subscribe(self, thread_id):
+            return asyncio.Queue()
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def request(self, method, params=None):
+            if method == "thread/start":
+                starts.append(params)
+            return {"thread": {"id": "t"}, "turn": {"id": "turn-1"}}
+
+    async def collect(session):
+        return {"content": '{"problems": []}', "usage": {}}
+
+    codex = Codex({})
+    monkeypatch.setattr(codex, "_collect", collect)
+    await codex._single_turn(Server(), [{"role": "system", "content": "Return only JSON."},
+                                        {"role": "user", "content": "review"}], "m")
+    assert starts[0]["developerInstructions"] == "Return only JSON."
 
 
 def test_cached_tokens_are_reported_per_reply_and_only_when_codex_sends_them():
@@ -814,6 +853,22 @@ def test_cached_tokens_are_reported_per_reply_and_only_when_codex_sends_them():
     _absorb_usage(session, {"last": counts(100, 40)})  # Without a running total, the updates are added up.
     _absorb_usage(session, {"last": counts(120, 90)})
     assert _take_usage(session, 110)["cached_tokens"] == 130
+
+    session = _queued_session([])
+    total_without_cache = {key: value for key, value in counts(100, 0).items() if key != "cachedInputTokens"}
+    _absorb_usage(session, {"last": counts(100, 40), "total": total_without_cache})
+    assert _take_usage(session, 90)["cached_tokens"] == 40
+
+
+def test_usage_drops_impossible_cached_token_counts():
+    from horizon.providers import _usage
+
+    assert "cached_tokens" not in _usage({"prompt_tokens": 100, "completion_tokens": 10,
+                                          "total_tokens": 110, "cached_tokens": 120})
+    assert "cached_tokens" not in _usage({"cached_tokens": 1})
+    # Codex reports cached tokens over all requests in a reply, while prompt_tokens is only the last request.
+    assert _usage({"prompt_tokens": 90, "completion_tokens": 10,
+                   "total_tokens": 200, "cached_tokens": 100})["cached_tokens"] == 100
 
 
 async def test_identical_runs_never_share_a_codex_thread():

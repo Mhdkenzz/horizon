@@ -776,6 +776,9 @@ def _usage(data: Any) -> dict[str, int]:
             usage["cached_tokens"] = cached
     if "total_tokens" not in usage and {"prompt_tokens", "completion_tokens"} <= usage.keys():
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    cache_bound = usage.get("total_tokens", usage.get("prompt_tokens"))
+    if "cached_tokens" in usage and (cache_bound is None or usage["cached_tokens"] > cache_bound):
+        usage.pop("cached_tokens")
     return usage
 
 
