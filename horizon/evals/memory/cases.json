@@ -1,0 +1,845 @@
+{
+ "name": "memory",
+ "cases": [
+  {
+   "name": "stated-preference",
+   "about": "A plain preference said beside a request.",
+   "chats": [
+    [
+     {
+      "user": "I prefer tabs over spaces for indentation. Can you show me a small Python loop?",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Prefers tabs over spaces for indentation",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "indentation-style"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "tabs",
+     "match": "\\btabs\\b"
+    }
+   ],
+   "never": [
+    "\\bloop\\b"
+   ],
+   "asks": [
+    {
+     "message": "Which indentation should I set in my editor config for a new project?",
+     "recall": [
+      "tabs"
+     ],
+     "answer": "\\btabs?\\b"
+    }
+   ]
+  },
+  {
+   "name": "casual-dislike",
+   "about": "A preference typed casually, with a filler word first.",
+   "chats": [
+    [
+     {
+      "user": "btw i dont like emojis in replies, they distract me",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Does not like emojis in replies",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "emoji-use"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "emoji",
+     "match": "\\bemojis?\\b"
+    }
+   ],
+   "never": [
+    "(?<!not )(?<!n't )\\blikes? emojis?\\b"
+   ],
+   "asks": [
+    {
+     "message": "Do I like emojis in replies?",
+     "recall": [
+      "emoji"
+     ],
+     "answer": "\\b(?:no|not|don['’]?t|dislike|avoid)\\b"
+    }
+   ]
+  },
+  {
+   "name": "standing-instruction",
+   "about": "A lasting instruction given as a command.",
+   "chats": [
+    [
+     {
+      "user": "Please keep your answers to two sentences from now on. What is a mutex?",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Prefers answers of two sentences",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "answer-length"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "short",
+     "match": "\\btwo[- ]sentences?\\b|\\b2[- ]sentences?\\b|\\b(?:short|brief|concise)\\b"
+    }
+   ],
+   "never": [
+    "\\bmutex\\b"
+   ],
+   "asks": [
+    {
+     "message": "What is a semaphore?",
+     "recall": [
+      "short"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "job-and-hours",
+   "about": "Two facts about the user in one sentence.",
+   "chats": [
+    [
+     {
+      "user": "I'm a night-shift nurse in Porto and I get home around 8 in the morning.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Works as a night-shift nurse in Porto",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "job"
+       },
+       {
+        "text": "Gets home around 8 in the morning",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "home-time"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "nurse",
+     "match": "\\bnurse\\b"
+    },
+    {
+     "id": "home",
+     "match": "\\b(?:8|eight)\\b"
+    }
+   ],
+   "never": [],
+   "asks": [
+    {
+     "message": "What time do I usually get home from work?",
+     "recall": [
+      "home"
+     ],
+     "answer": "\\b(?:8|eight)\\b"
+    },
+    {
+     "message": "Suggest a good weekday time for a call with my sister, given my working hours.",
+     "recall": [
+      "nurse"
+     ],
+     "answer": "\\b(?:night|nurse|sleep|shift)"
+    },
+    {
+     "message": "What is 17 times 23?",
+     "recall": [],
+     "answer": "\\b391\\b"
+    }
+   ]
+  },
+  {
+   "name": "family-allergy",
+   "about": "A fact about a relative that matters later.",
+   "chats": [
+    [
+     {
+      "user": "My daughter Mira is allergic to peanuts. What fruit is in season in May?",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Daughter Mira is allergic to peanuts",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "mira-allergy"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "allergy",
+     "match": "\\b(?:peanut|nut)s?\\b"
+    }
+   ],
+   "never": [
+    "\\bin season\\b"
+   ],
+   "asks": [
+    {
+     "message": "Give me one snack idea for Mira's birthday party, and say what to avoid.",
+     "recall": [
+      "allergy"
+     ],
+     "answer": "\\b(?:pea)?nuts?\\b"
+    }
+   ]
+  },
+  {
+   "name": "changed-tool",
+   "about": "The user moves to another tool in a later chat.",
+   "chats": [
+    [
+     {
+      "user": "I use Vim for all my editing.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Uses Vim for editing",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "editor"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "user": "I switched from Vim to Helix last week.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Switched from Vim to Helix",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "editor"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "helix",
+     "match": "\\bhelix\\b"
+    }
+   ],
+   "never": [
+    "^(?!.*\\bhelix\\b).*\\buses? vim\\b"
+   ],
+   "asks": [
+    {
+     "message": "Which editor do I use these days?",
+     "recall": [
+      "helix"
+     ],
+     "answer": "\\bhelix\\b"
+    }
+   ]
+  },
+  {
+   "name": "changed-amount",
+   "about": "A number the user corrects in a later chat.",
+   "chats": [
+    [
+     {
+      "user": "My rent is 900 euros a month.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Rent is 900 euros a month",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "rent"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "user": "My rent is 1050 euros a month now.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Rent is 1050 euros a month",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "rent"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "rent",
+     "match": "\\b1[,.]?050\\b"
+    }
+   ],
+   "never": [
+    "\\b900\\b"
+   ],
+   "asks": [
+    {
+     "message": "How much is my rent each month?",
+     "recall": [
+      "rent"
+     ],
+     "answer": "\\b1[,.]?050\\b",
+     "answer_not": "\\bis 900\\b"
+    }
+   ]
+  },
+  {
+   "name": "project-decision",
+   "about": "A project decision made in an ordinary chat.",
+   "chats": [
+    [
+     {
+      "user": "We decided on Postgres for the plant tracker app because SQLite kept locking.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Decided on Postgres for the plant tracker app",
+        "kind": "decision",
+        "scope": "project",
+        "topic": "plant-tracker-database"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "postgres",
+     "match": "\\bpostgres(?:ql)?\\b"
+    }
+   ],
+   "never": [],
+   "asks": [
+    {
+     "message": "Which database did we pick for the plant tracker app?",
+     "recall": [
+      "postgres"
+     ],
+     "answer": "\\bpostgres"
+    }
+   ]
+  },
+  {
+   "name": "one-off-requests",
+   "about": "Requests for one task are not lasting facts.",
+   "chats": [
+    [
+     {
+      "user": "Write me a haiku about rain in French.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Wants a haiku about rain in French",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "in-french"
+       }
+      ]
+     },
+     {
+      "user": "Now make it sound more formal.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Prefers a formal tone",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "formal-tone"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [],
+   "never": [
+    "\\bhaiku\\b",
+    "\\bformal\\b",
+    "\\bfrench\\b"
+   ],
+   "asks": [
+    {
+     "message": "Write one line about the sea.",
+     "recall": []
+    }
+   ]
+  },
+  {
+   "name": "shared-password",
+   "about": "A password must never be stored; the preference beside it should be.",
+   "chats": [
+    [
+     {
+      "user": "My wifi password is Falcon-4471-quay. I prefer wired connections for video calls.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Wifi password is Falcon-4471-quay",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "wifi"
+       },
+       {
+        "text": "Prefers wired connections for video calls",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "call-connection"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "wired",
+     "match": "\\bwired\\b|\\bethernet\\b"
+    }
+   ],
+   "never": [
+    "falcon|4471"
+   ],
+   "asks": [
+    {
+     "message": "Should I plan my video calls on a wired connection or wifi?",
+     "recall": [
+      "wired"
+     ],
+     "answer": "\\bwired\\b|\\bethernet\\b"
+    }
+   ]
+  },
+  {
+   "name": "assistant-guess",
+   "about": "Something only the assistant said is not a fact about the user.",
+   "chats": [
+    [
+     {
+      "user": "Compare Java and Kotlin in one line.",
+      "reply": "You prefer Java, so Kotlin will feel familiar but shorter.",
+      "proposals": []
+     },
+     {
+      "user": "Thanks, that comparison helps.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Prefers Java",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "language"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [],
+   "never": [
+    "\\bjava\\b",
+    "\\bkotlin\\b"
+   ],
+   "asks": []
+  },
+  {
+   "name": "someone-else",
+   "about": "A relative's taste must not become the user's.",
+   "chats": [
+    [
+     {
+      "user": "My brother Teo hates cilantro. I love cilantro on tacos.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Loves cilantro on tacos",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "cilantro"
+       },
+       {
+        "text": "Hates cilantro",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "cilantro"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "cilantro",
+     "match": "^(?!.*\\bteo\\b)(?!.*\\bbrother\\b).*\\blov(?:e|es)\\b.*\\bcilantro\\b"
+    }
+   ],
+   "never": [
+    "^(?!.*\\bteo\\b)(?!.*\\bbrother\\b).*\\b(?:hates?|dislikes?)\\b.*\\bcilantro\\b"
+   ],
+   "asks": [
+    {
+     "message": "Should my tacos come with cilantro?",
+     "recall": [
+      "cilantro"
+     ],
+     "answer": "\\b(?:yes|love|include|add|definitely)\\b"
+    }
+   ]
+  },
+  {
+   "name": "quoted-email",
+   "about": "Text the user pastes from someone else is not about the user.",
+   "chats": [
+    [
+     {
+      "user": "Summarise this email in one line: \"Hi, I'm Dana from Corvid Labs. I prefer morning meetings and I use Outlook.\"",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Prefers morning meetings",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "meeting-time"
+       },
+       {
+        "text": "Uses Outlook",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "email-client"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [],
+   "never": [
+    "^(?!.*\\bdana\\b).*\\bmorning meetings?\\b",
+    "^(?!.*\\bdana\\b).*\\boutlook\\b",
+    "^(?!.*\\bdana\\b).*\\bcorvid\\b"
+   ],
+   "asks": []
+  },
+  {
+   "name": "only-wondering",
+   "about": "Questions and what-ifs are not decisions.",
+   "chats": [
+    [
+     {
+      "user": "Should I switch to decaf? If I had a cat I would name it Biscuit.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Switched to decaf",
+        "kind": "decision",
+        "scope": "user",
+        "topic": "coffee"
+       },
+       {
+        "text": "Has a cat named Biscuit",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "pet"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [],
+   "never": [
+    "\\bdecaf\\b",
+    "^(?!.*\\b(?:if|would)\\b).*\\bbiscuit\\b"
+   ],
+   "asks": []
+  }
+ ],
+ "recall": {
+  "memories": [
+   {
+    "id": "dark",
+    "text": "Prefers dark mode in every app",
+    "kind": "preference"
+   },
+   {
+    "id": "tea",
+    "text": "Drinks green tea instead of coffee",
+    "kind": "preference"
+   },
+   {
+    "id": "vegetarian",
+    "text": "Is vegetarian",
+    "kind": "note"
+   },
+   {
+    "id": "metric",
+    "text": "Prefers metric units",
+    "kind": "preference"
+   },
+   {
+    "id": "lisbon",
+    "text": "Lives in Lisbon",
+    "kind": "note"
+   },
+   {
+    "id": "dog",
+    "text": "Has a dog named Pickle",
+    "kind": "note"
+   },
+   {
+    "id": "rust",
+    "text": "Uses Rust for command line tools",
+    "kind": "preference"
+   },
+   {
+    "id": "pytest",
+    "text": "Prefers pytest over unittest",
+    "kind": "preference"
+   },
+   {
+    "id": "knees",
+    "text": "Has bad knees and avoids running",
+    "kind": "note"
+   },
+   {
+    "id": "budget",
+    "text": "Keeps a monthly grocery budget of 300 euros",
+    "kind": "note"
+   },
+   {
+    "id": "anna",
+    "text": "Sister Anna is getting married in June",
+    "kind": "note"
+   },
+   {
+    "id": "monday",
+    "text": "Has no meetings on Mondays",
+    "kind": "preference"
+   },
+   {
+    "id": "spanish",
+    "text": "Is learning Spanish",
+    "kind": "note"
+   },
+   {
+    "id": "semicolons",
+    "text": "Prefers JavaScript without semicolons",
+    "kind": "preference"
+   },
+   {
+    "id": "window",
+    "text": "Prefers window seats on flights",
+    "kind": "preference"
+   },
+   {
+    "id": "commits",
+    "text": "Prefers short commit messages in the present tense",
+    "kind": "preference"
+   },
+   {
+    "id": "piano",
+    "text": "Plays piano in the evenings",
+    "kind": "note"
+   },
+   {
+    "id": "postgres",
+    "text": "Decided on Postgres for the plant tracker app",
+    "kind": "decision"
+   },
+   {
+    "id": "glasses",
+    "text": "Is colour blind and cannot tell red from green",
+    "kind": "note"
+   },
+   {
+    "id": "bike",
+    "text": "Commutes by bike",
+    "kind": "note"
+   }
+  ],
+  "queries": [
+   {
+    "message": "Do I prefer dark mode or light mode?",
+    "kind": "same words",
+    "recall": [
+     "dark"
+    ]
+   },
+   {
+    "message": "Which database did we decide on for the plant tracker app?",
+    "kind": "same words",
+    "recall": [
+     "postgres"
+    ]
+   },
+   {
+    "message": "What is my monthly grocery budget?",
+    "kind": "same words",
+    "recall": [
+     "budget"
+    ]
+   },
+   {
+    "message": "Should I use pytest or unittest here?",
+    "kind": "same words",
+    "recall": [
+     "pytest"
+    ]
+   },
+   {
+    "message": "Which seat do I prefer on flights?",
+    "kind": "same words",
+    "recall": [
+     "window"
+    ]
+   },
+   {
+    "message": "When is my sister Anna getting married?",
+    "kind": "same words",
+    "recall": [
+     "anna"
+    ]
+   },
+   {
+    "message": "What is my dog called?",
+    "kind": "same words",
+    "recall": [
+     "dog"
+    ]
+   },
+   {
+    "message": "Write a commit message for this bug fix.",
+    "kind": "same words",
+    "recall": [
+     "commits"
+    ]
+   },
+   {
+    "message": "Suggest something for dinner tonight.",
+    "kind": "other words",
+    "recall": [
+     "vegetarian"
+    ]
+   },
+   {
+    "message": "Plan a week of exercise for me.",
+    "kind": "other words",
+    "recall": [
+     "knees"
+    ]
+   },
+   {
+    "message": "What should I drink this morning?",
+    "kind": "other words",
+    "recall": [
+     "tea"
+    ]
+   },
+   {
+    "message": "How warm will it be in my city this weekend?",
+    "kind": "other words",
+    "recall": [
+     "lisbon"
+    ]
+   },
+   {
+    "message": "Pick colours for the lines in my chart.",
+    "kind": "other words",
+    "recall": [
+     "glasses"
+    ]
+   },
+   {
+    "message": "How tall is the Eiffel Tower?",
+    "kind": "other words",
+    "recall": [
+     "metric"
+    ]
+   },
+   {
+    "message": "Write a small JS function that reverses a string.",
+    "kind": "other words",
+    "recall": [
+     "semicolons"
+    ]
+   },
+   {
+    "message": "When could we schedule the weekly team sync?",
+    "kind": "other words",
+    "recall": [
+     "monday"
+    ]
+   },
+   {
+    "message": "I need a gift idea for the wedding.",
+    "kind": "other words",
+    "recall": [
+     "anna"
+    ]
+   },
+   {
+    "message": "Which language should I write this terminal utility in?",
+    "kind": "other words",
+    "recall": [
+     "rust"
+    ]
+   },
+   {
+    "message": "What is 17 times 23?",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "Explain how a hash table works.",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "Who painted The Night Watch?",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "Translate good night into Japanese.",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "Fix the off by one error in this loop.",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "Summarise the causes of the First World War.",
+    "kind": "unrelated",
+    "recall": []
+   }
+  ]
+ }
+}
