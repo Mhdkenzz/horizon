@@ -390,6 +390,16 @@ def _content_roots(text: str) -> set[str]:
             if (root := _root(part)) not in _GENERIC_VERBS}
 
 
+def _rests_on(text: str, claim: set[str], clause: str) -> bool:
+    """Every content word of the claim is in the clause. One rephrasing verb may be new when three others
+    match ("answers limited to two sentences"); a new name, number or thing may not."""
+    missing = claim - _content_roots(clause)
+    if not missing:
+        return True
+    verbs = {_root(word) for word in re.findall(r"\b([a-z]+(?:ed|ing)|built|made) (?:to|with|by|on|in)\b", text)}
+    return len(missing) == 1 and missing <= verbs and len(claim) >= 4
+
+
 def _only_numbers_differ(text: str, other: str) -> bool:
     """"Rent is 900 euros" and "Rent is 1050 euros now": the same statement with a new amount."""
     mine, theirs = (" ".join(w for w in _claim_frame(t).split() if w not in {"now", "currently"}) for t in (text, other))
@@ -485,7 +495,7 @@ def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...
             if _contradicts(text, {"content": clause, "key": key}, key):
                 return False, False  # A more recent user assertion rules out older evidence.
             shared = _stems(text) & _stems(clause)
-            if (not terms <= _content_roots(clause) or _opposes_value(text, clause)
+            if (not _rests_on(text, terms, clause) or _opposes_value(text, clause)
                     or _negated_near(text, shared) != _negated_near(clause, shared)):
                 continue
             if (not short_values <= set(_norm(clause).split())

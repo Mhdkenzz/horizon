@@ -24,7 +24,11 @@ def store(tmp_path):
 
 
 @pytest.mark.parametrize("text,said", [
-    # The first four are how GPT 6 Luna worded them.
+    # The first six are how GPT 6 Luna worded them.
+    ("Prefers answers limited to two sentences.",
+     "Please keep your answers to two sentences from now on. What is a mutex?"),
+    ("The recipe app is being built with Flutter, not React Native.",
+     "For the recipe app we're going with Flutter, not React Native."),
     ("Dislikes emojis in replies because they're distracting.", "btw i dont like emojis in replies, they distract me"),
     ("Has a son named Idris, who is 4 years old.", "My son Idris is 4 years old."),
     ("Doesn't like emojis in replies; finds them distracting.", "btw i dont like emojis in replies, they distract me"),
@@ -42,6 +46,8 @@ def test_everyday_wording_is_accepted(store, text, said):
 @pytest.mark.parametrize("text,said", [
     ("Likes emojis in replies", "btw i dont like emojis in replies"),
     ("Prefers Alpine Linux", "I like Linux."),
+    ("Uses Emacs for all Python editing work", "I use Vim for all my Python editing work."),
+    ("Prefers short detailed answers in plain English", "I prefer short answers in plain English."),
     ("Hates cilantro", "My brother Teo hates cilantro. I love cilantro on tacos."),
     ("Prefers morning meetings", 'Summarise this: "Hi, I\'m Dana from Corvid Labs. I prefer morning meetings."'),
     ("If I had a cat, I would name it Biscuit.", "Should I switch to decaf? If I had a cat I would name it Biscuit."),
