@@ -74,6 +74,20 @@ public final class SlackTaskSessionTest {
         check(flattened.state == State.COMPLETED && decodedAnswer.equals(flattened.detail),
                 "Accept Slack's flattened result only with the exact task ID and a nonempty body");
 
+        for (String separator : List.of("\n", " ")) {
+            ticks.set(0);
+            Update question = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
+                    () -> fullRead(reply(PEER, ROOT, "ARC_CLARIFY " + ID + "0" + separator + "Wrong task"),
+                            reply(PEER, ROOT, "ARC_CLARIFY " + ID + separator + "Which library, Foo &amp; Bar?")),
+                    body -> { throw new AssertionError("A question is not a result"); }, update -> {}, () -> false);
+            check(question.needsClarification && question.detail.endsWith("Which library, Foo & Bar?") && ticks.get() == 0,
+                    "Show the agent's question at once, even when Slack flattens its header line");
+            Update blocked = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
+                    () -> fullRead(reply(PEER, ROOT, "ARC_BLOCKED " + ID + separator + "No access")),
+                    body -> { throw new AssertionError("A blocker is not a result"); }, update -> {}, () -> false);
+            check(blocked.cause == Cause.AGENT_BLOCKED && ticks.get() == 0, "Recognize a blocker with text after its header");
+        }
+
         Update stopped = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
                 () -> { throw new AssertionError(); }, body -> { throw new AssertionError(); }, update -> { }, () -> true);
         check(stopped.state == State.CANCELLED && stopped.detail.contains("may still"), "Stop waiting is not remote cancellation");
