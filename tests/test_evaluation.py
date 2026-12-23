@@ -761,6 +761,13 @@ def test_token_phases_split_work_reviews_and_fixes():
         "fix": {"tokens": 300, "uncached": 50, "replies": 1, "requests": 1}}
 
 
+def test_token_phases_default_to_one_request_when_usage_is_missing():
+    from horizon.evaluation import _token_phases
+
+    events = [{"kind": "model_step", "data": {"phase": "act", "usage": {}}}]
+    assert _token_phases(events)["work"] == {"tokens": 0, "uncached": None, "replies": 1, "requests": 1}
+
+
 @pytest.mark.parametrize("message, outage", [
     ("Codex request timed out", True),
     ("Codex usage limit reached. Check your allowance in Providers.", True),

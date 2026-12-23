@@ -807,7 +807,10 @@ class Codex:
     async def _single_turn(self, server, messages, model):
         """One self-contained turn for a final answer without tools."""
         instructions = _system(messages)
-        thread_id = (await server.request("thread/start", self._thread_params(instructions + NO_TOOLS_NOTE, model)))["thread"]["id"]
+        had_tools = any(item.get("role") == "tool" or item.get("tool_calls") for item in messages)
+        thread_id = (await server.request(
+            "thread/start", self._thread_params(instructions + (NO_TOOLS_NOTE if had_tools else ""), model)
+        ))["thread"]["id"]
         session = _Session(thread_id, model, "", server.subscribe(thread_id), instructions, server=server)
         try:
             history = [item for item in messages if item["role"] != "system"]
@@ -986,6 +989,8 @@ def _absorb_usage(session, usage):
         session.seen = {key: total[key] for key in USAGE_KEYS}
         if type(total.get(CACHED_KEY)) is int:
             session.seen[CACHED_KEY] = total[CACHED_KEY]
+        elif type(last.get(CACHED_KEY)) is int:
+            session.seen[CACHED_KEY] = before.get(CACHED_KEY, 0) + last[CACHED_KEY]
     elif last:
         session.seen = {key: before.get(key, 0) + (last.get(key) if type(last.get(key)) is int else 0)
                         for key in USAGE_KEYS}
