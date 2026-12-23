@@ -108,8 +108,14 @@ def crashes():
     return [line for line in log.splitlines() if PKG in line]
 
 
+# The chat has its own run on claude/arc-chat-emulator.
+VOICE = {"Automated on-device tests", "Voice chat opens and closes", "Voice saved its greeting", "Wake word on, off and fast taps"}
+
+
 def case(name):
     def run(fn):
+        if name not in VOICE:
+            return
         try:
             dismiss_system_dialog()
             detail = fn() or ""
@@ -136,6 +142,7 @@ sh("input keyevent 82")
 adb("install", "-r", f"{APK}/debug/app-debug.apk", check=True)
 adb("install", "-r", f"{APK}/androidTest/debug/app-debug-androidTest.apk", check=True)
 sh(f"pm grant {PKG} android.permission.RECORD_AUDIO")
+sh(f"pm grant {PKG} android.permission.BLUETOOTH_CONNECT")
 sh(f"pm grant {PKG} android.permission.POST_NOTIFICATIONS")
 
 
@@ -366,7 +373,7 @@ def _():
 
 with open(f"{OUT}/logcat.txt", "w") as f:
     f.write("\n".join(line for line in adb("logcat", "-d").splitlines()
-                      if re.search(r"AndroidRuntime|WakeWord|ArcVoice|ArcTask|dev\.horizon", line)))
+                      if re.search(r"AndroidRuntime|TestRunner|WakeWord|ArcVoice|ArcTask|dev\.horizon", line)))
 with open(f"{OUT}/report.md", "w") as f:
     f.write("\n".join(f"- {s}: {n}. {d}" for s, n, d in results) + "\n")
 sys.exit(any(s == "FAIL" for s, _, _ in results))
