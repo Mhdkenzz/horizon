@@ -155,10 +155,8 @@ def _():
     sh(f"am force-stop {PKG}")
     launch()
     wait(text="END OF REPLY")
-    for _ in range(12):
-        sh("input swipe 500 700 500 1700 250")
-        if visible("Sample heading"):
-            break
+    for _ in range(14):
+        sh("input swipe 500 700 500 1700 150")
     time.sleep(1)
     texts = "\n".join(n["text"] for n in nodes())
     assert "Sample heading" in texts, "could not scroll to the top"
