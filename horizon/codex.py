@@ -698,6 +698,8 @@ class Codex:
                     + json.dumps(messages, ensure_ascii=False))
         else:
             text = "New Horizon messages since your last reply:\n" + json.dumps(messages, ensure_ascii=False)
+        if update:  # Without an end mark, the model can answer the context instead of the message after it.
+            update += "\n\n[End of Horizon context. It needs no reply: answer the message that follows.]"
         items = ([{"type": "text", "text": update}] if update else []) + [{"type": "text", "text": text}]
         session.turn_id = (await server.request("turn/start", {"threadId": session.thread_id, "input": items}))["turn"]["id"]
 

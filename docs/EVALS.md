@@ -76,6 +76,31 @@ Tests use the `core` and `hard` suites together when both are installed, so both
 
 With a Codex model, a test waits before each run while any Codex usage window is at or above `HORIZON_SKILL_TEST_MAX_USAGE` (default 75%), then goes on by itself. If usage cannot be read, the test stops and finished tasks are kept.
 
+## Testing automatic memory
+
+`horizon eval memory` scores [automatic memory](../README.md#automatic-memory): what it saves from a chat, and whether a later chat finds it. All chats and people in it are made up, and it never opens your own memories.
+
+```bash
+horizon eval memory --target codex:YOUR_MODEL --output memory.json
+horizon eval memory --no-model
+```
+
+With `--target`, the chat replies are scripted and the model does two jobs: extracting facts after each message, and answering questions in a new chat. `--no-model` makes no chat-model calls. It feeds Horizon the proposals written in each case, good and bad, to score only Horizon's own checks. Those proposals are hand-written, so a real model may word a fact in a way that passes or fails differently.
+
+| Measure | Meaning |
+|---|---|
+| Facts saved | Facts a case says to remember that are in memory after its chats. |
+| Missed by the model | The model never proposed the fact. |
+| Proposed, but refused by Horizon | The model proposed it, and one of Horizon's checks dropped it. |
+| Wrong memories saved | Outdated facts, someone else's facts, one-off requests, guesses or secrets. |
+| Other memories saved | Neither expected nor forbidden. Read these yourself. |
+| Facts found when asked in a new chat | The search put the fact in front of the model. |
+| Right answers in a new chat | The reply matches the case's pattern. |
+
+"Search alone" looks up a fixed list of saved memories, with questions that share words with the memory, questions that don't, and unrelated questions. It uses embeddings when Ollama serves `nomic-embed-text`, as the server does, and the report says which kind of search ran and warns when embeddings failed part of the way. A timeout or outage is listed as a problem and makes the command exit with 1. Low scores do not.
+
+The cases are in `horizon/evals/memory/cases.json`. The patterns are matched against text, so read the details before trusting a small difference.
+
 ## Core tasks
 
 | Task | Tags | Prompt |
