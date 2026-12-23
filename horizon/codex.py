@@ -42,6 +42,9 @@ TOOL_NOTE = ("\nHorizon runs the workspace tools you call and returns their outp
              f"{TOOL_PREFIX}<name>: where these instructions name a tool such as apply_patch, call "
              f"{TOOL_PREFIX}apply_patch. Codex's own built-in tools and its read-only sandbox do not apply; "
              "make every edit, including new files, through Horizon's tools.")
+# Without this, a transcript full of tool calls leads Codex to try its built-in tools, resending everything each time.
+NO_TOOLS_NOTE = ("\nNo tools are available for this reply: neither the ones in the transcript nor Codex's built-in ones, "
+                 "such as exec. Call none, and answer from the text you were given.")
 CODEX_CONFIG = (
     'model_provider="openai"',
     'forced_login_method="chatgpt"',
@@ -804,7 +807,7 @@ class Codex:
     async def _single_turn(self, server, messages, model):
         """One self-contained turn for a final answer without tools."""
         instructions = _system(messages)
-        thread_id = (await server.request("thread/start", self._thread_params(instructions, model)))["thread"]["id"]
+        thread_id = (await server.request("thread/start", self._thread_params(instructions + NO_TOOLS_NOTE, model)))["thread"]["id"]
         session = _Session(thread_id, model, "", server.subscribe(thread_id), instructions, server=server)
         try:
             history = [item for item in messages if item["role"] != "system"]

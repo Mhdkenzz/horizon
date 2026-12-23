@@ -765,6 +765,36 @@ async def test_token_usage_counts_every_update_once():
     assert reply["usage"]["total_tokens"] == 60  # Only what this reply spent.
 
 
+async def test_reply_without_tools_tells_codex_not_to_try_its_own(monkeypatch):
+    import asyncio
+
+    from horizon.codex import Codex
+
+    sent = {}
+
+    class Server:
+        closed = True
+
+        def subscribe(self, thread_id):
+            return asyncio.Queue()
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def request(self, method, params=None):
+            sent[method] = params
+            return {"thread": {"id": "t"}, "turn": {"id": "turn-1"}}
+
+    async def collect(session):
+        return {"content": "Done", "usage": {}}
+
+    codex = Codex({})
+    monkeypatch.setattr(codex, "_collect", collect)
+    await codex._single_turn(Server(), [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "x"}], "m")
+    instructions = sent["thread/start"]["developerInstructions"]
+    assert instructions.startswith("Be brief.") and "No tools are available" in instructions
+
+
 def test_cached_tokens_are_reported_per_reply_and_only_when_codex_sends_them():
     from horizon.codex import _absorb_usage, _take_usage
 

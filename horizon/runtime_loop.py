@@ -430,9 +430,10 @@ class ConversationLoop:
                         messages.append({"role": "user", "content": (
                             "The checks pass, but a separate review of your changes reported these problems:\n"
                             + findings_text(found) + "\nCompare each with the files and the requirement. Fix those that "
-                            "are right, and every other place with the same fault, then run the verification again. If "
-                            "one is wrong, change nothing for it and say why, quoting the requirement. Then give your "
-                            "complete final answer.")})
+                            "are right, and every other place with the same fault, with all edits in one reply where "
+                            "you can. If one is wrong, change nothing for it and say why, quoting the requirement. "
+                            "Then give your complete final answer without running the verification or checking "
+                            "criteria yourself: Horizon runs the check on the final files, and tells you if it fails.")})
                         continue
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),
                                    unproven=await self._unproven(run_id, unverified) if reason
