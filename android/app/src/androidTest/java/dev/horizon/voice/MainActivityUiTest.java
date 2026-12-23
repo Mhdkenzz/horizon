@@ -13,6 +13,10 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
 
     @Override protected void setUp() throws Exception {
         super.setUp();
+        // A request left over from the test before would take this one's messages.
+        for (long until = SystemClock.elapsedRealtime() + 30_000; ArcTaskService.isActive(); SystemClock.sleep(50)) {
+            assertTrue("The last request never ended", SystemClock.elapsedRealtime() < until);
+        }
         Intent intent = new Intent(getInstrumentation().getTargetContext(), MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         activity = (MainActivity) getInstrumentation().startActivitySync(intent);
@@ -91,11 +95,17 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
     public void testMessagesSentWhileBusyAreAllAnswered() {
         // Answered on the device, so no credentials or network.
         String first = "show arc failures", second = "Check my email " + SystemClock.elapsedRealtimeNanos();
+        // Checked off the main thread, where a failed assertion would crash Arc.
+        boolean[] accepted = new boolean[2];
+        int[] waiting = new int[1];
         getInstrumentation().runOnMainSync(() -> {
-            assertTrue(ArcTaskService.submit(activity, first));
-            assertTrue(ArcTaskService.submit(activity, second));
-            assertEquals(2, ArcTaskService.pending().size());
+            accepted[0] = ArcTaskService.submit(activity, first);
+            accepted[1] = ArcTaskService.submit(activity, second);
+            waiting[0] = ArcTaskService.pending().size();
         });
+        assertTrue(accepted[0]);
+        assertTrue(accepted[1]);
+        assertEquals(2, waiting[0]);
         try (ChatMemoryStore memory = new ChatMemoryStore(activity)) {
             long until = SystemClock.elapsedRealtime() + 30_000;
             while (SystemClock.elapsedRealtime() < until) {

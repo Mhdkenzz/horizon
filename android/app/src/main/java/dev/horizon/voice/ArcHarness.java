@@ -74,7 +74,8 @@ final class ArcHarness {
     private static final Pattern QUERY_EDGES = Pattern.compile("^" + WORD_BREAK + "|(?<=[\\p{L}\\p{N}+#%])[^\\p{L}\\p{N}+#%]+$");
     private static final Pattern POSSESSIVE = Pattern.compile("['’]s$");
     private static final Pattern LAPTOP = Pattern.compile("(?i)\\b(?:laptop|desktop|computer)\\b");
-    private static final Pattern LIVE_STATUS = Pattern.compile("(?i)\\b(?:running|online|awake|powered on|temperature|temps?|overheat\\w*|hot|thermal|health)\\b");
+    private static final Pattern LIVE_STATUS = Pattern.compile("(?i)\\b(?:running|online|awake|powered on|temperature|temps?|overheat\\w*|hot|thermal|health"
+            + "|(?:my|the) (?:laptop|desktop|computer)(?:['’]s| is)? (?:doing )?(?:ok|okay|fine|alright))\\b");
     private static final Pattern REPAIR_YES = Pattern.compile("(?i)^(?:(?:yes|yeah|yep|sure)(?:[,.]? (?:please|(?:please )?(?:ask|tell) hermes(?: to fix it)?|go ahead))?|(?:please )?(?:ask|tell) hermes to fix it)[.!]?$");
 
     // Messages sent in a row are joined by line breaks, which must not split "my appointments".
@@ -266,7 +267,7 @@ final class ArcHarness {
     }
 
     private static String cancelled(List<Result> results) {
-        return withResults(results, "Okay, I stopped. Anything I'd already handed off may still be running.");
+        return withResults(results, "Okay, I stopped.");
     }
 
     private static String withResults(List<Result> results, String message) {

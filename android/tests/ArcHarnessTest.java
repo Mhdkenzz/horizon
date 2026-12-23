@@ -188,6 +188,8 @@ public final class ArcHarnessTest {
                 history -> ArcHarness.Step.answer("Based on the saved specs, yes."),
                 (tool, input) -> { throw new AssertionError("No delegation needed"); }, () -> false);
         check(answer.contains("saved specs"), "Arc can answer without delegation");
+        check(ArcHarness.liveLaptopRequest("ask Hermes if my laptop is ok") && ArcHarness.liveLaptopRequest("is my laptop doing okay")
+                && !ArcHarness.liveLaptopRequest("which laptop is ok for games"), "Asking whether the laptop is ok is a health check");
         check(ArcHarness.liveLaptopRequest("Is my laptop running right now? Is it overheating?")
                 && !ArcHarness.liveLaptopRequest("Can my laptop run a model?"), "Separate live observations from stable specs");
     }

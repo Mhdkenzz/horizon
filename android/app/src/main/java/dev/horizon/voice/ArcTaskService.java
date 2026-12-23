@@ -236,6 +236,8 @@ public final class ArcTaskService extends Service {
                 else if (intent.getData() != null && activeTurn.equals(intent.getData().getSchemeSpecificPart())) {
                     if (CANCEL.equals(intent.getAction())) {
                         stopWork();
+                        // Someone who pressed Stop doesn't want to hear about it.
+                        hushed = true;
                         step = STOPPING;
                         changed();
                     }

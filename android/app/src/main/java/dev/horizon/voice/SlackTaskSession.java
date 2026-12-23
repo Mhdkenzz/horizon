@@ -250,7 +250,7 @@ final class SlackTaskSession {
     }
 
     private static Update cancelled(String root) {
-        return new Update(State.CANCELLED, root, "Arc stopped waiting. The agent may still be working in Slack.");
+        return new Update(State.CANCELLED, root, "The agent may still be working on it in Slack.");
     }
 
     static Update unreadable(String root) {

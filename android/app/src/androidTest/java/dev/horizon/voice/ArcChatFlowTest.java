@@ -93,11 +93,17 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
             return message(text);
         });
         assertNotNull("On screen before the tap has finished", bubble);
-        float highest = 0;
+        // Positions as drawn, since the bubble rides on the list, which moves too.
+        int lowest = 0, at = 0;
         for (long until = SystemClock.elapsedRealtime() + 1_500; SystemClock.elapsedRealtime() < until; SystemClock.sleep(8)) {
-            highest = Math.max(highest, onMain(bubble::getTranslationY));
+            at = onMain(() -> {
+                int[] place = new int[2];
+                bubble.getLocationOnScreen(place);
+                return place[1];
+            });
+            lowest = Math.max(lowest, at);
         }
-        assertTrue("Rises from the composer, moved " + highest, highest > 20);
+        assertTrue("Rises from the composer, moved " + (lowest - at), lowest - at > 20);
         assertEquals("Lands", 0f, onMain(bubble::getTranslationY), .5f);
         assertSame("Saving it keeps the same bubble", bubble, onMain(() -> message(text)));
     }

@@ -241,13 +241,15 @@ final class ArcDelivery {
     /** Drops a closing "Let me know if you need anything else", which models add even when asked not to. */
     static String withoutOffer(String answer) { return OFFER.matcher(answer).replaceFirst(""); }
 
-    private static final Pattern SUGGESTION = Pattern.compile("\\n\\s*>>\\s*([^\\n]*)\\s*$");
+    private static final Pattern SUGGESTION = Pattern.compile("(?:\\n\\s*|(?<=[.!?)])\\s+)>>\\s*([^\\n]*)\\s*$");
 
     /** The follow-up the planner put on the last line, or empty. Tapping it sends it, so only short plain words count. */
     static String suggestionIn(String answer) {
         Matcher line = SUGGESTION.matcher(answer);
         if (!line.find()) return "";
         String text = line.group(1).trim().replaceAll("^[\"“]|[\"”]$", "");
+        // Models sometimes put their own question to the user here.
+        if (text.matches("(?i).*\\byou(?:r|'re|’re)?\\b.*") && !text.matches("(?i)(?:can|could|will|would) you\\b.*")) return "";
         return text.matches("[\\p{L}\\p{N}][\\p{L}\\p{N} ,.'’?!-]{1,39}") && !ArcHarness.privateRequest(text) ? text : "";
     }
 
