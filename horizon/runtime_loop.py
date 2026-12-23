@@ -130,6 +130,12 @@ def _check_groups(ledger, run_id, unverified):
     return list(groups.values())
 
 
+# Only the opening words count: later on, "incomplete" may describe what the model found and fixed.
+_SAID_INCOMPLETE = re.compile(
+    r"[\s*_#]*(?:(?:the|this) (?:work|task|run|change) is )?(?:still )?(?:incomplete|not (?:yet )?(?:complete|done|finished))"
+    r"[\s*_]*[:.;,][\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
+
+
 def _review_reason(findings):
     """Why unsettled review findings keep a run from completing, or None when there are none."""
     if not findings:
@@ -167,7 +173,7 @@ class ConversationLoop:
 
     def _respect_incomplete_reply(self, run_id, conversation_id, agent, message):
         # An explicit stop with work remaining must not become a successful run just because the checks pass.
-        said = re.match(r"[\s*_#]*incomplete[\s*_]*:[\s*_]*(.*)", message["content"], re.IGNORECASE | re.DOTALL)
+        said = _SAID_INCOMPLETE.match(message["content"])
         if said:
             self._publish_message(run_id, conversation_id, agent, message)
             raise IncompleteRun(said.group(1).strip()[:300] or "The model reported that the task is incomplete")
