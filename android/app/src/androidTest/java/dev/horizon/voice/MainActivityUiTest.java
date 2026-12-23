@@ -13,6 +13,10 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
 
     @Override protected void setUp() throws Exception {
         super.setUp();
+        // A request left over from the test before would take this one's messages.
+        for (long until = SystemClock.elapsedRealtime() + 30_000; ArcTaskService.isActive(); SystemClock.sleep(50)) {
+            assertTrue("The last request never ended", SystemClock.elapsedRealtime() < until);
+        }
         Intent intent = new Intent(getInstrumentation().getTargetContext(), MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         activity = (MainActivity) getInstrumentation().startActivitySync(intent);

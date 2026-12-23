@@ -224,7 +224,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 28) titleView.setAccessibilityHeading(true);
         titleView.setPadding(dp(16), dp(5), dp(16), dp(5));
         titleView.setBackground(outlined(ui.surfaceContainer, 22, ui.outline));
-        identity.addView(titleView);
+        identity.addView(titleView, new LinearLayout.LayoutParams(-2, -2));
         header.addView(identity, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         settingsButton = iconButton("Settings", R.drawable.ic_arc_menu, ui.onSurface);
         settingsButton.setId(R.id.setup_toggle);
@@ -1397,7 +1397,7 @@ public final class MainActivity extends Activity {
                 float rise = conversationScroll.getHeight() - onScreen(sent) - Math.min(sent.getHeight(), dp(96)) / 2f;
                 sent.setPivotX(sent.getWidth());
                 sent.setPivotY(0f);
-                sent.setTranslationY(Math.max(0f, rise));
+                sent.setTranslationY(rise);
                 ArcMotion.y(sent).spec(ArcMotion.SEND).to(0f);
                 sent.setScaleX(.9f);
                 sent.setScaleY(.9f);
