@@ -754,11 +754,12 @@ def test_token_phases_split_work_reviews_and_fixes():
 
     events = [step("act", 100, cached_tokens=60), step("act", 200, cached_tokens=150, requests=3),
               step("review", 30, cached_tokens=0), review("problems"),
-              step("act", 300, cached_tokens=250), step("review", 40), review("clean")]
+              step("act", 300, cached_tokens=250), step("act", 0, cached_tokens=0, requests=0),
+              step("review", 40), review("clean")]
     assert _token_phases(events) == {
         "work": {"tokens": 300, "uncached": 90, "replies": 2, "requests": 4},
         "review": {"tokens": 70, "uncached": None, "replies": 2, "requests": 2},  # One reply did not say.
-        "fix": {"tokens": 300, "uncached": 50, "replies": 1, "requests": 1}}
+        "fix": {"tokens": 300, "uncached": 50, "replies": 2, "requests": 1}}
 
 
 def test_token_phases_default_to_one_request_when_usage_is_missing():

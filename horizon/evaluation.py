@@ -633,6 +633,7 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
 def _token_phases(events) -> dict[str, dict[str, int | None]]:
     """What a run spent on the work, on reviews of it, and on fixing what they found.
 
+    A reply can hold calls from a request already counted, so ``requests`` can be lower than ``replies``.
     ``uncached`` leaves out input the provider read from its cache, which costs far less than new input. It is None
     when any reply in the phase did not say how much was cached."""
     phases = {name: {"tokens": 0, "uncached": 0, "replies": 0, "requests": 0} for name in ("work", "review", "fix")}
@@ -647,7 +648,7 @@ def _token_phases(events) -> dict[str, dict[str, int | None]]:
         total, cached = int(usage.get("total_tokens") or 0), usage.get("cached_tokens")
         phase["tokens"] += total
         phase["replies"] += 1
-        phase["requests"] += int(usage.get("requests") or 1)
+        phase["requests"] += int(usage.get("requests", 1))
         phase["uncached"] = None if cached is None or phase["uncached"] is None else phase["uncached"] + total - cached
     return phases
 

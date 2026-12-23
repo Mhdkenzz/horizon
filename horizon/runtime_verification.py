@@ -56,6 +56,15 @@ def _fallback_criteria(goal):
                               if part.strip()))[:6]
 
 
+def _verification_detail(result):
+    """The end of what a failed check printed: both streams, since either can hold the actual error."""
+    if not isinstance(result, dict):
+        return ""
+    streams = [str(result.get(f"{name}_tail") or result.get(name) or "").strip() for name in ("stdout", "stderr")]
+    shown = [item for item in streams if item] or [str(result.get("error") or "")]
+    return "\n".join(item[-600 // len(shown):] for item in shown)
+
+
 class TaskVerification:
     """Runtime component; shares run state through the lifecycle facade."""
 
@@ -325,9 +334,7 @@ class TaskVerification:
         self._tool_result_event(run_id, agent, activity_id, call_id, "run_verification", result,
                                 _truncate_result(result), "done" if passed else "failed")
         if not passed:
-            detail = ""
-            if isinstance(result, dict):
-                detail = str(result.get("stdout") or result.get("stderr") or result.get("error") or "")[-600:]
+            detail = _verification_detail(result)
             return ("The harness ran the verification check for " + ", ".join(ids) +
                     " and it failed" + (": " + detail if detail else "") + ".")
         refusals = {}
