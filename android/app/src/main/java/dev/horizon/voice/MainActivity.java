@@ -39,6 +39,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
 import android.view.Window;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -1451,6 +1452,9 @@ public final class MainActivity extends Activity {
                 getSystemService(android.view.inputmethod.InputMethodManager.class);
         if (keyboard != null) keyboard.hideSoftInputFromWindow(page.getWindowToken(), 0);
         page.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        // Nor may a hardware keyboard reach the chat underneath.
+        page.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        questionField.clearFocus();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // Rotating would recreate the screen mid-conversation.
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED);
@@ -1479,6 +1483,7 @@ public final class MainActivity extends Activity {
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         page.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        page.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         voicePanel.setVisibility(View.GONE);
         updateTaskUi();
         scrollToLatest(false);
@@ -1488,6 +1493,7 @@ public final class MainActivity extends Activity {
     private void listenInVoiceChat() {
         mainHandler.removeCallbacks(voiceListen);
         if (!voiceChat || ArcTaskService.isActive()) return;
+        if (!activityResumed) { voiceAwaitingReply = true; return; }  // onResume listens again.
         ArcVoice.preload(this);
         startSpeechInput();
     }
@@ -1508,7 +1514,10 @@ public final class MainActivity extends Activity {
         if (ArcVoiceChat.endsChat(text)) { endVoiceChat(true); return; }
         showVoiceState(ArcAvatarView.THINKING, text);
         if (!ArcTaskService.submit(this, text, true)) {
-            restVoiceChat("Arc couldn't start. Tap to try again.");
+            // Keep the words, after anything already typed.
+            String draft = questionField.getText().toString().trim();
+            questionField.setText(draft.isEmpty() ? text : draft + "\n" + text);
+            restVoiceChat("Arc couldn't start. Your words are in the message box.");
             return;
         }
         voiceAwaitingReply = true;

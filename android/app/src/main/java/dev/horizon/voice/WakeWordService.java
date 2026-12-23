@@ -193,7 +193,11 @@ public final class WakeWordService extends Service {
     private void postWakeDetected() {
         mainHandler.post(() -> {
             if (wakeCancelled) return;
-            greeting = ArcVoice.speak(this, WakeWordPhrase.GREETING, () -> finishWakeGreeting(true));
+            greeting = ArcVoice.speak(this, WakeWordPhrase.GREETING, new ArcVoice.Listener() {
+                private boolean heard;
+                @Override public void onSentence(String text) { heard = true; }
+                @Override public void onDone() { finishWakeGreeting(heard); }
+            });
         });
     }
 

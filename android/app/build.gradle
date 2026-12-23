@@ -46,7 +46,7 @@ abstract class FetchVoiceModel extends DefaultTask {
                 logger.lifecycle("Downloading ${model[0]} for Arc's voice (once)")
                 saved.parentFile.mkdirs()
                 File partial = new File(saved.path + '.part')
-                new URL(BASE + model[0]).withInputStream { input -> partial.withOutputStream { it << input } }
+                new URL(BASE + model[0]).newInputStream(connectTimeout: 30_000, readTimeout: 60_000).withCloseable { input -> partial.withOutputStream { it << input } }
                 check(partial, model[1])
                 java.nio.file.Files.move(partial.toPath(), saved.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             }

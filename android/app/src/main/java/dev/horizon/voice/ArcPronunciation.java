@@ -15,7 +15,7 @@ final class ArcPronunciation {
     private static final String[] TENS = {"", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"};
     private static final Pattern MONEY = Pattern.compile("([$€£])(\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.(\\d+))?( (?:thousand|million|billion|trillion)\\b)?");
     private static final Pattern CLOCK = Pattern.compile("(?<![\\d:])([01]?\\d|2[0-3]):([0-5]\\d)(?![\\d:])");
-    private static final Pattern DOTTED = Pattern.compile("(?<![\\d.])(\\d+)((?:\\.\\d+)+)");
+    private static final Pattern DOTTED = Pattern.compile("(?<![\\d.])(\\d{1,3}(?:,\\d{3})+|\\d+)((?:\\.\\d+)+)");
     private static final Pattern SCORE = Pattern.compile("(?<![\\d/])(\\d{1,4})/(\\d{1,4})(?![\\d/])");
     private static final Pattern RANGE = Pattern.compile("(?<![\\d-])(\\d+) ?[-–] ?(\\d+)(?![\\d-])");
     private static final Pattern YEAR = Pattern.compile("(?<![\\d,.])(1[1-9]|20)(\\d\\d)(?!\\d|[.,]\\d)");
@@ -50,7 +50,7 @@ final class ArcPronunciation {
             int minute = Integer.parseInt(m.group(2));
             return number(m.group(1)) + (minute == 0 ? "" : (minute < 10 ? " oh " : " ") + number(minute));
         });
-        text = replace(DOTTED, text, m -> number(m.group(1)) + digits(m.group(2)));
+        text = replace(DOTTED, text, m -> number(m.group(1).replace(",", "")) + digits(m.group(2)));
         text = replace(SCORE, text, m -> Integer.parseInt(m.group(1)) <= Integer.parseInt(m.group(2))
                 ? number(m.group(1)) + " out of " + number(m.group(2)) : number(m.group(1)) + " " + number(m.group(2)));
         text = replace(ORDINAL, text, m -> ordinal(number(m.group(1))));

@@ -9,6 +9,7 @@ public final class ArcPronunciationTest {
                 {"About $2.5 million, not £1.", "About two point five million dollars, not one pound."},
                 {"Meet at 3:45 PM or 10:00 or 9:05.", "Meet at three forty five PM or ten or nine oh five."},
                 {"Python 3.14.2 beats 3.05.", "Python three point fourteen point two beats three point zero five."},
+                {"Up 1,234.56 to 1,234,567.5, not 3, 4.5.", "Up one thousand two hundred and thirty four point five six to one million two hundred and thirty four thousand five hundred and sixty seven point five, not three, four point five."},
                 {"It scored 8/20, open 24/7.", "It scored eight out of twenty, open twenty four seven."},
                 {"Due Dec 24, 2026, or the 3rd.", "Due December twenty four, twenty twenty six, or the third."},
                 {"14 GB free, 85% used, 97,250 stars.", "fourteen gigabytes free, eighty five percent used, ninety seven thousand two hundred and fifty stars."},
