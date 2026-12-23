@@ -17,7 +17,7 @@ from .completion_review import findings_text
 from .ledger import MUTATING_TOOLS, budgets_for, encode
 from .profiles import KNOWN_TOOLS
 from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
-from .runtime_compression import _omit_tool_exchanges, _serialized_size
+from .runtime_compression import EPHEMERAL_TOOLS, _omit_tool_exchanges, _serialized_size
 from .runtime_prompt import developer_context
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
@@ -83,6 +83,31 @@ def _check_groups(ledger, run_id, unverified):
         if command:
             groups.setdefault(encode(command), []).append(item["id"])
     return list(groups.values())
+
+
+def _instructions_identity(messages):
+    """What a provider thread was told; a change makes Codex start a new thread instead of continuing the old one."""
+    instructions = [{"role": item["role"], "content": item.get("content", "")}
+                    for item in messages if item.get("role") in {"system", "developer"}]
+    return hashlib.sha256(json.dumps(
+        instructions, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")).hexdigest()
+
+
+def _fix_context(messages, start):
+    """The conversation for fixing what a review found: how the run began, its loaded skills and memories, and the
+    author's last answer. Everything else since ``start`` can be read again from the files, which cost less than
+    sending the whole transcript with every request."""
+    kept, position = list(messages[:start]), start
+    while position < len(messages):
+        end = position + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        names = {call["function"].get("name") for call in messages[position].get("tool_calls") or []}
+        if names & EPHEMERAL_TOOLS or (end == len(messages) and messages[position].get("role") == "assistant"):
+            kept.extend(messages[position:end])
+        position = end
+    return kept
 
 
 def _review_reason(findings):
@@ -258,11 +283,7 @@ class ConversationLoop:
         policy = config["_policy"]
         coding_run = isinstance(toolbox, CodingTools)  # Only a coding task may change files from a text-form call.
         self._add_agent_preamble(run_id, messages, profile)
-        instructions = [{"role": item["role"], "content": item.get("content", "")}
-                        for item in messages if item.get("role") in {"system", "developer"}]
-        instructions_hash = hashlib.sha256(json.dumps(
-            instructions, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
-        ).encode("utf-8")).hexdigest()
+        instructions_hash, began = _instructions_identity(messages), len(messages)
         schemas = self._schemas_for_turn(run_id, toolbox, writable, config, profile)
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         denied_skills = frozenset(config.get("skills_deny", ()))
@@ -427,6 +448,11 @@ class ConversationLoop:
                     if found and reviews < review_limit:
                         # The fix needs its own check, so the harness may verify once more and nudge again.
                         auto_checked, nudges = False, 0
+                        messages = _fix_context(messages, began)
+                        messages.append({"role": "developer", "content": (
+                            "Your earlier reads, edits and checks in this run are left out below. The edits are in "
+                            "the files, so read what you need again before you change it.")})
+                        instructions_hash = _instructions_identity(messages)
                         messages.append({"role": "user", "content": (
                             "The checks pass, but a separate review of your changes reported these problems:\n"
                             + findings_text(found) + "\nThe reviewer can be wrong, so before you edit, compare each with the current files and "

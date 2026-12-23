@@ -84,6 +84,38 @@ def test_problem_goes_back_to_the_author_and_the_fix_is_reviewed(tmp_path, repo,
     assert len(checks) == 2  # The edit made the first pass stale, so the harness checked again.
 
 
+def test_fix_starts_without_the_old_tool_results(tmp_path, repo, bubblewrap):  # noqa: F811
+    def respond(turn, messages, tools):
+        if turn == 1:
+            return use("read_file", path="calc.py")
+        if turn == 2:
+            return use("apply_patch", patch=PATCH)
+        if turn == 4:
+            said = [item.get("content") or "" for item in messages]
+            assert tools and "add(0.5, 0.5)" in said[-1] and "Answer 3." in said
+            assert any("Complete the task." in item for item in said)
+            assert not any(item["role"] == "tool" or item.get("tool_calls") for item in messages)
+            assert sum("read what you need again" in item for item in said) == 1
+        return text(f"Answer {turn}.")
+
+    detail = run(tmp_path, repo, Reviewed(respond, verdict(PROBLEM), verdict()))
+    assert detail["run"]["status"] == "completed" and detail["outcomes"] == ["problems", "clean"], detail["run"]
+
+
+def test_fix_context_keeps_loaded_skills_and_drops_old_reminders():
+    from horizon.runtime_loop import _fix_context
+
+    def call(name, ident):
+        return [{"role": "assistant", "content": "", "tool_calls": [{"id": ident, "function": {"name": name}}]},
+                {"role": "tool", "tool_call_id": ident, "content": name}]
+
+    began = [{"role": "system", "content": "s"}, *call("read_file", "old"), {"role": "user", "content": "task"}]
+    skill, answer = call("load_skill", "b"), {"role": "assistant", "content": "Done"}
+    since = [*call("read_file", "a"), *skill, {"role": "assistant", "content": "Almost"},
+             {"role": "user", "content": "You stopped; call run_verification"}, *call("run_verification", "c"), answer]
+    assert _fix_context(began + since, len(began)) == [*began, *skill, answer]
+
+
 def test_fix_that_breaks_the_check_is_caught_without_the_author_running_it(tmp_path, repo, bubblewrap):  # noqa: F811
     def respond(turn, messages, _):
         if turn == 3:
