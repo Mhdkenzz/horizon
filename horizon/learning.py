@@ -141,13 +141,17 @@ def _sentence(goal: str, result: str) -> str:
 
 MODEL_PROVENANCE = "model-written draft from a user-approved episode"
 MAX_SKILL_CHARS = 1500
+MAX_TASK_CHARS = 4000  # a rule worth learning is often at the end of a long request
 
 _WRITER_PROMPT = (
     "You write short, reusable skills for a coding agent. From the task and tool trace below, write one "
-    "general skill that would help with similar future tasks. Reply with ONLY a JSON object: "
+    "skill that would help with similar future tasks. Put the project's own rules first: if the task states an "
+    "exact format, field name, code, command, limit or convention that would apply again, copy it exactly into a "
+    "step. The agent cannot know it otherwise, so a step such as 'follow the standard format' is useless without "
+    "the format itself. Leave out what belongs only to this task, such as one record's id. Reply with ONLY a JSON object: "
     '{"name": "<=60 chars", "description": "one line", "when_to_use": "one sentence", '
     '"steps": ["3 to 8 short imperative steps"]}. Keep the whole skill under 1200 characters. '
-    "Never include secrets, credentials, or user-specific values."
+    "Never include secrets, credentials or personal details."
 )
 
 
@@ -194,7 +198,7 @@ async def write_skill_with_model(store: Any, episode: dict[str, Any], provider: 
     try:
         steps = _tool_steps(store, episode)
         trace = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1)) or "(no tool calls observed)"
-        content = (f"Task: {_clean(episode.get('goal'), 800)}\nOutcome: {_clean(episode.get('result'), 800)}\n"
+        content = (f"Task: {_clean(episode.get('goal'), MAX_TASK_CHARS)}\nOutcome: {_clean(episode.get('result'), 800)}\n"
                    f"Tool trace:\n{trace}")
         reply = await provider.complete([{"role": "system", "content": _WRITER_PROMPT},
                                          {"role": "user", "content": content}], None)
