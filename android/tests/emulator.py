@@ -122,6 +122,17 @@ sh(f"pm grant {PKG} android.permission.RECORD_AUDIO")
 sh(f"pm grant {PKG} android.permission.POST_NOTIFICATIONS")
 
 
+def wake_button():
+    if not find(rid="setup_panel"):
+        tap(wait(rid="setup_toggle"))
+    for _ in range(8):
+        n = find(rid="wake_word_toggle")
+        if n:
+            return n
+        sh("input swipe 500 1500 500 700 300")
+    raise AssertionError("wake word button missing")
+
+
 @case("Automated on-device tests")
 def _():
     out = sh(f"am instrument -w -r {PKG}.test/android.test.InstrumentationTestRunner")
@@ -131,6 +142,35 @@ def _():
     failed = re.findall(r"Error in (\w+)", out)
     assert ok, "failed: " + ", ".join(failed) if failed else out[-400:]
     return ok.group(0)
+
+
+@case("Voice chat opens and closes")
+def _():
+    sh(f"am force-stop {PKG}")
+    launch()
+    tap(wait(desc="Start voice chat"))
+    wait(rid="voice_chat_end")
+    time.sleep(5)
+    shot("voice-chat")
+    if find(rid="voice_chat_end"):
+        tap(wait(rid="voice_chat_end"))
+    wait(rid="message_input")
+
+
+@case("Voice saved its greeting")
+def _():
+    path = f"/data/data/{PKG}/cache/greeting-pocket1.pcm"
+    for _ in range(4):
+        tap(wake_button())  # Turning the wake word on prepares the greeting.
+        end = time.time() + 60
+        while time.time() < end and "No such" in sh(f"ls {path} 2>&1"):
+            time.sleep(2)
+        if "No such" not in sh(f"ls {path} 2>&1"):
+            break
+    adb("pull", path, f"{OUT}/greeting.pcm", check=True)
+    if "WakeWordService" in services():
+        tap(wake_button())
+    return f"{os.path.getsize(f'{OUT}/greeting.pcm')} bytes"
 
 
 @case("Reply formatting, long reply and jump to latest")
@@ -258,17 +298,6 @@ def _():
     return "last text: " + texts[-1][:160]
 
 
-def wake_button():
-    if not find(rid="setup_panel"):
-        tap(wait(rid="setup_toggle"))
-    for _ in range(8):
-        n = find(rid="wake_word_toggle")
-        if n:
-            return n
-        sh("input swipe 500 1500 500 700 300")
-    raise AssertionError("wake word button missing")
-
-
 @case("Wake word on, off and fast taps")
 def _():
     tap(wake_button())
@@ -313,7 +342,7 @@ def _():
 
 with open(f"{OUT}/logcat.txt", "w") as f:
     f.write("\n".join(line for line in adb("logcat", "-d").splitlines()
-                      if re.search(r"AndroidRuntime|WakeWord|ArcTask|dev\.horizon", line)))
+                      if re.search(r"AndroidRuntime|WakeWord|ArcVoice|ArcTask|dev\.horizon", line)))
 with open(f"{OUT}/report.md", "w") as f:
     f.write("\n".join(f"- {s}: {n}. {d}" for s, n, d in results) + "\n")
 sys.exit(any(s == "FAIL" for s, _, _ in results))
