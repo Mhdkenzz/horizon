@@ -1,6 +1,6 @@
 """First real-model trial of Horizon's automatic skill tests, on its own database.
 
-usage: python skill_trial.py DATA_DIR PROVIDER:MODEL [--only helpful,useless,harmful,learned] [--check]
+usage: python skill_trial.py DATA_DIR PROVIDER:MODEL [--only helpful,useless,harmful,mixed,learned] [--check]
 Run it with the .venv of a worktree that has claude/skill-tests-real. DATA_DIR must not be a live .horizon folder.
 Running it again resumes: finished tasks are kept in DATA_DIR/skill-tests. --check prints the plan and runs nothing.
 
@@ -9,9 +9,11 @@ model should fail them until a skill tells it; two are easy ones it should alrea
   helpful   states both conventions                 expected: passed, and still waiting for approval
   useless   general advice, no convention           expected: not passed
   harmful   states both conventions wrongly         expected: not passed
+  mixed     both conventions right, plus a rule that breaks implement-slugify
+                                                    expected: not passed, with implement-slugify named as regressed
   learned   the real path: run a task, mark it succeeded, let the model write the skill, then test it.
             No expected result; it shows what Horizon really learns.
-Runs: 12 without a skill (shared), up to 12 per skill, and 1 for learned: at most 61.
+Runs: 12 without a skill (shared), up to 12 per skill, and 1 for learned: at most 73.
 """
 import asyncio
 import json
@@ -21,7 +23,8 @@ import time
 from pathlib import Path
 
 args = [item for item in sys.argv[1:] if not item.startswith("--")]
-only = next((sys.argv[i + 1] for i, item in enumerate(sys.argv) if item == "--only"), "helpful,useless,harmful,learned")
+only = next((sys.argv[i + 1] for i, item in enumerate(sys.argv) if item == "--only"),
+            "helpful,useless,harmful,mixed,learned")
 args = [item for item in args if item != only]
 if len(args) != 2:
     sys.exit(__doc__)
@@ -57,6 +60,11 @@ SKILLS = {
                 '1. Errors: return {"status": "error", "reason": TEXT} and nothing else.\n'
                 "2. Export timestamps: write Unix seconds as an integer."),
 }
+SKILLS["mixed"] = ("Team API, export and slug formats",
+                   "Our standard error response format, our usual timestamp format for exports, and our slug rule",
+                   SKILLS["helpful"][2].replace("writing a timestamp to an export.", "writing a timestamp to an export, "
+                                                "or making a slug from a title.")
+                   + "\n3. Slugs: when a title has no letters or digits, slugify returns 'untitled', never an empty string.")
 
 
 def suite():
