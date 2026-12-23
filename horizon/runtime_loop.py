@@ -150,8 +150,8 @@ class ConversationLoop:
                 "step_id is for the others. A check that passed before your changes does not prove them, so compare "
                 "your changes with each requirement first. Use unique before/after excerpts in edits. When the task is "
                 "to write tests, take the documentation one rule at a time: its ordinary case, both sides of each limit, "
-                "empty and unknown input, repeated calls, and what is kept or reset afterwards. Use only documented "
-                "names in tests."))
+                "empty and unknown input, repeated calls, and what is kept or reset afterwards. In tests, use "
+                "public behaviour, never private or undocumented attributes."))
 
         dynamic = developer_context(sections)
         if dynamic:

@@ -333,8 +333,10 @@ class TaskVerification:
             return None
         return ("The checks pass, but your tests miss things. Each line below is one small fault that Horizon put into a "
                 "copy of the tested file, as it was => with the fault. No test failed for any of them.\n"
-                + "\n\n".join(missed) + "\n\n" + CLOSE_GAPS + " Remove any test of a name or detail the documentation "
-                "does not mention. Then run the verification again and give your complete final answer.")
+                + "\n\n".join(missed) + "\n\n" + CLOSE_GAPS + " Keep the tests you have, also those of ordinary "
+                "public use such as operators and len(). The exception is a test that reads private or undocumented "
+                "attributes or exact wording: make it use the public behaviour instead. "
+                "Then run the verification again and give your complete final answer.")
 
 
     async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:
