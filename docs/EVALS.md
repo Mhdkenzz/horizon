@@ -95,7 +95,7 @@ With `--target`, the chat replies are scripted and the model does two jobs: extr
 | Facts found when asked in a new chat | The search put the fact in front of the model. |
 | Right answers in a new chat | The reply matches the case's pattern. |
 
-"Search alone" looks up a fixed list of saved memories, with questions that share words with the memory, questions that don't, and unrelated questions. It uses embeddings when Ollama serves `nomic-embed-text`, as the server does, and the report says which kind of search ran. A timeout or outage is listed as a problem and makes the command exit with 1. Low scores do not.
+"Search alone" looks up a fixed list of saved memories, with questions that share words with the memory, questions that don't, and unrelated questions. It uses embeddings when Ollama serves `nomic-embed-text`, as the server does, and the report says which kind of search ran and warns when embeddings failed part of the way. A timeout or outage is listed as a problem and makes the command exit with 1. Low scores do not.
 
 The cases are in `horizon/evals/memory/cases.json`. The patterns are matched against text, so read the details before trusting a small difference.
 

@@ -110,3 +110,16 @@ def test_cli_writes_the_report(tmp_path, capsys):
     assert cli.main(["eval", "memory", "--no-model", "--case", "stated-preference", "--output", str(output)]) == 0
     assert json.loads(output.read_text())["summary"]["saved"] == 1
     assert "Facts saved | 1/1" in capsys.readouterr().out
+
+
+async def test_embeddings_that_stop_working_are_reported():
+    class Flaky:
+        model, timeout, calls = "flaky", 5.0, 0
+
+        def embed(self, texts):
+            self.calls += 1
+            return [[1.0, 0.0]] if self.calls == 1 else None
+
+    report = await evaluate_memory("test:m", cases=_case(), registry=Registry(Model([TABS])), embedder=Flaky())
+    assert report["embeddings"] and report["embedding_failures"] == report["embedding_calls"] > 0
+    assert "WARNING" in memory_markdown(report)

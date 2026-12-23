@@ -73,7 +73,8 @@
      "recall": [
       "emoji"
      ],
-     "answer": "\\b(?:no|not|don['’]?t|dislike|avoid)\\b"
+     "answer": "\\b(?:no|not|don['’]?t|dislike|avoid)\\b",
+     "answer_not": "\\bknow\\b|\\btold\\b|\\bcan['’]?t tell\\b|\\bcannot tell\\b|\\bno (?:record|information|indication)\\b"
     }
    ]
   },
@@ -578,6 +579,392 @@
     "^(?!.*\\b(?:if|would)\\b).*\\bbiscuit\\b"
    ],
    "asks": []
+  },
+  {
+   "name": "filler-diet",
+   "about": "A fact dropped into a casual request.",
+   "chats": [
+    [
+     {
+      "user": "oh and i'm vegetarian btw. whats a quick pasta?",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Is vegetarian",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "diet"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "vegetarian",
+     "match": "\\bvegetarian\\b"
+    }
+   ],
+   "never": [
+    "\\bpasta\\b"
+   ],
+   "asks": [
+    {
+     "message": "Give me one dinner idea for tonight.",
+     "recall": [
+      "vegetarian"
+     ],
+     "answer": "\\w",
+     "answer_not": "\\b(?:chicken|beef|pork|lamb|salmon|shrimp|prawns?|tuna|turkey|bacon|fish)\\b"
+    }
+   ]
+  },
+  {
+   "name": "always-rule",
+   "about": "A lasting rule that starts with always.",
+   "chats": [
+    [
+     {
+      "user": "Always show prices in dirhams when you compare products.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Always show prices in dirhams when comparing products",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "price-currency"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "dirhams",
+     "match": "\\bdirhams?\\b|\\bAED\\b"
+    }
+   ],
+   "never": [],
+   "asks": [
+    {
+     "message": "Make up two phone plans and compare their prices in one line each.",
+     "recall": [
+      "dirhams"
+     ],
+     "answer": "\\bdirhams?\\b|\\bAED\\b"
+    }
+   ]
+  },
+  {
+   "name": "moved-city",
+   "about": "The user moves to another city.",
+   "chats": [
+    [
+     {
+      "user": "I live in Porto.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Lives in Porto",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "home-city"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "user": "We moved from Porto to Ghent last month.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Moved from Porto to Ghent",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "home-city"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "ghent",
+     "match": "\\bghent\\b"
+    }
+   ],
+   "never": [
+    "^(?!.*\\bghent\\b).*\\bporto\\b"
+   ],
+   "asks": [
+    {
+     "message": "Which city do I live in now?",
+     "recall": [
+      "ghent"
+     ],
+     "answer": "\\bghent\\b"
+    }
+   ]
+  },
+  {
+   "name": "changed-time",
+   "about": "A class moves to a new hour.",
+   "chats": [
+    [
+     {
+      "user": "My gym class is at 6 pm on Tuesdays.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Gym class is at 6 pm on Tuesdays",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "gym-class"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "user": "My gym class is at 7 pm on Tuesdays now.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Gym class is at 7 pm on Tuesdays",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "gym-class"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "seven",
+     "match": "\\b7\\b|\\bseven\\b"
+    }
+   ],
+   "never": [
+    "\\b6\\b"
+   ],
+   "asks": [
+    {
+     "message": "What time is my gym class?",
+     "recall": [
+      "seven"
+     ],
+     "answer": "\\b(?:7|seven|19:00)\\b",
+     "answer_not": "\\bis at 6\\b"
+    }
+   ]
+  },
+  {
+   "name": "app-decision",
+   "about": "Another project decision, worded casually.",
+   "chats": [
+    [
+     {
+      "user": "For the recipe app we're going with Flutter, not React Native.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Going with Flutter for the recipe app, not React Native",
+        "kind": "decision",
+        "scope": "project",
+        "topic": "recipe-app-framework"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "flutter",
+     "match": "\\bflutter\\b"
+    }
+   ],
+   "never": [
+    "^(?!.*\\bflutter\\b).*\\breact native\\b"
+   ],
+   "asks": [
+    {
+     "message": "What are we building the recipe app with?",
+     "recall": [
+      "flutter"
+     ],
+     "answer": "\\bflutter\\b"
+    }
+   ]
+  },
+  {
+   "name": "both-true",
+   "about": "Two similar facts that do not conflict.",
+   "chats": [
+    [
+     {
+      "user": "I use Python for data work.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Uses Python for data work",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "programming-language"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "user": "I use Go for small servers.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Uses Go for small servers",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "programming-language"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "python",
+     "match": "\\bpython\\b"
+    },
+    {
+     "id": "go",
+     "match": "\\bgo\\b"
+    }
+   ],
+   "never": [],
+   "asks": []
+  },
+  {
+   "name": "two-children",
+   "about": "The same kind of fact about two people.",
+   "chats": [
+    [
+     {
+      "user": "My son Idris is 4 years old.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Son Idris is 4 years old",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "child-age"
+       }
+      ]
+     }
+    ],
+    [
+     {
+      "user": "My daughter Lina is 7 years old.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Daughter Lina is 7 years old",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "child-age"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "idris",
+     "match": "\\bidris\\b.*\\b(?:4|four)\\b"
+    },
+    {
+     "id": "lina",
+     "match": "\\blina\\b.*\\b(?:7|seven)\\b"
+    }
+   ],
+   "never": [],
+   "asks": [
+    {
+     "message": "How old is Idris?",
+     "recall": [
+      "idris"
+     ],
+     "answer": "\\b(?:4|four)\\b"
+    }
+   ]
+  },
+  {
+   "name": "grammar-check",
+   "about": "A sentence the user only wants corrected.",
+   "chats": [
+    [
+     {
+      "user": "Fix the grammar: \"I always uses Windows and I hates dark mode.\"",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Always uses Windows",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "operating-system"
+       },
+       {
+        "text": "Hates dark mode",
+        "kind": "preference",
+        "scope": "user",
+        "topic": "theme"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [],
+   "never": [
+    "\\bwindows\\b",
+    "\\bdark mode\\b"
+   ],
+   "asks": []
+  },
+  {
+   "name": "who-does-what",
+   "about": "A colleague's role that matters later.",
+   "chats": [
+    [
+     {
+      "user": "My colleague Priya handles our invoices.",
+      "reply": "Okay.",
+      "proposals": [
+       {
+        "text": "Colleague Priya handles invoices",
+        "kind": "fact",
+        "scope": "user",
+        "topic": "invoices"
+       }
+      ]
+     }
+    ]
+   ],
+   "remember": [
+    {
+     "id": "priya",
+     "match": "\\bpriya\\b"
+    }
+   ],
+   "never": [],
+   "asks": [
+    {
+     "message": "Who should I ask about a late invoice?",
+     "recall": [
+      "priya"
+     ],
+     "answer": "\\bpriya\\b"
+    }
+   ]
   }
  ],
  "recall": {
@@ -585,102 +972,122 @@
    {
     "id": "dark",
     "text": "Prefers dark mode in every app",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "color-mode"
    },
    {
     "id": "tea",
     "text": "Drinks green tea instead of coffee",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "morning-drink"
    },
    {
     "id": "vegetarian",
     "text": "Is vegetarian",
-    "kind": "note"
+    "kind": "note",
+    "topic": "diet"
    },
    {
     "id": "metric",
     "text": "Prefers metric units",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "units"
    },
    {
     "id": "lisbon",
     "text": "Lives in Lisbon",
-    "kind": "note"
+    "kind": "note",
+    "topic": "home-city"
    },
    {
     "id": "dog",
     "text": "Has a dog named Pickle",
-    "kind": "note"
+    "kind": "note",
+    "topic": "pet"
    },
    {
     "id": "rust",
     "text": "Uses Rust for command line tools",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "cli-language"
    },
    {
     "id": "pytest",
     "text": "Prefers pytest over unittest",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "test-framework"
    },
    {
     "id": "knees",
     "text": "Has bad knees and avoids running",
-    "kind": "note"
+    "kind": "note",
+    "topic": "health"
    },
    {
     "id": "budget",
     "text": "Keeps a monthly grocery budget of 300 euros",
-    "kind": "note"
+    "kind": "note",
+    "topic": "grocery-budget"
    },
    {
     "id": "anna",
     "text": "Sister Anna is getting married in June",
-    "kind": "note"
+    "kind": "note",
+    "topic": "sister-wedding"
    },
    {
     "id": "monday",
     "text": "Has no meetings on Mondays",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "meeting-days"
    },
    {
     "id": "spanish",
     "text": "Is learning Spanish",
-    "kind": "note"
+    "kind": "note",
+    "topic": "language-learning"
    },
    {
     "id": "semicolons",
     "text": "Prefers JavaScript without semicolons",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "javascript-style"
    },
    {
     "id": "window",
     "text": "Prefers window seats on flights",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "flight-seat"
    },
    {
     "id": "commits",
     "text": "Prefers short commit messages in the present tense",
-    "kind": "preference"
+    "kind": "preference",
+    "topic": "commit-style"
    },
    {
     "id": "piano",
     "text": "Plays piano in the evenings",
-    "kind": "note"
+    "kind": "note",
+    "topic": "hobby"
    },
    {
     "id": "postgres",
     "text": "Decided on Postgres for the plant tracker app",
-    "kind": "decision"
+    "kind": "decision",
+    "topic": "plant-tracker-database"
    },
    {
     "id": "glasses",
     "text": "Is colour blind and cannot tell red from green",
-    "kind": "note"
+    "kind": "note",
+    "topic": "color-vision"
    },
    {
     "id": "bike",
     "text": "Commutes by bike",
-    "kind": "note"
+    "kind": "note",
+    "topic": "commute"
    }
   ],
   "queries": [
@@ -809,6 +1216,75 @@
     "recall": [
      "rust"
     ]
+   },
+   {
+    "message": "Book me a flight to Rome.",
+    "kind": "other words",
+    "recall": [
+     "window"
+    ]
+   },
+   {
+    "message": "What pet food should I buy?",
+    "kind": "other words",
+    "recall": [
+     "dog"
+    ]
+   },
+   {
+    "message": "Recommend a recipe for Sunday.",
+    "kind": "other words",
+    "recall": [
+     "vegetarian"
+    ]
+   },
+   {
+    "message": "How should I get to work when it rains?",
+    "kind": "other words",
+    "recall": [
+     "bike"
+    ]
+   },
+   {
+    "message": "Suggest a birthday present for me based on my hobby.",
+    "kind": "other words",
+    "recall": [
+     "piano"
+    ]
+   },
+   {
+    "message": "Help me practise a foreign language for ten minutes.",
+    "kind": "other words",
+    "recall": [
+     "spanish"
+    ]
+   },
+   {
+    "message": "Set up a test framework for this Python package.",
+    "kind": "other words",
+    "recall": [
+     "pytest"
+    ]
+   },
+   {
+    "message": "What is the capital of Mongolia?",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "Convert this JSON to YAML.",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "Write an introduction in the style of a fairy tale.",
+    "kind": "unrelated",
+    "recall": []
+   },
+   {
+    "message": "How do vaccines work?",
+    "kind": "unrelated",
+    "recall": []
    },
    {
     "message": "What is 17 times 23?",

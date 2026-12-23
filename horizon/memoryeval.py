@@ -59,7 +59,7 @@ class _Player:
     def __init__(self, inner=None):
         self.inner = inner
         self.turn: dict[str, Any] | None = None  # The scripted turn; None sends the chat to the model.
-        self.proposed: list[str] = []
+        self.proposed: list[dict[str, str]] = []
         self.errors: list[str] = []
         self.calls = self.tokens = 0
 
@@ -88,8 +88,37 @@ class _Player:
                 raise
             self.tokens += int((reply.get("usage") or {}).get("total_tokens") or 0)
         if extracting:
-            self.proposed += [item["text"] for item in parse_memory_items(reply.get("content"))]
+            self.proposed += parse_memory_items(reply.get("content"))
         return reply
+
+
+class _Embedder:
+    """Counts failed embeddings: one slow reply turns meaning search off for a minute, without a word."""
+
+    def __init__(self, inner):
+        self.inner, self.calls, self.failures = inner, 0, 0
+
+    def __getattr__(self, name):
+        if name == "inner":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+    def embed(self, texts):
+        self.calls += 1
+        vectors = self.inner.embed(texts)
+        self.failures += vectors is None
+        return vectors
+
+    def warm(self) -> bool:
+        """Load the model before scoring, so a cold start is not mistaken for a search that finds nothing."""
+        timeout = getattr(self.inner, "timeout", None)
+        if timeout is not None:
+            self.inner.timeout = 120.0
+        try:
+            return self.inner.embed(["ready"]) is not None
+        finally:
+            if timeout is not None:
+                self.inner.timeout = timeout
 
 
 def _matches(pattern: str, texts) -> bool:
@@ -106,7 +135,7 @@ async def _say(runtime, player, conversation, message, turn=None) -> dict[str, A
 
 async def _play(case, target, registry, root: Path, embedder) -> dict[str, Any]:
     started = time.monotonic()
-    root.mkdir(parents=True)
+    (root / "chat").mkdir(parents=True)
     inner = registry.resolve(*target) if target else None
     if inner is not None:
         await prepare_provider(inner)
@@ -124,7 +153,7 @@ async def _play(case, target, registry, root: Path, embedder) -> dict[str, Any]:
         live = [item for item in store.list_memories() if not item.get("superseded_by")]
         texts = [item["content"] for item in live]
         facts = [{"id": want["id"], "saved": _matches(want["match"], texts),
-                  "proposed": _matches(want["match"], player.proposed)} for want in case["remember"]]
+                  "proposed": _matches(want["match"], [item["text"] for item in player.proposed])} for want in case["remember"]]
         wrong = [text for text in texts if any(re.search(pattern, text, re.I) for pattern in case["never"])]
         expected = [want["match"] for want in case["remember"]]
         extra = [text for text in texts if text not in wrong and not any(re.search(p, text, re.I) for p in expected)]
@@ -166,7 +195,7 @@ def score_recall(data, root: Path, embedder) -> list[dict[str, Any]]:
     root.mkdir(parents=True)
     store = Store(root / "recall.sqlite3", embedder=embedder)
     names = {store.add_memory(item["text"], scope="user", source="auto", kind=item["kind"],
-                              key=item["id"])["id"]: item["id"] for item in data["memories"]}
+                              key="topic:" + item["topic"])["id"]: item["id"] for item in data["memories"]}
     results = []
     for query in data["queries"]:
         found = [names[item["id"]] for item in recall_memories(store, query["message"])]
@@ -209,7 +238,8 @@ async def evaluate_memory(target=None, *, cases=None, names=None, repeat=1, jobs
         raise ValueError("Unknown memory case(s): " + ", ".join(sorted(unknown)))
     parsed = parse_target(target) if target else None
     embedder = default_embedder() if embedder is ... else embedder
-    embeddings = embedder is not None and await asyncio.to_thread(embedder.embed, ["ready"]) is not None
+    embedder = _Embedder(embedder) if embedder is not None else None
+    embeddings = embedder is not None and await asyncio.to_thread(embedder.warm)
     owns = registry is None and parsed is not None
     if owns:
         registry = ProviderRegistry(**({"timeout": provider_timeout} if provider_timeout else {}))
@@ -235,6 +265,8 @@ async def evaluate_memory(target=None, *, cases=None, names=None, repeat=1, jobs
         if owns:
             await registry.codex.close()
     return {"suite": data.get("name", "memory"), "target": target or NO_MODEL, "embeddings": embeddings,
+            "embedding_calls": embedder.calls if embedder else 0,
+            "embedding_failures": embedder.failures if embedder else 0,
             "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "horizon_revision": _revision(), "repeat": repeat, "summary": _summary(results, recall),
             "cases": results, "recall": recall}
@@ -245,6 +277,8 @@ def memory_markdown(report) -> str:
     model = report["target"] != NO_MODEL
     lines = [f"Memory test: {report['target']}" + ("" if model else " (scripted proposals, no model)")
              + f", search by {'keywords and meaning' if report['embeddings'] else 'keywords only'}", "",
+             *([f"WARNING: {report['embedding_failures']} of {report['embedding_calls']} embeddings failed, so part "
+                "of this ran on keywords only.", ""] if report["embeddings"] and report["embedding_failures"] else []),
              "| Measure | Result |", "|---|---|",
              f"| Facts saved | {total['saved']}/{total['facts']} |",
              f"| Missed by the model | {total['missed_by_model']} |",
