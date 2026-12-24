@@ -66,6 +66,22 @@ class Fake(ProviderRegistry):
         return {"role": "assistant", "content": "I can do that. Would you like me to go ahead?"}
 
 
+async def over_cap(registry, cap):
+    """Why no further attempt may start: a Codex window at the cap, or usage that cannot be read."""
+    windows = []
+    for _ in range(3):
+        windows = [item for item in (await registry.codex.describe(refresh=True)).get("usage") or []
+                   if isinstance(item.get("used_percent"), (int, float))]
+        if windows:
+            break
+        await asyncio.sleep(5)
+    if not windows:
+        return "Codex usage could not be read"
+    print("usage:", ", ".join(f"{item.get('duration_minutes')} min window {item['used_percent']}%" for item in windows), flush=True)
+    full = [item for item in windows if item["used_percent"] >= cap]
+    return f"a Codex window is at {full[0]['used_percent']}%" if full else None
+
+
 async def attempt(case, provider_id, model, registry, base):
     name, kind, message, files, repository, right = case
     root = Path(tempfile.mkdtemp(dir=base))
@@ -115,15 +131,22 @@ async def main():
     parser.add_argument("--target", default="codex:gpt-6-luna")
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--fake", action="store_true")
+    parser.add_argument("--parallel", type=int, default=2)
+    parser.add_argument("--cap", type=float, default=78.0, help="Stop when any Codex window has used this many percent")
     args = parser.parse_args()
     provider_id, model = args.target.split(":", 1)
     registry = Fake() if args.fake else ProviderRegistry()
     if args.fake:
         provider_id, model = None, None
-    slots, results = asyncio.Semaphore(2), []
+    slots, results, stopped = asyncio.Semaphore(args.parallel), [], []
 
     async def one(case):
         async with slots:
+            if not args.fake and (stop := await over_cap(registry, args.cap)):
+                if not stopped:
+                    print("STOPPED:", stop, flush=True)
+                stopped.append(case[0])
+                return
             try:
                 row = await attempt(case, provider_id, model, registry, base)
             except Exception as exc:
@@ -141,8 +164,14 @@ async def main():
                 await registry.codex.close()
     for kind, label in (("do", "work asked for"), ("hold", "no work wanted")):
         rows = [row for row in results if row["kind"] == kind]
+        if not rows:
+            continue
         print(f"{label}: right {sum(r['right'] for r in rows)}/{len(rows)}, ends by asking {sum(r['ends_asking'] for r in rows)}, "
               f"tokens {sum(r['tokens'] for r in rows)}, median seconds {sorted(r['seconds'] for r in rows)[len(rows) // 2]}")
+
+
+    if stopped:
+        print("not run:", ", ".join(stopped))
 
 
 asyncio.run(main())
