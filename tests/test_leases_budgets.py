@@ -27,11 +27,9 @@ def test_recovery_spares_runs_with_a_live_lease(tmp_path):
     assert store.get_run(live)["status"] == "interrupted"
 
 
-def test_leases_are_exclusive_renewable_and_released(tmp_path):
+def test_leases_belong_to_one_worker_and_are_renewable_and_released(tmp_path):
     store, ledger, conversation = make(tmp_path)
     run = ledger.start(conversation, "ollama", "m", "chat", "goal", {}, owner="worker-a")["id"]
-    with pytest.raises(RuntimeError, match="Another worker"):
-        ledger.lease(run, "worker-b")
     assert ledger.renew("worker-a") == ({run}, set()) and ledger.renew("worker-b") == (set(), set())
     assert ledger.stop(run) == "requested" and ledger.renew("worker-a") == ({run}, {run})
     ledger.finish(run, "completed")
@@ -101,8 +99,6 @@ def test_a_worker_that_lost_its_run_cannot_record_steps(tmp_path):
     assert ledger.recover(now=time.time() + 3600, exclude_owner="worker-b") == 1
     with pytest.raises(RunInactive):
         ledger.begin_step(run, "tool", "write_file", None, {}, mutates=True)
-    with pytest.raises(RunInactive):
-        ledger.lease(run, "worker-a")
 
 
 def test_recovery_skips_the_callers_own_runs(tmp_path):

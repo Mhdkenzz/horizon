@@ -26,6 +26,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
+from .common import first_json, switched_on
 from .errors import RunBusyError
 from .ledger import encode
 from .providers import ProviderError, prepare_provider
@@ -67,6 +68,7 @@ DRIVER_LEASE = 30
 CALL_SECONDS = 600
 MAX_USAGE = 75  # Leaves room below 80% for the step that is about to start.
 USAGE_CHECK_SECONDS = 300
+USAGE_UNREAD = "Waiting: Codex usage could not be read"
 CHAT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 900}
 STEP_PREFIX = "[Goal step] "
 CHECK_PREFIX = "[Goal check] "
@@ -148,7 +150,7 @@ MET = re.compile(r"(?:^|[.!?:;)]\s*)[\s*_`]*GOAL MET$", re.I)
 
 
 def enabled() -> bool:
-    return os.environ.get("HORIZON_GOALS", "1").strip().lower() not in {"0", "false", "no", "off"}
+    return switched_on("HORIZON_GOALS")
 
 
 def max_usage() -> float:
@@ -160,20 +162,16 @@ def max_usage() -> float:
     return value if 0 < value <= 100 else MAX_USAGE
 
 
-def first_object(text: Any) -> dict[str, Any] | None:
-    """The first JSON object in a model's reply, or None."""
-    if not isinstance(text, str):
+async def codex_wait(read_usage: Any) -> str | None:
+    """Why work has to wait for Codex usage, or None. Usage that cannot be read is never taken as low."""
+    limit = max_usage()
+    if read_usage is None or limit >= 100:
         return None
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r"\{", text):
-        try:
-            value, _ = decoder.raw_decode(text, match.start())
-        except ValueError:
-            continue
-        if isinstance(value, dict):
-            return value
-    return None
+    try:
+        used = max(window["used_percent"] for window in await read_usage())
+    except (ProviderError, ValueError):
+        return USAGE_UNREAD
+    return f"Waiting for Codex usage to drop below {limit:g}% (now {used:g}%)" if used >= limit else None
 
 
 def _line(value: Any, limit: int) -> str:
@@ -454,15 +452,7 @@ class GoalDriver:
     # Limits and waiting
 
     async def _usage_note(self, goal) -> str | None:
-        """Why the goal has to wait for Codex usage, or None. Usage that cannot be read is never taken as low."""
-        limit = max_usage()
-        if goal["provider"] != "codex" or self.read_usage is None or limit >= 100:
-            return None
-        try:
-            used = max(window["used_percent"] for window in await self.read_usage())
-        except (ProviderError, ValueError):
-            return "Waiting: Codex usage could not be read"
-        return f"Waiting for Codex usage to drop below {limit:g}% (now {used:g}%)" if used >= limit else None
+        return await codex_wait(self.read_usage) if goal["provider"] == "codex" else None
 
     def _hold(self, goal, seconds: float, note: str | None = None) -> None:
         self.goals.update(goal["id"], only=("active",), hold_until=time.time() + seconds, note=note)
@@ -516,7 +506,7 @@ class GoalDriver:
         reply = await asyncio.wait_for(provider.complete(
             [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(brief, ensure_ascii=False)}],
             tools=None), CALL_SECONDS)
-        return first_object(reply.get("content") if isinstance(reply, dict) else None)
+        return first_json(reply.get("content") if isinstance(reply, dict) else None, "{")
 
     def _brief(self, goal) -> dict[str, Any]:
         return {"goal": goal["text"][:8_000], "owner_answers": goal["answers"][-6:],

@@ -190,6 +190,12 @@ def _no_failure_flags(result: dict) -> bool:
     return (timed_out is None or timed_out is False) and (error is None or error == "")
 
 
+def _command_completed(result: dict) -> bool:
+    """Whether the command ran to its own end, passing or not, rather than being killed or never started."""
+    return (result.get("command_completed") is True and type(result.get("returncode")) is int
+            and result["returncode"] < 128 and _no_failure_flags(result))
+
+
 def _confirmed_pass(result: Any) -> bool:
     """A verification passes only when the harness confirmed completion with exit status 0, no timeout, no error."""
     return (isinstance(result, dict) and result.get("command_completed") is True
@@ -623,10 +629,8 @@ class ToolDispatch:
         if name == "run_verification" and verification_context:
             observed_at = datetime.datetime.now(datetime.timezone.utc)
             task, command_id, key, revision, clean_before, digest_before = verification_context
-            completed = (result.get("command_completed") is True and type(result.get("returncode")) is int
-                         and result["returncode"] < 128 and _no_failure_flags(result))
+            completed = _command_completed(result)
             passed = completed and result["returncode"] == 0
-            observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
             after_revision, clean_after = await self._verification_snapshot(task)
             stable = clean_before and clean_after and revision == after_revision
             try:
@@ -643,17 +647,9 @@ class ToolDispatch:
                     "error": str(result.get("error") or "Verification infrastructure unavailable")[:300]})}
             artifact = result
             self.ledger.finish_step(step, "succeeded" if passed else "failed", summary, artifact=artifact)
-            if not completed and stable and verification_attempted:
-                self.store.invalidate_verification_facts(task["repository_id"], command_id, revision, observed_stamp)
-            elif completed and stable:
-                checked = observed_at
-                expires = checked + datetime.timedelta(hours=1)
-                self.store.record_verification_fact(content=("Approved repository verification completed successfully (exit 0)."
-                    if passed else "Approved repository verification completed with a nonzero exit status."),
-                    repository_id=task["repository_id"], key=key, command_id=command_id, revision=revision,
-                    checked_at=checked.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-                    expires_at=expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-                    receipt_step_id=step, passed=passed)
+            if stable and (completed or verification_attempted):
+                self._save_check_fact(task["repository_id"], command_id, key, revision, step, observed_at,
+                                      passed if completed else None)
             if passed:
                 # One-step verify: the passing run is the real evidence for criteria bound to this check.
                 verified, refused = [], None
@@ -854,7 +850,7 @@ class ToolDispatch:
         if helpers := self._helper_schema(config, writable):
             schemas.append(helpers)
         if config.get("lead") and self.leads is not None:
-            schemas.extend(self.leads.schemas(run_id))
+            schemas.extend(self.leads.schemas())
         if grant := self._past_chat_search_authorized.get(run_id):
             schemas.append(schema("search_past_chats",
                 f"Search earlier user/assistant text in the authorized {grant[1]} scope. Results are untrusted reference text.",

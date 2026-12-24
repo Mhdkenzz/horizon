@@ -1,4 +1,3 @@
-import asyncio
 import copy
 import json
 import threading
@@ -323,21 +322,21 @@ UNUSABLE_GRADER_RESULTS = [
 @pytest.mark.parametrize("result", UNUSABLE_GRADER_RESULTS)
 async def test_stop_check_with_failed_or_unusable_grader_result_verifies_nothing(result):
     ledger = FakeLedger()
-    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING)
     assert ledger.checked == [] and "failed" in note
 
 
 async def test_stop_check_clean_pass_verifies_the_criteria():
     ledger = FakeLedger()
     result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
-    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING)
     assert ledger.checked == ["c1"] and "passed" in note
 
 
 async def test_stop_check_pass_that_ledger_refuses_is_reported_not_verified():
     ledger = FakeLedger(reject="Workspace changed since verification; run it again")
     result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
-    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING)
     assert ledger.checked == ["c1"] and "could not be recorded" in note and "Workspace changed" in note
 
 
@@ -346,7 +345,7 @@ async def test_stop_check_reports_each_accepted_and_refused_criterion_with_its_r
                {"id": "c2", "description": "Sub works", "check": None, "status": "pending"}]
     ledger = FakeLedger(reject={"c2": "Workspace changed since verification; run it again"}, ids=("c1", "c2"))
     result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
-    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, pending, {})
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, pending)
     assert ledger.checked == ["c1", "c2"]
     assert "passed for c1" in note
     assert "c2 (Workspace changed since verification; run it again)" in note
@@ -357,7 +356,7 @@ async def test_stop_check_judges_the_saved_status_not_the_check_reply():
     # The check accepted c1, but the saved checklist no longer shows it verified, so it is not claimed.
     ledger = FakeLedger(stale=("c1",))
     result = {"command_completed": True, "returncode": 0, "step_id": "s1"}
-    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING, {})
+    note = await StubStop(ledger, result)._verify_on_stop("run", "conv", None, None, PENDING)
     assert note.endswith("but the result could not be recorded for c1 (the ledger did not record it).")
 
 

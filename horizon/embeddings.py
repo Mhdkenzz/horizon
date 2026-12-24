@@ -10,6 +10,8 @@ import threading
 import time
 from array import array
 from typing import Any
+
+from .common import switched_on
 from urllib.parse import urlsplit
 
 import httpx
@@ -114,7 +116,7 @@ class OllamaEmbedder:
 def default_embedder(env: dict[str, str] | None = None) -> Any:
     """The configured embedder, or None when HORIZON_EMBED=0 disables embeddings."""
     env = os.environ if env is None else env
-    if str(env.get("HORIZON_EMBED", "1")).strip().lower() in {"0", "false", "off", "no"}:
+    if not switched_on("HORIZON_EMBED", env=env):
         return None
     try:
         return OllamaEmbedder(endpoint=env.get("OLLAMA_ENDPOINT") or None, model=env.get("HORIZON_EMBED_MODEL") or None)
