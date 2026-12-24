@@ -1081,7 +1081,7 @@ public final class MainActivity extends Activity {
         content.addView(greeting, greetingParams);
 
         TextView hint = new TextView(this);
-        hint.setText(!focused ? "Type or speak to Arc." : open.about.isEmpty() ? "This channel is just for this." : open.about);
+        hint.setText(!focused ? "Type or speak to Arc." : open.about.isEmpty() ? "Nothing here yet. Type or speak to Arc." : open.about);
         hint.setTextColor(ui.onSurfaceVariant);
         hint.setTextSize(15);
         hint.setGravity(Gravity.CENTER);
