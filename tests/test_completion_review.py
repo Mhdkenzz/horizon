@@ -84,21 +84,6 @@ def test_problem_goes_back_to_the_author_and_the_fix_is_reviewed(tmp_path, repo,
     assert len(checks) == 2  # The edit made the first pass stale, so the harness checked again.
 
 
-def test_fix_that_breaks_the_check_is_caught_without_the_author_running_it(tmp_path, repo, bubblewrap):  # noqa: F811
-    def respond(turn, messages, _):
-        if turn == 3:
-            assert "without running the verification" in messages[-1]["content"]
-            return use("replace_text", path="calc.py", before="return a + b", after="return a * b")
-        if turn == 5:
-            assert "it failed" in messages[-1]["content"]  # The author only answered; Horizon ran the check.
-        return author(turn, messages, _)
-
-    provider = Reviewed(respond, verdict(PROBLEM))
-    detail = run(tmp_path, repo, provider)
-    # The pass from before the fix does not count, and the broken fix never gets as far as a second review.
-    assert detail["run"]["status"] == "incomplete" and detail["outcomes"] == ["problems"], detail["run"]
-
-
 def test_unsettled_problem_keeps_the_run_incomplete_and_the_answer(tmp_path, repo, bubblewrap):  # noqa: F811
     provider = Reviewed(author, verdict(PROBLEM), verdict(PROBLEM))
     detail = run(tmp_path, repo, provider)
