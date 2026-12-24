@@ -138,6 +138,29 @@ def test_the_owner_gets_a_report_of_the_work(tmp_path):
     assert provider.briefs[-1][1]["work"] == [{"step": "Write a.txt", "report": "Wrote a.txt."}]
 
 
+def test_the_owner_is_told_what_is_left_to_do(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"]}, writes, report={"report": "a.txt is ready.", "left": "Email a.txt to Sam."})
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client, "Write a.txt and email it to Sam"), "done")
+        thread = client.get(f"/api/conversations/{goal['conversation_id']}").json()
+    assert goal["result"] == "a.txt is ready.\n\nLeft for you: Email a.txt to Sam."
+    assert thread["messages"][-1]["content"].startswith("I did everything I can for this goal. a.txt is ready.")
+
+
+def test_what_a_step_left_open_reaches_the_last_check(tmp_path, repo, bubblewrap):  # noqa: F811
+    provider = Worker({"steps": ["Fix add in calc.py"]}, lambda *_: text("Fixed, but I ran nothing."), [
+        {"step_done": True, "learned": "add is fixed", "next": []}], check=None)
+    with serve(tmp_path, provider) as client:
+        repository = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        goal = begin(client, "Fix add", repository_id=repository["id"], verification=ADD, criteria=["add works"])
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not (steps := client.get(f"/api/goals/{goal['id']}").json()["goal"]["steps"]) \
+                or not steps[0]["learned"]:
+            time.sleep(0.02)
+        client.post(f"/api/goals/{goal['id']}/stop")
+    assert steps[0]["learned"].startswith("add is fixed Still open when the step ended: ")
+
+
 def test_a_goal_step_cannot_start_a_coding_task(tmp_path):
     repo = tmp_path / "source"
     repo.mkdir()
