@@ -1,5 +1,5 @@
 """The team chat: every working agent's status in one room, and the owner's messages to agents."""
-import json
+import asyncio
 import time
 
 import pytest
@@ -108,6 +108,31 @@ def test_a_working_agent_reads_the_owner_before_its_next_step(tmp_path):
         assert "Keep the old file" in seen[0] and "stop at five" in seen[0]
         time.sleep(0.3)
         assert words(client, ident, "user") == ["Tidy up"]  # Read once, so it is no turn of its own.
+
+
+class Patient(ScriptedProvider):
+    """Gives the server time between replies, as a real model does."""
+
+    async def complete(self, messages, tools=None):
+        await asyncio.sleep(0.15)
+        return await super().complete(messages, tools)
+
+
+def test_a_message_to_everyone_is_not_for_those_who_start_later(tmp_path):
+    seen, statuses_seen = [], []
+
+    def respond(turn, messages, tools):
+        seen.append("\n".join(str(item.get("content")) for item in messages if item["role"] == "developer"))
+        statuses_seen.extend(item["status"] for item in room_store.agents())
+        return use("list_files", path=".") if turn in (1, 3, 4, 5) else text("Done.")
+    with serve(tmp_path, Patient(respond)) as client:
+        room_store = client.app.state.runtime.room
+        ident, _ = chat(client, "Tidy up")
+        posted(client, "done")
+        write(client, "Stop at five")
+        assert tell(client, ident, "Go on")["run"]["status"] == "completed"
+        assert len(seen) == 6 and statuses_seen[-1] == "working"
+        assert not any("Stop at five" in item for item in seen)
 
 
 def test_a_message_to_a_finished_chat_is_its_next_turn(tmp_path):

@@ -263,20 +263,19 @@ class TeamChat:
 
     def news(self, conversation_id: str) -> str | None:
         """What an agent in the middle of its work has not read yet. It counts as read from now on."""
+        # A message to everyone is for those who work when it is written. updated_at says since when an agent does.
+        unread = ("FROM team_messages m JOIN team_agents a ON a.conversation_id=? WHERE m.kind='message' AND m.sender IS NULL "
+                  "AND ((m.target=a.conversation_id AND m.waiting=1) OR (m.target_name IS NULL AND m.id>a.seen "
+                  "AND a.status IN ('working','queued') AND m.created_at>=a.updated_at))")
+
         def take(conn):
-            agent = conn.execute("SELECT * FROM team_agents WHERE conversation_id=?", (conversation_id,)).fetchone()
-            if agent is None:
-                return []
-            found = [dict(row) for row in conn.execute(
-                "SELECT * FROM team_messages WHERE kind='message' AND sender IS NULL AND ((target=? AND waiting=1) OR (target_name IS NULL AND id>?)) "
-                "ORDER BY id", (conversation_id, agent["seen"]))]
+            found = [dict(row) for row in conn.execute(f"SELECT m.* {unread} ORDER BY m.id", (conversation_id,))]
             if found:
                 conn.execute("UPDATE team_agents SET seen=max(seen,?) WHERE conversation_id=?", (found[-1]["id"], conversation_id))
-                conn.executemany("UPDATE team_messages SET waiting=0 WHERE id=?", [(item["id"],) for item in found])
+                self._delivered(conn, found)
             return found
         # Almost every look finds nothing, and that must not take the database's write lock.
-        if not self._rows("SELECT 1 FROM team_agents a JOIN team_messages m ON m.kind='message' AND m.sender IS NULL AND ((m.target=a.conversation_id "
-                          "AND m.waiting=1) OR (m.target_name IS NULL AND m.id>a.seen)) WHERE a.conversation_id=? LIMIT 1", (conversation_id,)):
+        if not self._rows(f"SELECT 1 {unread} LIMIT 1", (conversation_id,)):
             return None
         found = self.store._transaction(take)
         return ("The user wrote to you in the team chat while you were working:\n" + "\n".join(f"- {item['text']}" for item in found)
