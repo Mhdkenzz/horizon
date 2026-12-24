@@ -521,3 +521,29 @@ def test_commands_keep_the_programs_in_their_folder(tmp_path, monkeypatch):
 def test_codex_starts_no_subagents_of_its_own():
     """A model's catalog entry can turn them on whatever the feature flags say; only this setting is final."""
     assert "agents.enabled=false" in CODEX_CONFIG
+
+
+def test_a_lead_reads_a_long_report_whole(tmp_path):
+    def lead(message, turn, messages):
+        if message == "Read it":
+            return use("read_thread", thread=1) if turn == 0 else text(str("THE END" in messages[-1]["content"]))
+        return starter()(message, turn, messages)
+    with serve(tmp_path, Team(lead, lambda *_: text("word " * 1500 + "THE END"))) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        ended(client, ident, "done")
+        eventually(lambda: len(words(client, ident, "user")) == 2 and len(words(client, ident)) == 2)
+        tell(client, ident, "Read it")
+        assert words(client, ident)[-1] == "True"
+
+
+def test_helpers_answers_come_back_whole(tmp_path):
+    def work(message, turn, messages):
+        if message.startswith("Where"):
+            return text("word " * 300 + message)
+        return use("ask_helpers", questions=["Where is a?", "Where is b?"]) if turn == 0 else text(
+            str(all(f"word Where is {name}?" in messages[-1]["content"] for name in "ab")))
+    with serve(tmp_path, Team(starter(subagents=True), work)) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "done")["report"] == "True"

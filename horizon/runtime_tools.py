@@ -18,7 +18,7 @@ from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox
 from .handoff import START_CODING
 from .helpers import HELPERS
-from .leadtools import LEAD_TOOLS
+from .leadtools import LEAD_TOOLS, READ
 from .ledger import MUTATING_TOOLS, RunInactive, encode
 from .run_policy import RunPolicy
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -657,13 +657,13 @@ class ToolDispatch:
                     result = {**result, "not_recorded": refused}
             return {**result, "step_id": step}
         # Skills are already paged and permission-checked. Never create a generic artifact that
-        # could be reopened after the underlying skill is revoked. check_tests bounds its own list.
+        # could be reopened after the underlying skill is revoked. The others bound their own results.
         if name == "read_file" and isinstance(result.get("content"), str) and (
                 len(result["content"]) <= READ_FILE_CHARS or "\n" in result["content"][:READ_FILE_CHARS]):
             receipt = _file_page(result)
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
-        elif name not in {"load_skill", "check_tests"} and len(encode(result)) > 1800:
+        elif name not in {"load_skill", "check_tests", HELPERS, READ} and len(encode(result)) > 1800:
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
                 "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
