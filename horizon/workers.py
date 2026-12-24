@@ -42,6 +42,7 @@ _ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ", "TMP
                 "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CLAUDE_CONFIG_DIR",
                 "HERMES_HOME")
 _PRIVATE = ("~/.ssh", "~/.gnupg", "~/.aws", "~/.config/gh", "~/.netrc", "~/.hermes", "~/.codex", "~/.claude")
+_EDITS = re.compile(r"\A(?:[ \t]*[│┊][^\n]*(?:\n|\Z)|[ \t]*\n)+")
 _LIMIT = re.compile(r"usage limit|rate.?limit|(?:hit|reached) (?:your|the) .{0,30}limit|limit reached|quota", re.I)
 _SESSION = re.compile(r"^\s*session(?:_id)?:\s*(\S+)", re.I | re.M)
 MAX_LINE = 32 * 1024 * 1024  # One line of Claude Code's output holds a whole tool result.
@@ -50,10 +51,14 @@ STOP_SECONDS = 5  # From a polite stop to a kill, so the program can save its se
 VERIFICATION_SECONDS = 120
 LIMIT_WAIT = 3_600  # When a limit gives no reset time.
 
+# A plain question is easy to miss among other wording, so workers mark the one that stops them.
+QUESTION = re.compile(r"^[\s>*_#-]*Question for the user:[\s*_]*(\S.*)", re.I | re.M | re.S)
+ASK = "do not guess: end your reply with a last line that starts with \"Question for the user:\" and asks that one thing"
+
 GUIDANCE = (
     "You are one worker thread in Horizon. A lead agent gave you the task below, and the user is away. Do the whole task "
     "now, decide details yourself and do not ask for permission. Work only in the current folder. {folder} If you cannot go "
-    "on without something only the user knows, end with that one question. Finish with a short report: what you did, where "
+    "on without something only the user knows, {question}. Finish with a short report: what you did, where "
     "the result is, and what is still open. Never claim something you did not check.")
 REPOSITORY = ("It is a separate copy of a Git repository. Leave your changes in the files: do not commit, switch branches or "
               "push. Horizon runs the tests afterwards and the user accepts the changes.")
@@ -129,7 +134,7 @@ def _environment(path: str) -> dict[str, str]:
 
 
 def _guidance(job: Job) -> str:
-    return (GUIDANCE.format(folder=REPOSITORY if job.repository else "It is this thread's own folder; put results there.")
+    return (GUIDANCE.format(question=ASK, folder=REPOSITORY if job.repository else "It is this thread's own folder; put results there.")
             + (SUBAGENTS if job.subagents else ""))
 
 
@@ -267,7 +272,8 @@ async def run_hermes(path: str, job: Job) -> str:
     # Older versions print the session on standard output.
     if found := _SESSION.findall(errors) or _SESSION.findall("".join(output[-3:])):
         job.started(found[-1])
-    text = _SESSION.sub("", "".join(output)).strip()
+    # It prints the edits it made before its reply.
+    text = _EDITS.sub("", _SESSION.sub("", "".join(output)).replace("\r\n", "\n").strip()).strip()
     if code == 0 and text:
         return text
     reason = (errors.strip() or text or f"it ended with status {code}")[-600:]
