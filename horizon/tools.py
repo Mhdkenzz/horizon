@@ -307,8 +307,8 @@ class Toolbox:
         self.replaced = Path(directory).expanduser().absolute()
         self.protect(self.replaced)
 
-    def _keep_copy(self, path: Path, updated: bytes) -> str | None:
-        """Copy a file that is about to be overwritten and return where the copy is, or None if nothing is lost."""
+    def _keep_copy(self, path: Path, updated: bytes | None) -> str | None:
+        """Copy a file that is about to be overwritten, or deleted with None, and return where the copy is, or None if nothing is lost."""
         try:
             content = self._read_bytes(path, MAX_REPLACED_BYTES)
         except FileNotFoundError:

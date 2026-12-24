@@ -28,6 +28,7 @@ _QUOTED = re.compile(r"(```|~~~).*?(?:\1|\Z)|`[^`\n]+`", re.DOTALL)
 _LEAD_IN = re.compile(r"(?i)\b(for example|for instance|e\.g\.?|example|examples|such as|like this|looks like)\b[^\n]*:\s*$")
 _DOUBLE_QUOTED = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
 MAX_TEXT_CALLS = 8
+UNREADABLE_CALL = "its JSON could not be read"
 MAX_TEXT_CALL_INPUT = 100_000
 
 
@@ -202,6 +203,11 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
         for start, end, values in blocks:
             found = [call for call in _calls(values) if any_tagged or call[0] in exposed or call[0] in refused]
             if not found:  # Unexposed or unparsable tags stay in the text, inert.
+                if (rejected is not None and not values and len(blocks) == 1 and not content[:start].strip()
+                        and not content[end:].strip() and _TAG_OPEN.sub("", content, count=1).lstrip()[:1] in ("{", "[")):
+                    # A reply that is only a broken call is no answer. Nothing of it runs, but the model is told.
+                    rejected.append(("tool_call", UNREADABLE_CALL))
+                    spans.append((start, end))
                 continue
             accepted += _accept(found, mutating, refused, sole, coding_run, rejected)
             spans.append((start, end))  # A block that held a call leaves the text, whether or not it ran.

@@ -8,11 +8,12 @@ import hashlib
 import json
 import logging
 import re
+import subprocess
 from pathlib import PurePosixPath
 from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
-from .coding import CodingTools, schema, worktree_digest
+from .coding import EDIT_TOOLS, CodingTools, git, schema, worktree_digest
 from .memory import UNTRUSTED_TOOLS
 from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox
@@ -21,6 +22,7 @@ from .helpers import HELPERS
 from .leadtools import LEAD_TOOLS, READ
 from .ledger import MUTATING_TOOLS, RunInactive, encode
 from .run_policy import RunPolicy
+from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
 
@@ -181,8 +183,6 @@ def _validate_arguments(arguments, definition):
     return None
 
 
-_RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
-                             "error", "status", "recovered", "advice"})
 UNCONFIRMED_VERIFICATION = "Verification did not confirm that the command completed"
 
 
@@ -474,8 +474,14 @@ class ToolDispatch:
                 return in_effect(changes, contents)
             except (OSError, ValueError):
                 return False
+        if name == "apply_patch":
+            try:  # A Git diff is in effect when it can be taken out again.
+                git(toolbox.workspace, "apply", "--check", "--reverse", "--recount", "-", text=args["patch"])
+                return True
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return False
         if name not in {"write_file", "replace_text"}:
-            return False  # A Git diff already applied no longer matches its context, so Git refuses it.
+            return False
         def plain(value):  # Edits keep the file's own line endings, so they are ignored here.
             return value.replace("\r\n", "\n").replace("\r", "\n")
         try:
@@ -510,6 +516,7 @@ class ToolDispatch:
             earlier = [step for origin in self.ledger.task_lineage(run_id)[:-1] for step in self.ledger.steps(origin)]
             # Only earlier runs supply receipts, but this run's own changes can overwrite what they recorded.
             history = earlier + self.ledger.steps(run_id)
+            undone = False
             for index, old in enumerate(earlier):
                 if old["name"] != name or not self._same_call(args, inputs["fingerprint"], old["input"], toolbox):
                     continue
@@ -519,15 +526,24 @@ class ToolDispatch:
                     self._targets_overlap(targets, self._mutating_targets(later["name"], later["input"]))
                     for later in history[index + 1:]
                 )
-                # A receipt is reusable on its own only while no later successful mutation may have replaced its effect.
-                if overwritten and old["status"] == "succeeded":
-                    replaced = old
+                # A receipt is reusable on its own only while nothing may have replaced its effect. Horizon's later
+                # steps show in the record, but the owner can also have undone an edit by hand, so a file is looked at.
+                by_hand = isinstance(toolbox, Toolbox) and name in EDIT_TOOLS and not (old.get("result") or {}).get("resolution")
+                if (overwritten or by_hand) and old["status"] == "succeeded":
+                    replaced, undone = old, not overwritten
+                overwritten = overwritten or by_hand
                 if (not overwritten and (old["status"] == "succeeded" or
                                          (old.get("result") or {}).get("resolution") == "not_applied")):
                     latest = old
             if latest is None and replaced is not None and await asyncio.to_thread(
                     self._edit_in_effect, name, args, toolbox):
-                latest = replaced  # The later change left this edit in place.
+                latest = replaced  # The edit is still in place.
+            elif latest is None and undone and isinstance(toolbox, Toolbox):
+                # No step of Horizon's explains the change, so someone made it. Repeating it could undo their work, so the model looks first.
+                if (told := (run_id, inputs["fingerprint"])) not in self._undone_edits:
+                    self._undone_edits.add(told)
+                    return {"error": "An earlier run already made this edit, and the file has changed since then. "
+                                     "Read the file. If the edit is still needed, make it again"}
             if latest is not None and latest["status"] == "succeeded":
                 return {**latest["result"], "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
@@ -692,7 +708,8 @@ class ToolDispatch:
                 if refused:
                     result = {**result, "not_recorded": refused}
             return {**result, "step_id": step}
-        outcome = "unknown" if unknown_command_outcome else "failed" if failed else "succeeded"
+        outcome = ("unknown" if unknown_command_outcome or mutates and result.get("uncertain") else
+                   "failed" if failed else "succeeded")
         # Skills are already paged and permission-checked. Never create a generic artifact that
         # could be reopened after the underlying skill is revoked. The others bound their own results.
         if name == "read_file" and isinstance(result.get("content"), str) and (receipt := _file_page(result, source)):
@@ -702,13 +719,15 @@ class ToolDispatch:
               and len(encode(result)) > (READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
-                "url", "title", "next_start", "query", "truncated", "untrusted_web_content", "outcome_unknown"}}
+                "url", "title", "next_start", "query", "truncated", "untrusted_web_content", "outcome_unknown", "uncertain"}}
             whole = _readable(result)
             shown = _fitting(whole, READ_FILE_CHARS if name in WEB_PAGE_TOOLS else PAGE_CHARS)
             receipt.update(preview=whole[:shown], artifact=True)
             if len(whole) > shown:
                 receipt["note"] = (f"This is only the first {shown} of {len(whole)} characters. "
                                    f"Call read_artifact with this step_id and offset {shown} for the rest")
+                if following := receipt.pop("next_start", None):  # Only true once the rest has been read.
+                    receipt["note"] += f", then web_fetch with start {following} for what follows"
             self.ledger.finish_step(step, outcome, receipt, artifact=result)
         else:
             receipt = result

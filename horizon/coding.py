@@ -5,6 +5,7 @@ import ast
 import asyncio
 import contextlib
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -347,7 +348,6 @@ def _readonly_workspace_masks(workspace, toolbox):
             except ValueError:
                 resolved_relative = None
             private = (any(Toolbox._private_part(part) for part in relative.parts)
-                       or resolved_relative is None and stat.S_ISLNK(info.st_mode)
                        or resolved_relative is not None and any(
                            Toolbox._private_part(part) for part in resolved_relative.parts))
             protected = any(
@@ -355,6 +355,8 @@ def _readonly_workspace_masks(workspace, toolbox):
                 and (resolved == item or resolved.is_relative_to(item))
                 for item in protected_paths
             )
+            if stat.S_ISLNK(info.st_mode):
+                continue  # A link shows only what is mounted, and its target has its own mask. Links cannot be mounted over.
             if private or protected:
                 if stat.S_ISDIR(info.st_mode):
                     masks.append(("directory", "/workspace/" + relative.as_posix()))
@@ -365,7 +367,7 @@ def _readonly_workspace_masks(workspace, toolbox):
                 continue
             if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) in protected_inodes:
                 masks.append(("null", "/workspace/" + relative.as_posix()))
-            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                 masks.append(("null", "/workspace/" + relative.as_posix()))
     return masks
 
@@ -901,6 +903,12 @@ class CodingTools(Toolbox):
                     argv.extend(["--ro-bind", "/dev/null", destination])
             if overlay:
                 argv.extend(["--ro-bind", str(overlay[0]), "/workspace/" + overlay[1]])
+                # Python would use the compiled original when both files have the same size and second.
+                shown = Path(overlay[1])
+                for compiled in (Path(command_cwd) / shown.parent / "__pycache__").glob(f"{glob.escape(shown.stem)}.*.pyc"):
+                    if compiled.is_file() and not compiled.is_symlink():
+                        argv.extend(["--ro-bind", "/dev/null",
+                                     "/workspace/" + (shown.parent / "__pycache__" / compiled.name).as_posix()])
             argv.extend(["--chdir", "/workspace", "--setenv", "HOME", "/tmp",
                          "--setenv", "TMPDIR", "/tmp"])
             for source, destination in self.readonly_binds:
@@ -1170,6 +1178,8 @@ class CodingTools(Toolbox):
                 expected = snapshots[path]
                 if output is None:
                     if expected[0] is not None:
+                        if self.replaced is not None:
+                            self._keep_copy(target, None)
                         self._unlink_expected(path, expected)
                         applied.append(path)
                 else:
@@ -1184,6 +1194,13 @@ class CodingTools(Toolbox):
                         "error": f"Patch writes may have landed, but post-write validation failed: {exc}"}
             raise
         return {"applied": True, "paths": paths}
+
+    def _keep_copy(self, path, updated):
+        """Git still has the files it tracks, so only the others need a copy."""
+        name = path.relative_to(self.workspace).as_posix()
+        if git(self.workspace, "ls-files", "--", f":(literal){name}").strip():
+            return None
+        return super()._keep_copy(path, updated)
 
     def _unlink_expected(self, path, expected):
         target = self._path(path)

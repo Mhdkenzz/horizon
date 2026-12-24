@@ -52,7 +52,8 @@ def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
     seen: set[str] = set()
     for event in store.events(run_id):
         kind, data = event.get("kind"), event.get("data") or {}
-        call_id = str(data.get("tool_call_id") or "")
+        # Providers may use the same call id again in a later reply. Horizon's own id is unique.
+        call_id = str(data.get("activity_id") or data.get("tool_call_id") or "")
         if kind == "tool_started" and call_id:
             starts[call_id] = data
         elif kind == "tool_result" and call_id and call_id not in seen:

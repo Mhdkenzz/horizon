@@ -142,6 +142,7 @@ def _replay(tmp_path, statuses):
     ledger.recover()
     for step in ledger.uncertain_steps(run):
         ledger.resolve_step(run, step["step_id"], statuses[-1])
+    (tmp_path / "a").write_text("x")
     calls = []
 
     class Tools(Toolbox):

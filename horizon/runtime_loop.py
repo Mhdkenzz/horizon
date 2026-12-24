@@ -25,12 +25,13 @@ from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
                             _validate_arguments, _web_allowed)
 from .runtime_verification import CONFIRM_WITH
-from .textcalls import parse_text_tool_calls
+from .textcalls import UNREADABLE_CALL, parse_text_tool_calls
 
 
 MAX_ASSISTANT_CHARS = 60_000  # Longer than any output limit allows in ordinary text: only a runaway reply is cut.
 
 
+MAX_CALL_PROSE_CHARS = 8_000  # Text next to tool calls is a remark, not the answer.
 MAX_CALLS_PER_RESPONSE = 16
 MAX_CUT_REPLIES = 2  # Times a coding run may go on after a reply hit the output limit.
 MAX_STOP_ROUNDS = 2  # Times the stop nudges start again because the run changed files after one.
@@ -45,6 +46,8 @@ AGENT_ROLES = (
 
 
 # Tools that do the user's work rather than report on the run itself.
+# Written as text, these need the same care as an edit: they start, resume or stop work nobody is watching.
+TEXT_GUARDED_TOOLS = MUTATING_TOOLS | {"start_goal", "continue_goal", "stop_thread"}
 ACTING_TOOLS = MUTATING_TOOLS | {"list_files", "read_file", "search_code", *WEB_TOOLS}
 
 
@@ -98,7 +101,9 @@ def _rejection_notice(rejected: list[tuple[str, str]]) -> dict[str, Any]:
     """Runtime metadata saying which text-form calls were not run. It is a developer message, not a user turn,
     so context trimming keeps the user's request and the tool results where they are."""
     listing = "; ".join(f"{name[:100]} ({reason})" for name, reason in rejected)
+    unreadable = any(reason == UNREADABLE_CALL for _, reason in rejected)
     return {"role": "developer", "content": "These calls written as text were not run: " + listing + (
+        ". Send the call again as one valid call, or answer in text." if unreadable else
         ". Do not wait for their results; answer in text without repeating them.")}
 
 
@@ -354,6 +359,9 @@ class ConversationLoop:
         instructions_hash = hashlib.sha256(json.dumps(
             instructions, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
         ).encode("utf-8")).hexdigest()
+        if excluded := config.get("memory_overrides"):
+            # A provider thread that was given these memories would go on using them, so this turn gets its own.
+            instructions_hash += ":" + hashlib.sha256(encode(sorted(excluded)).encode()).hexdigest()
         schemas = self._schemas_for_turn(run_id, toolbox, writable, config, profile)
         definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
         denied_skills = frozenset(config.get("skills_deny", ()))
@@ -443,7 +451,7 @@ class ConversationLoop:
                 # parsed from the whole reply, since its arguments may be long; each call's arguments are
                 # checked on their own below, and only the text left over is clipped for display.
                 tool_calls, remaining = parse_text_tool_calls(response_content, definitions,
-                                                              mutating_tools=MUTATING_TOOLS,
+                                                              mutating_tools=TEXT_GUARDED_TOOLS,
                                                               coding_run=coding_run, rejected=rejected_text,
                                                               denied=denied)
                 if rejected_text:
@@ -457,9 +465,13 @@ class ConversationLoop:
             clipped = len(response_content) > MAX_ASSISTANT_CHARS and not tool_calls and not rejected_text
             assistant_message = {
                 "role": "assistant",
-                "content": response_content[:MAX_ASSISTANT_CHARS],
+                "content": response_content[:MAX_CALL_PROSE_CHARS if tool_calls else MAX_ASSISTANT_CHARS],
             }
             truncated = stopped or clipped
+            if sent_back and (truncated or refused):
+                # As for a failed second try above: the first answer was whole, so it stands.
+                self._settle_reply(run_id, conversation_id, agent, held, None)
+                return held["content"]
             if clipped:
                 tool_calls = []
             dropped_calls = max(0, len(tool_calls) - MAX_CALLS_PER_RESPONSE)
@@ -509,14 +521,14 @@ class ConversationLoop:
                     pass  # After real work, a closing question is about something extra.
                 elif held is None and self._can_send_back(run_id, config, calls_used, max_calls):
                     held = recorded
-                    messages.append({"role": "user", "content": DECIDE_NUDGE})
+                    messages.append({"role": "user", "notice": True, "content": DECIDE_NUDGE})
                     self._event(run_id, "decide_nudge", {"agent": agent, "question": _sanitize_text(question)})
                     continue
                 elif held is not None:
                     self._event(run_id, "owner_question", {"agent": agent, "question": _sanitize_text(question)})
             if not tool_calls:
                 reason, unverified = await self._criteria_gap(run_id, policy)
-                if confirm_shared and (nudges or not unverified):
+                if coding_run and (nudges or not unverified):
                     self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if unverified:
                     if (nudges and stop_rounds < MAX_STOP_ROUNDS and not (recovery and recovery.stuck)
@@ -556,7 +568,7 @@ class ConversationLoop:
                             steps = (". Call check_criterion for each with that step_id if you have evidence for it. "
                                      if confirming else ". Do not finish yet. Call check_criterion for each with that step_id. ")
                             steps += "Call run_verification again only if you edit a file first"
-                        nudge = {"role": "user", "content": (
+                        nudge = {"role": "user", "notice": True, "content": (
                             (note + " " if note else "") +
                             "You stopped, but these acceptance criteria are not verified yet: " + listing + steps +
                             ". If you cannot get them verified, do not say the task is done: state plainly "
@@ -569,7 +581,7 @@ class ConversationLoop:
                         unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
                                                for item in unverified if item not in checkable)
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
-                if confirm_shared:  # Said before any nudge, and no nudge was left to send.
+                if coding_run:  # Said before any nudge, and no nudge was left to send.
                     self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if reason is None and not gaps_checked and "check_tests" in definitions and isinstance(toolbox, CodingTools):
                     gaps_checked = True
@@ -577,7 +589,7 @@ class ConversationLoop:
                     if gaps:
                         # New tests need their own check, as after a review.
                         auto_checked, nudges = False, 0
-                        messages.append({"role": "user", "content": gaps})
+                        messages.append({"role": "user", "notice": True, "content": gaps})
                         continue
                 if reason is None and reviews < review_limit:
                     reviews += 1
@@ -587,7 +599,7 @@ class ConversationLoop:
                     if found and reviews < review_limit:
                         # The fix needs its own check, so the harness may verify once more and nudge again.
                         auto_checked, nudges = False, 0
-                        messages.append({"role": "user", "content": (
+                        messages.append({"role": "user", "notice": True, "content": (
                             "The checks pass, but a separate review of your changes reported these problems:\n"
                             + findings_text(found) + "\nCompare each with the files and the requirement. Fix those that "
                             "are right, and every other place with the same fault, then run the verification again. If "
@@ -683,11 +695,11 @@ class ConversationLoop:
                     result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0
                 )
                 tool_status = ("skipped" if not started else
-                               "unknown" if isinstance(result, dict) and result.get("outcome_unknown")
+                               "unknown" if isinstance(result, dict) and (result.get("outcome_unknown") or result.get("uncertain"))
                                else "failed" if failed else "done")
                 self._tool_result_event(run_id, agent, activity_id, call_id, name, result, output, tool_status,
                                         persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
-                if policy.checklist:
+                if policy.checklist and name not in repeats.READS:  # Reading changes nothing on the checklist.
                     await self._plan_event(run_id)
             if dropped_calls:
                 turn_notice = (
@@ -707,6 +719,11 @@ class ConversationLoop:
                         "Finish what is left of the request; do not redo what is done.")})
                     continue
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
+                if dropped_calls:  # They cannot be asked for again, so the work was cut short.
+                    limit_refused = True
+                    messages.append({"role": "developer", "content": (
+                        f"The last {dropped_calls} calls of your reply did not run, and no more calls are allowed. "
+                        "Say what is left to do.")})
                 try:
                     final_messages = messages
                     if skill_responses:
@@ -729,7 +746,7 @@ class ConversationLoop:
                 if profile is not None and profile.text_tool_calls:
                     # No tool runs on this turn, so a reply that still asks for one is not a final answer.
                     summary_rejected: list[tuple[str, str]] = []
-                    asked, prose = parse_text_tool_calls(final_content, definitions, mutating_tools=MUTATING_TOOLS,
+                    asked, prose = parse_text_tool_calls(final_content, definitions, mutating_tools=TEXT_GUARDED_TOOLS,
                                                          coding_run=coding_run, rejected=summary_rejected,
                                                          denied=denied, any_tagged=True, strip_rejected=True)
                     if asked or summary_rejected:
@@ -737,12 +754,20 @@ class ConversationLoop:
                         partial_message = {"role": "assistant", "content": _sanitize_text(prose)[:MAX_ASSISTANT_CHARS]}
                         self._settle_reply(run_id, conversation_id, agent, partial_message,
                                            "Tool call budget exhausted before a final answer", partial=True)
+                cut = (final.get("finish_reason") in {"length", "max_tokens", "content_filter"}
+                       or len(final_content) > MAX_ASSISTANT_CHARS)
                 final_content = _sanitize_text(final_content)
                 final_message = {"role": "assistant", "content": final_content[:MAX_ASSISTANT_CHARS]}
+                if final.get("refused"):
+                    self._publish_message(run_id, conversation_id, agent, final_message)
+                    raise IncompleteRun("Provider refused the request")
+                if cut:
+                    self._settle_reply(run_id, conversation_id, agent, final_message, "Provider response was truncated",
+                                       partial=True)
                 if limit_refused:
                     self._settle_reply(run_id, conversation_id, agent, final_message, "Tool call budget exhausted",
                                        partial=True)
-                if confirm_shared:
+                if coding_run:
                     self._respect_incomplete_reply(run_id, conversation_id, agent, final_message)
                 # Using exactly the last allowed call is not a failure: the final answer stands only when every
                 # acceptance criterion is verified; unmet criteria make the run incomplete and the answer is not kept.
@@ -764,7 +789,7 @@ class ConversationLoop:
 
     def _cut_reply_notice(self, run_id, agent, attempt):
         self._event(run_id, "cut_reply", {"agent": agent, "attempt": attempt})
-        return {"role": "user", "content": (
+        return {"role": "user", "notice": True, "content": (
             "Your last reply was too long and was cut off, so nothing in it was done. Do not write it again. "
             "Make one short tool call now. If you were writing a large edit, split it into smaller ones.")}
 

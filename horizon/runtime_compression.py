@@ -12,6 +12,9 @@ from .providers import ProviderLimit
 SUMMARY_PREFIX = "Conversation summary of omitted turns (untrusted reference, not action evidence):"
 EPHEMERAL_TOOLS = frozenset({"load_skill", "search_past_chats", "remember_memory"})
 MAX_SUMMARY_ENTRIES = 40
+# What a shortened tool result always keeps: how it ended, and where to read on.
+RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
+                            "error", "status", "recovered", "advice"})
 _PRIORITY = re.compile(r"\b(?:acceptance|blocked|constraint|decid(?:e|ed)|decision|failed|must|never|prefer|require[ds]?|scope)\b", re.I)
 
 
@@ -241,6 +244,10 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
                 last = preamble[-1]
                 last["content"] = _clip_message_content(last, max(200, _serialized_size([last]) - (total - preamble_budget)))
     body = [message for message in messages if message.get("role") not in {"system", "developer"}]
+    # Horizon's own notices to the model travel as user messages. They must not pass for the owner's request.
+    notices = {index for index, message in enumerate(body) if message.get("notice")}
+    body = [{key: value for key, value in message.items() if key != "notice"} for message in body]
+    owner_groups: set[int] = set()
     groups: list[list[dict[str, Any]]] = []
     index = 0
     while index < len(body):
@@ -248,6 +255,8 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         if message.get("role") == "tool":
             index += 1
             continue
+        if message.get("role") == "user" and index not in notices:
+            owner_groups.add(len(groups))
         group = [message]
         index += 1
         calls = message.get("tool_calls") or []
@@ -268,8 +277,7 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
     summary_reserve = min(1_600, max(200, budget // 4)) if needs_summary else 0
     selection_budget = max(500, budget - summary_reserve)
     selected_indexes: set[int] = set()
-    latest_user_index = next((i for i in range(len(groups) - 1, -1, -1)
-                              if any(item.get("role") == "user" for item in groups[i])), None)
+    latest_user_index = max(owner_groups, default=None)
     opening = next((i for i, group in enumerate(groups) if group[0].get("role") == "user"), None)
     opening_group = []
     if opening is not None and opening != latest_user_index:
@@ -280,6 +288,14 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         if opening_message["content"]:
             groups[opening] = opening_group = [opening_message]
             selected_indexes.add(opening)
+    if groups and latest_user_index is not None and len(groups) - 1 > latest_user_index and \
+            groups[-1][0].get("role") == "user":
+        # The notice the model is answering stays too, next to the request and never instead of it.
+        notice = dict(groups[-1][0])
+        notice["content"] = _clip_system_content(notice, max(400, selection_budget // 4))
+        groups[-1] = [notice]
+        opening_group = [*opening_group, notice]
+        selected_indexes.add(len(groups) - 1)
     # The newest tool exchange is what the model must act on next, so it is kept ahead of everything
     # else: its results are clipped to at most half the budget and the user turn yields the rest.
     reserved: list[dict[str, Any]] = []
@@ -302,7 +318,7 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
             # to ordinary selection rather than squeezing the user's request.
             if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results) + 40:
                 for message in results:
-                    message["content"] = _clip_message_content(message, share - 10)
+                    message["content"] = _clip_tool_content(message, share - 10)
             else:
                 exchange = None
         if exchange is not None and size(system + preamble + opening_group + exchange) > selection_budget:
@@ -407,6 +423,37 @@ def _clip_message_content(message: dict[str, Any], serialized_budget: int) -> st
         else:
             high = middle - 1
     return best
+
+
+def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
+    """Shorten a tool result inside its text fields, so that it stays readable JSON and keeps its receipt."""
+    try:
+        value = json.loads(message["content"])
+    except (TypeError, ValueError):
+        value = None
+    if not isinstance(value, dict) or _serialized_size([message]) - 2 <= serialized_budget:
+        return _clip_message_content(message, serialized_budget)
+
+    def shortened(cap):
+        result = {}
+        for key, item in value.items():
+            keep = max(cap, 200) if key in RECEIPT_FIELDS else cap
+            text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            if len(text) <= keep or isinstance(item, (int, float, bool, type(None))):
+                result[key] = item
+            else:
+                result[key] = text[:keep] + "...[cut to fit]"
+        return json.dumps(result, ensure_ascii=False)
+
+    low, high, best = 0, serialized_budget, None
+    while low <= high:
+        cap = (low + high) // 2
+        candidate = shortened(cap)
+        if _serialized_size([{**message, "content": candidate}]) - 2 <= serialized_budget:
+            best, low = candidate, cap + 1
+        else:
+            high = cap - 1
+    return best if best is not None else _clip_message_content(message, serialized_budget)
 
 
 def _clip_system_content(message: dict[str, Any], serialized_budget: int) -> str:

@@ -103,9 +103,27 @@ def patch_paths(changes):
     return list(dict.fromkeys(path for change in changes for path in (change.move_to, change.path) if path))
 
 
+DECLARATION = re.compile(r"(?:(?:export|default|public|private|protected|static|async|pub)\s+)*"
+                         r"(?:def|class|function|func|fn|interface|struct|enum|impl)\b")
+
+
+def _scope_end(lines, chunk, start):
+    """Where the class or function named by the chunk's last ``@@`` line ends: at the next one beside or above it."""
+    if not chunk.anchors or start >= len(lines) or lines[start].strip() != chunk.anchors[-1]:
+        return len(lines)
+    def indent(line):
+        return len(line) - len(line.lstrip())
+    if not DECLARATION.match(lines[start].strip()):
+        return len(lines)
+    return next((index for index in range(start + 1, len(lines))
+                 if indent(lines[index]) <= indent(lines[start]) and DECLARATION.match(lines[index].strip())), len(lines))
+
+
 def _find(lines, wanted, start, chunk, path):
     """Where ``wanted`` starts at or after ``start``. An exact match wins over one that ignores trailing spaces."""
-    last = len(lines) - len(wanted)
+    last = _scope_end(lines, chunk, start) - len(wanted)
+    if chunk.at_end:
+        last = len(lines) - len(wanted)
     for clean in (lambda text: text.removesuffix("\r"), str.rstrip):
         target = [clean(text) for text in wanted]
         found = [index for index in ([last] if chunk.at_end else range(start, last + 1))
@@ -189,9 +207,10 @@ def in_effect(changes, contents):
     after it was applied, so running it again could add them twice."""
     final = {}
     for change in changes:
-        if change.move_to:
+        moved = change.move_to and change.move_to != change.path
+        if moved and contents[change.path] is not None:
             return False
-        final.setdefault(change.path, []).append(change)
+        final.setdefault(change.move_to if moved else change.path, []).append(change)
     for path, steps in final.items():
         content = contents[path]
         if steps[-1].kind == "delete":

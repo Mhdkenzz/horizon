@@ -46,10 +46,19 @@ def _private(name: str) -> bool:
     return any(Toolbox._private_part(part) for part in name.split("/"))
 
 
+def _aliased(root: Path, name: str) -> bool:
+    """Whether a file has a second name, which may be outside the workspace. The file tools refuse those too."""
+    try:
+        return (root / name).lstat().st_nlink > 1
+    except OSError:
+        return False
+
+
 def _read(root: Path, name: str) -> str | None:
     path = root / name
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * MAX_FILE_CHARS:
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * MAX_FILE_CHARS
+                or _aliased(root, name)):
             return None
         if not path.resolve().is_relative_to(root.resolve()):
             return None
@@ -111,7 +120,8 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
     root = Path(root)
     budget = min(budget, MAX_REVIEW_CHARS) - len(INSTRUCTIONS) - 400
     whole = _split_diff(diff_with(100_000))
-    changed = {name: part for name, part in whole.items() if not _private(name) and "GIT binary patch" not in part}
+    changed = {name: part for name, part in whole.items() if not _private(name) and "GIT binary patch" not in part
+               and not _aliased(root, name)}
     if not changed or budget < 3_000:
         return None
     if any(len(part) > MAX_FILE_CHARS for part in changed.values()):

@@ -823,6 +823,8 @@ class Codex:
 
     async def _single_turn(self, server, messages, model):
         """One self-contained turn for a final answer without tools."""
+        if RUN_ID.get() and (binding := THREAD_BINDING.get()):
+            self.release_run(RUN_ID.get(), binding[:3])  # This answer replaces the turn that waits for tool results.
         instructions = _system(messages)
         had_tools = any(item.get("role") == "tool" or item.get("tool_calls") for item in messages)
         thread_id = (await server.request(
@@ -849,6 +851,12 @@ class Codex:
         for index, session in enumerate(idle):
             if index < excess or now - session.used_at >= SESSION_TTL:
                 self._drop(session)
+
+    def release_run(self, run_id, binding=None):
+        """End the turns this run left waiting for tool results that will never come."""
+        for session in [item for item in self._sessions if item.pending and not item.busy and item.run_id == run_id
+                        and binding in (None, item.binding)]:
+            self._drop(session)
 
     def _drop(self, session):
         if session in self._sessions:
@@ -970,7 +978,7 @@ def _failed(content):
     try:
         result = json.loads(content)
     except ValueError:
-        return False
+        return content.lstrip().startswith("{")  # A result that was cut. Its outcome is not known.
     # Match how Horizon itself marks a tool step failed: a nonzero exit is a failure, not a success.
     return isinstance(result, dict) and bool(
         result.get("error") or result.get("timed_out")

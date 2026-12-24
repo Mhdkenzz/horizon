@@ -149,7 +149,7 @@ def test_a16_criteria_api_digest_work_runs_outside_the_event_loop(tmp_path, repo
                 assert not request.done(), f"{path} blocked the event loop while hashing"
                 response = await request
                 assert response.status_code == 200, response.text
-            assert len(digest_threads) == len(paths) + 1  # Run detail includes both criteria and coverage.
+            assert len(digest_threads) == len(paths)  # Run detail reads its checklist once, also for coverage.
             assert all(thread_id != loop_thread for thread_id in digest_threads)
 
     asyncio.run(check_endpoints())

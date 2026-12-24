@@ -109,8 +109,8 @@ class TaskVerification:
     async def _plan_event(self, run_id):
         # Reading criteria hashes the worktree, so only that part leaves the event loop.
         def read():
-            return {"criteria": self.ledger.criteria(run_id),
-                    "coverage_warnings": self.ledger.coverage(run_id)["warnings"]}
+            criteria = self.ledger.criteria(run_id)
+            return {"criteria": criteria, "coverage_warnings": self.ledger.coverage(run_id, criteria)["warnings"]}
         self._event(run_id, "checklist", await asyncio.to_thread(read))
 
 

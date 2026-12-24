@@ -165,7 +165,7 @@ def test_resume_reuses_confirmed_receipt_and_rejects_duplicate_write(tmp_path):
         assert finish(client, child)["inputs"]["parent_id"] == run
         assert (tmp_path / "chat" / "note.txt").read_text() == "external edit"
         events = client.get(f"/api/runs/{child}/events").text
-        assert '"recovered": true' in events
+        assert "the file has changed since then" in events and '"recovered": true' not in events
 
 
 @pytest.mark.parametrize("mode,group", [("chat", False), ("agent_room", False), ("agent_room", True)])
