@@ -44,9 +44,12 @@ final class ArcDelivery {
     // the most Arc ever says in favour of one.
     static final String NOT_CHECKED_NOTE =
             "Heads up, I haven't double-checked what Boris found.";
+    // The same note once the user has pressed Stop, so the reply opens with that.
+    static final String STOPPED_UNCHECKED_NOTE =
+            "Okay, I stopped, so I haven't double-checked what Boris found.";
     // Wording saved by earlier versions, which stored results and notes still start with.
     private static final String OLD_UNCHECKED_HEAD = "Boris replied (not yet source-checked):";
-    private static final String[] NOTES = {UNVERIFIED_NOTE, NOT_CHECKED_NOTE,
+    private static final String[] NOTES = {UNVERIFIED_NOTE, NOT_CHECKED_NOTE, STOPPED_UNCHECKED_NOTE,
             "Note: I couldn't confirm Boris's answer from the sources it cited, so treat this current claim as unverified.",
             "Note: Arc can't independently confirm Boris's answer, so treat time-sensitive claims from it as unverified."};
     // Heads Arc itself puts before an agent result. Clipping keeps them, so a stored result never loses its source
@@ -169,6 +172,10 @@ final class ArcDelivery {
         // rest of the answer, such as advice unrelated to Boris's claim, is kept.
         String note = !supported ? UNVERIFIED_NOTE : hasUnchecked(shown) ? NOT_CHECKED_NOTE : null;
         if (note == null) return answer;
+        if (note.equals(NOT_CHECKED_NOTE) && (text + "\n\n").startsWith(ArcHarness.STOPPED + "\n\n")) {
+            note = STOPPED_UNCHECKED_NOTE;
+            text = text.substring(ArcHarness.STOPPED.length()).trim();
+        }
         return text.isEmpty() ? note : note + "\n\n" + text;
     }
 
@@ -300,22 +307,16 @@ final class ArcDelivery {
         String lead = leadingNote(saved);
         String leadSpoken = lead == null ? "" : speakable(lead);
         String rest = speakable(lead == null ? saved : saved.substring(lead.length()));
-        // Speech order: the note and the new final text first, so playback reaches the summary well within its time
-        // limit, then other agents' results and Boris's. The note always precedes the claims it qualifies. With an
-        // unchecked result but no note, results come first so the label is read before the summary restates them.
+        // Speech follows the chat from top to bottom: each result as it appeared, then the new final text. Only the
+        // note moves, to the front, so it is always heard before the claims it qualifies.
         List<String> results = new ArrayList<>();
-        for (Shown result : shown) if (!result.fromBoris()) results.add(speakable(result.message));
-        for (Shown result : shown) if (result.fromBoris()) results.add(speakable(result.message));
-        // The final text and note come first in the budget, measured as speech reads them, after rendering. Results
+        for (Shown result : shown) results.add(speakable(result.message));
+        // The final text and note are always kept, measured as speech reads them, after rendering. Results
         // then share what's left, short ones giving their unused room to long ones, down to their head alone.
         int available = SPEECH_LIMIT - rest.length() - leadSpoken.length() - OMITTED.length() - 2 * (results.size() + 3);
         int[] budgets = share(results, available);
         List<String> parts = new ArrayList<>();
-        boolean summaryFirst = lead != null || !hasUnchecked(shown);
-        if (summaryFirst) {
-            addSpoken(parts, leadSpoken);
-            addSpoken(parts, rest);
-        }
+        addSpoken(parts, leadSpoken);
         boolean omitted = false;
         for (int i = 0; i < results.size(); i++) {
             // With a leading note already warning about Boris's answers, an unchecked head that doesn't fit is dropped.
@@ -323,7 +324,7 @@ final class ArcDelivery {
             omitted |= excerpt.isEmpty();
             addSpoken(parts, excerpt);
         }
-        if (!summaryFirst) addSpoken(parts, rest);
+        addSpoken(parts, rest);
         // A result left out of speech is still in the transcript; say so, since the cap's own notice won't fire.
         if (omitted) parts.add(OMITTED);
         return new Reply(saved.isEmpty() ? null : saved, String.join("\n\n", parts).trim());
@@ -444,7 +445,8 @@ final class ArcDelivery {
             boolean afterLeadIn = leadIn.matcher(previous.substring(line) + "\n").matches();
             // A lead-in line ("Boris said:") is removed with the repeat it introduces, so it never attributes what follows.
             // Arc's own note is not planner prose: the paragraph after it opens the planner's reply.
-            boolean opening = previous.trim().isEmpty() || previous.equals(UNVERIFIED_NOTE) || previous.equals(NOT_CHECKED_NOTE);
+            boolean opening = previous.trim().isEmpty() || previous.equals(UNVERIFIED_NOTE) || previous.equals(NOT_CHECKED_NOTE)
+                    || previous.equals(STOPPED_UNCHECKED_NOTE);
             // An unlabelled repeat further down may be quoted by the prose around it ("Here is what he said.", then a
             // correction), so only one opening the reply, or following an exact lead-in, is removed.
             boolean unlabelled = before.isEmpty() && headOf(block) == null;

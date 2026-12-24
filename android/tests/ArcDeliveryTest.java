@@ -33,7 +33,7 @@ public final class ArcDeliveryTest {
         lookupRequestAloneTriggersUncheckedLabel();
         clippingKeepsTheResultLabel();
         plannerProseEndingInAColonIsKept();
-        hermesResultIsSpokenBeforeTheBorisWarning();
+        resultsAreSpokenInChatOrder();
         noGradeMeansNoCheckedNote();
         followUpWithoutTheResultStillSpeaksIt();
         repeatedClaimIsSpokenAfterItsLabel();
@@ -186,6 +186,13 @@ public final class ArcDeliveryTest {
                 "Even a passing grade only closes the label: the grader can't open sources, so currency isn't confirmed");
         check("Hi".equals(ArcDelivery.afterEvidenceCheck("Hi", true, new ArrayList<>())),
                 "Without a shown Boris result, a passed check adds nothing");
+        // As the harness reports a stop: its own line, then each result.
+        String stopped = ArcDelivery.afterEvidenceCheck(ArcHarness.STOPPED + "\n\nBoris: " + ANSWER, true, shown);
+        check(ArcDelivery.STOPPED_UNCHECKED_NOTE.equals(ArcDelivery.finalReply(stopped, shown).saved),
+                "Stopping after an unchecked result is said in one sentence, without repeating the result");
+        String timedOut = ArcDelivery.afterEvidenceCheck(ArcHarness.STOPPED + "\n\nHermes timed out.", true, shown);
+        check((ArcDelivery.STOPPED_UNCHECKED_NOTE + "\n\nHermes timed out.").equals(ArcDelivery.finalReply(timedOut, shown).saved),
+                "What happened to the other steps is still said");
     }
 
     private static void borisWarningNeedsABorisResult() {
@@ -247,14 +254,14 @@ public final class ArcDeliveryTest {
         check("Avoid upgrading to: Python 3.15.3.".equals(last.saved), "Only Arc's own result labels are stripped");
     }
 
-    private static void hermesResultIsSpokenBeforeTheBorisWarning() {
+    private static void resultsAreSpokenInChatOrder() {
         ArcOrchestrator.Job specs = new ArcOrchestrator.Job(Capability.LAPTOP_SPECS, "");
         List<ArcDelivery.Shown> shown = list(ArcDelivery.immediate(LOOKUP, DONE, true));
         shown.add(ArcDelivery.immediate(specs, Update.of(State.COMPLETED, "16 GiB RAM"), true));
         String spoken = ArcDelivery.finalReply(ArcDelivery.afterEvidenceCheck("", false, shown), shown).spoken;
         int hermes = spoken.indexOf("16 GiB RAM"), warning = spoken.indexOf(ArcDelivery.UNVERIFIED_NOTE), claim = spoken.indexOf(ANSWER);
-        check(warning == 0 && warning < hermes && hermes < claim,
-                "Speech reads the warning first, then the Hermes result, then the Boris claim");
+        check(warning == 0 && warning < claim && claim < hermes,
+                "Speech reads the warning first, then the results as they appeared in the chat");
     }
 
     // Grading can be skipped, e.g. for a prompt containing an email address, while publication is still allowed.
@@ -293,7 +300,7 @@ public final class ArcDeliveryTest {
         List<ArcDelivery.Shown> shown = list(ArcDelivery.immediate(research, Update.of(State.COMPLETED, long_.toString()), false));
         String conclusion = "This model won't fit in your laptop's RAM.";
         String spoken = ArcDelivery.finalReply(conclusion, shown).spoken;
-        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.startsWith(conclusion) && spoken.contains("Boris says:"),
+        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.endsWith(conclusion) && spoken.contains("Boris says:"),
                 "The final answer is read first and long results are shortened after it");
     }
 
@@ -340,9 +347,9 @@ public final class ArcDeliveryTest {
             // A plain result shrinks or drops so the final answer always fits.
             ArcOrchestrator.Job plain = new ArcOrchestrator.Job(Capability.CLOUD_LOOKUP, "Look up the population of Oslo", true);
             String plainSpoken = ArcDelivery.finalReply(finalText, list(ArcDelivery.immediate(plain, DONE, false))).spoken;
-            // The final answer is read first, so it is always within what TTS reads; results come after it.
+            // Results come before the final answer, but never push its end past what TTS reads.
             int answerEnd = plainSpoken.indexOf(finalText) + finalText.length();
-            check(plainSpoken.startsWith(finalText) && answerEnd <= ArcDelivery.SPEECH_LIMIT,
+            check(plainSpoken.contains(finalText) && answerEnd <= ArcDelivery.SPEECH_LIMIT,
                     "A final answer that fits on its own is never cut off by plain agent excerpts (" + size + ")");
             // An unchecked label is never dropped; it is read first, so only the synthesis's end can meet the cap.
             String spoken = ArcDelivery.finalReply(finalText, list(ArcDelivery.immediate(LOOKUP, DONE, true))).spoken;
@@ -397,7 +404,7 @@ public final class ArcDeliveryTest {
         while (conclusion.length() < 700) conclusion.append("Pick the smallest one for your laptop. ");
         String finalText = conclusion.toString().trim();
         String spoken = ArcDelivery.finalReply(finalText, shown).spoken;
-        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.startsWith(finalText),
+        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.endsWith(finalText),
                 "After rendering, the table excerpt still leaves the conclusion within the speech limit");
     }
 
@@ -435,7 +442,7 @@ public final class ArcDeliveryTest {
         while (conclusion.length() < 900) conclusion.append("Pick the smallest one for your laptop. ");
         String finalText = conclusion.toString().trim();
         String spoken = ArcDelivery.finalReply(finalText, shown).spoken;
-        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.startsWith(finalText),
+        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.endsWith(finalText),
                 "Speech is final as returned, so TTS never re-renders it past the limit");
     }
 
@@ -480,8 +487,8 @@ public final class ArcDeliveryTest {
                 "The Boris warning doesn't discard unrelated advice");
         int hermes = last.spoken.indexOf("92"), warning = last.spoken.indexOf(ArcDelivery.UNVERIFIED_NOTE),
                 claim = last.spoken.indexOf("14:05"), tip = last.spoken.indexOf("Raise the back");
-        check(warning == 0 && warning < tip && tip < hermes && hermes < claim,
-                "Speech: warning, the advice, then the Hermes result and the Boris claim");
+        check(warning == 0 && warning < hermes && hermes < claim && claim < tip,
+                "Speech: warning, the results as they appeared, then the advice");
     }
 
     private static void incidentalTimeWordingIsIgnored() {
@@ -534,7 +541,7 @@ public final class ArcDeliveryTest {
         List<ArcDelivery.Shown> shown = list(ArcDelivery.immediate(research, Update.of(State.COMPLETED, long_.toString().trim()), false));
         shown.add(ArcDelivery.immediate(specs, Update.of(State.COMPLETED, "16 GiB RAM"), false));
         String spoken = ArcDelivery.finalReply("It fits.", shown).spoken;
-        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.contains(long_.toString().trim()) && spoken.startsWith("It fits."),
+        check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.contains(long_.toString().trim()) && spoken.endsWith("It fits."),
                 "When everything fits, no result is shortened");
     }
 
@@ -560,7 +567,7 @@ public final class ArcDeliveryTest {
         List<ArcDelivery.Shown> shown = list(ArcDelivery.immediate(research, Update.of(State.COMPLETED, long_.toString().trim()), false));
         String spoken = ArcDelivery.finalReply("Pick the smallest.", shown).spoken;
         check(spoken.length() <= ArcDelivery.SPEECH_LIMIT && spoken.contains("… The rest is in our chat.")
-                && spoken.startsWith("Pick the smallest."), "A result shortened for speech tells the listener more is in Arc");
+                && spoken.endsWith("Pick the smallest."), "A result shortened for speech tells the listener more is in Arc");
     }
 
     private static void codeExampleKeepsRepeatedCommand() {
