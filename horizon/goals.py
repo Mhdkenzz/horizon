@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from typing import Any
@@ -342,19 +343,27 @@ class GoalDriver:
         self.owner = f"goals-{uuid.uuid4().hex}"
         self._wake = asyncio.Event()
         self._driving = False
+        self._claiming = threading.Lock()
+        self._gone = False
+
+    def _claim(self) -> bool:
+        """Claims run in threads and can outlive the worker. One that comes late must not take the lease back."""
+        with self._claiming:
+            return not self._gone and self.goals.claim(self.owner)
 
     def wake(self) -> None:
         self._wake.set()
 
     async def run(self) -> None:
         # Steps are runs of their own, so nothing of this worker's context may carry into them.
+        self._gone = False
         renew = asyncio.create_task(self._keep_claim(), context=contextvars.Context())
         try:
             while True:
                 self._wake.clear()
                 try:
                     moved = (await asyncio.to_thread(self.goals.next_due) is not None
-                             and await asyncio.to_thread(self.goals.claim, self.owner))
+                             and await asyncio.to_thread(self._claim))
                     if moved:
                         self._driving = True
                         await self.advance()
@@ -376,7 +385,7 @@ class GoalDriver:
             await asyncio.sleep(DRIVER_LEASE / 3)
             try:
                 if self._driving:
-                    await asyncio.to_thread(self.goals.claim, self.owner)
+                    await asyncio.to_thread(self._claim)
             except Exception:  # A missed renewal is retried; the lease has slack for it.
                 pass
 
@@ -387,7 +396,9 @@ class GoalDriver:
                 for step in self.goals.steps(goal["id"]):
                     if step["status"] == "running" and step["run_id"] in self.runtime.tasks:
                         self.goals.again(step, "interrupted")
-            self.goals.release(self.owner)
+            with self._claiming:
+                self._gone = True
+                self.goals.release(self.owner)
         except Exception as exc:
             log.warning("Could not put goals away (%s)", type(exc).__name__)
 

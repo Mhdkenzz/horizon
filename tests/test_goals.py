@@ -374,6 +374,14 @@ def test_goal_goes_on_after_a_restart(tmp_path):
         assert kinds(goal) == [("work", "interrupted"), ("work", "done"), ("check", "done")]
 
 
+def test_a_late_claim_does_not_keep_the_lease_after_shutdown(tmp_path):
+    goals = Goals(Store(tmp_path / "g.sqlite"))
+    driver = goal_work.GoalDriver(goals, None)
+    assert driver._claim()
+    driver._let_go()
+    assert not driver._claim() and goals.claim("next server")
+
+
 def test_only_one_server_drives_goals(tmp_path):
     goals = Goals(Store(tmp_path / "g.sqlite"))
     assert goals.claim("one") and goals.claim("one") and not goals.claim("two")
