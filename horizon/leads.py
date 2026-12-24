@@ -101,8 +101,10 @@ THREAD_GUIDANCE = (
     "away. Do the whole task now and decide details yourself. End with a short report that stands on its own: what you did, "
     "where the result is and what is still open. If you cannot go on without something only the user knows, "
     f"{ASK}. Never claim work that a tool result does not show.")
-HELPER_NOTE = (" Subagents are on for this thread: use ask_helpers when parts of the task can be looked into side by side, or for a "
-               "second look at finished work.")
+HELPER_NOTE = (" Subagents are on for this thread, and ask_helpers is the way to use them. When the task asks for subagents, or parts "
+               "of it can be looked into side by side, call it first with one question each instead of reading those files "
+               "yourself. It also gives a second look at finished work. Say that a subagent did something only when "
+               "ask_helpers returned it.")
 
 
 def enabled() -> bool:
