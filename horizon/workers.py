@@ -357,9 +357,9 @@ class WorkerRuns:
         command = config.get("verification")
         if not command:
             return "Horizon found no test command it can run here, so these changes are not tested.", None
-        result = await CodingTools(task["path"], command, VERIFICATION_SECONDS, private_roots=self._private_roots(),
-                                   workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
-            "run_verification", {"criteria": []})
+        result = config.get("_check_result") or await CodingTools(
+            task["path"], command, VERIFICATION_SECONDS, private_roots=self._private_roots(),
+            workspace_guard=lambda: self._require_task_owned(task["id"])).execute("run_verification", {"criteria": []})
         name = " ".join(command)
         if _confirmed_pass(result):
             return f"Horizon ran `{name}`: it passes.", None

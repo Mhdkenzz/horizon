@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { el } from "./components.js";
-import { button, card, pill } from "./tasks.js";
+import { button, card } from "./tasks.js";
 
 const ENDED = ["done", "stopped"];
 const MARKS = { done: "✓", running: "▸", pending: "○", unfinished: "–" };

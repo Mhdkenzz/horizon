@@ -315,7 +315,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     @app.get("/api/config")
     async def config(refresh: bool = False):
         default_provider = "ollama"
-        preferred = _preferred_model(store)
+        preferred = store.preferred_model()
         if registry is not None:
             try:
                 default_profile = registry.get_profile()
@@ -397,7 +397,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
 
     async def choose_model(conversation_id, provider_id, model):
         """The provider and model for new work: as asked, else the conversation's, else the workspace default."""
-        choices = [ledger.conversation_model(conversation_id) if conversation_id else {}, _preferred_model(store)]
+        choices = [ledger.conversation_model(conversation_id) if conversation_id else {}, store.preferred_model()]
         if not provider_id:
             provider_id = next((choice["provider"] for choice in choices if choice.get("provider")), None) \
                 or registry.get_profile()["id"]
@@ -650,7 +650,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 if coding_task is not None and coding_task["status"] != "open":
                     raise ValueError(f"Coding workspace is {coding_task['status']}; start a new task")
                 thread_choice = ledger.conversation_model(conversation_id)
-                workspace_choice = _preferred_model(store)
+                workspace_choice = store.preferred_model()
                 selected_provider = ((config.get("provider") or provider_id) if members else
                                      (provider_id or config.get("provider"))
                                      or thread_choice.get("provider") or workspace_choice.get("provider"))
@@ -1113,9 +1113,3 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     if web_dir.is_dir():
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
     return app
-
-
-def _preferred_model(store):
-    with store._connection() as conn:
-        row = conn.execute("SELECT value FROM app_preferences WHERE key='model'").fetchone()
-    return json.loads(row["value"]) if row else {}

@@ -9,7 +9,7 @@ import uuid
 from contextlib import nullcontext
 
 from .errors import RunBusyError
-from .coding import worktree_digest
+from .coding import EDIT_TOOLS, worktree_digest
 from .run_policy import RunPolicy
 from .store import Store, _now
 
@@ -92,16 +92,13 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task",
-                  "start_thread", "message_thread"}
+MUTATING_TOOLS = EDIT_TOOLS | {"run_command", "remember_memory", "start_coding_task", "start_thread", "message_thread"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
 }
-EDIT_TOOLS = frozenset({"replace_text", "write_file", "apply_patch"})
 DEFAULT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 360, "context_chars": 24000,
                    "verification_seconds": 60}
-CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
                  "context_chars": (8000, 1_200_000), "verification_seconds": (1, 600),
                  "context_tokens": (2000, 400_000)}
@@ -111,7 +108,7 @@ LEASE_SECONDS = 30
 def budgets_for(mode, overrides):
     if not isinstance(overrides, dict) or overrides.keys() - BUDGET_LIMITS.keys():
         raise ValueError("Unknown execution budget")
-    budget = dict(CODING_BUDGETS if mode == "coding" else DEFAULT_BUDGETS)
+    budget = dict(DEFAULT_BUDGETS)
     for name, value in overrides.items():
         low, high = BUDGET_LIMITS[name]
         if type(value) is not int or not low <= value <= high:

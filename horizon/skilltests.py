@@ -13,7 +13,6 @@ import logging
 import os
 import shutil
 import signal
-import sqlite3
 import sys
 import time
 from contextlib import contextmanager
@@ -103,12 +102,7 @@ def default_target(store: Any) -> str | None:
     if chosen:
         return chosen
     try:
-        with store._connection() as conn:
-            try:
-                row = conn.execute("SELECT value FROM app_preferences WHERE key='model'").fetchone()
-            except sqlite3.OperationalError:  # the server creates this table; a new database may not have it
-                row = None
-        picked = json.loads(row["value"]) if row else {}
+        picked = store.preferred_model()
         if not (picked.get("provider") and picked.get("model")):
             profile = ProviderRegistry().get_profile()
             picked = {"provider": profile.get("id"), "model": profile.get("model")}

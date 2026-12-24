@@ -668,6 +668,15 @@ class Store:
             self._notify_run(id)
         return result
 
+    def preferred_model(self) -> dict[str, Any]:
+        """The provider and model the owner picked as the default, or {}."""
+        with self._connection() as conn:
+            try:
+                row = conn.execute("SELECT value FROM app_preferences WHERE key='model'").fetchone()
+            except sqlite3.OperationalError:  # The server creates this table; a new database may not have it.
+                return {}
+        return json.loads(row["value"]) if row else {}
+
     def runs(self, conversation_id: str) -> list[dict[str, Any]]:
         with self._connection() as c:
             return [dict(r) for r in c.execute("SELECT * FROM runs WHERE conversation_id = ? ORDER BY created_at, rowid", (conversation_id,))]

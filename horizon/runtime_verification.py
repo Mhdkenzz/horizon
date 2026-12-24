@@ -202,7 +202,7 @@ class TaskVerification:
                                            workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
                     "run_verification", {"criteria": []})
                 if usable_check(command, result, task["path"]):
-                    chosen = {"verification": command}
+                    chosen = {"verification": command, "_check_result": result}  # So nobody has to run it again.
                     break
                 if isinstance(result, dict) and result.get("timed_out"):
                     break  # The other commands would run the same slow tests.
@@ -216,7 +216,7 @@ class TaskVerification:
 
 
     async def _auto_repository_check(self, run_id, task, config):
-        argv = config["verification"]
+        argv, result = config["verification"], config.pop("_check_result", None)
         command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
         revision, clean = await self._verification_snapshot(task)
         if clean and not (config.get("sandbox") or {}).get("mounts"):
@@ -224,10 +224,11 @@ class TaskVerification:
                 return saved
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
                                       {"command_id": command_id, "revision": revision})
-        result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
-                                   sandbox=config.get("sandbox"), private_roots=self._private_roots(),
-                                   workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
-            "run_verification", {"criteria": []})
+        if result is None:
+            result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
+                                       sandbox=config.get("sandbox"), private_roots=self._private_roots(),
+                                       workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
+                "run_verification", {"criteria": []})
         if not isinstance(result, dict):
             result = {}  # No usable result: recorded as an infrastructure error, never as a pass.
         observed_at = datetime.datetime.now(datetime.timezone.utc)

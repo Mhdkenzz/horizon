@@ -26,6 +26,7 @@ from .tools import MAX_FILE_BYTES, Toolbox, trusted_executable
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
 MAX_DIFF = 1_000_000
+EDIT_TOOLS = frozenset({"replace_text", "write_file", "apply_patch"})
 MAX_FAULTS = 250  # Deliberate faults check_tests tries in one call, a few at a time, for at most this long.
 FAULT_WORKERS = 4
 FAULT_SECONDS = 90
@@ -863,7 +864,7 @@ class CodingTools(Toolbox):
             # themselves, right before they touch a file.
             if self.workspace_guard and name == "run_verification":
                 await asyncio.to_thread(self.workspace_guard)
-            if name in {"replace_text", "apply_patch", "write_file"}:
+            if name in EDIT_TOOLS:
                 return await _run_edit(self._edit, name, arguments)
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:

@@ -12,8 +12,9 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
+from .coding import EDIT_TOOLS
 from .common import switched_on
-from .ledger import EDIT_TOOLS, encode
+from .ledger import encode
 from .providers import ProviderAllowance, ProviderUnavailable
 from .run_policy import RunPolicy
 
