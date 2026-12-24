@@ -16,21 +16,25 @@ from typing import Any, Mapping
 
 SMALL_MODEL_GUIDANCE = (
     "Work in small steps and make exactly one tool call per reply through the tool-calling interface. "
-    "For repository tasks: read the files the task names, change them with replace_text, run "
+    "For repository tasks: read the files the task names, change them with replace_text, or write_file for a "
+    "new file. When several files need the same change, read one and edit it before you read the next. "
+    "Do not repeat a call that already gave you its result. Then run "
     "run_verification with the ids of criteria that share one check; criteria bound to different checks "
     "need a separate run_verification call per check. A passing run_verification of a criterion's own check "
     "verifies that criterion by itself; call check_criterion with the step_id from the latest successful "
     "result only for criteria it does not report as verified, and verify again after any edit. "
     "Finish with a one-line summary and no tool call.")
 
-# The few coding tools a small model needs; every extra schema costs it context and turns.
-SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch",
+# The few coding tools a small model needs; every extra schema costs it context and turns. There is no
+# apply_patch: small models rarely write a valid diff, and resend the same broken one.
+SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file",
                      "run_verification", "check_criterion", "load_skill")
 
-# A 4B model on a laptop GPU writes about 4 tokens a second, so one long reply can take most of 15 minutes.
-LOCAL_OUTPUT_TOKENS = 4096
+# A 4B model on a laptop GPU writes 3 to 5 tokens a second. A full reply has to finish within the reply limit, so
+# that a runaway one is cut off and answered with a notice, rather than ending the run as a timeout.
+LOCAL_OUTPUT_TOKENS = 2048
 LOCAL_REPLY_SECONDS = 900
-LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 40}}
+LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 50, "tool_calls": 40}}
 
 # Every tool name a run can expose; tools_allow may only name these.
 KNOWN_TOOLS = frozenset({
@@ -39,7 +43,8 @@ KNOWN_TOOLS = frozenset({
     "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions", "stop_nudges", "reviews", "idle_timeout", "keep_alive", "tools_allow"}
+          "instructions", "stop_nudges", "reviews", "review_seconds",
+          "idle_timeout", "keep_alive", "tools_allow"}
 MODES = {"chat", "coding"}
 
 
@@ -57,6 +62,7 @@ class ModelProfile:
     instructions: str = ""  # Extra system-prompt guidance.
     stop_nudges: int = 2  # Times a coding run may be sent back to work when it stops with criteria unverified.
     reviews: int = 2  # Most reviews of finished coding work per run; each is one model call. 0 turns them off.
+    review_seconds: int = 300  # The longest one review may take.
     tools_allow: tuple[str, ...] | None = None  # None keeps every tool permitted by the run.
     first_token_timeout: int | None = None  # LM Studio: cold load and wait for the first generated delta.
 
@@ -70,6 +76,7 @@ class ModelProfile:
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
                 "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
+                "review_seconds": self.review_seconds,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
 
@@ -87,10 +94,12 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     if provider == "ollama":
         profile = ModelProfile("ollama", timeout=LOCAL_REPLY_SECONDS, keep_alive="30m", context_tokens=16384,
                                output_tokens=LOCAL_OUTPUT_TOKENS, text_tool_calls=True,
+                               review_seconds=LOCAL_REPLY_SECONDS,
                                budgets={**LOCAL_BUDGETS,
-                                        "coding": {**LOCAL_BUDGETS["coding"], "context_tokens": 12000}})
+                                        "coding": {**LOCAL_BUDGETS["coding"], "context_tokens": 14000}})
     elif provider == "lmstudio":
-        profile = ModelProfile("lmstudio", text_tool_calls=True, budgets=LOCAL_BUDGETS)
+        profile = ModelProfile("lmstudio", text_tool_calls=True, budgets=LOCAL_BUDGETS,
+                               review_seconds=LOCAL_REPLY_SECONDS)
     elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,
@@ -122,7 +131,7 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
     unknown = set(entry) - FIELDS - {"provider", "model", "name"}
     if unknown:
         raise ValueError(f"{where} has unknown settings: {', '.join(sorted(unknown))}")
-    for key in ("timeout", "first_token_timeout", "idle_timeout", "context_tokens", "output_tokens"):
+    for key in ("timeout", "first_token_timeout", "idle_timeout", "context_tokens", "output_tokens", "review_seconds"):
         if key in entry and (type(entry[key]) is not int or entry[key] < 1):
             raise ValueError(f"{where}: {key} must be a positive integer")
     if "temperature" in entry and (type(entry["temperature"]) not in (int, float) or not 0 <= entry["temperature"] <= 2):

@@ -281,8 +281,8 @@ async def test_discovery_uses_valid_v0_model_types_without_falling_back(rows, ex
     (None, None, 8192, 2),
 ])
 async def test_context_metadata_preference_and_fallback(detail, listing, window, num_requests):
-    # A quarter of the window, between 1,024 and 4,096 tokens.
-    output = {2048: 1024, 4096: 1024, 8192: 2048, 12288: 3072, 32768: 4096}[window]
+    # A quarter of the window, between 1,024 and 2,048 tokens.
+    output = {2048: 1024, 4096: 1024, 8192: 2048, 12288: 2048, 32768: 2048}[window]
     model = "lab/test-model"
     detail_path = "/api/v0/models/lab%2Ftest-model"
 
@@ -396,7 +396,7 @@ async def test_first_runtime_turn_uses_detected_window_and_small_model_profile(t
     assert small.name == "lmstudio-small" and small.instructions == SMALL_MODEL_GUIDANCE
     assert small.temperature == 0.2 and small.tools_allow == SMALL_MODEL_TOOLS
     assert small.keep_alive is None and small.text_tool_calls
-    assert small.budgets == {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 40}}
+    assert small.budgets == {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 50, "tool_calls": 40}}
     assert small.context_tokens is None and small.output_tokens is None
     large = resolve_profile("lmstudio", "qwen/qwen3-32b")
     assert large.name == "lmstudio" and large.text_tool_calls and large.budgets == small.budgets

@@ -21,7 +21,6 @@ from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
 from .testcheck import is_test, tested_sources
 
 
-REVIEW_SECONDS = 300  # The longest one review may take.
 MIN_REVIEW_SECONDS = 30  # With less than this left, a run ends on its checks alone.
 MAX_GAP_FILES = 2  # Tested files tried for gaps, those named like the tests first.
 MIN_GAP_SECONDS, MIN_GAP_CALLS = 90, 6  # What must be left to close the gaps, or they are not looked for.
@@ -279,13 +278,14 @@ class TaskVerification:
         if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
             skip("The run has no time or model turns left for a review")
             return None
+        longest = getattr(getattr(provider, "profile", None), "review_seconds", 300)
         try:
             prompt = await asyncio.to_thread(prepare)
             if prompt is None:
                 skip("No change could be reviewed")
                 return None
             response = await asyncio.wait_for(
-                self._complete(run_id, provider, prompt, None, config, "review", agent), min(REVIEW_SECONDS, left))
+                self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
             findings = parse_review(response.get("content") if isinstance(response, dict) else None)
         except Exception as exc:
             skip(_safe_error(exc))

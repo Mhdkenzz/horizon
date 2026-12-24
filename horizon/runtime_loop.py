@@ -30,6 +30,7 @@ MAX_ASSISTANT_CHARS = 8_000
 
 
 MAX_CALLS_PER_RESPONSE = 16
+MAX_CUT_REPLIES = 2  # Times a coding run may go on after a reply hit the output limit.
 MAX_REJECTED_ONLY_TURNS = 2  # Turns given to a reply whose only calls were refused, to explain them.
 
 
@@ -38,6 +39,49 @@ AGENT_ROLES = (
     ("critic", "Look for risks, gaps, and counterarguments. Be specific and constructive."),
     ("synthesizer", "Develop a practical answer that combines the strongest useful ideas."),
 )
+
+
+class _RepeatedCalls:
+    """Tells a model when it repeats a call that cannot give anything new.
+
+    A small model can loop over the same two reads until its budget is gone. A repeat counts only while no edit
+    has landed since and the result is the same. The result is left out from the third time on, and only while
+    the model can still see an earlier copy."""
+
+    READS = frozenset({"list_files", "read_file", "search_code", "read_artifact"})
+    EDITS = frozenset({"replace_text", "write_file", "apply_patch"})
+
+    def __init__(self):
+        self.visible: set[Any] = set()  # Tool results in the prompt the model is answering.
+        self._seen: dict[str, dict[str, Any]] = {}
+
+    def note(self, name, args, result, call_id):
+        if not isinstance(result, dict):
+            return result
+        failed = bool(result.get("error"))
+        if name in MUTATING_TOOLS and not (name in self.EDITS and failed and not result.get("uncertain")):
+            self._seen.clear()  # The files may have changed, so any call can now give something new.
+            return result
+        if name not in self.READS and name not in self.EDITS:
+            return result
+        key = name + json.dumps(args, sort_keys=True, default=str)
+        facts = json.dumps({field: value for field, value in result.items() if field != "step_id"},
+                           sort_keys=True, default=str)
+        old = self._seen.get(key)
+        if old is None or old["facts"] != facts:
+            self._seen[key] = {"facts": facts, "count": 1, "call_id": call_id}
+            return result
+        old["count"] += 1
+        if failed:
+            advice = "This exact call already failed the same way. Read the error and send a different call"
+        else:
+            advice = ("You already made this exact call and nothing has changed since, so the result is the same. "
+                      "Do not make it again. Take the next step: edit a file, run the check, or answer")
+        note = {"repeated": old["count"], "advice": advice}
+        if old["count"] > 2 and not failed and old["call_id"] in self.visible:
+            return {**note, **({"step_id": result["step_id"]} if "step_id" in result else {})}
+        old["call_id"] = call_id
+        return {**note, **result}
 
 
 class IncompleteRun(Exception):
@@ -280,6 +324,8 @@ class ConversationLoop:
         auto_checked = False
         gaps_checked = False  # Tests this run wrote are tried against small faults once, before any review.
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
+        repeats = _RepeatedCalls()
+        cut_replies = 0
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
         findings: list[dict[str, str]] = []  # What the last review reported and no later one has cleared.
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
@@ -305,9 +351,17 @@ class ConversationLoop:
                     "skills": [{"id": item["id"], "name": item["title"], "description": item["description"]}
                                for item in page["skills"]]})
                 first_reply = False
-            response = await self._complete(run_id, provider,
-                                            await self._context(run_id, turn_messages, config, provider, schemas),
-                                            schemas or None, config, "act", agent, instructions_hash)
+            sent = await self._context(run_id, turn_messages, config, provider, schemas)
+            repeats.visible = {item.get("tool_call_id") for item in sent if item.get("role") == "tool"}
+            try:
+                response = await self._complete(run_id, provider, sent, schemas or None, config, "act", agent,
+                                                instructions_hash)
+            except ProviderLimit:  # Only the start of a tool call, or hidden reasoning, fit in the reply.
+                if not coding_run or cut_replies >= MAX_CUT_REPLIES:
+                    raise
+                cut_replies += 1
+                messages.append(self._cut_reply_notice(run_id, agent, cut_replies))
+                continue
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
             response_content = response.get("content")
@@ -370,6 +424,13 @@ class ConversationLoop:
             if tool_calls or truncated or refused:
                 # A plain reply is held until verification settles whether the run may complete.
                 self._publish_message(run_id, conversation_id, agent, recorded)
+            if coding_run and response.get("finish_reason") in {"length", "max_tokens"} and not refused and (
+                    cut_replies < MAX_CUT_REPLIES):
+                # Nothing in a cut reply ran. Its start is enough context, and all of it would crowd the window.
+                cut_replies += 1
+                messages.extend(({"role": "assistant", "content": response_content[:300] + " [cut off]"},
+                                 self._cut_reply_notice(run_id, agent, cut_replies)))
+                continue
             messages.append(assistant_message)
             if truncated or refused:
                 raise IncompleteRun("Provider refused the request" if refused else "Provider response was truncated")
@@ -475,7 +536,7 @@ class ConversationLoop:
                     else:
                         self._tool_uses[run_id] = used + 1
                         self._member_tool_uses[member_key] = member_used + 1
-                    args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
+                    args = _parse_tool_arguments(raw_arguments, 100_000 if name in {"apply_patch", "replace_text", "write_file"} else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
@@ -506,10 +567,11 @@ class ConversationLoop:
                         })
                         result = await self._tool(run_id, name, args, conversation_id, agent, toolbox, schemas,
                                                   denied_skills=denied_skills)
+                        result = repeats.note(name, args, result, call_id)
                         if name == "load_skill" and not result.get("error"):
                             skill_responses[call_id] = ({args["skill_id"]} if "skill_id" in args else
                                                         {item["id"] for item in result["skills"]})
-                output = _truncate_result(result)
+                output = _truncate_result(result, name)
                 tool_message = {"role": "tool", "tool_call_id": call_id,
                                 "content": json.dumps(output, ensure_ascii=False)}
                 if isinstance(name, str) and name:
@@ -592,6 +654,13 @@ class ConversationLoop:
                                    unproven=await self._unproven(run_id, unverified) if reason
                                    else _review_reason(findings))
                 return final_message["content"]
+
+
+    def _cut_reply_notice(self, run_id, agent, attempt):
+        self._event(run_id, "cut_reply", {"agent": agent, "attempt": attempt})
+        return {"role": "user", "content": (
+            "Your last reply was too long and was cut off, so nothing in it was done. Do not write it again. "
+            "Make one short tool call now. If you were writing a large edit, split it into smaller ones.")}
 
 
     async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
