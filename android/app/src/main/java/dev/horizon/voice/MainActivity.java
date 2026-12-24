@@ -251,7 +251,7 @@ public final class MainActivity extends Activity {
         titleView.setSingleLine(true);
         titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         if (Build.VERSION.SDK_INT >= 28) titleView.setAccessibilityHeading(true);
-        titleView.setPadding(dp(8), 0, 0, 0);
+        titleView.setPadding(dp(6), 0, 0, 0);
         titlePill.addView(titleView, new LinearLayout.LayoutParams(-2, -2));
         FrameLayout.LayoutParams pillSize = new FrameLayout.LayoutParams(-2, dp(52), Gravity.CENTER);
         pillSize.setMarginStart(dp(60));
