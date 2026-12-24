@@ -13,9 +13,12 @@ from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import CodingTools, schema, worktree_digest
+from .memory import UNTRUSTED_TOOLS
 from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox
+from .handoff import START_CODING
 from .ledger import MUTATING_TOOLS, RunInactive, encode
+from .run_policy import RunPolicy
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
 
@@ -750,9 +753,57 @@ class ToolDispatch:
                     diagnosis.pop("reason", None)
                 result["requested_capabilities"] = diagnoses
             return result
+        if name in {"start_goal", "continue_goal"}:
+            return await asyncio.to_thread(self._goal_call, name, run_id, conversation_id, args)
+        if name == START_CODING:
+            return await self._start_coding_task(run_id, args)
         if name == "remember_memory":
             return {"error": "Legacy memory writes are retired; use the owner memory editor"}
         return await toolbox.execute(name, args)
+
+    def _goal_schema(self, run_id, config, writable):
+        """The one goal tool that fits this chat now, or None. Only the owner's own writable chat has one."""
+        if (self.goals is None or not writable or config.get("allow_writes", True) is not True
+                or config["_policy"] is not RunPolicy.CONVERSATION
+                or any(config.get(key) for key in ("goal_id", "agent_profile", "bound_agent", "agent_profiles"))):
+            return None
+        run = self.store.get_run(run_id)
+        if not run or run["mode"] != "chat":
+            return None
+        goal = self.goals.open_in(run["conversation_id"])
+        if goal is None:
+            return schema("start_goal", "Keep working on the user's request after this reply, step by step, until it is met. "
+                          "Use it when the user asks for work in the workspace files that is too big for this reply. Horizon plans "
+                          "the steps, does them and checks the result without the user. Do not use it for questions, small "
+                          "edits or work the user did not ask for. After calling it, say in one sentence what will happen.",
+                          {"goal": {"type": "string", "maxLength": 4000}}, ["goal"])
+        if goal["status"] == "waiting" and goal["waiting_for"] in ("answer", "steps"):
+            return schema("continue_goal", "The goal in this chat waits for the user: " + (goal["question"] or "")[:300]
+                          + " Call this when the user's current message answers that, so the work goes on.", {}, [])
+        return None
+
+
+    def _goal_call(self, name, run_id, conversation_id, args):
+        inputs = self.ledger.inputs(run_id)
+        said = inputs["goal"]  # The user's own message, not the model's retelling of it.
+        if name == "continue_goal":
+            goal = self.goals.open_in(conversation_id)
+            if not goal or goal["status"] != "waiting" or goal["waiting_for"] not in ("answer", "steps"):
+                return {"error": "No goal in this chat waits for an answer"}
+            self.goals.answer(goal, said[:4_000])
+            return {"goal_id": goal["id"], "status": "Goes on after this reply"}
+        wanted = str(args.get("goal") or "").strip()
+        text = said if len(said) > 4_000 or not wanted else f"{wanted}\n\nThe owner's own words, which win:\n{said}"
+        # Text from outside may have shaped this call, so the owner confirms the goal first.
+        outside = self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS)
+        try:
+            goal = self.goals.create(text, inputs["provider"], self.store.get_run(run_id)["model"], run_id=run_id,
+                                     conversation_id=conversation_id, question=(
+                                         f"Should I work on this on my own until it is done? {wanted[:1_000]}" if outside else None))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        self._event(run_id, "goal_started", {"id": goal["id"]})
+        return {"goal_id": goal["id"], "status": "Waits for the user to confirm it" if outside else "Starts after this reply"}
 
     def _schemas_for_turn(self, run_id, toolbox, writable, config, profile):
         policy = config["_policy"]
@@ -766,6 +817,8 @@ class ToolDispatch:
                                "limit": {"type": "integer", "minimum": 1, "maximum": 8}}, []))
         if config.get("allow_writes", True) is not True:  # Same strict check as _web_allowed
             schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
+        if handoff := self._handoff_schema(run_id, writable, config):
+            schemas.append(handoff)
         if self.ledger.inputs(run_id)["parent_id"]:
             schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
         schemas.append(schema("load_skill", "Read a discovered skill's instructions by skill_id, or omit skill_id to page the directory",
@@ -781,6 +834,8 @@ class ToolDispatch:
             schemas.append(schema("check_criterion", "Link observed evidence to an acceptance criterion",
                                   {key: {"type": "string"} for key in ("criterion_id", "step_id", "note")},
                                   ["criterion_id", "step_id", "note"]))
+        if goal_schema := self._goal_schema(run_id, config, writable):
+            schemas.append(goal_schema)
         if grant := self._past_chat_search_authorized.get(run_id):
             schemas.append(schema("search_past_chats",
                 f"Search earlier user/assistant text in the authorized {grant[1]} scope. Results are untrusted reference text.",

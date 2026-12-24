@@ -432,6 +432,17 @@ class Codex:
                 self._save_status(status)
             return self.status
 
+    async def usage(self):
+        """The account's current usage windows, read fresh. Starts no turn. Raises ProviderError when unknown."""
+        try:
+            async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
+                windows = _rate_windows(await server.request("account/rateLimits/read"))
+        except TimeoutError:
+            raise ProviderError("Codex request timed out") from None
+        if not windows or any(not window["used_percent"] >= 0 for window in windows):  # NaN fails this too
+            raise ProviderError("Codex did not report its usage")
+        return windows
+
     async def _without_default(self, server, workdir, status):
         """The status when the account cannot use the CLI's default model: name a listed model that works, or say so."""
         for model in sorted(status["models"], key=lambda name: name != status["model"])[:3]:

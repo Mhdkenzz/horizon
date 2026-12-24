@@ -41,7 +41,8 @@ LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_tu
 KNOWN_TOOLS = frozenset({
     "list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch", "run_verification",
     "check_tests", "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
-    "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
+    "remember_memory", "start_goal", "continue_goal", "start_coding_task", "web_search", "web_fetch", "browser_search",
+    "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
           "instructions", "stop_nudges", "reviews", "review_seconds", "confirm_shared_checks", "extensions",
@@ -108,7 +109,8 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,
-                            budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
+                            budgets={"chat": {"context_tokens": 32000, "seconds": 900},
+                                     "coding": {"context_tokens": 64000, "seconds": 900}})
     else:
         return ModelProfile("default")
     size = model_billions(model)

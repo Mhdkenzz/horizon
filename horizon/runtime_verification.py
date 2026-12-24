@@ -11,9 +11,10 @@ import subprocess
 from typing import Any
 from uuid import uuid4
 
+from .autonomy import candidate_checks, usable_check
 from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
 from .completion_review import _split_diff, parse_review, review_prompt
-from .ledger import ALREADY_PASSING, NOTHING_CHANGED, encode
+from .ledger import ALREADY_PASSING, NOTHING_CHANGED, _may_edit, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
@@ -150,6 +151,40 @@ class TaskVerification:
             except (TypeError, ValueError, AttributeError):
                 pass
         return facts
+
+
+    async def _choose_check(self, run_id, task, config):
+        """Settle on a check for a coding run that was given none, so it can finish without asking for one.
+
+        An earlier run on the same task supplies its check. Otherwise a standard test command that fits the
+        repository is tried in the sandbox, and the first one that really runs tests is used."""
+        given = config.get("verification") or any(isinstance(item, dict) and item.get("check")
+                                                  for item in [*(config.get("criteria") or []),
+                                                               *self.ledger.criteria(run_id)])
+        if given or not _may_edit(config):
+            return config
+        chosen, source = await asyncio.to_thread(self.ledger.task_check, run_id, task["id"]), "earlier_run"
+        if chosen and config.get("sandbox"):
+            chosen["sandbox"] = config["sandbox"]
+        if not chosen:
+            source = "repository"
+            for command in await asyncio.to_thread(candidate_checks, task["path"]):
+                result = await CodingTools(task["path"], command, config["budgets"]["verification_seconds"],
+                                           sandbox=config.get("sandbox"), private_roots=self._private_roots(),
+                                           workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
+                    "run_verification", {"criteria": []})
+                if usable_check(command, result, task["path"]):
+                    chosen = {"verification": command}
+                    break
+                if isinstance(result, dict) and result.get("timed_out"):
+                    break  # The other commands would run the same slow tests.
+        if not chosen:
+            return config
+        config = {**config, **chosen}
+        await asyncio.to_thread(self.ledger.set_check, run_id,
+                                {key: value for key, value in config.items() if not key.startswith("_")})
+        self._event(run_id, "check_selected", {"command": chosen["verification"], "source": source})
+        return config
 
 
     async def _auto_repository_check(self, run_id, task, config):

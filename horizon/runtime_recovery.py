@@ -254,6 +254,9 @@ class Recovery:
                 self._event(run["id"], "auto_resumed", {"from": run_id, "reason": item["reason"], "attempt": attempt})
             except Exception as exc:
                 self._event(run_id, "auto_resume_skipped", {"reason": str(exc)[:300]})
+                run = self.store.get_run(run_id)
+                if run and self.store.latest_run(run["conversation_id"])["id"] == run_id:
+                    self._report_back(run_id, run["status"], run["error"])
             finally:
                 self.ledger.clear_resume(run_id)
 

@@ -20,6 +20,8 @@ from horizon.tools import Toolbox
 
 from test_ade import PATCH, ScriptedProvider, application, finish, start, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
+from test_autonomy import with_tests
+from test_handoff import Models, begin, is_coding, talk
 from test_stop_nudge import ADD, run_task
 
 OUTAGE = "Could not connect to provider"
@@ -381,3 +383,43 @@ def test_no_resume_is_promised_when_none_will_come(tmp_path, respond, resume):
     store, _, run = chat(tmp_path, respond, auto_resume=(lambda run_id: None) if resume else None)
     assert run["status"] == "failed" and "by itself" not in run["error"]
     assert not store._transaction(lambda conn: conn.execute("SELECT 1 FROM run_resumes").fetchall())
+
+
+def test_code_work_a_chat_started_reports_once_after_a_restart(tmp_path, repo, bubblewrap, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setenv("HORIZON_GOALS", "0")
+    with_tests(repo)
+    release = []
+
+    class Held(ScriptedProvider):
+        async def complete(self, messages, tools=None):
+            while is_coding(tools) and not release:
+                await asyncio.sleep(0.02)
+            return await super().complete(messages, tools)
+    provider = Held(Models(begin()))
+    with serve(tmp_path, provider) as client:
+        thread, _ = talk(client, repo)
+        store = Store(tmp_path / "horizon.sqlite")
+        coding, = store._transaction(lambda conn: [row["id"] for row in conn.execute(
+            "SELECT id FROM runs WHERE mode='coding'")])
+        wait_for(lambda: any(step["kind"] == "model" for step in Ledger(store).steps(coding)))
+    assert store.get_run(coding)["status"] == "interrupted" and len(replies(store, thread)) == 1
+    release.append(True)
+    with serve(tmp_path, provider):
+        assert "is done and its checks passed" in wait_for(lambda: replies(store, thread)[1:], 20)[0]
+    assert len(replies(store, thread)) == 2
+
+
+def replies(store, thread):
+    return [item["content"] for item in store.messages(thread) if item["role"] == "assistant"]
+
+
+def test_code_work_that_cannot_resume_is_reported_then(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    chat_thread, work = store.create_conversation()["id"], store.create_conversation()["id"]
+    run = ledger.start(work, "ollama", "test-model", "chat", "Do it", {"origin_conversation": chat_thread})["id"]
+    ledger.begin_step(run, "tool", "run_command", None, {}, mutates=True)
+    ledger.finish(run, "interrupted", error="Process restarted")
+    resume_all(Runtime(store, Toolbox(tmp_path / "files"), ScriptedProvider(lambda *_: text())))
+    assert "is not finished" in replies(store, chat_thread)[0]

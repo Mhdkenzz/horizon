@@ -2,20 +2,21 @@ import { api } from "./api.js";
 import { el, segmented } from "./components.js";
 
 const TONES = { verified: "ok", completed: "ok", succeeded: "ok", accepted: "ok", open: "warn", running: "live", working: "live",
+  active: "live", waiting: "warn", done: "ok",
   failed: "bad", interrupted: "bad", cancelled: "bad", incomplete: "warn", discarded: "bad" };
 /** A small status pill; tone follows the status word. */
-function pill(text, status = text) {
+export function pill(text, status = text) {
   return el("span", { class: `ws-pill tone-${TONES[String(status).toLowerCase()] ?? "idle"}` }, text);
 }
 /** A titled card for one part of the workspace panel. */
-function card(title, { count = null, status = null } = {}, ...children) {
+export function card(title, { count = null, status = null } = {}, ...children) {
   const head = el("header", { class: "ws-card-head" }, el("h3", {}, title));
   if (count !== null) head.append(el("span", { class: "ws-count" }, String(count)));
   if (status) head.append(pill(status));
   return el("section", { class: "ws-card" }, head, ...children);
 }
 
-function button(text, action, disabled = false) {
+export function button(text, action, disabled = false) {
   const node = el("button", { class: "small-primary", type: "button", disabled }, text);
   node.addEventListener("click", action);
   return node;

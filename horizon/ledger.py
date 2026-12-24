@@ -92,12 +92,12 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory"}
+MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
 }
-DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+DEFAULT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 360, "context_chars": 24000,
                    "verification_seconds": 60}
 CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
@@ -599,6 +599,20 @@ class Ledger:
             conn.executemany("INSERT INTO criteria(id,run_id,description,check_command) VALUES (?,?,?,?)", rows)
         self.store._transaction(write)
 
+    def set_check(self, run_id, config):
+        """Save the check a run settled on by itself, so its criteria, evidence and resumes all use the same one."""
+        self.store._transaction(lambda conn: conn.execute(
+            "UPDATE run_inputs SET config=? WHERE run_id=?", (encode(config), run_id)))
+
+    def task_check(self, run_id, task_id):
+        """The check and sandbox of the newest earlier run on this coding task that had a check, or None."""
+        with self.store._connection() as conn:
+            rows = conn.execute("SELECT config FROM run_inputs WHERE task_id=? AND run_id<>? ORDER BY rowid DESC",
+                                (task_id, run_id)).fetchall()
+        return next(({"verification": config["verification"],
+                      **({"sandbox": config["sandbox"]} if config.get("sandbox") else {})}
+                     for config in (json.loads(row["config"]) for row in rows) if config.get("verification")), None)
+
     def criterion_command(self, run_id, criterion):
         """The approved command that can prove a criterion: its own check, else the run's shared one."""
         if criterion.get("check"):
@@ -608,17 +622,20 @@ class Ledger:
     def baseline(self, run_id):
         """The workspace as it was before this work began: its ``digest`` and the checks already ``passing``.
 
-        A resumed run continues its parent's work, so it is judged from where that work began. A follow-up with a
-        new goal starts its own. None means nothing can be concluded: the run may not change files, or work was
+        A resumed run continues its parent's work, so it is judged from where that work began. The last check of a
+        goal (goals.py) is judged from where the goal began. A follow-up with a new goal starts its own. None means nothing can be concluded: the run may not change files, or work was
         done before a baseline was recorded."""
         inputs = self.inputs(run_id)
         if not inputs or not inputs["task_id"] or not _may_edit(inputs["config"]):
             return None
         chain = [run_id]
+        whole = inputs["config"].get("goal_id") if inputs["config"].get("goal_check") else None
         while inputs["parent_id"]:
             parent, run = self.inputs(inputs["parent_id"]), self.store.get_run(inputs["parent_id"])
-            if (not parent or not run or run["status"] == "completed" or parent["goal"] != inputs["goal"]
-                    or parent["task_id"] != inputs["task_id"]):
+            if not parent or not run or parent["task_id"] != inputs["task_id"]:
+                break
+            if (parent["config"].get("goal_id") != whole if whole
+                    else run["status"] == "completed" or parent["goal"] != inputs["goal"]):
                 break
             chain.append(inputs["parent_id"])
             inputs = parent

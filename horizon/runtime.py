@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .builtin import BUILTIN_SKILL_IDS
 from .codex import RUN_ID, THREAD_SCOPE
+from .handoff import CodeHandoff
 from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools, worktree_digest
 from .ledger import Ledger, RunInactive, budgets_for
@@ -33,7 +34,7 @@ from .store import Store
 from .tools import Toolbox
 
 
-class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, Recovery, AfterRun):
+class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, Recovery, AfterRun, CodeHandoff):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
 
     def __init__(self, store: Store, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
@@ -69,6 +70,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self.owner = f"worker-{uuid4().hex}"
         self._heartbeat: asyncio.Task | None = None
         self._chars_per_token: dict[str, float] = {}
+        self.goals: Any = None  # Saved goals, when the server drives them (goals.py).
 
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
@@ -307,6 +309,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._run_commitments[run_id] = self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True)
                 if task:
+                    config = await self._choose_check(run_id, task, config)
                     digest = await asyncio.to_thread(worktree_digest, task["path"])
                     facts = []
                     if config.get("verification"):
@@ -335,8 +338,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 # publish and finishing the run, so the run ends on the same decision the reply was published under.
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
-            self._schedule_after_run(run_id, conversation_id, provider, content, result,
-                                     task.get("repository_id") if task else None, "completed")
+            if not config.get("goal_id"):  # A goal's step is not the owner's words, and the goal reviews it itself.
+                self._schedule_after_run(run_id, conversation_id, provider, content, result,
+                                         task.get("repository_id") if task else None, "completed")
         except asyncio.CancelledError:
             self._finish_cancelled(run_id)
             raise
@@ -344,7 +348,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
             self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
-            self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
+            if not config.get("goal_id"):
+                self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
         except Exception as exc:
             try:
                 resume_at, notice = await self._later(run_id, config, provider, exc) or (None, "")
@@ -363,8 +368,12 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None, resume_at=None):
-        self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
+        finished = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
         self._terminal_runs.add(run_id)
+        # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
+        continues = self.auto_resume is not None and (resume_at is not None or status == "interrupted")
+        if finished and not continues:
+            self._report_back(run_id, status, error)
 
 
     def _finish_cancelled(self, run_id):
