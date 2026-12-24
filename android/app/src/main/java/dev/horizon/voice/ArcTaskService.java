@@ -465,7 +465,10 @@ public final class ArcTaskService extends Service {
                 } else if (!told.isEmpty()) {
                     reply = app.run(told);
                 } else if (privateTurn) {
-                    reply = "I can't get into private accounts like email or calendars. Nothing was sent.";
+                    // Straight to Boris: neither the question nor the answer goes to the online model.
+                    ArcOrchestrator.Plan account = ArcHarness.accountPlan(prompt);
+                    reply = account.jobs.isEmpty() ? account.reply
+                            : ArcOrchestrator.report(account.jobs.get(0), runJob(account.jobs.get(0), memory, turn, lessons));
                 } else if (ArcInbox.greeting(prompt)) {
                     reply = "Hey! What's up?";
                 } else {

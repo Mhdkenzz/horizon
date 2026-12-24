@@ -21,6 +21,7 @@ public final class ArcHarnessTest {
         rejectsInventedToolsAndUnsafeForwarding();
         doesNotActOnQuotedOrNegatedRequests();
         replansAfterFailureWithoutRepeating();
+        accountQuestionsAreReadOnly();
         failureLogAndConsent();
         cancellationBlocksRemainingCalls();
         correctionStopsTheNextCall();
@@ -205,6 +206,20 @@ public final class ArcHarnessTest {
         }, (tool, input) -> { throw new AssertionError("Unsafe call reached executor"); }, () -> false);
         check(answer.equals("Nothing was sent.") && ArcHarness.privateRequest("Hey what's up, anything important in my mails?"),
                 "Mail stays local and model-invented calls cannot run");
+    }
+
+    private static void accountQuestionsAreReadOnly() {
+        for (String ask : new String[]{"anything important in my mails?", "What's on my calendar tomorrow?", "do I have meetings today", "did anyone reply to my email about the flat",
+                "Can you check my inbox", "what emails do I need to answer", "ask Boris to check my Gmail"}) {
+            ArcOrchestrator.Plan plan = ArcHarness.accountPlan(ask);
+            check(ArcHarness.privateRequest(ask) && plan.jobs.size() == 1 && plan.jobs.get(0).request.equals(ask)
+                    && plan.jobs.get(0).capability == ArcOrchestrator.Capability.ACCOUNT_LOOKUP, "Boris checks: " + ask);
+        }
+        for (String ask : new String[]{"send an email to Sam", "check my inbox and delete the spam", "Can you reply to my last email", "ask Boris to cancel my appointments",
+                "I want you to archive my mail", "add lunch to my calendar", "what's the password in my email", "check my email and my files", "read my Notion",
+                "check my mail on the laptop", "any email from sam@example.com"}) {
+            check(ArcHarness.accountPlan(ask).jobs.isEmpty() && ArcHarness.accountPlan(ask).reply.endsWith("Nothing was sent."), "refused: " + ask);
+        }
     }
 
     private static void failureLogAndConsent() {
