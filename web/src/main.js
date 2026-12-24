@@ -142,6 +142,7 @@ const leads = createLeadPanel({
   notice: message => showNotice(message, "info"),
   getConversationId: () => state.currentId,
   openConversation: id => openConversation(id, true),
+  isRunning: () => state.running || state.busy || state.sending,
 });
 ui.leadToggle.addEventListener("click", () => void toggleLead());
 const tasks = createTaskPanel({
@@ -183,14 +184,14 @@ function renderLeadToggle() {
   ui.leadToggle.hidden = !leads.ready() || state.view !== "home" || (!thread && !leading && state.mode !== "chat");
   ui.leadToggle.disabled = state.running || state.busy || state.sending;
   ui.leadToggle.classList.toggle("is-on", leading);
-  ui.leadToggle.textContent = thread ? "Back to lead" : "Lead chat";
+  ui.leadToggle.textContent = thread ? "Back to lead" : ["Lead chat", leads.program(state.currentId)].filter(Boolean).join(" · ");
   ui.leadToggle.title = thread ? "Open the chat that coordinates this thread"
     : leading ? "This chat only coordinates. Click to make it a normal chat again" : "Let this chat only coordinate threads that do the work";
   if (thread) ui.leadToggle.removeAttribute("aria-pressed");
   else ui.leadToggle.setAttribute("aria-pressed", String(leading));
   picker.node.hidden = Boolean(thread);  // A thread keeps the worker and the model it was started with.
   if (state.view === "home") {
-    ui.textarea.placeholder = leading ? "Say what you want done, and the lead hands it out…"
+    ui.textarea.placeholder = leading ? `Say what you want done, and ${leads.program(state.currentId) ?? "the lead"} hands it out…`
       : thread ? `Write to this ${thread.worker_label} thread…` : "Ask anything, or bring an idea to explore…";
   }
 }
@@ -1384,7 +1385,7 @@ function handleRunEvent(event) {
       setRunActivity(null); break;
     }
     case "worker_activity":
-      upsertActivityStep(`worker:${event.id}`, { title: `${leads.thread(state.currentId)?.worker_label ?? "Worker"} · ${d.tool}`, detail: d.detail ?? "", status: "done" });
+      upsertActivityStep(`worker:${event.id}`, { title: `${leads.thread(state.currentId)?.worker_label ?? leads.program(state.currentId) ?? "Worker"} · ${d.tool}`, detail: d.detail ?? "", status: "done" });
       setRunActivity(null); break;
     case "agent_completed": {
       const name = d.agent ?? d.name; const agent = state.roomAgents.find(a => a.name === name); if (agent) agent.state = "Finished";
@@ -1487,7 +1488,7 @@ async function submitMessage(event) {
   if (activeAgents.length && (!state.agentsLoaded || activeAgents.some(name => !state.agents.some(agent => agent.name === name)))) {
     showNotice("A saved agent in this chat is unavailable. Recreate the profile before starting another run.", "info"); return;
   }
-  if (!inThread && !activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
+  if (!inThread && !leads.program(state.currentId) && !activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
     showNotice("Select a configured provider and model, or a saved agent profile."); return;
   }
   // Optimistic send: clear the composer and show the message plus the thinking indicator right away.

@@ -801,3 +801,178 @@ def test_an_older_database_gets_the_new_column(tmp_path):
     leads, _, _, thread = offline(tmp_path)
     leads._write("ALTER TABLE lead_threads DROP COLUMN retries")
     assert lead_work.Leads(leads.store, leads.runtime).thread(thread["id"])["retries"] is None
+
+
+# Claude Code or Hermes as the lead
+
+# Talks to Horizon the way Claude Code does, over the MCP server it is given.
+CLAUDE_LEAD = CLAUDE + """
+import subprocess
+def option(name): return sys.argv[sys.argv.index(name) + 1]
+spec = json.loads(option("--mcp-config"))["mcpServers"]["horizon"]
+server = subprocess.Popen([spec["command"], *spec["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def rpc(method, **params):
+    server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\\n"); server.stdin.flush()
+    return json.loads(server.stdout.readline())
+def tool(name, **arguments):
+    say(type="assistant", message={"content": [{"type": "tool_use", "name": "mcp__horizon__" + name, "input": arguments}]})
+    return json.loads(rpc("tools/call", name=name, arguments=arguments)["result"]["content"][0]["text"])
+rpc("initialize", protocolVersion="2025-06-18")
+tools = [item["name"] for item in rpc("tools/list")["result"]["tools"]]
+message = prompt.split("The message to answer:\\n")[-1]
+def reply(text): say(type="result", is_error=False, result=text)
+"""
+# Hermes gets its prompt as a file and asks for tools at the end of its reply.
+HERMES_LEAD = """
+prompt = pathlib.Path(sys.argv[sys.argv.index("--query-file") + 1]).read_text()
+log(argv=sys.argv[1:], prompt=prompt)
+print("session_id: hermes-1", file=sys.stderr)
+message = prompt.split("The message to answer:\\n")[-1]
+def ask(*calls): print("```horizon"); [print(json.dumps({"tool": name, "arguments": given})) for name, given in calls]; print("```")
+"""
+
+
+def lead_with(client, leader):
+    ident = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+    response = client.put(f"/api/conversations/{ident}/lead", json={"enabled": True, "leader": leader})
+    assert response.status_code == 200, response.text
+    return ident
+
+
+def board_of(client, ident):
+    return next(item for item in client.get("/api/leads").json()["leads"] if item["conversation_id"] == ident)
+
+
+def test_claude_code_leads_all_three_kinds_of_threads(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+if "--mcp-config" not in sys.argv:
+    say(type="result", is_error=False, result="Claude did: " + prompt); sys.exit()
+""" + CLAUDE_LEAD[len(CLAUDE):] + """
+if message.startswith("[Thread update]"): reply("News: " + message); sys.exit()
+log(tools=tools, started=[tool("start_thread", title="Part " + name, task="Do " + name, worker=name, subagents=True)
+                          for name in ("horizon", "claude-code", "hermes")],
+    wrong=[tool("start_thread", title="x"), tool("read_thread", thread=9), tool("write_file", path="x")])
+reply("I started three threads.")
+""")
+    add_program(monkeypatch, tmp_path, "hermes", HERMES_LEAD + 'print("Hermes did it")\n')
+    with serve(tmp_path, Team(starter())) as client:
+        lead = lead_with(client, "claude-code")
+        run = tell(client, lead)["run"]
+        assert run["status"] == "completed", run
+        reports = {ended(client, lead, "done", number)["worker"]: ended(client, lead, "done", number)["report"] for number in (1, 2, 3)}
+        assert reports["horizon"].startswith("Report on: Do horizon") and reports["claude-code"] == "Claude did: Do claude-code"
+        assert reports["hermes"] == "Hermes did it"
+        eventually(lambda: words(client, lead)[-1].startswith("News: "))
+        assert words(client, lead)[0] == "I started three threads."
+        assert board_of(client, lead)["leader_label"] == "Claude Code"
+        assert '"tool": "start_thread", "detail": "Part horizon"' in client.get(f"/api/runs/{run['id']}/events").text.replace('":"', '": "').replace('","', '", "')
+    logged = calls()
+    seen = next(item for item in logged if "tools" in item)
+    assert seen["tools"] == ["start_thread", "message_thread", "read_thread", "stop_thread"]
+    assert [item["thread"] for item in seen["started"]] == [1, 2, 3]
+    assert all("error" in item for item in seen["wrong"])
+    turns = [item for item in logged if "argv" in item and "--mcp-config" in item["argv"]]
+    first, later = turns[0], turns[-1]
+    assert first["argv"][first["argv"].index("--tools") + 1] == ""  # No tools of its own.
+    assert "This is a lead chat" in first["argv"][first["argv"].index("--append-system-prompt") + 1]
+    assert "--resume" not in first["argv"] and later["argv"][later["argv"].index("--resume") + 1] == "session-1"
+
+
+def test_hermes_leads_and_goes_on_only_when_it_has_something_to_read(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "hermes", HERMES_LEAD + """
+if "results, in order" in prompt: print("Thread 1 says it is all done.")
+elif message.startswith("[Thread update]"): print("One moment."); ask(("read_thread", {"thread": 1}))
+else: print("I start a thread."); ask(("start_thread", {"title": "Work", "task": "Do it", "worker": "horizon"}))
+""")
+    with serve(tmp_path, Team(starter())) as client:
+        lead = lead_with(client, "hermes")
+        tell(client, lead)
+        ended(client, lead, "done")
+        eventually(lambda: words(client, lead) == ["I start a thread.", "Thread 1 says it is all done."])
+    turns = calls()
+    assert len(turns) == 3  # The start needed no second run.
+    assert all(turn["argv"][turn["argv"].index("-t") + 1] == "todo" for turn in turns)
+    assert "Report on: Do it" in turns[2]["prompt"] and "--resume" in turns[2]["argv"]
+
+
+def test_a_lead_that_changes_hands_gets_the_chat_so_far(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + 'reply("Claude here.")\n')
+    with serve(tmp_path, Team(lambda *_: text("Horizon here."))) as client:
+        lead = open_lead(client)
+        tell(client, lead, "My colour is blue")
+        client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "leader": "claude-code"})
+        tell(client, lead, "Second")
+        tell(client, lead, "Third")
+        client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "leader": "horizon"})
+        tell(client, lead, "Fourth")
+        assert words(client, lead) == ["Horizon here.", "Claude here.", "Claude here.", "Horizon here."]
+        client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "leader": "claude-code"})
+        tell(client, lead, "Fifth")
+    second, third, fifth = calls()
+    assert "My colour is blue" in second["prompt"] and second["prompt"].count("Second") == 1
+    assert "My colour is blue" not in third["prompt"] and "--resume" in third["argv"]
+    assert "Fourth" in fifth["prompt"] and "--resume" not in fifth["argv"]
+
+
+def test_a_lost_session_starts_a_new_one(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + """
+if "--resume" in sys.argv: say(type="result", is_error=True, errors=["No conversation found with session ID"])
+else: reply("Fine.")
+""")
+    with serve(tmp_path, Team(starter())) as client:
+        lead = lead_with(client, "claude-code")
+        tell(client, lead, "One")
+        assert tell(client, lead, "Two")["run"]["status"] == "completed"
+    assert "One" in calls()[-1]["prompt"] and len(calls()) == 3
+
+
+def test_a_lead_at_its_usage_limit_answers_later(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + f"""
+flag = pathlib.Path({str(tmp_path / "limited")!r})
+if not flag.exists():
+    flag.write_text("")
+    say(type="rate_limit_event", rate_limit_info={{"status": "rejected", "resetsAt": time.time() + 1.5}})
+    say(type="result", is_error=True, result="usage limit reached")
+else: reply("Late: " + message)
+""")
+    with serve(tmp_path, Team(starter())) as client:
+        lead = lead_with(client, "claude-code")
+        assert tell(client, lead, "Hello there")["run"]["status"] == "failed"
+        eventually(lambda: any("Late: " in item and "Hello there" in item for item in words(client, lead)))
+
+
+def test_a_program_leading_goes_on_after_a_restart(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + f"""
+flag = pathlib.Path({str(tmp_path / "begun")!r})
+if not flag.exists(): flag.write_text(""); time.sleep(60)
+reply("Back: " + message)
+""")
+    with serve(tmp_path, Team(starter())) as client:
+        lead = lead_with(client, "claude-code")
+        client.post(f"/api/conversations/{lead}/runs", json={"content": "Hello there"})
+        eventually(lambda: (tmp_path / "begun").exists())
+    with serve(tmp_path, Team(starter())) as client:
+        eventually(lambda: any("Hello there" in item for item in words(client, lead)))
+        time.sleep(0.3)
+        assert len(words(client, lead)) == 1
+
+
+def test_stopping_a_program_that_leads_stays_stopped(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + "log(up=1)\ntime.sleep(60)\n")
+    with serve(tmp_path, Team(starter())) as client:
+        lead = lead_with(client, "claude-code")
+        run = client.post(f"/api/conversations/{lead}/runs", json={"content": "Hello"}).json()["run"]["id"]
+        eventually(lambda: "up" in (tmp_path / "claude.log").read_text() if (tmp_path / "claude.log").exists() else False)
+        assert client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "leader": "horizon"}).status_code == 422
+        client.post(f"/api/runs/{run}/cancel")
+        assert finish(client, run)["run"]["status"] == "cancelled"
+        time.sleep(0.3)
+        assert words(client, lead, "user") == ["Hello"]
+
+
+def test_only_what_is_installed_can_lead(tmp_path):
+    with serve(tmp_path, Team(starter())) as client:
+        ident = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        for leader in ("hermes", "someone"):
+            assert client.put(f"/api/conversations/{ident}/lead", json={"enabled": True, "leader": leader}).status_code == 422
+        assert client.get("/api/leads").json()["leads"] == []
