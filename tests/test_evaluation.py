@@ -752,12 +752,14 @@ def test_token_phases_split_work_reviews_and_fixes():
     def review(outcome):
         return {"kind": "completion_review", "data": {"outcome": outcome}}
 
-    events = [step("act", 100, cached_tokens=60), step("act", 200, cached_tokens=150, requests=3),
+    late = {"kind": "model_step", "data": {"phase": "act", "usage": {"requests": 0}}}
+    assert _token_phases([late])["work"] == {"tokens": 0, "uncached": None, "replies": 1, "requests": 0}
+    events = [late, step("act", 100, cached_tokens=60), step("act", 200, cached_tokens=150, requests=3),
               step("review", 30, cached_tokens=0), review("problems"),
               step("act", 300, cached_tokens=250), step("act", 0, cached_tokens=0, requests=0),
               step("review", 40), review("clean")]
     assert _token_phases(events) == {
-        "work": {"tokens": 300, "uncached": 90, "replies": 2, "requests": 4},
+        "work": {"tokens": 300, "uncached": 90, "replies": 3, "requests": 4},
         "review": {"tokens": 70, "uncached": None, "replies": 2, "requests": 2},  # One reply did not say.
         "fix": {"tokens": 300, "uncached": 50, "replies": 2, "requests": 1}}
 

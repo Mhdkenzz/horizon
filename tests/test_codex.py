@@ -841,6 +841,7 @@ def test_cached_tokens_are_reported_per_reply_and_only_when_codex_sends_them():
         return {"inputTokens": total - 10, "cachedInputTokens": cached, "outputTokens": 10, "totalTokens": total}
 
     session = _queued_session([])
+    assert _take_usage(session, None) == {"requests": 0}  # The numbers have not arrived yet.
     _absorb_usage(session, {"last": counts(100, 0), "total": counts(100, 0)})
     assert _take_usage(session, 90)["cached_tokens"] == 0  # Codex said none, which is not the same as not saying.
     _absorb_usage(session, {"last": counts(150, 80), "total": counts(250, 80)})

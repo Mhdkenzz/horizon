@@ -645,11 +645,16 @@ def _token_phases(events) -> dict[str, dict[str, int | None]]:
             continue
         usage = event["data"].get("usage") or {}
         phase = phases["review" if event["data"].get("phase") == "review" else "fix" if reviewed else "work"]
+        phase["replies"] += 1
+        if usage.get("requests") == 0 and "total_tokens" not in usage:
+            continue  # Its numbers come with the next reply.
         total, cached = int(usage.get("total_tokens") or 0), usage.get("cached_tokens")
         phase["tokens"] += total
-        phase["replies"] += 1
         phase["requests"] += int(usage.get("requests", 1))
         phase["uncached"] = None if cached is None or phase["uncached"] is None else phase["uncached"] + total - cached
+    for phase in phases.values():
+        if phase["replies"] and not phase["requests"]:
+            phase["uncached"] = None  # The numbers never came, which is not the same as costing nothing.
     return phases
 
 

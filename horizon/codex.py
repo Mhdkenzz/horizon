@@ -1016,7 +1016,7 @@ def _take_usage(session, prompt):
     requests, session.requests = session.requests, 0
     session.reported = dict(session.seen)
     if not session.seen:
-        return {}
+        return {"requests": 0}  # Codex's first numbers can arrive after the reply; the next reply counts them.
     usage = {"completion_tokens": delta["outputTokens"], "total_tokens": delta["totalTokens"],
              "cached_tokens": cached, "requests": requests}
     if prompt is not None:
