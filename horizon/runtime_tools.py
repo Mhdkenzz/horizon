@@ -558,6 +558,12 @@ class ToolDispatch:
             try:
                 verification_attempted = name == "run_verification"
                 call = {**args, "_argv": verification_command} if verification_command else args
+                if name == "check_tests":
+                    # Only checks the user approved for this run, each once.
+                    approved = {encode(command): command
+                                for item in await asyncio.to_thread(self.ledger.criteria, run_id)
+                                if (command := self.ledger.criterion_command(run_id, item))}
+                    call = {**args, "_commands": list(approved.values())}
                 result = await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
                                                   available_schemas=available_schemas)
             except asyncio.CancelledError as exc:
@@ -645,13 +651,13 @@ class ToolDispatch:
                     result = {**result, "not_recorded": refused}
             return {**result, "step_id": step}
         # Skills are already paged and permission-checked. Never create a generic artifact that
-        # could be reopened after the underlying skill is revoked.
+        # could be reopened after the underlying skill is revoked. check_tests bounds its own list.
         if name == "read_file" and isinstance(result.get("content"), str) and (
                 len(result["content"]) <= READ_FILE_CHARS or "\n" in result["content"][:READ_FILE_CHARS]):
             receipt = _file_page(result)
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
-        elif name != "load_skill" and len(encode(result)) > 1800:
+        elif name not in {"load_skill", "check_tests"} and len(encode(result)) > 1800:
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
                 "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
@@ -753,7 +759,7 @@ class ToolDispatch:
         schemas = _tool_schemas(toolbox, writable=writable, allow_web=config.get("allow_web"),
                                 allow_writes=config.get("allow_writes", True))
         if not policy.verification:
-            schemas = [item for item in schemas if item["function"]["name"] != "run_verification"]
+            schemas = [item for item in schemas if item["function"]["name"] not in {"run_verification", "check_tests"}]
         schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
                               {"requested": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
                                "offset": {"type": "integer", "minimum": 0},

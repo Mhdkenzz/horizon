@@ -40,7 +40,7 @@ LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_tu
 # Every tool name a run can expose; tools_allow may only name these.
 KNOWN_TOOLS = frozenset({
     "list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch", "run_verification",
-    "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
+    "check_tests", "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
     "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",

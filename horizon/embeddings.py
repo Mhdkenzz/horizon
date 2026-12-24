@@ -103,7 +103,9 @@ class OllamaEmbedder:
             if any(not vector for vector in result):
                 raise ValueError("empty embedding")
             return result
-        except Exception:
+        except Exception as exc:
+            log.warning("Embedding failed (%s); memory search uses keywords only for %d seconds",
+                        type(exc).__name__, FAILURE_COOLDOWN_SECONDS)
             with self._lock:
                 self._down_until = time.monotonic() + FAILURE_COOLDOWN_SECONDS
             return None

@@ -1039,7 +1039,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             wakeSpeechPending = false;
             startSpeechInput();
         } else if (prefs.getBoolean("wake_enabled", false)
-                && !prefs.getBoolean("wake_service_active", false)
+                && !WakeWordService.isActive()
                 && !wakeGreetingPending) {
             startWakeWordService();
         }
@@ -1095,7 +1095,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     private void toggleWakeWord() {
         if (prefs.getBoolean("wake_enabled", false)) {
             prefs.edit().putBoolean("wake_enabled", false).apply();
-            stopService(new Intent(this, WakeWordService.class));
+            WakeWordService.stop(this);
             updateWakeWordButton();
             setStatus("Arc wake-word listening is off.");
             return;
@@ -1117,6 +1117,12 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
     }
 
     private void startWakeWordService() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            prefs.edit().putBoolean("wake_enabled", false).apply();
+            updateWakeWordButton();
+            setStatus("Microphone permission was removed. Re-enable it to listen for Arc.");
+            return;
+        }
         NotificationManager notifications = getSystemService(NotificationManager.class);
         if (notifications == null || !notifications.areNotificationsEnabled()) {
             prefs.edit().putBoolean("wake_enabled", false).apply();
@@ -1126,8 +1132,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
         }
         try {
             prefs.edit().putBoolean("wake_enabled", true).apply();
-            Intent start = new Intent(this, WakeWordService.class).setAction(WakeWordService.ACTION_START);
-            startForegroundService(start);
+            WakeWordService.start(this);
             updateWakeWordButton();
             setStatus("Listening locally for Arc. Use the notification to stop.");
         } catch (RuntimeException error) {
@@ -1146,7 +1151,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             setStatus("Microphone permission was removed. Re-enable it to listen for Arc.");
             return;
         }
-        if (!activityResumed && !prefs.getBoolean("wake_service_active", false)) return;
+        if (!activityResumed && !WakeWordService.isActive()) return;
         startWakeWordService();
     }
 
@@ -1179,7 +1184,7 @@ public final class MainActivity extends Activity implements TextToSpeech.OnInitL
             resumeWakeWordIfEnabled();
             return;
         }
-        if (prefs.getBoolean("wake_enabled", false)) stopService(new Intent(this, WakeWordService.class));
+        if (prefs.getBoolean("wake_enabled", false)) WakeWordService.stop(this);
         ArcMotion.confirmHaptic(sendButton);
         ArcMotion.kick(sendButton, dp(260), -dp(320));
         questionField.setText("");
