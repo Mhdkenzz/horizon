@@ -832,7 +832,8 @@ async def evaluate(suite, targets, *, registry=None, repeat=1, workdir=None, pro
         })
     return {"suite": suite.get("name", "custom"),
             "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "horizon_revision": _revision(), "tasks_hash": _tasks_hash(suite["tasks"]), "repeat": repeat, "memories": memories,
+            "horizon_revision": _revision(), "tasks_hash": _tasks_hash(suite["tasks"]),
+            "task_hashes": {task["name"]: _tasks_hash([task]) for task in suite["tasks"]}, "repeat": repeat, "memories": memories,
             "skills": skills, "extra_skills": [item["title"] for item in extra_skills], "jobs": jobs,
             "tasks": [task["name"] for task in suite["tasks"]],
             "summary": summary, "attempts": attempts}
@@ -882,9 +883,14 @@ def compare(baseline, report) -> dict[str, Any]:
         return row["graded_pass"] / row["graded_attempts"] if row and row.get("graded_attempts") else None
 
     old, new = rows(baseline), rows(report)
+    was, now = baseline.get("task_hashes") or {}, report.get("task_hashes") or {}
+    changed = sorted(task for task in was.keys() & now.keys() if was[task] != now[task])
     models = []
     for name in [name for name in new if name in old]:
-        tasks = [task for task in new[name].get("by_task", {}) if task in old[name].get("by_task", {})]
+        both = [task for task in new[name].get("by_task", {})
+                if task in old[name].get("by_task", {}) and task not in changed]
+        # A task that an outage kept from being graded on one side would shift the rate without any real change.
+        tasks = [task for task in both if all(side[name]["by_task"][task].get("graded_attempts") for side in (old, new))]
         fixed, regressed = [], []
         for task in tasks:
             before, after = rate(old[name]["by_task"][task]), rate(new[name]["by_task"][task])
@@ -913,10 +919,11 @@ def compare(baseline, report) -> dict[str, Any]:
                        "false_completions_after": new[name]["false_completions"],
                        "median_seconds_before": old[name]["median_seconds"],
                        "median_seconds_after": new[name]["median_seconds"],
+                       "ungraded": [task for task in both if task not in tasks],
                        "fixed": fixed, "regressed": regressed})
     return {"baseline": {key: baseline.get(key) for key in ("suite", "finished_at", "horizon_revision")},
             "report": {key: report.get(key) for key in ("suite", "finished_at", "horizon_revision")},
-            "models": models,
+            "models": models, "changed_tasks": changed,
             "only_in_baseline": sorted(set(old) - set(new)), "only_in_report": sorted(set(new) - set(old))}
 
 
@@ -938,6 +945,10 @@ def comparison_markdown(result) -> str:
     for key, text in (("only_in_baseline", "Only in the baseline"), ("only_in_report", "Only in this report")):
         if result[key]:
             lines += ["", f"{text}: " + ", ".join(result[key])]
+    if result.get("changed_tasks"):
+        lines += ["", "Left out because the task itself changed: " + ", ".join(result["changed_tasks"])]
+    if ungraded := sorted({task for row in result["models"] for task in row.get("ungraded", ())}):
+        lines += ["", "Left out because one side has no graded attempt: " + ", ".join(ungraded)]
     return "\n".join(lines)
 
 

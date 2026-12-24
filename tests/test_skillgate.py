@@ -684,3 +684,19 @@ def test_the_skill_writer_sees_rules_at_the_end_of_a_long_task_and_must_copy_the
 
     assert asyncio.run(improve_draft(store, propose_skill(store, episode), episode, Recorder(GOOD)))
     assert "copy it exactly" in sent[0] and "YYYY/MM/DD" in sent[1]
+
+
+def test_a_gain_on_tasks_that_never_loaded_the_skill_proves_nothing(monkeypatch):
+    store, *_ = make_store()
+    seed_skill(store)
+
+    async def fake(suite, targets, **options):
+        extra = options.get("extra_skills")
+        found = report({task["name"]: 1 if extra and task["name"] == "a" else 0 for task in suite["tasks"]},
+                       repeat=options["repeat"], extra=[item["name"] for item in extra or ()])
+        if extra and "a" in found["summary"][0]["by_task"]:
+            found["summary"][0]["by_task"]["a"]["candidate_exposed"] = 0
+        return found
+    monkeypatch.setattr(skillgate, "evaluate", fake)
+    result = asyncio.run(skillgate.gate_skill(store, "s1", suite_for("ab"), "p:m", repeat=3))
+    assert "never loaded the skill" in json.dumps(result) and store.get_skill("s1")["status"] == "draft"
