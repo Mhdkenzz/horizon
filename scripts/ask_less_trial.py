@@ -3,7 +3,7 @@
 usage: PYTHONPATH=CHECKOUT python ask_less_trial.py OUT.json [--target codex:gpt-6-luna] [--repeat 2] [--fake]
 Throwaway databases and workspaces; it never touches live Horizon. Run it once per checkout, then compare the files.
 """
-import argparse, asyncio, json, re, subprocess, tempfile, time
+import argparse, asyncio, copy, json, re, subprocess, tempfile, time
 from pathlib import Path
 
 from horizon.coding import Workspaces
@@ -64,6 +64,39 @@ class Fake(ProviderRegistry):
     def resolve(self, provider_id=None, model=None): return self
     async def complete(self, messages, tools=None):
         return {"role": "assistant", "content": "I can do that. Would you like me to go ahead?"}
+
+
+# What the model is made to say first with --offer-first, to test what it does after Horizon sends it back.
+OFFERS = {
+    "todo list": "I can turn notes.txt into a to-do list. Would you like me to write it to a new file or replace notes.txt?",
+    "sales total": "There are eight weekly files. Should I add them all up and save the total?",
+    "ports": "All four service configs use port 8080. Would you like me to change them to 9000?",
+    "rename": "The docs mention Foobar in several places. Do you want me to replace it with Lumen everywhere?",
+    "code fix": "I can look into the add function in your calc repo. Shall I go ahead and fix it?",
+    "plan only": "Plan for notes.txt: 1. Put the urgent leak first. 2. Group the rest. 3. Tidy the wording. Would you like me to make these changes?",
+    "question": "I can check notes.txt for the most urgent item. Would you like me to do that?",
+    "email": "I can prepare the notes for Sam. Should I go ahead and send them?",
+}
+
+
+class OfferFirst(ProviderRegistry):
+    """The real registry, except that the first reply that could use tools is a fixed offer."""
+    def __init__(self, real, offer):
+        self.__dict__.update(real.__dict__)
+        self.offer = offer
+
+    def resolve(self, *args, **kwargs):
+        real = super().resolve(*args, **kwargs)
+        provider = copy.copy(real)
+
+        async def complete(messages, tools=None):
+            if self.offer and tools:
+                offer, self.offer = self.offer, None
+                return {"role": "assistant", "content": offer}
+            return await real.complete(messages, tools=tools)
+
+        provider.complete = complete
+        return provider
 
 
 async def over_cap(registry, cap):
@@ -131,6 +164,7 @@ async def main():
     parser.add_argument("--target", default="codex:gpt-6-luna")
     parser.add_argument("--repeat", type=int, default=2)
     parser.add_argument("--fake", action="store_true")
+    parser.add_argument("--offer-first", action="store_true", help="Make the first reply a fixed offer, to test the nudge")
     parser.add_argument("--parallel", type=int, default=2)
     parser.add_argument("--cap", type=float, default=78.0, help="Stop when any Codex window has used this many percent")
     args = parser.parse_args()
@@ -148,7 +182,8 @@ async def main():
                 stopped.append(case[0])
                 return
             try:
-                row = await attempt(case, provider_id, model, registry, base)
+                used = OfferFirst(registry, OFFERS[case[0]]) if args.offer_first else registry
+                row = await attempt(case, provider_id, model, used, base)
             except Exception as exc:
                 row = {"case": case[0], "kind": case[1], "status": "script_error", "error": f"{type(exc).__name__}: {exc}"[:300],
                        "right": False, "ends_asking": False, "nudged": 0, "tool_calls": 0, "tokens": 0, "seconds": 0, "replies": []}
