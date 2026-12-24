@@ -84,16 +84,21 @@ CREATE TABLE IF NOT EXISTS run_leases (
 CREATE TABLE IF NOT EXISTS run_cancellations (
     run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, requested_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_resumes (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    resume_at REAL NOT NULL, reason TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory"}
+MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task",
+                  "start_thread", "message_thread"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
 }
-DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+DEFAULT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 360, "context_chars": 24000,
                    "verification_seconds": 60}
 CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
@@ -280,7 +285,9 @@ class Ledger:
             raise ValueError("Run request ID was already used for a different request")
         return self.store.get_run(existing["run_id"])
 
-    def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None):
+    def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None, resume_at=None):
+        """Record how a run ended. One that stopped with the server, or that has a ``resume_at`` time, is noted
+        for automatic resume."""
         now = _now()
         finished = []
         def finish(conn):
@@ -294,6 +301,9 @@ class Ledger:
             finished.append(run_id)
             conn.execute("UPDATE runs SET status=?,error=?,updated_at=? WHERE id=?", (status, error, now, run_id))
             conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
+            if resume_at is not None or status == "interrupted":
+                conn.execute("INSERT OR REPLACE INTO run_resumes VALUES (?,?,?)",
+                             (run_id, time.time() if resume_at is None else resume_at, error or status))
             conn.execute("UPDATE run_steps SET status='unknown',finished_at=? WHERE run_id=? AND status='running'",
                          (now, run_id))
             if episode is not None and status == "completed":
@@ -324,6 +334,25 @@ class Ledger:
         ids = [run_id for run_id in ids if run_id not in set(exclude_runs)]
         return sum(bool(self.finish(run_id, "interrupted", error="Process restarted",
                                     only_if_lease_expired_at=now)) for run_id in ids)
+
+    def due_resumes(self, window):
+        """Stopped runs whose resume time has come. Those overdue by more than ``window`` seconds are dropped."""
+        now = time.time()
+        def due(conn):
+            conn.execute("DELETE FROM run_resumes WHERE resume_at < ?", (now - window,))
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM run_resumes WHERE resume_at <= ? ORDER BY resume_at", (now,))]
+        return self.store._transaction(due)
+
+    def resume_planned(self, run_id):
+        """Whether Horizon is going to continue this stopped run."""
+        with self.store._connection() as conn:
+            return conn.execute("SELECT 1 FROM run_resumes WHERE run_id=?", (run_id,)).fetchone() is not None
+
+    def clear_resume(self, run_id):
+        """Forget a planned resume. Returns whether there was one."""
+        return bool(self.store._transaction(
+            lambda conn: conn.execute("DELETE FROM run_resumes WHERE run_id=?", (run_id,)).rowcount))
 
     def request_cancel(self, run_id):
         """Ask whichever worker owns a running run to cancel it."""
@@ -576,6 +605,20 @@ class Ledger:
             conn.executemany("INSERT INTO criteria(id,run_id,description,check_command) VALUES (?,?,?,?)", rows)
         self.store._transaction(write)
 
+    def set_check(self, run_id, config):
+        """Save the check a run settled on by itself, so its criteria, evidence and resumes all use the same one."""
+        self.store._transaction(lambda conn: conn.execute(
+            "UPDATE run_inputs SET config=? WHERE run_id=?", (encode(config), run_id)))
+
+    def task_check(self, run_id, task_id):
+        """The check and sandbox of the newest earlier run on this coding task that had a check, or None."""
+        with self.store._connection() as conn:
+            rows = conn.execute("SELECT config FROM run_inputs WHERE task_id=? AND run_id<>? ORDER BY rowid DESC",
+                                (task_id, run_id)).fetchall()
+        return next(({"verification": config["verification"],
+                      **({"sandbox": config["sandbox"]} if config.get("sandbox") else {})}
+                     for config in (json.loads(row["config"]) for row in rows) if config.get("verification")), None)
+
     def criterion_command(self, run_id, criterion):
         """The approved command that can prove a criterion: its own check, else the run's shared one."""
         if criterion.get("check"):
@@ -585,17 +628,20 @@ class Ledger:
     def baseline(self, run_id):
         """The workspace as it was before this work began: its ``digest`` and the checks already ``passing``.
 
-        A resumed run continues its parent's work, so it is judged from where that work began. A follow-up with a
-        new goal starts its own. None means nothing can be concluded: the run may not change files, or work was
+        A resumed run continues its parent's work, so it is judged from where that work began. The last check of a
+        goal (goals.py) is judged from where the goal began. A follow-up with a new goal starts its own. None means nothing can be concluded: the run may not change files, or work was
         done before a baseline was recorded."""
         inputs = self.inputs(run_id)
         if not inputs or not inputs["task_id"] or not _may_edit(inputs["config"]):
             return None
         chain = [run_id]
+        whole = inputs["config"].get("goal_id") if inputs["config"].get("goal_check") else None
         while inputs["parent_id"]:
             parent, run = self.inputs(inputs["parent_id"]), self.store.get_run(inputs["parent_id"])
-            if (not parent or not run or run["status"] == "completed" or parent["goal"] != inputs["goal"]
-                    or parent["task_id"] != inputs["task_id"]):
+            if not parent or not run or parent["task_id"] != inputs["task_id"]:
+                break
+            if (parent["config"].get("goal_id") != whole if whole
+                    else run["status"] == "completed" or parent["goal"] != inputs["goal"]):
                 break
             chain.append(inputs["parent_id"])
             inputs = parent

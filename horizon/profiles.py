@@ -8,6 +8,7 @@ file named by HORIZON_MODEL_PROFILES are tried before the built-in ones, so any 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -41,10 +42,12 @@ LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_tu
 KNOWN_TOOLS = frozenset({
     "list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch", "run_verification",
     "check_tests", "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
-    "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
+    "remember_memory", "start_goal", "continue_goal", "start_coding_task", "start_thread",
+    "message_thread", "read_thread", "stop_thread", "ask_helpers", "web_search", "web_fetch", "browser_search",
+    "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions", "stop_nudges", "reviews", "review_seconds", "confirm_shared_checks",
+          "instructions", "stop_nudges", "reviews", "review_seconds", "confirm_shared_checks", "extensions",
           "idle_timeout", "keep_alive", "tools_allow"}
 MODES = {"chat", "coding"}
 
@@ -64,6 +67,7 @@ class ModelProfile:
     stop_nudges: int = 2  # Times a coding run may be sent back to work when it stops with criteria unverified.
     reviews: int = 2  # Most reviews of finished coding work per run; each is one model call. 0 turns them off.
     review_seconds: int = 300  # The longest one review may take.
+    extensions: int = 2  # Times each run budget the user did not set may grow by its first size, given progress.
     tools_allow: tuple[str, ...] | None = None  # None keeps every tool permitted by the run.
     first_token_timeout: int | None = None  # LM Studio: cold load and wait for the first generated delta.
     confirm_shared_checks: bool = False  # Don't auto-sign off several requirements from one fallback check.
@@ -80,7 +84,12 @@ class ModelProfile:
                 "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
                 "confirm_shared_checks": self.confirm_shared_checks,
                 "review_seconds": self.review_seconds,
+                "extensions": self.extensions,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
+
+    def identity(self) -> dict[str, Any]:
+        """``describe`` plus a hash of the instructions, to tell saved results apart. Not shown to anyone."""
+        return {**self.describe(), "instructions": hashlib.sha256(self.instructions.encode()).hexdigest()}
 
 
 # Parameter counts in local model IDs, such as qwen3:4b-instruct or qwen/qwen3-4b.
@@ -106,7 +115,8 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,
-                            budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
+                            budgets={"chat": {"context_tokens": 32000, "seconds": 900},
+                                     "coding": {"context_tokens": 64000, "seconds": 900}})
     else:
         return ModelProfile("default")
     size = model_billions(model)
@@ -114,6 +124,7 @@ def _builtin(provider: str, model: str) -> ModelProfile:
         return replace(profile, name=f"{provider}-small", temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
                        reviews=0,  # A small model's review is slow and mostly wrong, so it would undo good work.
                        confirm_shared_checks=True,
+                       extensions=1,  # Local replies are slow, so a long run would hold the machine for hours.
                        tools_allow=SMALL_MODEL_TOOLS)
     return profile
 
@@ -153,6 +164,8 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: stop_nudges must be a non-negative integer")
     if "reviews" in entry and (type(entry["reviews"]) is not int or not 0 <= entry["reviews"] <= 5):
         raise ValueError(f"{where}: reviews must be an integer from 0 to 5")
+    if "extensions" in entry and (type(entry["extensions"]) is not int or not 0 <= entry["extensions"] <= 5):
+        raise ValueError(f"{where}: extensions must be an integer from 0 to 5")
     if "instructions" in entry and not isinstance(entry["instructions"], str):
         raise ValueError(f"{where}: instructions must be text")
     if "tools_allow" in entry and entry["tools_allow"] is not None:

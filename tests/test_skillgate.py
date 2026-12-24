@@ -5,7 +5,7 @@ import pytest
 
 from horizon import skillgate
 from horizon.cli import main, parser
-from horizon.evaluation import load_suite
+from horizon.evaluation import _tasks_hash, load_suite
 from horizon.learning import MODEL_PROVENANCE, improve_draft, propose_skill
 from horizon.store import Store, skill_gate_valid, skill_hash, skill_test_passed
 
@@ -101,7 +101,7 @@ def test_gate_min_gain_and_cached_baseline(monkeypatch, tmp_path):
     store, _, _ = make_store()
     seed_skill(store)
     path = tmp_path / "base.json"
-    path.write_text(json.dumps(report({"a": 0.0, "b": 1.0})))
+    path.write_text(json.dumps({**report({"a": 0.0, "b": 1.0}), "tasks_hash": _tasks_hash(suite_for("ab")["tasks"])}))
     calls = []
 
     async def fake(suite, targets, **options):
@@ -171,12 +171,15 @@ def test_ungraded_attempts_do_not_drop_out_of_the_pass_rate(monkeypatch):
 
 @pytest.mark.parametrize("change,problem", [({"repeat": 2}, "repeat"), ({"tasks": ["a"]}, "task set"),
                                             ({"extra_skills": ["x"]}, "extra skills"),
-                                            ({"skills": False}, "skills setting"), ({"summary": []}, "no results")])
+                                            ({"skills": False}, "skills setting"), ({"summary": []}, "no results"),
+                                            ({"tasks_hash": "x"}, "different contents"),
+                                            ({"tasks_hash": None}, "does not record")])
 def test_cached_baseline_must_measure_the_same_thing(monkeypatch, tmp_path, change, problem):
     store, _, _ = make_store()
     seed_skill(store)
     path = tmp_path / "base.json"
-    path.write_text(json.dumps({**report({"a": 0.0, "b": 1.0}), **change}))
+    path.write_text(json.dumps({**report({"a": 0.0, "b": 1.0}), "tasks_hash": _tasks_hash(suite_for("ab")["tasks"]),
+                                **change}))
 
     async def fake(*args, **options):
         raise AssertionError("must not run")
@@ -666,3 +669,18 @@ def test_retried_thumbs_up_does_not_queue_a_rewrite_of_an_existing_draft(tmp_pat
     first = runtime.record_outcome(run, "succeeded")
     second = runtime.record_outcome(run, "succeeded")
     assert first["draft_created"] is True and second["draft_created"] is False
+
+
+def test_the_skill_writer_sees_rules_at_the_end_of_a_long_task_and_must_copy_them():
+    store, conv, run = make_store()
+    store.record_episode(run, conv, "Fix the export. " * 100 + "Dates are written YYYY/MM/DD.", "done")
+    episode = store.set_episode_outcome(run, "succeeded")
+    sent = []
+
+    class Recorder(Writer):
+        async def complete(self, messages, tools=None, model=None):
+            sent.extend(message["content"] for message in messages)
+            return await super().complete(messages, tools, model)
+
+    assert asyncio.run(improve_draft(store, propose_skill(store, episode), episode, Recorder(GOOD)))
+    assert "copy it exactly" in sent[0] and "YYYY/MM/DD" in sent[1]

@@ -27,21 +27,53 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 - `browser_search` and `browser_open` use a local headless Chromium browser. They only access public HTTP(S) addresses and treat page content as untrusted reference material. Search results come from Brave Search; normal website rate limits still apply.
 - Keep this single-user development server on loopback. Public/cloud hosting needs authentication, per-user storage, and sandboxed workers first.
 
+### Deciding instead of asking
+
+Horizon does what you ask with the tools it has and says what it chose. It asks first only when an action cannot be undone, reaches outside the workspace, or needs something only you know.
+
+- A writable chat whose reply only asks for a go-ahead or a detail, such as "Would you like me to…?", is sent back once to do the work. If it still asks, you get the question, and the run records an `owner_question` event. This costs one extra model call. Read-only runs, rooms and saved-agent groups are never sent back.
+- A chat starts with the same limits as a coding run: 24 tool calls, 30 model turns and 6 minutes (15 minutes and a larger context with Codex). Set `--budgets` or a model profile to change them.
+- Before a chat overwrites a workspace file, Horizon copies the old one to `replaced-files/` beside the database and gives the path in the tool result. Copies are removed after 30 days. A file over 50 MB is not overwritten. `run_command`, which is off by default, keeps no copies.
+- A coding run without a check [picks one](#coding-tasks).
+- Ask for a code change in a repository you registered and the chat starts the coding task itself. The work runs in its own conversation and worktree, and its result is posted in the chat that started it, even if you keep chatting. You still accept or discard the changes. Chats with an agent profile or a `tools_allow` list cannot start one, and a chat that has used web tools starts it without web access.
+
 ### Conversation guidance and skills
 
 Horizon freezes `SOUL.md`, `MEMORY.md` and `USER.md` from the owner state directory (beside the database), and active skill metadata when a conversation first runs. It freezes `AGENTS.md` separately on first use of each selected project worktree, or the chat workspace when no project is selected. These snapshots survive a restart. A project's instructions cannot grant new tools. Start a new conversation to pick up changes to frozen guidance or newly approved skills.
 
 Revoked or changed skills are hidden immediately, even in existing conversations. The model can page the frozen directory by calling `load_skill` without a skill ID, or read a particular skill in pages by supplying its ID. A run request can narrow exposure with `tools_allow` and exclude skill IDs with `skills_deny`. Restrictions never add capabilities; the coding harness can still execute the checks the owner explicitly approved for the task.
 
+### Goals
+
+Give Horizon a goal and it works until the goal is met: it plans the steps, does the next one, looks at the result, changes the plan if needed, and ends with a check of the whole goal. You do not prompt each step. The server does the work, so you can close the page, and a restart goes on where it stopped.
+
+- Start one with `/goal …` in a chat, `horizon goal start "…"`, by asking for it in a chat, or with **Do it** on a suggestion under **Workspace → Memory**. Follow, answer, pause and stop goals under **Workspace → Tasks** or with `horizon goal list|show|answer|pause|resume|stop`.
+- In a repository a goal needs a check command (`horizon goal start "…" --repo ID --verify '["pytest","-q"]'`). It works in its own worktree and is done only when that check passes. Accepting the changes stays yours.
+- It asks before it uses the web or the terminal, after 12 steps, after 3 steps in a row without progress, and when a choice is yours. Terminal commands also need `HORIZON_ALLOW_TERMINAL=1`. Useful work outside the goal becomes a suggestion; it does not start by itself.
+- A goal started from a chat that has read web pages or other outside content waits for your confirmation.
+- One goal moves at a time. A goal on Codex holds while a usage window is at 75% or cannot be read (`HORIZON_GOAL_MAX_USAGE` changes the percentage). `HORIZON_GOALS=0` turns goals off.
+
+### Lead chats
+
+Press **Lead chat** at the top of a regular chat and it stops doing work itself. It only coordinates: it starts threads, follows them and tells you where things stand. Each thread is its own conversation with its own history, and only its report comes back, so the lead chat stays short. Press the button again to make it a normal chat.
+
+- A thread's worker is **Horizon**, **Claude Code** or **Hermes**. The last two run the programs installed and signed in on this computer. You or the lead can allow a thread to use subagents. Horizon's own subagents (`ask_helpers`) only read.
+- **Workspace → Tasks** shows the threads, those that need you first. Answer a question there, stop a thread, or open it and write to its worker directly. You can also start a thread yourself.
+- A thread in a registered repository works in its own worktree. Horizon runs the repository's tests on what Claude Code or Hermes changed, and you accept or discard the changes; a lead chat cannot. Threads without a repository work in `threads/` in the workspace.
+- Limits: 3 threads work at once (`HORIZON_THREADS`), 2 of them on the same outside program (`HORIZON_WORKER_THREADS`), 20 runs per program in 24 hours (`HORIZON_WORKER_RUNS_PER_DAY`) and 30 minutes per run (`HORIZON_WORKER_MINUTES`). A program that reports a usage limit waits until it resets. Codex and Hermes threads also hold at `HORIZON_GOAL_MAX_USAGE`. A lead gets 10 turns by itself and hands out 8 pieces of work, then waits for you to write.
+- Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only; `HORIZON_HERMES_TERMINAL=1` gives it a terminal with your full access.
+- `HORIZON_LEADS=0` turns lead chats off.
+
 ### Automatic skill tests
 
 Marking a run as succeeded drafts a skill. When Horizon has been idle for 10 minutes it tests each new draft: the eval tasks run without and with the skill, on your default model. A skill that helps waits under **Workspace → Skills → Ready for your approval** with its results. It becomes active only when you approve it (or run `horizon skill activate ID`). [docs/EVALS.md](docs/EVALS.md#testing-skills) explains the rule.
 
-A test uses the model you test with, so it spends Codex allowance or local GPU time: up to 3 attempts per task without skills, once per model and Horizon version, plus up to 3 per task for each skill. It pauses between tasks while you use Horizon.
+A test uses the model you test with, so it spends Codex allowance or local GPU time: up to 3 attempts per task without skills, once per model and version of Horizon's Python code, plus up to 3 per task for each skill. It pauses between runs while you use Horizon.
 
 - `HORIZON_SKILL_TESTS=0` turns automatic tests off. `horizon skills test` then runs them when you choose.
 - `HORIZON_SKILL_TEST_TARGET=provider:model` picks another model.
 - `HORIZON_SKILL_TEST_SUITE` picks other tasks: built-in suites or JSON files, comma separated (default `core,hard`, skipping one that is not installed).
+- `HORIZON_SKILL_TEST_MAX_USAGE` makes tests on a Codex model wait while any of your Codex usage windows is at or above this percentage (default `75`; `100` turns it off). Usage is checked before each run, so one already running can go a little over.
 
 ## Models
 
@@ -173,6 +205,8 @@ horizon code accept TASK_ID --digest REVIEW_DIGEST
 
 A coding workspace starts from the source repository's committed `HEAD`. Horizon edits the isolated worktree, shows the exact diff, and links observed tool steps to the acceptance checklist. Run verification requires Linux with Bubblewrap and working user namespaces. The approved command receives a restricted environment, a read-only worktree, and no network access. Commands needing dependencies outside the system mounts or writing into the checkout need a different setup.
 
+Without `--verify` or per-criterion checks, a run reuses the check from earlier runs on the same task. Otherwise it tries standard commands that fit the repository (`pytest`, `unittest`, `npm test`, `go test`, `make test`) in the same sandbox and uses the first that really runs tests. The run detail shows the command. If none works, for example because the tests need packages the sandbox lacks, the run still ends incomplete and says that a check is needed. Read-only runs pick none.
+
 For Python files, a coding run can also call `check_tests`. It makes small faults in a source file, one at a time and only in the sandbox, runs the approved check on each, and lists the faults no test noticed. It never counts as verification. When a run changed only tests, Horizon calls it once by itself before the final review, on the files those tests import, and sends the missed faults back to the model.
 
 Acceptance records the reviewed snapshot on a dedicated Git branch. Accepting or discarding keeps the task worktree on disk, so nothing in it, including ignored or staged files, is lost. Discarding asks for confirmation: the web UI shows a second "Confirm discard" click, the API needs `"confirm": true` in the request body, and the CLI needs `horizon code discard ID --yes`. `horizon code cleanup [--days 7]` removes worktrees of tasks accepted or discarded more than that many days ago, then runs `git worktree prune`. It never touches open tasks or a worktree with a running run. A worktree holding only unstaged or untracked edits is saved as a patch under the worktree root's `archive/` folder first; one with ignored files or staged changes is left in place and reported. An interrupted run can resume from recorded evidence when the outcome of every prior mutation is known. When an edit's outcome is unknown, inspect the worktree and record what happened, in **Tasks** or with `horizon run uncertain RUN_ID` and `horizon run resolve RUN_ID STEP_ID applied|not_applied`. Resume stays blocked until each one is resolved.
@@ -209,6 +243,15 @@ horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
 
 `workspace` is `read_only` (default) or `scratch`. Read-only mode binds the real worktree without a copy-size cap; private paths (including `.git`), special files, and regular files that alias protected Horizon state are masked. Ordinary hard-linked files stay visible. Scratch mode makes a disposable writable copy capped at 512 MiB; it omits private paths, special files, and protected files, while copying ordinary hard-linked files. `mounts` are at most eight host directories bound read-only, never under home's private folders, temporary or runtime directories, or anything named like credentials. Mounts are scanned again immediately before launch, but their contents can still change after that scan and before Bubblewrap opens the bind source. `memory_mb`, `cpu_seconds`, `file_mb` and `open_files` apply per process; `processes` limits processes for the user. These are not aggregate CPU or memory limits for the check.
 
+### Long jobs and failures
+
+Horizon tries to finish a run without help, within fixed limits:
+
+- **Temporary model errors.** A dropped connection, a busy server (HTTP 408, 425, 429 or 5xx) or a restarted Codex app server is retried after 2, 8, 30, 60 and 120 seconds in a coding run, and after 2 and 8 seconds in a chat. A request that timed out is retried once. One run makes at most 12 retries, and none that would outlast its time budget. Sign-in errors and usage limits are not retried.
+- **Budgets.** While a run gets somewhere (new edits, or mostly successful calls it has not made before), its tool calls, model turns and seconds can each grow twice by their first size, once for small local models. A budget you set with `--budgets`, in an agent or through the API never grows. Set `extensions` (0 to 5) in a model profile to change how often.
+- **Repeated failures.** When the check fails the same way after three different edits, or four tool calls in a row fail, the model is told to try another approach. After six such edits, or 12 failed calls, the run gets no more budget.
+- **Restarts and outages.** A run that was active when the server stopped continues when it is back, on the same worktree and checklist. A run stopped by an outage or a usage limit after it did some work continues after 5, 20 and 60 minutes, or when the Codex limit resets if that is within 24 hours. Horizon does this at most three times in a row. It never does it for a run you cancelled, when you have written something since, or when an action has an unknown outcome. Set `HORIZON_AUTO_RESUME=0` to turn this off.
+
 ### Model profiles
 
 Each model gets settings matched by provider and model name. Small Ollama and LM Studio models (9B or fewer, read from the model ID) get temperature 0.2, extra step-by-step guidance, and a smaller coding tool set. Local models get replies of up to 2,048 tokens, 900 seconds per reply, and run budgets of 1,800 seconds and 40 tool calls for coding and 900 seconds for chat. Small models edit with `replace_text` and `write_file` instead of `apply_patch`. Ollama models also get a 16k window. Ollama sends nothing while a model writes a tool call, so it has no silence limit unless a profile sets `idle_timeout`. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
@@ -220,7 +263,7 @@ To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry m
   "budgets": {"coding": {"seconds": 1200}, "chat": {"tool_calls": 8}}}]
 ```
 
-Settings include `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run) and `instructions`. LM Studio profiles (`"provider": "lmstudio"`) can also set `first_token_timeout` and `idle_timeout`. If a profile sets `context_tokens` for LM Studio, it tells Horizon how much of the window to budget; set the actual load context in LM Studio. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
+Settings include `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run), `extensions` and `instructions`. LM Studio profiles (`"provider": "lmstudio"`) can also set `first_token_timeout` and `idle_timeout`. If a profile sets `context_tokens` for LM Studio, it tells Horizon how much of the window to budget; set the actual load context in LM Studio. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
 
 ### Comparing models
 
