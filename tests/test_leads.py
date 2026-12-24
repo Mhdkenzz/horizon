@@ -286,7 +286,7 @@ def test_a_thread_can_take_its_task_up_as_a_goal(tmp_path):
     with serve(tmp_path, Planner(starter(), work)) as client:
         lead = open_lead(client)
         tell(client, lead)
-        assert "GOAL MET" in ended(client, lead, "done")["report"]
+        assert "It is all there." in ended(client, lead, "done")["report"]
 
 
 def test_the_memory_does_not_learn_from_the_leads_words(tmp_path, monkeypatch):
