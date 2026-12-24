@@ -17,7 +17,8 @@ final class ArcOrchestrator {
         WINDOWS("Hermes"), DESKTOP_APP("Hermes · App"), DESKTOP_STATUS("Hermes · Computer"),
         DESKTOP_OTHER("Hermes · Computer"), LAPTOP_SPECS("Hermes · Specs"), LAPTOP_HEALTH("Hermes · Health"),
         HERMES_REPAIR("Hermes · Repair"), GMAIL("Boris · Gmail"), OUTLOOK("Boris · Outlook"),
-        CALENDAR("Boris · Calendar"), CLOUD_LOOKUP("Boris · Lookup");
+        CALENDAR("Boris · Calendar"), CLOUD_LOOKUP("Boris · Lookup"),
+        ACCOUNT_LOOKUP("Boris · Email and calendar");
         final String agent;
         Capability(String agent) { this.agent = agent; }
         boolean desktop() {
@@ -31,6 +32,7 @@ final class ArcOrchestrator {
                 case DESKTOP_APP: return "Hermes is opening that";
                 case LAPTOP_SPECS: case LAPTOP_HEALTH: case DESKTOP_STATUS: return "Hermes is checking your laptop";
                 case HERMES_REPAIR: return "Hermes is looking into it";
+                case ACCOUNT_LOOKUP: return "Boris is checking that";
                 default: return desktop() ? "Hermes is on it" : "Boris is looking that up";
             }
         }

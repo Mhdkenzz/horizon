@@ -288,7 +288,7 @@ public final class MainActivity extends Activity {
         ArcMotion.press(slackPublicOptIn);
         setupContent.addView(slackPublicOptIn);
         android.widget.CheckBox slackExpandedOptIn = new android.widget.CheckBox(this);
-        slackExpandedOptIn.setText("Allow all supported agent tasks here. Channel members can see requests and replies.");
+        slackExpandedOptIn.setText("Allow all supported agent tasks here, including read-only email and calendar questions. Channel members can see requests and replies.");
         slackExpandedOptIn.setId(R.id.slack_expanded_handoffs);
         slackExpandedOptIn.setMinHeight(dp(48));
         slackExpandedOptIn.setButtonTintList(slackOptIn.getButtonTintList());
