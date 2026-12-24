@@ -27,6 +27,11 @@ SMALL_MODEL_GUIDANCE = (
 SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch",
                      "run_verification", "check_criterion", "load_skill")
 
+# A 4B model on a laptop GPU writes about 4 tokens a second, so one long reply can take most of 15 minutes.
+LOCAL_OUTPUT_TOKENS = 4096
+LOCAL_REPLY_SECONDS = 900
+LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 40}}
+
 # Every tool name a run can expose; tools_allow may only name these.
 KNOWN_TOOLS = frozenset({
     "list_files", "read_file", "search_code", "replace_text", "write_file", "apply_patch", "run_verification",
@@ -42,7 +47,7 @@ MODES = {"chat", "coding"}
 class ModelProfile:
     name: str
     timeout: int | None = None  # Seconds to wait for one model reply: the overall cap.
-    idle_timeout: int | None = None  # Ollama: between bytes; LM Studio: between generated deltas.
+    idle_timeout: int | None = None  # Ollama: between bytes, none by default; LM Studio: between deltas.
     keep_alive: str | int | None = None  # Ollama keep_alive: how long the model stays loaded, such as "30m".
     context_tokens: int | None = None  # Ollama num_ctx: the whole window, prompt plus output.
     output_tokens: int | None = None  # Ollama num_predict.
@@ -80,12 +85,12 @@ def model_billions(model: str) -> float | None:
 
 def _builtin(provider: str, model: str) -> ModelProfile:
     if provider == "ollama":
-        profile = ModelProfile("ollama", timeout=300, keep_alive="30m", context_tokens=16384, output_tokens=2048,
-                               text_tool_calls=True,
-                               budgets={"coding": {"context_tokens": 14000, "seconds": 900, "model_turns": 40}})
+        profile = ModelProfile("ollama", timeout=LOCAL_REPLY_SECONDS, keep_alive="30m", context_tokens=16384,
+                               output_tokens=LOCAL_OUTPUT_TOKENS, text_tool_calls=True,
+                               budgets={**LOCAL_BUDGETS,
+                                        "coding": {**LOCAL_BUDGETS["coding"], "context_tokens": 12000}})
     elif provider == "lmstudio":
-        profile = ModelProfile("lmstudio", text_tool_calls=True,
-                               budgets={"coding": {"seconds": 900, "model_turns": 40}})
+        profile = ModelProfile("lmstudio", text_tool_calls=True, budgets=LOCAL_BUDGETS)
     elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,

@@ -232,7 +232,7 @@ async def test_settings_api_discovers_and_saves_lmstudio_default_without_env_mod
             entry = next(item for item in config["providers"] if item["id"] == "lmstudio")
             assert config["default_provider"] == "lmstudio" and entry["configured"]
             assert entry["label"] == "LM Studio" and entry["models"] == ["lab/alpha", "zed"]
-            assert entry["default_model"] == "" and entry["model_profile"]["first_token_timeout"] == 180
+            assert entry["default_model"] == "" and entry["model_profile"]["first_token_timeout"] == 600
             assert "private-key" not in response.text
             response = await client.put("/api/models/default", json={"provider": "lmstudio", "model": "lab/alpha"})
             assert response.status_code == 200, response.text
@@ -269,6 +269,8 @@ async def test_discovery_uses_valid_v0_model_types_without_falling_back(rows, ex
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("detail,listing,window,num_requests", [
+    ({"state": "loaded", "loaded_context_length": 2048}, None, 2048, 1),
+    ({"state": "loaded", "loaded_context_length": 32768}, None, 32768, 1),
     ({"state": "loaded", "loaded_context_length": 4096, "max_context_length": 32768}, None, 4096, 1),
     ({"state": "loaded", "loaded_context_length": True, "max_context_length": 32768}, None, 8192, 2),
     ({"id": "other-model", "loaded_context_length": 4096}, {"state": "loaded", "loaded_context_length": 12288}, 12288, 2),
@@ -279,6 +281,8 @@ async def test_discovery_uses_valid_v0_model_types_without_falling_back(rows, ex
     (None, None, 8192, 2),
 ])
 async def test_context_metadata_preference_and_fallback(detail, listing, window, num_requests):
+    # A quarter of the window, between 1,024 and 4,096 tokens.
+    output = {2048: 1024, 4096: 1024, 8192: 2048, 12288: 3072, 32768: 4096}[window]
     model = "lab/test-model"
     detail_path = "/api/v0/models/lab%2Ftest-model"
 
@@ -296,7 +300,7 @@ async def test_context_metadata_preference_and_fallback(detail, listing, window,
         assert provider.context_tokens == 8192 and requests == []  # Construction stays synchronous and offline.
         await provider.prepare()
         await provider.prepare()  # Cache unavailable/invalid metadata too.
-        assert (provider.context_tokens, provider.output_tokens, provider.prompt_tokens) == (window, 1024, window - 1024)
+        assert (provider.context_tokens, provider.output_tokens, provider.prompt_tokens) == (window, output, window - output)
     assert [(method, path) for method, path, _, _ in requests] == [
         ("GET", path) for path in [detail_path, "/api/v0/models"][:num_requests]]
     assert all(headers["authorization"] == "Bearer test-key" for _, _, headers, _ in requests)
@@ -337,11 +341,11 @@ async def test_context_rechecks_cold_model_after_jit_load(monkeypatch, cold_env,
             await provider.prepare()
             return provider.context_tokens, provider.prompt_tokens
 
-        assert await context() == (cold_window, cold_window - 1024)
+        assert await context() == (cold_window, cold_window - max(1024, cold_window // 4))
         reply = await registry.resolve("lmstudio", model).complete(USER)
         assert reply["content"] == "Ready."
         now = 9
-        assert await context() == (cold_window, cold_window - 1024)
+        assert await context() == (cold_window, cold_window - max(1024, cold_window // 4))
         assert [method for method, _, _, _ in requests] == ["GET", "POST"]
         now = 10
         assert await context() == (3072, 2048)
@@ -392,7 +396,7 @@ async def test_first_runtime_turn_uses_detected_window_and_small_model_profile(t
     assert small.name == "lmstudio-small" and small.instructions == SMALL_MODEL_GUIDANCE
     assert small.temperature == 0.2 and small.tools_allow == SMALL_MODEL_TOOLS
     assert small.keep_alive is None and small.text_tool_calls
-    assert small.budgets == {"coding": {"seconds": 900, "model_turns": 40}}
+    assert small.budgets == {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_turns": 40}}
     assert small.context_tokens is None and small.output_tokens is None
     large = resolve_profile("lmstudio", "qwen/qwen3-32b")
     assert large.name == "lmstudio" and large.text_tool_calls and large.budgets == small.budgets
@@ -455,7 +459,7 @@ async def test_draft_criteria_uses_model_context_before_its_first_request(tmp_pa
 def test_profile_limits_and_default_provider_precedence(tmp_path):
     provider = Provider("lmstudio", env={})
     assert provider.endpoint == "http://127.0.0.1:1234/v1" and provider.model == ""
-    assert (provider.timeout, provider.profile.first_token_timeout, provider.profile.idle_timeout) == (300, 180, 60)
+    assert (provider.timeout, provider.profile.first_token_timeout, provider.profile.idle_timeout) == (900, 600, 60)
     assert Provider(env={"LMSTUDIO_MODEL": "local"}).provider_id == "ollama"
     assert Provider(env={"HORIZON_PROVIDER": "lmstudio"}).provider_id == "lmstudio"
     with pytest.raises(ProviderError, match="Select an LM Studio model"):
@@ -471,7 +475,7 @@ def test_profile_limits_and_default_provider_precedence(tmp_path):
     assert provider.prompt_tokens == 3096 and provider.output_tokens == 1000
     other = Provider("lmstudio", env=env, model="other")
     assert (other.timeout, other.profile.first_token_timeout, other.profile.idle_timeout) == (200, 120, 11)
-    assert (other.context_tokens, other.output_tokens, other.prompt_tokens) == (8192, 1024, 7168)
+    assert (other.context_tokens, other.output_tokens, other.prompt_tokens) == (8192, 2048, 6144)
 
 
 @pytest.mark.parametrize(("entry", "name"), [
