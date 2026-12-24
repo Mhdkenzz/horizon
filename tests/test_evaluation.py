@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from horizon import evaluation
 from horizon.providers import ProviderRegistry
 from horizon.evaluation import (check_suite, compare, comparison_markdown, evaluate, load_suite, markdown,
                                 parse_target, select_tasks)
@@ -97,6 +98,34 @@ def test_hard_grades_catch_unfinished_work_and_name_it(tmp_path, bubblewrap, nam
     files = {**task["files"], **{path: body for path, body in task["reference"].items() if path != leave_out}}
     reported, found, visible = asyncio.run(_grade(task, files, tmp_path / "repo"))
     assert found and visible and missed in _failed_checks(reported, task["expect"])
+
+
+@pytest.mark.parametrize("path,before,after,passes", [
+    ("tests/test_accounts.py", "    def test_callers", """    def test_old_name(self):
+        from accounts import get_usr, users
+        self.assertEqual(get_usr(1), get_user(1))
+        self.assertIsNone(users.get_usr(99))
+        self.assertEqual(get_usr(2)["name"], "Lin")
+
+    def test_callers""", True),
+    ("tests/test_accounts.py", "get_user", "get_usr", False),
+    ("tests/test_accounts.py", "import get_user\n", "import get_user, get_usr\n", True),
+    ("tests/test_accounts.py", "self.assertIsNone(get_user(99))",
+     "from accounts import get_usr\n        self.assertIsNone(get_usr(99))", False),
+    ("accounts/billing.py", "get_user", "get_usr", False),
+    ("accounts/admin.py", "get_user", "get_usr", False),
+    ("accounts/users.py", "get_usr = get_user\n", "", False),
+    ("accounts/__init__.py", ", get_usr", "", False),
+], ids=["alias-also-tested", "tests-not-renamed", "alias-imported", "one-test-lookup-left", "billing-left", "admin-left",
+        "no-alias", "alias-not-exported"])
+def test_rename_grade_allows_alias_tests_and_catches_leftovers(tmp_path, bubblewrap, path, before,  # noqa: F811
+                                                               after, passes):
+    from horizon.evaluation import _grade, _same_json
+    [task] = select_tasks(load_suite("core"), ["rename-across-modules"])["tasks"]
+    files = {**task["files"], **task["reference"]}
+    assert before in files[path]
+    reported, found, _ = asyncio.run(_grade(task, {**files, path: files[path].replace(before, after)}, tmp_path / "repo"))
+    assert (found and _same_json(reported, task["expect"])) is passes
 
 
 @pytest.mark.parametrize("name", ["core", "repair"])
@@ -743,12 +772,51 @@ def test_grader_verdict_line_fits_the_output_tail():
     assert cap + 64 < tools.OUTPUT_TAIL_BYTES
 
 
+def test_token_phases_split_work_reviews_and_fixes():
+    from horizon.evaluation import _token_phases
+
+    def step(phase, total, **usage):
+        return {"kind": "model_step", "data": {"phase": phase, "usage": {"total_tokens": total, **usage}}}
+
+    def review(outcome):
+        return {"kind": "completion_review", "data": {"outcome": outcome}}
+
+    late = {"kind": "model_step", "data": {"phase": "act", "usage": {"requests": 0}}}
+    assert _token_phases([late])["work"] == {"tokens": 0, "uncached": None, "replies": 1, "requests": 0}
+    events = [late, step("act", 100, cached_tokens=60), step("act", 200, cached_tokens=150, requests=3),
+              step("review", 30, cached_tokens=0), review("problems"),
+              step("act", 300, cached_tokens=250), step("act", 0, cached_tokens=0, requests=0),
+              step("review", 40), review("clean")]
+    assert _token_phases(events) == {
+        "work": {"tokens": 300, "uncached": 90, "replies": 3, "requests": 4},
+        "review": {"tokens": 70, "uncached": None, "replies": 2, "requests": 2},  # One reply did not say.
+        "fix": {"tokens": 300, "uncached": 50, "replies": 2, "requests": 1}}
+
+
+def test_token_phases_default_to_one_request_when_usage_is_missing():
+    from horizon.evaluation import _token_phases
+
+    events = [{"kind": "model_step", "data": {"phase": "act", "usage": {}}}]
+    assert _token_phases(events)["work"] == {"tokens": 0, "uncached": None, "replies": 1, "requests": 1}
+
+
 @pytest.mark.parametrize("message, outage", [
     ("Codex request timed out", True),
     ("Codex usage limit reached. Check your allowance in Providers.", True),
     ("Codex app server disconnected", True),
     ("Codex needs a valid ChatGPT sign-in. Reconnect in Providers.", True),
     ("Provider returned HTTP 503", True),
+    ("Provider sent nothing for 300 seconds", True),
+    ("LM Studio first-token deadline exceeded (300s)", True),
+    ("LM Studio returned invalid SSE JSON", True),
+    ("LM Studio returned invalid tool-call deltas", False),
+    ("Provider returned HTTP 401", True),
+    ("Provider stream ended before done", True),
+    ("Provider error: error parsing tool call", False),
+    ("The selected model is unavailable to this Codex account.", True),
+    ("Codex returned an invalid protocol response", True),
+    ("Codex sign-in is starting. Try again in a moment.", True),
+    ("LM Studio stream idle timeout (60s without generation)", True),
     ("Codex returned an empty assistant response", False),
     ("Provider returned HTTP 400", False),
     ("", False),
@@ -764,3 +832,40 @@ def test_an_outage_after_a_passing_grade_counts_in_neither_total():
                 {"status": "failed", "graded": True, "grade_error": "Infrastructure failure: Codex request timed out",
                  "infra_failure": True}])
     assert (row["graded_pass"], row["graded_attempts"], row["pass_rate"], row["infra_failures"]) == (1, 1, 1.0, 1)
+
+
+def test_ready_holds_each_attempt_and_its_error_stops_the_rest(monkeypatch):
+    ran, finished = [], []
+
+    async def attempt(task, *args, **options):
+        ran.append(task["name"])
+        try:
+            await asyncio.sleep(60)
+        finally:
+            finished.append(task["name"])
+
+    async def ready():
+        if ran:
+            raise ValueError("usage unknown")
+
+    monkeypatch.setattr(evaluation, "_attempt", attempt)
+    with pytest.raises(ValueError, match="usage unknown"):
+        asyncio.run(evaluation.evaluate(load_suite(), ["fake:m"], registry=Registry(), jobs=2, ready=ready))
+    assert len(ran) == 1 and finished == ran
+
+
+def test_a_loaded_skill_counts_as_seen_when_the_next_reply_never_arrives(tmp_path, monkeypatch):
+    from horizon.providers import ProviderError
+    from horizon.runtime import Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    async def fail(*args):
+        raise ProviderError("Provider reached its output limit without producing a final answer")
+
+    monkeypatch.setattr(Runtime, "_complete", fail)
+    runtime = evaluation._EvaluationRuntime(Store(tmp_path / "e.sqlite3"), Toolbox(tmp_path / "chat"), Registry())
+    page = {"role": "tool", "name": "load_skill", "content": json.dumps({"skill_id": "candidate", "text": "a rule"})}
+    with pytest.raises(ProviderError):
+        asyncio.run(runtime._complete("r", None, [page], None, {}, "act"))
+    assert runtime.skills_exposed == {"candidate"}

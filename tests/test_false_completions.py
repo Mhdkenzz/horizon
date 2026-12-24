@@ -5,6 +5,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon.coding import ENV
+from horizon.profiles import resolve_profile
+from horizon.runtime_loop import _SAID_INCOMPLETE
 
 from test_ade import ScriptedProvider, application, finish, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
@@ -128,6 +130,86 @@ def test_model_confirms_the_change_with_the_step_the_nudge_names(session):
     assert "already_passing" in warnings_of(detail)
     [linked] = [step for step in detail["steps"] if step["name"] == "check_criterion"]
     assert "already passed before" in linked["result"]["warning"]
+
+
+def test_small_model_nudge_asks_what_the_already_green_check_covers(session):
+    session.provider.profile = resolve_profile("ollama", "local:4b")
+
+    def respond(turn, *_):
+        if turn == 3:
+            return text("Incomplete: the requested feature is not covered by the current check.")
+        return edit_then_stop(turn)
+
+    detail = session.run(respond)
+    [nudge] = nudges(session.provider)
+    assert "full request" in nudge and "what the check actually exercises" in nudge
+    assert detail["run"]["status"] == "incomplete" and len(session.provider.requests) == 3
+    assert "feature is not covered" in detail["run"]["error"]
+
+
+def test_small_model_saying_incomplete_early_is_sent_back_to_finish(session):
+    session.provider.profile = resolve_profile("ollama", "local:4b")
+
+    def respond(turn, messages, tools):
+        if turn == 1:
+            return text("Incomplete: add() has not been edited yet.")
+        if turn == 2:
+            return use("replace_text", **EDIT)
+        return verify_and_link(3)(turn, messages, tools)
+
+    detail = session.run(respond)
+    assert len(nudges(session.provider)) == 1
+    assert detail["run"]["status"] == "completed" and len(session.provider.requests) == 5
+
+
+def test_an_older_step_is_refused_with_the_id_of_the_newest(session):
+    """The harness verifies again on a stop, so the step the model remembers is no longer the newest."""
+    session.provider.profile = resolve_profile("ollama", "local:4b")
+    own = []
+
+    def respond(turn, messages, tools):
+        if turn == 1:
+            return use("replace_text", **EDIT)
+        if turn == 2:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 3:
+            own.append(last_tool(messages)["step_id"])
+        if turn == 4:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=own[0], note="add() was changed")
+        if turn == 5:
+            newest = last_tool(messages)["error"].split("step_id ", 1)[1]
+            assert newest != own[0]
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=newest, note="add() was changed")
+        return text("Done.")
+
+    detail = session.run(respond)
+    assert detail["run"]["status"] == "completed" and len(session.provider.requests) == 6
+
+
+@pytest.mark.parametrize("reply, incomplete", [
+    ("Incomplete: no tests.", True), ("**Incomplete**: no tests.", True), ("The work is incomplete: no tests.", True),
+    ("This task is not complete. No tests.", True), ("The parser was incomplete: I finished it.", False),
+    ("The work is complete: incomplete rows are skipped.", False), ("Incomplete rows are now skipped.", False)])
+def test_only_an_opening_statement_that_the_work_is_incomplete_counts(reply, incomplete):
+    assert bool(_SAID_INCOMPLETE.match(reply)) is incomplete
+
+
+@pytest.mark.parametrize("tool_calls", [3, 10], ids=["budget-summary", "ordinary-stop"])
+def test_small_model_can_report_incomplete_even_after_linking_a_pass(session, tool_calls):
+    session.provider.profile = resolve_profile("ollama", "local:4b")
+
+    def respond(turn, messages, tools):
+        if turn == 1:
+            return edit_then_stop(turn)
+        if turn < 4:
+            return verify_and_link(2)(turn, messages, tools)
+        return text("The work is incomplete: one requested behavior is still missing.")
+
+    detail = session.run(respond, budgets={"tool_calls": tool_calls})
+    assert detail["criteria"][0]["status"] == "verified"
+    assert detail["run"]["status"] == "incomplete"
+    assert "one requested behavior is still missing" in detail["run"]["error"]
+    assert len(session.provider.requests) == 4
 
 
 def test_criterion_with_its_own_check_is_recorded_after_a_change(session):

@@ -1,7 +1,7 @@
 """Tests new skills on their own while Horizon is idle, then leaves the ones that help for the owner to approve.
 
 A test runs in a separate ``horizon skills test`` process, so eval runs cannot slow or crash the server. It
-waits between tasks while the owner is using Horizon, and finished tasks are kept beside the database, so a
+waits between runs while the owner is using Horizon, and finished tasks are kept beside the database, so a
 restart loses at most the task that was running.
 """
 
@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .providers import ProviderError, ProviderRegistry
 from .store import skill_hash
 
 log = logging.getLogger(__name__)
@@ -36,10 +37,56 @@ MAX_OUTAGE_TRIES = 6
 CACHE_DAYS = 30
 STOP_SECONDS = 10
 HOLD_CHECK_SECONDS = 15
+# A run already going can still add a few percent, so the default leaves room below 80%.
+MAX_USAGE = 75
+USAGE_CHECK_SECONDS = 300
+USAGE_READ_TRIES = 3
+USAGE_RETRY_SECONDS = 30
+USAGE_WAIT_HOURS = 6  # outlasts the 5-hour window; a full weekly one ends the test instead, to be tried again later
+
+
+class DefaultModelChanged(Exception):
+    """The owner picked another default model while an automatic test was going."""
 
 
 def _enabled() -> bool:
     return os.environ.get("HORIZON_SKILL_TESTS", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def max_usage() -> float:
+    """The Codex usage percentage at which tests wait. 100 turns the limit off."""
+    raw = os.environ.get("HORIZON_SKILL_TEST_MAX_USAGE", "").strip()
+    try:
+        value = float(raw or MAX_USAGE)
+    except ValueError:
+        value = 0
+    if not 0 < value <= 100:
+        raise ValueError("HORIZON_SKILL_TEST_MAX_USAGE must be a number above 0 and at most 100")
+    return value
+
+
+async def wait_for_usage(read_usage: Any, limit: float, report=print) -> None:
+    """Hold while any Codex usage window is at the limit. Usage that cannot be read is an error, never 0%."""
+    failures, reported, waited = 0, False, 0
+    while True:
+        try:
+            used = max(window["used_percent"] for window in await read_usage())
+        except ProviderError as exc:
+            failures += 1
+            if failures >= USAGE_READ_TRIES:
+                raise ValueError(f"Could not read Codex usage: {exc}") from exc
+            await asyncio.sleep(USAGE_RETRY_SECONDS)
+            continue
+        failures = 0
+        if used < limit:
+            return
+        if not reported:
+            report(f"Codex usage is at {used:g}%; waiting until it is below {limit:g}%.")
+            reported = True
+        if waited >= USAGE_WAIT_HOURS * 3600:
+            raise ValueError(f"Codex usage stayed at or above {limit:g}% for {USAGE_WAIT_HOURS} hours")
+        await asyncio.sleep(USAGE_CHECK_SECONDS)
+        waited += USAGE_CHECK_SECONDS
 
 
 def _cutoff(**ago) -> str:
@@ -67,7 +114,6 @@ def default_target(store: Any) -> str | None:
                 row = None
         picked = json.loads(row["value"]) if row else {}
         if not (picked.get("provider") and picked.get("model")):
-            from .providers import ProviderRegistry
             profile = ProviderRegistry().get_profile()
             picked = {"provider": profile.get("id"), "model": profile.get("model")}
     except Exception:
@@ -155,12 +201,31 @@ def _prune(directory: Path) -> None:
 async def run_tests(store: Any, skills=(), *, target=None, suite=None, when_idle=False, report=print) -> int:
     """Test these skills, or every untested draft. Returns 0 once each has a result, 1 if one could not run."""
     from .skillgate import gate_skill
+    following = default_target(store) if when_idle and not target else None
     tasks, target, key = configuration(store, target, suite)
     directory = cache_directory(store)
+    limit = max_usage()
+    codex = ProviderRegistry().codex if target.startswith("codex:") and limit < 100 else None
 
-    async def ready():
+    async def idle():
         while when_idle and await asyncio.to_thread(user_active, store):
             await asyncio.sleep(HOLD_CHECK_SECONDS)
+
+    async def same_model():
+        now = await asyncio.to_thread(default_target, store) if following else None
+        if now and now != following:  # None: it could not be read just now
+            raise DefaultModelChanged
+
+    async def read_usage():
+        await same_model()  # a wait for Codex ends once the owner picks another model
+        return await codex.usage()
+
+    async def ready():
+        await idle()
+        if codex:
+            await wait_for_usage(read_usage, limit, report)
+            await idle()  # the owner may have come back during a long wait
+        await same_model()
 
     # A plain kill skips cleanup and leaves temporary repositories behind; unwind as Ctrl+C does.
     try:
@@ -177,11 +242,14 @@ async def run_tests(store: Any, skills=(), *, target=None, suite=None, when_idle
             try:
                 result = await gate_skill(store, ident, tasks, target, tags=None, repeat=REPEAT, jobs=1,
                                           cache_dir=directory, ready=ready)
+            except DefaultModelChanged:  # the server's next check starts it again with the new model
+                report("The default model changed, so the test stopped. It will start again with the new one.")
+                return failed
             except ValueError as exc:  # edited, approved or removed meanwhile
                 report(f"{ident}: not tested: {exc}")
                 failed = 1
                 continue
-            report(f"{result['skill']['title']}: {result['decision']}: {result['reason']}")
+            report(f"{result['skill']['title']}: {result['decision']}: {result['reason'].removeprefix('inconclusive: ')}")
             if result["decision"] == "passed":
                 report(f"  Waiting for your approval: horizon skill activate {result['skill']['id']}")
     return failed

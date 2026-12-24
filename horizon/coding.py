@@ -1,8 +1,10 @@
 """Git workspaces and user-selected verification commands for coding runs."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
+import difflib
 import fcntl
 import hashlib
 import json
@@ -14,14 +16,25 @@ import subprocess
 import tempfile
 import time
 import uuid
+import warnings
 from pathlib import Path
 
+from . import testcheck
 from .codexpatch import apply_changes, is_codex_patch, parse_patch, patch_paths
 from .tools import MAX_FILE_BYTES, Toolbox, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
 MAX_DIFF = 1_000_000
+MAX_FAULTS = 250  # Deliberate faults check_tests tries in one call, a few at a time, for at most this long.
+FAULT_WORKERS = 4
+FAULT_SECONDS = 90
+FAULT_MEMORY_MB = (2048, 8192)  # A fault can make a loop endless and eat memory. The larger is for checks that need it.
+MAX_FAULT_LISTING = 2_600  # Characters, so the list reaches the model whole.
+CLOSE_GAPS = (
+    "For each missed fault, find an input where the documentation promises a result that the fault changes, and test "
+    "that. Skip a fault that changes nothing documented: tests must not depend on such details. These faults are "
+    "samples, so test the other documented rules, limits and unusual cases too.")
 
 
 def _local_git_overrides(path):
@@ -746,6 +759,16 @@ def schema(name, description, properties, required):
         "type": "object", "properties": properties, "required": required, "additionalProperties": False}}}
 
 
+def _fault_workers(memory_mb):
+    """How many faulty runs fit in half the memory that is free now, so that they cannot starve the computer."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            free = next(int(line.split()[1]) // 1024 for line in handle if line.startswith("MemAvailable:"))
+    except (OSError, ValueError, StopIteration):
+        return 1
+    return max(1, min(FAULT_WORKERS, free // 2 // memory_mb))
+
+
 async def _run_edit(function, *args):
     """Run a file edit in a worker thread. A thread cannot be cancelled, so the caller never returns before it ends.
 
@@ -769,6 +792,36 @@ async def _run_edit(function, *args):
         raise
 
 
+SYNTAX_CHECK_BYTES = 200_000
+
+
+def _excerpt_problem(path, content, excerpt, count):
+    """Say why an excerpt cannot be replaced, and show the text the model probably meant."""
+    if count:
+        lines, start = [], content.find(excerpt)
+        while start >= 0 and len(lines) < 8:
+            lines.append(str(content.count("\n", 0, start) + 1))
+            start = content.find(excerpt, start + 1)
+        return (f"This excerpt occurs {count} times in {path}, starting at lines {', '.join(lines)}. "
+                "Supply a longer exact excerpt that occurs once")
+    message = f"This excerpt is not in {path}. Supply an exact excerpt that occurs once"
+    rows, wanted = content.split("\n")[:5000], [row.strip() for row in excerpt.strip("\n").split("\n")]
+    stripped = [row.strip() for row in rows]
+    found = next((index for index in range(len(rows) - len(wanted) + 1)
+                  if stripped[index:index + len(wanted)] == wanted), None)
+    if found is None:
+        anchor = next((row for row in wanted if row), "")
+        close = difflib.get_close_matches(anchor[:300], [row[:300] for row in stripped if row], 1, 0.6)
+        if not close:
+            return message
+        found = max(0, next(index for index, row in enumerate(stripped) if row[:300] == close[0]) - wanted.index(anchor))
+        reason = "The closest text"
+    else:
+        reason = "Only the spacing differs. The text"
+    shown = "\n".join(rows[found:found + min(len(wanted), 20)])[:1200]
+    return f"{message}. {reason} in the file, from line {found + 1}, is:\n{shown}"
+
+
 class CodingTools(Toolbox):
     def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
                  private_roots=(), readonly_binds=(), workspace_guard=None):
@@ -786,6 +839,8 @@ class CodingTools(Toolbox):
         tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
         tools.append(schema("replace_text", "Replace one exact, unique text excerpt in an existing file",
                             {key: {"type": "string"} for key in ("path", "before", "after")}, ["path", "before", "after"]))
+        tools.append(schema("write_file", "Create a file, or replace a whole file with new content",
+                            {key: {"type": "string"} for key in ("path", "content")}, ["path", "content"]))
         tools.append(schema("apply_patch", "Edit, add or delete files in this task workspace with a unified git diff "
                             "or a '*** Begin Patch' patch",
                             {"patch": {"type": "string"}}, ["patch"]))
@@ -795,6 +850,11 @@ class CodingTools(Toolbox):
                                 "verifies the criteria that carry their own check; no check_criterion call is needed for those.",
                                 {"criteria": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
                                 ["criteria"]))
+            tools.append(schema("check_tests", "Find out what your tests miss. Makes small faults in a Python source "
+                                "file, one at a time and never in the real file, runs the approved check on each and "
+                                "lists the faults no test noticed. Use it after writing or changing tests. path is the "
+                                "source file they test, never a test file. It verifies no criterion.",
+                                {"path": {"type": "string"}, "start_line": {"type": "integer", "minimum": 1}}, ["path"]))
         return tools
 
     async def execute(self, name, arguments):
@@ -803,80 +863,238 @@ class CodingTools(Toolbox):
             # themselves, right before they touch a file.
             if self.workspace_guard and name == "run_verification":
                 await asyncio.to_thread(self.workspace_guard)
-            if name in {"replace_text", "apply_patch"}:
-                edit = (self._replace, arguments["path"], arguments["before"], arguments["after"]
-                        ) if name == "replace_text" else (self._apply, arguments["patch"])
-                return await _run_edit(*edit)
+            if name in {"replace_text", "apply_patch", "write_file"}:
+                return await _run_edit(self._edit, name, arguments)
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:
-                bubblewrap = trusted_executable("bwrap")
-                if not bubblewrap:
-                    return {"error": "Bubblewrap is required for repository verification"}
-                with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
-                        tempfile.TemporaryFile() as status_file:
-                    if self.sandbox.get("workspace") == "scratch":
-                        await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes())
-                        workspace_mount = ["--bind", scratch, "/workspace"]
-                        workspace_masks = []
-                        command_cwd = scratch
-                    else:
-                        workspace_mount = ["--ro-bind", str(self.workspace), "/workspace"]
-                        workspace_masks = await asyncio.to_thread(_readonly_workspace_masks, self.workspace, self)
-                        command_cwd = self.workspace
-                    argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
-                            "--ro-bind", "/usr", "/usr",
-                            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                            "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
-                            "--tmpfs", "/tmp", *workspace_mount]
-                    for kind, destination in workspace_masks:
-                        if kind == "directory":
-                            argv.extend(["--tmpfs", destination])
-                        else:
-                            argv.extend(["--ro-bind", "/dev/null", destination])
-                    argv.extend(["--chdir", "/workspace", "--setenv", "HOME", "/tmp",
-                                 "--setenv", "TMPDIR", "/tmp"])
-                    for source, destination in self.readonly_binds:
-                        argv.extend(["--dir", destination, "--ro-bind", str(source), destination])
-                    package_mask = _horizon_package_data_mask(
-                        Path(__file__).resolve().parent, ("/usr", *self.sandbox.get("mounts", [])))
-                    if package_mask:
-                        argv.extend(["--tmpfs", package_mask])
-                    for mount in self.sandbox.get("mounts", []):
-                        argv.extend(["--ro-bind", mount, mount])
-                    # Bubblewrap reports a command's exit separately from setup and exec failures.
-                    fd = status_file.fileno()
-                    argv.extend(["--json-status-fd", str(fd), "--", *command])
-                    limits = {name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}
-                    # Recheck immediately before process launch. A concurrent host change after this scan
-                    # remains a TOCTOU risk until Bubblewrap opens each bind source.
-                    if self.sandbox.get("mounts"):
-                        current = sandbox_profile({"mounts": self.sandbox["mounts"]},
-                                                  private_roots=self.private_roots).get("mounts", [])
-                        if current != self.sandbox["mounts"]:
-                            return {"error": "A sandbox mount changed since it was approved; nothing was run"}
-                    if self.workspace_guard:
-                        await asyncio.to_thread(self.workspace_guard)
-                    result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-                                                                "PYTHONDONTWRITEBYTECODE": "1"},
-                                                     timeout=self.verification_seconds, pass_fds=(fd, *self.extra_fds),
-                                                     limits=limits, cwd=command_cwd)
-                    status_file.seek(0)
-                    try:
-                        reports = [json.loads(line) for line in status_file.read(8192).splitlines()]
-                    except ValueError:
-                        reports = []
-                result["command_completed"] = any(
-                    isinstance(report, dict) and type(report.get("exit-code")) is int
-                    and report["exit-code"] == result["returncode"] for report in reports)
-                result["argv"] = command
-                if self.sandbox:
-                    result["sandbox"] = self.sandbox
-                return result
+                return await self._sandboxed(command, self.verification_seconds)
+            if name == "check_tests":
+                commands = arguments.get("_commands") or ([self.verification] if self.verification else [])
+                return await self._check_tests(arguments["path"], arguments.get("start_line", 1), commands)
             return await super().execute(name, arguments) if name in {
                 "list_files", "read_file", "search_code", "web_search", "web_fetch", "browser_search", "browser_open"} else {
                 "error": "Tool is disabled in the coding workspace"}
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}
+
+    def _edit(self, name, arguments):
+        if name == "replace_text":
+            result = self._replace(arguments["path"], arguments["before"], arguments["after"])
+        elif name == "write_file":
+            result = self._write_whole(arguments["path"], arguments["content"])
+        else:
+            result = self._apply(arguments["patch"])
+        if not result.get("error"):
+            broken = self._broken_python(result.get("paths") or [arguments["path"]])
+            if broken:
+                result = {**result, "syntax_error": broken}
+        return result
+
+    def _broken_python(self, paths):
+        """Where an edited Python file no longer parses, so the model can fix it before running the check."""
+        for path in paths:
+            if not str(path).endswith(".py"):
+                continue
+            try:
+                source = self._read_bytes(self._path(path), SYNTAX_CHECK_BYTES).decode("utf-8-sig")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    ast.parse(source)
+            except SyntaxError as exc:
+                line = exc.lineno or 0
+                lines = source.splitlines()
+                shown = "\n".join(f"{number}: {lines[number - 1][:200]}"
+                                  for number in range(max(1, line - 2), min(len(lines), line + 1) + 1))
+                return f"The edit was saved, but {path} no longer parses: {exc.msg} at line {line}.\n{shown}"
+            except (OSError, ValueError, RecursionError, MemoryError):
+                continue  # Deleted, too large or not text: nothing useful to report.
+        return None
+
+    def _write_whole(self, path, content):
+        if self.workspace_guard:
+            self.workspace_guard()
+        target = self._path(path, allow_missing=True)
+        if target != self.workspace / path or (target.exists() and not target.is_file()):
+            raise ValueError("Edit path must point to a regular file")
+        if git(self.workspace, "check-ignore", "--", path, allowed=(0, 1)).strip():
+            raise ValueError("Cannot write to an ignored path")
+        self._check_chain(path)
+        try:
+            expected = self._read_snapshot(target)
+        except FileNotFoundError:
+            expected = (None, None)
+        return self._write_file(path, content, expected=expected, create_mode=0o644)
+
+    async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None):
+        """Run an approved check in the sandbox. ``overlay`` (file, workspace path) shows that file in place of the
+        workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times."""
+        bubblewrap = trusted_executable("bwrap")
+        if not bubblewrap:
+            return {"error": "Bubblewrap is required for repository verification"}
+        with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
+                tempfile.TemporaryFile() as status_file:
+            if self.sandbox.get("workspace") == "scratch":
+                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes())
+                workspace_mount = ["--bind", scratch, "/workspace"]
+                workspace_masks = []
+                command_cwd = scratch
+            else:
+                workspace_mount = ["--ro-bind", str(self.workspace), "/workspace"]
+                workspace_masks = masks if masks is not None else await asyncio.to_thread(
+                    _readonly_workspace_masks, self.workspace, self)
+                command_cwd = self.workspace
+            argv = [bubblewrap, "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+                    "--ro-bind", "/usr", "/usr",
+                    "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                    "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
+                    "--tmpfs", "/tmp", *workspace_mount]
+            for kind, destination in workspace_masks:
+                if kind == "directory":
+                    argv.extend(["--tmpfs", destination])
+                else:
+                    argv.extend(["--ro-bind", "/dev/null", destination])
+            if overlay:
+                argv.extend(["--ro-bind", str(overlay[0]), "/workspace/" + overlay[1]])
+            argv.extend(["--chdir", "/workspace", "--setenv", "HOME", "/tmp",
+                         "--setenv", "TMPDIR", "/tmp"])
+            for source, destination in self.readonly_binds:
+                argv.extend(["--dir", destination, "--ro-bind", str(source), destination])
+            package_mask = _horizon_package_data_mask(
+                Path(__file__).resolve().parent, ("/usr", *self.sandbox.get("mounts", [])))
+            if package_mask:
+                argv.extend(["--tmpfs", package_mask])
+            for mount in self.sandbox.get("mounts", []):
+                argv.extend(["--ro-bind", mount, mount])
+            # Bubblewrap reports a command's exit separately from setup and exec failures.
+            fd = status_file.fileno()
+            argv.extend(["--json-status-fd", str(fd), "--", *command])
+            limits = {**({"memory_mb": memory_mb} if memory_mb else {}),
+                      **{name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}}
+            # Recheck immediately before process launch. A concurrent host change after this scan
+            # remains a TOCTOU risk until Bubblewrap opens each bind source.
+            if self.sandbox.get("mounts"):
+                current = sandbox_profile({"mounts": self.sandbox["mounts"]},
+                                          private_roots=self.private_roots).get("mounts", [])
+                if current != self.sandbox["mounts"]:
+                    return {"error": "A sandbox mount changed since it was approved; nothing was run"}
+            if self.workspace_guard and masks is None:
+                await asyncio.to_thread(self.workspace_guard)
+            result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                                                        "PYTHONDONTWRITEBYTECODE": "1"},
+                                             timeout=timeout, pass_fds=(fd, *self.extra_fds),
+                                             limits=limits, cwd=command_cwd)
+            status_file.seek(0)
+            try:
+                reports = [json.loads(line) for line in status_file.read(8192).splitlines()]
+            except ValueError:
+                reports = []
+        result["command_completed"] = any(
+            isinstance(report, dict) and type(report.get("exit-code")) is int
+            and report["exit-code"] == result["returncode"] for report in reports)
+        result["argv"] = command
+        if self.sandbox:
+            result["sandbox"] = self.sandbox
+        return result
+
+    async def _check_tests(self, path, start_line, commands):
+        """Which small faults in ``path`` the approved checks do not notice."""
+        if self.workspace_guard:
+            await asyncio.to_thread(self.workspace_guard)
+        target = self._path(path)
+        if target != self.workspace / path or not target.is_file() or target.suffix != ".py":
+            return {"error": "path must be a Python file in the workspace: the source file the tests exercise"}
+        if testcheck.is_test(path):
+            sources = await asyncio.to_thread(testcheck.tested_sources, self.workspace, [path])
+            return {"error": "This is a test file. Give the source file it tests"
+                             + (": " + ", ".join(sources[:5]) if sources else "")}
+        if not commands:
+            return {"error": "No approved check to run"}
+        raw = await asyncio.to_thread(self._read_bytes, target)
+        found = await asyncio.to_thread(testcheck.faults, raw, start_line, MAX_FAULTS)
+        if not found:
+            return {"error": "Nothing to change in this file from that line on"}
+        scratch = self.sandbox.get("workspace") == "scratch"
+        masks = [] if scratch else await asyncio.to_thread(_readonly_workspace_masks, self.workspace, self)
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + FAULT_SECONDS
+
+        with tempfile.TemporaryDirectory(prefix="horizon-faults-") as directory:
+            async def outcome(content, number, seconds, memory_mb):
+                """How the checks end with this content: passed, noticed, slow, or unknown when they could not run."""
+                file = Path(directory) / f"{number}.py"
+                file.write_bytes(content)
+                shutil.copymode(target, file)
+                try:
+                    for command in commands:
+                        left = deadline - clock()
+                        if left <= 0:
+                            return "unknown"
+                        result = await self._sandboxed(command, min(seconds, left), overlay=(file, path), masks=masks,
+                                                       memory_mb=memory_mb)
+                        if result.get("timed_out"):
+                            return "slow" if seconds <= left else "unknown"
+                        if not result.get("command_completed"):
+                            return "unknown"
+                        if result["returncode"]:
+                            return "noticed"
+                    return "passed"
+                except (ValueError, OSError):
+                    return "unknown"
+                finally:
+                    file.unlink()
+
+            for memory_mb in FAULT_MEMORY_MB:
+                began = clock()
+                unchanged = await outcome(raw, "original", self.verification_seconds, memory_mb)
+                took = clock() - began
+                if unchanged == "passed":
+                    break
+            else:
+                return {"error": "The approved check does not pass on the unchanged files here, within "
+                                 f"{FAULT_SECONDS} seconds and {FAULT_MEMORY_MB[-1] // 1024} GB of memory. If "
+                                 "run_verification fails too, fix that first. If it passes, this check is too large for "
+                                 "check_tests: carry on without it"}
+            # Enough for a slow run, while an endless loop is stopped soon.
+            seconds = min(self.verification_seconds, 2 + 5 * took)
+            queue = iter(enumerate(found[:MAX_FAULTS]))
+            outcomes = {}
+
+            async def work():
+                for number, fault in queue:
+                    if clock() >= deadline:
+                        return
+                    content = fault.applied(raw)
+                    if content is not None:
+                        outcomes[number] = await outcome(content, number, seconds, memory_mb)
+
+            async with asyncio.TaskGroup() as group:
+                for _ in range(_fault_workers(memory_mb)):
+                    group.create_task(work())
+        tried = [number for number, ended in sorted(outcomes.items()) if ended != "unknown"]
+        if not tried:
+            return {"error": "No fault could be tried in time: this check is too slow for check_tests. Carry on without it"}
+        missed = [found[number] for number in tried if outcomes[number] == "passed"]
+        slow = sum(outcomes[number] == "slow" for number in tried)
+        listing, used = [], 0
+        for fault in missed:
+            entry = f"line {fault.line}: {fault.was}  =>  {fault.now}"
+            if used + len(entry) > MAX_FAULT_LISTING:
+                break
+            listing.append(entry)
+            used += len(entry) + 6
+        result = {"path": path, "faults_tried": len(tried), "noticed": len(tried) - len(missed) - slow, "missed": listing}
+        if slow:
+            result["stopped_as_too_slow"] = slow  # Usually an endless loop, which the check would notice too.
+        # Continue where the list or the trying stopped, but always past the first line, so that a caller gets on.
+        rest = missed[len(listing):] + found[tried[-1] + 1:]
+        if len(listing) < len(missed):
+            result["missed_not_shown"] = len(missed) - len(listing)
+        later = [fault.line for fault in rest if fault.line > found[0].line]
+        if later:
+            result["next_start_line"] = min(later)
+        if missed:
+            result["next"] = CLOSE_GAPS
+        return result
 
     def _replace(self, path, before, after):
         if self.workspace_guard:
@@ -913,8 +1131,8 @@ class CodingTools(Toolbox):
 
         normalized, offsets = normalize(content)
         match, _ = normalize(before)
-        if normalized.count(match) != 1:
-            raise ValueError("Read the file again and supply an exact excerpt that occurs once")
+        if (count := normalized.count(match)) != 1:
+            raise ValueError(_excerpt_problem(path, normalized, match, count))
         start = normalized.index(match)
         raw_start, raw_end = offsets[start], offsets[start + len(match)]
         ending = next((content[index:index + 2] if content.startswith("\r\n", index) else content[index]

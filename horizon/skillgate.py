@@ -16,12 +16,11 @@ import hashlib
 import json
 import math
 from fractions import Fraction
-from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 from .store import skill_hash
-from .evaluation import _median, _profile, _revision, compare, evaluate, parse_target, select_tasks, validate_suite
+from .evaluation import _median, _profile, _tasks_hash, compare, evaluate, parse_target, select_tasks, validate_suite
 
 
 def find_skill(store: Any, ident: str) -> dict[str, Any] | None:
@@ -114,7 +113,8 @@ def _summary(report: dict[str, Any], name: str) -> dict[str, Any] | None:
     return next((row for row in report.get("summary", []) if f"{row.get('provider')}:{row.get('model')}" == name), None)
 
 
-def check_baseline(baseline: Any, name: str, task_names: list[str], repeat: int, settings: dict[str, Any]) -> None:
+def check_baseline(baseline: Any, name: str, task_names: list[str], repeat: int, settings: dict[str, Any],
+                   tasks_hash: str) -> None:
     """A cached baseline only counts if it measured the same thing: target, tasks, repeat and settings, and
     no candidate (extra) skill."""
     problems = []
@@ -127,6 +127,10 @@ def check_baseline(baseline: Any, name: str, task_names: list[str], repeat: int,
             problems.append(f"it used repeat={baseline.get('repeat')}, not {repeat}")
         if set(baseline.get("tasks", [])) != set(task_names):
             problems.append("its task set differs from this gate's tasks")
+        elif not baseline.get("tasks_hash"):
+            problems.append("it does not record what its tasks contained; run the baseline again")
+        elif baseline["tasks_hash"] != tasks_hash:
+            problems.append("its tasks have the same names but different contents")
         if baseline.get("extra_skills"):
             problems.append("it was run with extra skills; the baseline must run without the candidate")
         for key, value in settings.items():
@@ -161,11 +165,12 @@ def suite_key(suite: dict[str, Any], target: str, repeat: int) -> str:
     return hashlib.sha256(json.dumps([suite["tasks"], target, repeat], sort_keys=True).encode()).hexdigest()
 
 
-def _version() -> str:
-    try:
-        return metadata.version("horizon-harness")
-    except metadata.PackageNotFoundError:
-        return "unknown"
+def _harness(package: Path = Path(__file__).resolve().parent) -> str:
+    """Identifies the Python code that runs a test. An app, web or docs commit leaves it, and saved results, alone."""
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*.py")):
+        digest.update(json.dumps([path.relative_to(package).as_posix(), path.read_text(encoding="utf-8")]).encode())
+    return digest.hexdigest()
 
 
 class _Measure:
@@ -176,7 +181,7 @@ class _Measure:
         self.suite, self.name, self.repeat, self.jobs = suite, name, repeat, jobs
         self.registry, self.ready = registry, ready
         self.cache = Path(cache_dir) if cache_dir else None
-        self.identity = [_revision() or _version(), name, repeat, profile]
+        self.identity = [_harness(), name, repeat, profile]
         # Enough tasks at once to keep every job busy, and no more, so there are many points to stop at.
         self.size = max(1, math.ceil(jobs / repeat))
 
@@ -219,10 +224,8 @@ class _Measure:
                 break
             if attempt:
                 await asyncio.sleep(INFRA_RETRY_SECONDS)
-            if self.ready:
-                await self.ready()
             report = await evaluate({**self.suite, "tasks": missing}, [self.name], registry=self.registry,
-                                    repeat=self.repeat, jobs=self.jobs,
+                                    repeat=self.repeat, jobs=self.jobs, ready=self.ready,
                                     **({"extra_skills": [skill]} if skill else {}))
             rows = _summary(report, self.name)["by_task"]
             last = attempt == INFRA_TRIES - 1
@@ -251,7 +254,7 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
 
     ``baseline`` is an earlier report (dict or JSON path) for the same target, tasks and repeat, run without
     the candidate; it replaces the without-skill run. ``cache_dir`` keeps finished tasks for later tests.
-    ``ready`` is awaited before each group of tasks, so a caller can hold the test while the machine is busy.
+    ``ready`` is awaited before each attempt, so a caller can hold the test while the machine is busy.
     The decision is written only if the skill's text and status are unchanged since the gate started.
     Returns ``{"decision", "reason", "skill", "gate"}``.
     """
@@ -278,7 +281,8 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
     if isinstance(baseline, (str, Path)):
         baseline = json.loads(Path(baseline).read_text(encoding="utf-8"))
     if baseline is not None:
-        check_baseline(baseline, name, list(tasks), repeat, {"skills": True, "memories": True})
+        check_baseline(baseline, name, list(tasks), repeat, {"skills": True, "memories": True},
+                       _tasks_hash(suite["tasks"]))
     candidate = {"name": skill["title"], "description": skill["description"], "instructions": skill["instructions"]}
     full = {"graded_attempts": repeat, "graded_pass": repeat}
 
@@ -326,7 +330,7 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
     facts: dict[str, Any] = {"passes_gained": None, "luck": None, "regressed": [], "slipped": []}
     try:
         measure = _Measure(suite, name, repeat, jobs, registry, cache_dir, ready,
-                           await _profile(registry, provider, model) if cache_dir else None)
+                           await _profile(registry, provider, model, identity=True) if cache_dir else None)
         found = None
         base_parts: list[dict[str, Any]] = [] if baseline is None else [baseline]
         for group in [] if baseline is not None else measure.groups(list(tasks.values())):
@@ -367,6 +371,10 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
                             "the model never saw the candidate skill (it was not loaded in any attempt)")
                     found = "inconclusive", "unused", f"inconclusive: {seen}, so the result says nothing about it"
                 elif complete:
+                    # Tasks that never loaded the skill say nothing about its rules, so the owner sees where it was used.
+                    used = [task for task in tasks if after[task].get("candidate_exposed")]
+                    if possible and len(used) < len(tasks):
+                        why += f"; the model used it only on {', '.join(used)}"
                     found = ("passed" if possible else "rejected"), None, why
                 elif not possible:
                     found = "rejected", None, (

@@ -16,7 +16,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .providers import MAX_CONTENT_CHARS, MAX_RESPONSE_BYTES, ProviderError, _normalize_openai_call, _usage
+from .providers import (MAX_CONTENT_CHARS, MAX_RESPONSE_BYTES, ProviderAllowance, ProviderError, ProviderUnavailable,
+                        _normalize_openai_call, _usage)
 
 DEFAULT_MODEL = "default"
 STATUS_TTL = 30
@@ -42,6 +43,9 @@ TOOL_NOTE = ("\nHorizon runs the workspace tools you call and returns their outp
              f"{TOOL_PREFIX}<name>: where these instructions name a tool such as apply_patch, call "
              f"{TOOL_PREFIX}apply_patch. Codex's own built-in tools and its read-only sandbox do not apply; "
              "make every edit, including new files, through Horizon's tools.")
+# Without this, a transcript full of tool calls leads Codex to try its built-in tools, resending everything each time.
+NO_TOOLS_NOTE = ("\nNo tools are available for this reply: neither the ones in the transcript nor Codex's built-in ones, "
+                 "such as exec. Call none, and answer from the text you were given.")
 CODEX_CONFIG = (
     'model_provider="openai"',
     'forced_login_method="chatgpt"',
@@ -52,6 +56,9 @@ CODEX_CONFIG = (
     'features.apps=false',
     'features.multi_agent=false',
     'features.multi_agent_v2=false',
+    # The features above lose to what the model's catalog entry asks for. This one wins. Codex's own subagents would
+    # use the owner's allowance unseen, in an empty folder, without Horizon's tools.
+    'agents.enabled=false',
     'features.skip_host_skill_discovery=true',
     'mcp_servers={}',
     'plugins={}',
@@ -71,12 +78,12 @@ def _rpc_error(error):
             term in message for term in ("unknown field", "unsupported", "not supported", "does not support")):
         return ProviderError(CODEX_UPGRADE_DETAIL)
     if any(term in message for term in ("usage limit", "rate limit", "429", "quota")):
-        return ProviderError("Codex usage limit reached. Check your allowance in Providers.")
+        return ProviderAllowance("Codex usage limit reached. Check your allowance in Providers.")
     if any(term in message for term in ("unauthorized", "401", "refresh token", "sign in", "log in")):
         return ProviderError("Codex needs a valid ChatGPT sign-in. Reconnect in Providers.")
     if "model" in message and any(term in message for term in ("unsupported", "not supported", "not available", "access")):
         return ProviderError(MODEL_UNAVAILABLE_DETAIL)
-    return ProviderError("Codex could not complete the request. Check your Codex connection in Providers.")
+    return ProviderUnavailable("Codex could not complete the request. Check your Codex connection in Providers.", retries=3)
 
 
 class AppServer:
@@ -94,16 +101,16 @@ class AppServer:
 
     async def send(self, data):
         if self.closed:
-            raise ProviderError("Codex app server disconnected")
+            raise ProviderUnavailable("Codex app server disconnected")
         try:
             async with self._write:
                 self.process.stdin.write(json.dumps(data, ensure_ascii=False).encode() + b"\n")
                 await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, RuntimeError):
-            raise ProviderError("Codex app server disconnected") from None
+            raise ProviderUnavailable("Codex app server disconnected") from None
 
     async def _read(self):
-        error = ProviderError("Codex app server disconnected")
+        error = ProviderUnavailable("Codex app server disconnected")
         try:
             while True:
                 try:
@@ -114,7 +121,7 @@ class AppServer:
                     if not isinstance(message, dict):
                         raise ValueError
                 except (ValueError, UnicodeError):
-                    error = ProviderError("Codex returned an invalid or oversized protocol message")
+                    error = ProviderUnavailable("Codex returned an invalid or oversized protocol message", retries=1)
                     break
                 await self._dispatch(message)
         finally:
@@ -166,7 +173,7 @@ class AppServer:
     def subscribe(self, thread_id):
         queue = self._threads[thread_id] = asyncio.Queue()
         if self.closed:
-            queue.put_nowait(ProviderError("Codex app server disconnected"))
+            queue.put_nowait(ProviderUnavailable("Codex app server disconnected"))
         return queue
 
     def unsubscribe(self, thread_id):
@@ -223,6 +230,7 @@ class _Session:
     owner: str | None = None  # The run and agent prefix of the Horizon call ids this thread answers.
     seen: dict = field(default_factory=dict)  # Codex's running token totals for this thread.
     reported: dict = field(default_factory=dict)  # Those totals as of the last reply.
+    requests: int = 0  # Model requests since the last reply.
     resumed: bool = False  # The current turn continued by answering Codex's tool calls.
     used_at: float = field(default_factory=time.monotonic)
     busy: bool = False
@@ -238,7 +246,7 @@ class Codex:
             log.warning("HORIZON_CODEX_NATIVE_TOOLS=0 is retired and ignored: Horizon always passes its tools to "
                         "Codex natively. Update the Codex CLI if chats report 'Update Codex', then remove the setting.")
         self.status = {}
-        self._status_at = 0.0
+        self._status_at = float("-inf")
         self._status_lock = asyncio.Lock()
         self._login = None
         self._login_url = None
@@ -274,7 +282,7 @@ class Codex:
             )
         except OSError:
             workdir.cleanup()
-            raise ProviderError("Could not start the Codex app server") from None
+            raise ProviderUnavailable("Could not start the Codex app server") from None
         server = AppServer(process)
         try:
             await server.request("initialize", {
@@ -307,7 +315,7 @@ class Codex:
                 await self._discard_server()
             if self._server is not None and self._suspect_server is self._server:
                 if any(session.busy and session.server is self._server for session in self._sessions):
-                    raise ProviderError("Codex app server is still serving an active turn; retry shortly")
+                    raise ProviderUnavailable("Codex app server is still serving an active turn; retry shortly")
                 if await self._health_check(self._server):
                     self._suspect_server = None
                 else:
@@ -431,6 +439,17 @@ class Codex:
                 self._save_status(status)
             return self.status
 
+    async def usage(self):
+        """The account's current usage windows, read fresh. Starts no turn. Raises ProviderError when unknown."""
+        try:
+            async with asyncio.timeout(STATUS_TIMEOUT), self.app_server() as (server, _):
+                windows = _rate_windows(await server.request("account/rateLimits/read"))
+        except TimeoutError:
+            raise ProviderError("Codex request timed out") from None
+        if not windows or any(not window["used_percent"] >= 0 for window in windows):  # NaN fails this too
+            raise ProviderError("Codex did not report its usage")
+        return windows
+
     async def _without_default(self, server, workdir, status):
         """The status when the account cannot use the CLI's default model: name a listed model that works, or say so."""
         for model in sorted(status["models"], key=lambda name: name != status["model"])[:3]:
@@ -548,7 +567,7 @@ class Codex:
                         if not params.get("success"):
                             raise ProviderError("ChatGPT sign-in failed. Try connecting Codex again.")
                         # An old CLI would stay unusable under the new sign-in, so expire the cache and re-check on the next read.
-                        self._status_at = 0.0
+                        self._status_at = float("-inf")
                         self._login_succeeded = True
                         break
             # The kept-open server read the old sign-in; the next turn starts one with the new one.
@@ -577,7 +596,7 @@ class Codex:
         except TimeoutError:
             if server is not None:
                 await self._retire_unhealthy_after_timeout(server)
-            raise ProviderError("Codex request timed out") from None
+            raise ProviderUnavailable("Codex request timed out", retries=1) from None
         except ProviderError as exc:
             if "ChatGPT" in str(exc):
                 async with self._server_lock:
@@ -687,6 +706,8 @@ class Codex:
                     + json.dumps(messages, ensure_ascii=False))
         else:
             text = "New Horizon messages since your last reply:\n" + json.dumps(messages, ensure_ascii=False)
+        if update:  # Without an end mark, the model can answer the context instead of the message after it.
+            update += "\n\n[End of Horizon context. It needs no reply: answer the message that follows.]"
         items = ([{"type": "text", "text": update}] if update else []) + [{"type": "text", "text": text}]
         session.turn_id = (await server.request("turn/start", {"threadId": session.thread_id, "input": items}))["turn"]["id"]
 
@@ -782,7 +803,7 @@ class Codex:
                 if turn["status"] != "completed":
                     raise _rpc_error(turn.get("error"))
                 if not answer.strip():
-                    raise ProviderError("Codex returned an empty assistant response")
+                    raise ProviderUnavailable("Codex returned an empty assistant response", retries=2)
                 session.anchor = ("text", answer[:MAX_CONTENT_CHARS])
                 # The JSON fallback decodes the whole reply (already bounded by the transport) and clips after.
                 return {"role": "assistant", "content": answer[:MAX_CONTENT_CHARS] if clip else answer,
@@ -803,7 +824,10 @@ class Codex:
     async def _single_turn(self, server, messages, model):
         """One self-contained turn for a final answer without tools."""
         instructions = _system(messages)
-        thread_id = (await server.request("thread/start", self._thread_params(instructions, model)))["thread"]["id"]
+        had_tools = any(item.get("role") == "tool" or item.get("tool_calls") for item in messages)
+        thread_id = (await server.request(
+            "thread/start", self._thread_params(instructions + (NO_TOOLS_NOTE if had_tools else ""), model)
+        ))["thread"]["id"]
         session = _Session(thread_id, model, "", server.subscribe(thread_id), instructions, server=server)
         try:
             history = [item for item in messages if item["role"] != "system"]
@@ -966,6 +990,7 @@ def _context_update(before, after):
 
 
 USAGE_KEYS = ("inputTokens", "outputTokens", "totalTokens")
+CACHED_KEY = "cachedInputTokens"  # Part of inputTokens. Optional: older Codex builds may not send it.
 
 
 def _absorb_usage(session, usage):
@@ -976,11 +1001,21 @@ def _absorb_usage(session, usage):
     """
     last = usage.get("last") if isinstance(usage.get("last"), dict) else {}
     total = usage.get("total") if isinstance(usage.get("total"), dict) else None
+    before = session.seen
     if total is not None and all(type(total.get(key)) is int for key in USAGE_KEYS):
         session.seen = {key: total[key] for key in USAGE_KEYS}
+        if type(total.get(CACHED_KEY)) is int:
+            session.seen[CACHED_KEY] = total[CACHED_KEY]
+        elif type(last.get(CACHED_KEY)) is int:
+            session.seen[CACHED_KEY] = before.get(CACHED_KEY, 0) + last[CACHED_KEY]
     elif last:
-        session.seen = {key: session.seen.get(key, 0) + (last.get(key) if type(last.get(key)) is int else 0)
+        session.seen = {key: before.get(key, 0) + (last.get(key) if type(last.get(key)) is int else 0)
                         for key in USAGE_KEYS}
+        if type(last.get(CACHED_KEY)) is int:
+            session.seen[CACHED_KEY] = before.get(CACHED_KEY, 0) + last[CACHED_KEY]
+    # An update that repeats the same total is not another request.
+    if session.seen.get("totalTokens", 0) > before.get("totalTokens", 0):
+        session.requests += 1
     source = last or total or {}
     return source.get("inputTokens") if type(source.get("inputTokens")) is int else None
 
@@ -990,12 +1025,17 @@ def _take_usage(session, prompt):
 
     ``prompt_tokens`` is the latest request's input, not a sum, because Runtime learns characters per
     token from it; ``completion_tokens`` and ``total_tokens`` are the deltas the evaluation adds up.
+    ``cached_tokens`` is the part of that total Codex read from its cache, left out when Codex does not say.
+    ``requests`` is how many model requests the reply took: Codex can make several before it answers.
     """
     delta = {key: session.seen.get(key, 0) - session.reported.get(key, 0) for key in USAGE_KEYS}
+    cached = (session.seen[CACHED_KEY] - session.reported.get(CACHED_KEY, 0)) if CACHED_KEY in session.seen else None
+    requests, session.requests = session.requests, 0
     session.reported = dict(session.seen)
     if not session.seen:
-        return {}
-    usage = {"completion_tokens": delta["outputTokens"], "total_tokens": delta["totalTokens"]}
+        return {"requests": 0}  # Codex's first numbers can arrive after the reply; the next reply counts them.
+    usage = {"completion_tokens": delta["outputTokens"], "total_tokens": delta["totalTokens"],
+             "cached_tokens": cached, "requests": requests}
     if prompt is not None:
         usage["prompt_tokens"] = prompt
     return _usage(usage)
@@ -1003,7 +1043,7 @@ def _take_usage(session, prompt):
 
 def _reply(answer, usage):
     if not answer.strip():
-        raise ProviderError("Codex returned an empty assistant response")
+        raise ProviderUnavailable("Codex returned an empty assistant response", retries=2)
     return {"role": "assistant", "content": answer[:MAX_CONTENT_CHARS], "tool_calls": [],
             "finish_reason": "stop", "usage": usage, "refused": False}
 
