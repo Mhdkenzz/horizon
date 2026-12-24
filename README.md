@@ -68,11 +68,12 @@ Press **Lead chat** at the top of a regular chat and it stops doing work itself.
 
 Marking a run as succeeded drafts a skill. When Horizon has been idle for 10 minutes it tests each new draft: the eval tasks run without and with the skill, on your default model. A skill that helps waits under **Workspace → Skills → Ready for your approval** with its results. It becomes active only when you approve it (or run `horizon skill activate ID`). [docs/EVALS.md](docs/EVALS.md#testing-skills) explains the rule.
 
-A test uses the model you test with, so it spends Codex allowance or local GPU time: up to 3 attempts per task without skills, once per model and Horizon version, plus up to 3 per task for each skill. It pauses between tasks while you use Horizon.
+A test uses the model you test with, so it spends Codex allowance or local GPU time: up to 3 attempts per task without skills, once per model and version of Horizon's Python code, plus up to 3 per task for each skill. It pauses between runs while you use Horizon.
 
 - `HORIZON_SKILL_TESTS=0` turns automatic tests off. `horizon skills test` then runs them when you choose.
 - `HORIZON_SKILL_TEST_TARGET=provider:model` picks another model.
 - `HORIZON_SKILL_TEST_SUITE` picks other tasks: built-in suites or JSON files, comma separated (default `core,hard`, skipping one that is not installed).
+- `HORIZON_SKILL_TEST_MAX_USAGE` makes tests on a Codex model wait while any of your Codex usage windows is at or above this percentage (default `75`; `100` turns it off). Usage is checked before each run, so one already running can go a little over.
 
 ## Models
 

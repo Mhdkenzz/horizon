@@ -8,6 +8,7 @@ file named by HORIZON_MODEL_PROFILES are tried before the built-in ones, so any 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -85,6 +86,10 @@ class ModelProfile:
                 "review_seconds": self.review_seconds,
                 "extensions": self.extensions,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
+
+    def identity(self) -> dict[str, Any]:
+        """``describe`` plus a hash of the instructions, to tell saved results apart. Not shown to anyone."""
+        return {**self.describe(), "instructions": hashlib.sha256(self.instructions.encode()).hexdigest()}
 
 
 # Parameter counts in local model IDs, such as qwen3:4b-instruct or qwen/qwen3-4b.
