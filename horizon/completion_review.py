@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .coding import git
+from .runtime_tools import _patch_path
 from .tools import Toolbox
 
 MAX_REVIEW_CHARS = 48_000  # About 14k tokens: a few percent of a typical coding run.
@@ -65,10 +66,12 @@ def _split_diff(diff: str) -> dict[str, str]:
     """Each file's part of a Git diff, keyed by its path."""
     parts = {}
     for part in re.split(r"(?m)^(?=diff --git )", diff):
-        named = re.search(r"(?m)^\+\+\+ b/(.+?)\t?$", part) or re.search(r"(?m)^--- a/(.+?)\t?$", part)
-        header = re.match(r"diff --git a/(.+?) b/", part)
-        if named or header:
-            parts[(named or header).group(1)] = part  # type: ignore[union-attr]
+        head = part.split("\n@@", 1)[0]
+        # A deleted file has no new name, and a binary or empty one is named only in the first line.
+        names = [found[1] for pattern in (r"(?m)^\+\+\+ (.+)$", r"(?m)^--- (.+)$", r'diff --git ("(?:\\.|[^"\\])*"|a/.+?) "?b/')
+                 if (found := re.search(pattern, head))]
+        if name := next(filter(None, map(_patch_path, names)), None):
+            parts[name] = part
     return parts
 
 

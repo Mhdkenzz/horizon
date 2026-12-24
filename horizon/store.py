@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from .common import utc_stamp
 from .embeddings import cosine, normalize, pack, unpack
 
 SKILLS_DEFINITION = """(
@@ -79,12 +80,11 @@ MEMORY_RETENTION = timedelta(days=90)
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return utc_stamp(datetime.now(timezone.utc))
 
 
 def _memory_cutoff(now: str) -> str:
-    cutoff = datetime.fromisoformat(now.replace("Z", "+00:00")) - MEMORY_RETENTION
-    return cutoff.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return utc_stamp(datetime.fromisoformat(now.replace("Z", "+00:00")) - MEMORY_RETENTION)
 
 
 class MemoryRunInactive(Exception):
@@ -672,6 +672,15 @@ class Store:
         if result is not None:
             self._notify_run(id)
         return result
+
+    def preferred_model(self) -> dict[str, Any]:
+        """The provider and model the owner picked as the default, or {}."""
+        with self._connection() as conn:
+            try:
+                row = conn.execute("SELECT value FROM app_preferences WHERE key='model'").fetchone()
+            except sqlite3.OperationalError:  # The server creates this table; a new database may not have it.
+                return {}
+        return json.loads(row["value"]) if row else {}
 
     def runs(self, conversation_id: str) -> list[dict[str, Any]]:
         with self._connection() as c:

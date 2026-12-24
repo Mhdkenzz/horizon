@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .coding import CodingTools, git
+from .common import switched_on
 from .leadtools import CLAUDE, HERMES
 from .runtime_support import _safe_error, _sanitize_text
 from .runtime_tools import _confirmed_pass
@@ -132,7 +133,7 @@ def program(worker: str) -> str | None:
 
 def shell_available(worker: str) -> bool:
     if worker == HERMES:
-        return os.environ.get("HORIZON_HERMES_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
+        return switched_on("HORIZON_HERMES_TERMINAL", default=False)
     return bool(trusted_executable("bwrap") and trusted_executable("socat"))
 
 
@@ -442,9 +443,9 @@ class WorkerRuns:
         command = config.get("verification")
         if not command:
             return "Horizon found no test command it can run here, so these changes are not tested.", None
-        result = await CodingTools(task["path"], command, VERIFICATION_SECONDS, private_roots=self._private_roots(),
-                                   workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
-            "run_verification", {"criteria": []})
+        result = config.get("_check_result") or await CodingTools(
+            task["path"], command, VERIFICATION_SECONDS, private_roots=self._private_roots(),
+            workspace_guard=lambda: self._require_task_owned(task["id"])).execute("run_verification", {"criteria": []})
         name = " ".join(command)
         if _confirmed_pass(result):
             return f"Horizon ran `{name}`: it passes.", None

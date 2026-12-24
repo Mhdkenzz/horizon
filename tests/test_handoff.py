@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from horizon.coding import Workspaces
 from horizon.handoff import START_CODING
-from horizon.ledger import CODING_BUDGETS
+from horizon.ledger import DEFAULT_BUDGETS
 from horizon.runtime import Runtime
 
 from test_ade import PATCH, ScriptedProvider, application, finish, text, use
@@ -84,7 +84,7 @@ def test_a_chat_starts_the_work_and_gets_the_result(tmp_path, repo, bubblewrap):
         conversation = client.get(f"/api/conversations/{work['conversation_id']}").json()["conversation"]
     assert detail["run"]["status"] == "completed" and coding["run"]["status"] == "completed"
     assert coding["run"]["mode"] == "coding" and coding["inputs"]["goal"] == "Fix add in calc.py so that it adds."
-    assert coding["inputs"]["config"]["budgets"]["tool_calls"] == CODING_BUDGETS["tool_calls"]
+    assert coding["inputs"]["config"]["budgets"]["tool_calls"] == DEFAULT_BUDGETS["tool_calls"]
     assert conversation["mode"] == "coding" and work["conversation_id"] != thread
     assert replies[0] == "I started the fix. It will report here."
     assert "The code work in repo is done and its checks passed." in replies[1] and "Fixed add." in replies[1]

@@ -2,7 +2,6 @@
 import asyncio
 import json
 import time
-from dataclasses import replace
 
 import httpx
 import pytest

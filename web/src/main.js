@@ -1223,7 +1223,6 @@ async function openConversation(id, publishSelection = false, preloadedData = nu
     if (latest && latestKind === "active") {
       reconnectRun(latest, { messageCursor: data.historyEventCursor });
     } else if (latest && latestKind !== "unknown") {
-      const status = String(latest.status).toLowerCase();
       const completedRunId = latest.id ?? latest.run_id;
       state.completedRun = latestKind === "completed" && completedRunId ? { id: completedRunId } : null;
       if (state.completedRun?.id) loadRunFeedback(completedRunId, () => navigationToken === state.navigationToken);

@@ -10,7 +10,7 @@ from contextlib import nullcontext
 
 from .errors import RunBusyError
 from .leadtools import CLAUDE, HERMES
-from .coding import worktree_digest
+from .coding import EDIT_TOOLS, worktree_digest
 from .run_policy import RunPolicy
 from .store import Store, _now
 
@@ -93,15 +93,13 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task",
-                  "start_thread", "message_thread"}
+MUTATING_TOOLS = EDIT_TOOLS | {"run_command", "remember_memory", "start_coding_task", "start_thread", "message_thread"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
 }
 DEFAULT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 360, "context_chars": 24000,
                    "verification_seconds": 60}
-CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
                  "context_chars": (8000, 1_200_000), "verification_seconds": (1, 600),
                  "context_tokens": (2000, 400_000)}
@@ -111,7 +109,7 @@ LEASE_SECONDS = 30
 def budgets_for(mode, overrides):
     if not isinstance(overrides, dict) or overrides.keys() - BUDGET_LIMITS.keys():
         raise ValueError("Unknown execution budget")
-    budget = dict(CODING_BUDGETS if mode == "coding" else DEFAULT_BUDGETS)
+    budget = dict(DEFAULT_BUDGETS)
     for name, value in overrides.items():
         low, high = BUDGET_LIMITS[name]
         if type(value) is not int or not low <= value <= high:
@@ -139,7 +137,7 @@ class RunInactive(RuntimeError):
 def _may_edit(config):
     allowed = config.get("tools_allow")
     return config.get("allow_writes", True) is True and (
-        allowed is None or bool({"replace_text", "apply_patch", "write_file"} & set(allowed)))
+        allowed is None or bool(EDIT_TOOLS & set(allowed)))
 
 
 class Ledger:
@@ -376,19 +374,6 @@ class Ledger:
                 return "requested"
             return "unplanned" if conn.execute("DELETE FROM run_resumes WHERE run_id=?", (run_id,)).rowcount else None
         return self.store._transaction(stop)
-
-    def lease(self, run_id, owner, seconds=LEASE_SECONDS):
-        """Claim a running run for one worker. Fails if another worker holds a current lease."""
-        now = time.time()
-        def claim(conn):
-            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
-                raise RunInactive("Only a running run can be leased")
-            held = conn.execute("SELECT owner, expires_at FROM run_leases WHERE run_id=?", (run_id,)).fetchone()
-            if held and held["owner"] != owner and held["expires_at"] > now:
-                raise RuntimeError("Another worker owns this run")
-            conn.execute("INSERT INTO run_leases VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
-                         "owner=excluded.owner, expires_at=excluded.expires_at", (run_id, owner, now + seconds))
-        self.store._transaction(claim)
 
     def renew(self, owner, seconds=LEASE_SECONDS, run_ids=None):
         """Extend this worker's leases on running runs (only ``run_ids`` when given, so a run whose task

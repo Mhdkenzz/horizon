@@ -32,12 +32,12 @@ from fastapi import HTTPException, Request
 
 from .autonomy import QUESTION_CHARS, asking
 from .coding import schema
+from .common import switched_on, utc_stamp
 from .errors import RunBusyError
-from .goals import CHAT_BUDGETS, max_usage
+from .goals import CHAT_BUDGETS, USAGE_UNREAD, codex_wait
 from .leadtools import CLAUDE, HERMES, LEAD_TOOLS, MESSAGE, READ, START, STOP
 from .ledger import encode
 from .memory import UNTRUSTED_TOOLS
-from .providers import ProviderError
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 from .toollink import Tools
@@ -69,7 +69,6 @@ LEADER = {"leader": "TEXT NOT NULL DEFAULT 'horizon'", "session": "TEXT", "again
 SCHEMA = SCHEMA.replace("{leader}", "".join(f", {name} {kind}" for name, kind in LEADER.items()))
 
 HORIZON = "horizon"
-WORKERS = (HORIZON, CLAUDE, HERMES)
 NAMES = {HORIZON: "Horizon", **LABELS}
 OPEN = ("queued", "working")
 UPDATE_PREFIX = "[Thread update] "
@@ -126,7 +125,7 @@ HELPER_NOTE = (" Subagents are on for this thread, and ask_helpers is the way to
 
 
 def enabled() -> bool:
-    return os.environ.get("HORIZON_LEADS", "1").strip().lower() not in {"0", "false", "no", "off"}
+    return switched_on("HORIZON_LEADS")
 
 
 def _number(name: str, default: int, low: int, high: int) -> int:
@@ -251,8 +250,7 @@ class Leads:
 
     def runs_today(self, worker: str) -> int:
         """Runs of an outside program in threads in the last 24 hours. A lead's own turns have their own limit."""
-        since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).isoformat(
-            timespec="milliseconds").replace("+00:00", "Z")
+        since = utc_stamp(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1))
         return self._rows("SELECT count(*) AS n FROM runs r JOIN run_inputs i ON i.run_id=r.id "
                           "JOIN lead_threads t ON t.conversation_id=r.conversation_id WHERE i.provider=? AND r.created_at>=?", (worker, since))[0]["n"]
 
@@ -460,7 +458,7 @@ class Leads:
                 return {"error": "No more tool calls in this turn. Tell the user where things stand"}
             left -= 1
             return await asyncio.to_thread(self.call, name, run_id, conversation_id, args)
-        return Tools(self.schemas(run_id), call, silent=frozenset({START, MESSAGE, STOP}))
+        return Tools(self.schemas(), call, silent=frozenset({START, MESSAGE, STOP}))
 
     @staticmethod
     def mark_told(conn, news: list[dict[str, Any]]) -> None:
@@ -468,7 +466,7 @@ class Leads:
         conn.executemany("UPDATE lead_threads SET told=1 WHERE id=? AND updated_at=?",
                          [(item["id"], item["updated_at"]) for item in news])
 
-    def schemas(self, run_id: str) -> list[dict[str, Any]]:
+    def schemas(self) -> list[dict[str, Any]]:
         """The lead's tools, naming the workers and repositories there are."""
         repositories = sorted(self.runtime._repository_names())
         thread = {"type": "integer", "minimum": 1, "description": "The thread's number"}
@@ -654,18 +652,11 @@ class Supervisor:
 
     async def _codex_note(self, *, required: bool) -> str | None:
         """Hermes usually runs on the same Codex plan, so it waits too, but only when usage is known to be high."""
-        limit = max_usage()
-        if self.read_usage is None or limit >= 100:
-            return None
         read_at, note = self._usage
         if time.monotonic() - read_at > USAGE_SECONDS or not read_at:
-            try:
-                used = max(window["used_percent"] for window in await self.read_usage())
-                note = f"Waiting for Codex usage to drop below {limit:g}% (now {used:g}%)" if used >= limit else None
-            except (ProviderError, ValueError):
-                note = "Waiting: Codex usage could not be read"
+            note = await codex_wait(self.read_usage)
             self._usage = (time.monotonic(), note)
-        return note if required or (note and "could not" not in note) else None
+        return note if required or note != USAGE_UNREAD else None
 
     # Ending
 
