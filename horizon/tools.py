@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import shutil
 import signal
 import socket
 import stat
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,8 @@ MAX_SEARCH_ENTRIES = 20_000
 MAX_BROWSER_TEXT = 12_000
 MAX_BROWSER_RESULTS = 8
 MAX_BROWSER_SECONDS = 20
+MAX_REPLACED_BYTES = 50_000_000
+REPLACED_DAYS = 30  # How long the copies of overwritten files are kept.
 
 
 def _normalize_public_url(raw_url: Any) -> str:
@@ -242,6 +246,38 @@ class Toolbox:
         self.allow_terminal = bool(allow_terminal)
         # Horizon's own state (database and its sidecars, managed worktrees) is never reachable by file tools.
         self.protected = tuple(Path(item).expanduser().resolve() for item in protected)
+        self.replaced: Path | None = None  # Where write_file keeps the files it overwrites; None keeps nothing.
+
+    def keep_replaced(self, directory: str | os.PathLike[str]) -> None:
+        """Keep a copy of every file write_file overwrites, so a chat can change files without asking first."""
+        self.replaced = Path(directory).expanduser().absolute()
+        self.protect(self.replaced)
+
+    def _keep_copy(self, path: Path, updated: bytes) -> str | None:
+        """Copy a file that is about to be overwritten and return where the copy is, or None if nothing is lost."""
+        try:
+            content = self._read_bytes(path, MAX_REPLACED_BYTES)
+        except FileNotFoundError:
+            return None
+        except ValueError as exc:
+            if "byte limit" in str(exc):
+                raise ValueError("This file is too large to keep a copy of, so it was not overwritten. "
+                                 "Write to a new file instead") from None
+            raise
+        if content == updated:
+            return None
+        self.replaced.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cutoff = time.time() - REPLACED_DAYS * 86_400
+        for old in self.replaced.iterdir():
+            if old.is_dir() and not old.is_symlink() and old.lstat().st_mtime < cutoff:
+                shutil.rmtree(old, ignore_errors=True)
+        folder = self.replaced / f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}"
+        copy = folder / path.relative_to(self.workspace)
+        copy.parent.mkdir(parents=True, mode=0o700)
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        return str(copy)
 
     def protect(self, path: Path) -> None:
         """Reserve an owner-managed path from workspace file operations."""
@@ -688,6 +724,7 @@ class Toolbox:
         if not parts:
             raise ValueError("path is not a file")
         self.workspace.mkdir(parents=True, exist_ok=True)
+        kept = self._keep_copy(path, content.encode("utf-8")) if self.replaced is not None else None
         directory = self._walk_dir(parts[:-1], make_dirs=True)
         pending = f".{parts[-1][:64]}.{uuid.uuid4().hex}.tmp"
         try:
@@ -743,7 +780,8 @@ class Toolbox:
             except OSError:
                 pass
             os.close(directory)
-        return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8"))}
+        return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8")),
+                **({"previous_version": kept} if kept else {})}
 
     @staticmethod
     def _read_limited(handle, limit):

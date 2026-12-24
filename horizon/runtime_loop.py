@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import webtools
+from .autonomy import DECIDE_NUDGE, MIN_NUDGE_SECONDS, asking
 from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
@@ -38,6 +39,10 @@ AGENT_ROLES = (
     ("critic", "Look for risks, gaps, and counterarguments. Be specific and constructive."),
     ("synthesizer", "Develop a practical answer that combines the strongest useful ideas."),
 )
+
+
+# Tools that do the user's work rather than report on the run itself.
+ACTING_TOOLS = MUTATING_TOOLS | {"list_files", "read_file", "search_code", *WEB_TOOLS}
 
 
 class IncompleteRun(Exception):
@@ -118,6 +123,24 @@ class ConversationLoop:
             self._publish_message(run_id, conversation_id, agent, {"role": "assistant", "content": content})
             raise IncompleteRun(reason)
         self._publish_message(run_id, conversation_id, agent, message)
+
+
+    def _may_decide(self, run_id, writable, config, definitions):
+        """Whether a plain chat may be sent back to work when it only asks. Read-only agents, rooms and groups
+        advise, so their questions stand."""
+        return (writable and config.get("allow_writes", True) is True and not config.get("agent_profiles")
+                and bool(ACTING_TOOLS & definitions.keys()))
+
+
+    def _can_send_back(self, run_id, config, calls_used, max_calls):
+        """Whether time, tool calls and model turns are left for another try."""
+        return (self._seconds_left(config) >= MIN_NUDGE_SECONDS and calls_used < max_calls
+                and self._turns.get(run_id, 0) + 1 < config["budgets"]["model_turns"])
+
+
+    @staticmethod
+    def _seconds_left(config):
+        return config["_deadline"] - asyncio.get_running_loop().time()
 
 
     def _learn_token_ratio(self, run_id, messages, response):
@@ -283,6 +306,8 @@ class ConversationLoop:
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
         findings: list[dict[str, str]] = []  # What the last review reported and no later one has cleared.
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
+        may_decide = not policy.verification and self._may_decide(run_id, writable, config, definitions)
+        held = None  # A reply that only asked, kept in case the model cannot do better.
         while True:
             turn_messages = list(messages)
             visible = (await asyncio.to_thread(self._visible_skills, run_id, denied_skills)
@@ -305,9 +330,20 @@ class ConversationLoop:
                     "skills": [{"id": item["id"], "name": item["title"], "description": item["description"]}
                                for item in page["skills"]]})
                 first_reply = False
-            response = await self._complete(run_id, provider,
-                                            await self._context(run_id, turn_messages, config, provider, schemas),
-                                            schemas or None, config, "act", agent, instructions_hash)
+            context = await self._context(run_id, turn_messages, config, provider, schemas)
+            sent_back = held is not None and messages[-1].get("content") == DECIDE_NUDGE
+            try:
+                async with asyncio.timeout(self._seconds_left(config) - 5 if sent_back else None):
+                    response = await self._complete(run_id, provider, context, schemas or None, config, "act",
+                                                    agent, instructions_hash)
+            except (ProviderError, TimeoutError):
+                if not sent_back:
+                    raise
+                response = None
+            if sent_back and not (isinstance(response, dict) and (response.get("content") or response.get("tool_calls"))):
+                # The run had an answer before it was sent back, so a failed second try must not lose it.
+                self._settle_reply(run_id, conversation_id, agent, held, None)
+                return held["content"]
             if not isinstance(response, dict) or response.get("role", "assistant") != "assistant":
                 raise RuntimeError("Provider returned an invalid assistant response")
             response_content = response.get("content")
@@ -382,6 +418,17 @@ class ConversationLoop:
                     raise IncompleteRun(message)
                 messages.append(_rejection_notice(rejected_text))
                 continue
+            if not tool_calls and may_decide and (question := asking(assistant_message["content"])):
+                worked = any(step["mutates"] and step["status"] == "succeeded" for step in self.ledger.steps(run_id))
+                if worked:
+                    pass  # After real work, a closing question is about something extra.
+                elif held is None and self._can_send_back(run_id, config, calls_used, max_calls):
+                    held = recorded
+                    messages.append({"role": "user", "content": DECIDE_NUDGE})
+                    self._event(run_id, "decide_nudge", {"agent": agent, "question": _sanitize_text(question)})
+                    continue
+                elif held is not None:
+                    self._event(run_id, "owner_question", {"agent": agent, "question": _sanitize_text(question)})
             if not tool_calls:
                 reason, unverified = await self._criteria_gap(run_id, policy)
                 if unverified:
