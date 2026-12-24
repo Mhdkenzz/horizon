@@ -1,0 +1,582 @@
+"""Lead chats: they only coordinate, their threads do the work, and only reports come back."""
+import json
+import os
+import stat
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from horizon import goals as goal_work
+from horizon import leads as lead_work
+from horizon import workers
+from horizon.codex import CODEX_CONFIG
+from horizon.workers import Job, claude_command, hermes_command
+
+from test_ade import PATCH, ScriptedProvider, application, finish, text, use
+from test_ade import bubblewrap  # noqa: F401  (fixture)
+
+
+@pytest.fixture(autouse=True)
+def _quick(monkeypatch, tmp_path):
+    monkeypatch.setattr(lead_work, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(goal_work, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(goal_work, "BUSY_SECONDS", 0.02)
+    # Never the programs of whoever runs the tests.
+    monkeypatch.setenv("HORIZON_CLAUDE_BIN", str(tmp_path / "no-claude"))
+    monkeypatch.setenv("HORIZON_HERMES_BIN", str(tmp_path / "no-hermes"))
+
+
+def said(messages):
+    return next(item["content"] for item in reversed(messages) if item["role"] == "user")
+
+
+def guidance(messages):
+    return "\n".join(str(item.get("content", "")) for item in messages if item["role"] == "developer")
+
+
+class Team(ScriptedProvider):
+    """Scripts the lead and the threads apart: ``lead(message, turn, messages)`` and ``work(message, turn, messages)``."""
+
+    def __init__(self, lead, work=lambda message, turn, _: text(f"Report on: {message}")):
+        super().__init__(None)
+        self.lead, self.work = lead, work
+        self.lead_seen, self.work_seen, self.tools = [], [], {}
+
+    async def complete(self, messages, tools=None):
+        message = said(messages)
+        start = max(index for index, item in enumerate(messages) if item["role"] == "user")
+        turn = sum(item["role"] == "tool" for item in messages[start:])
+        leading = "This is a lead chat" in guidance(messages)
+        (self.lead_seen if leading else self.work_seen).append(messages)
+        self.tools["lead" if leading else message] = {item["function"]["name"]: item["function"] for item in tools or []}
+        return (self.lead if leading else self.work)(message, turn, messages)
+
+
+def starter(**thread):
+    """A lead that starts one thread when the owner writes, and sums up its reports."""
+    def lead(message, turn, messages):
+        if message.startswith(lead_work.UPDATE_PREFIX):
+            return text("News: " + message)
+        return use("start_thread", **{"title": "Do the work", "task": "Do it", "worker": "horizon", **thread}) if turn == 0 \
+            else text("I started a thread.")
+    return lead
+
+
+def serve(tmp_path, provider):
+    return TestClient(application(tmp_path, provider), base_url="http://127.0.0.1")
+
+
+def open_lead(client):
+    ident = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+    response = client.put(f"/api/conversations/{ident}/lead", json={"enabled": True})
+    assert response.status_code == 200, response.text
+    return ident
+
+
+def tell(client, ident, content="Please get this done", **payload):
+    response = client.post(f"/api/conversations/{ident}/runs", json={"content": content, **payload})
+    assert response.status_code == 200, response.text
+    return finish(client, response.json()["run"]["id"])
+
+
+def threads(client, lead):
+    return next(item for item in client.get("/api/leads").json()["leads"] if item["conversation_id"] == lead)["threads"]
+
+
+def eventually(check, seconds=20):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if value := check():
+            return value
+        time.sleep(0.02)
+    raise AssertionError("It did not happen in time")
+
+
+def ended(client, lead, status, number=1):
+    return eventually(lambda: next((item for item in threads(client, lead)
+                                    if item["number"] == number and item["status"] == status), None))
+
+
+def words(client, ident, role="assistant"):
+    return [item["content"] for item in client.get(f"/api/conversations/{ident}").json()["messages"] if item["role"] == role]
+
+
+def add_program(monkeypatch, tmp_path, name, script):
+    """A stand-in for a program. It logs its arguments, its input and its environment's names."""
+    path = tmp_path / name
+    path.write_text("#!/usr/bin/env python3\nimport json, os, sys, pathlib, time\n"
+                    f"LOG = pathlib.Path({str(tmp_path / (name + '.log'))!r})\n"
+                    "def log(**item):\n    with LOG.open('a') as out: out.write(json.dumps(item) + '\\n')\n" + script)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv(f"HORIZON_{name.upper()}_BIN", str(path))
+    return lambda: [json.loads(line) for line in (tmp_path / (name + ".log")).read_text().splitlines()]
+
+
+CLAUDE = """
+prompt = sys.stdin.read()
+log(argv=sys.argv[1:], prompt=prompt, cwd=os.getcwd(), env=sorted(os.environ))
+def say(**item): print(json.dumps(item), flush=True)
+say(type="system", subtype="init", session_id="session-1")
+say(type="assistant", message={"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "calc.py"}}]})
+"""
+CLAUDE_DONE = CLAUDE + 'say(type="result", is_error=False, result="Claude did: " + prompt)\n'
+
+
+# The lead itself
+
+def test_a_lead_only_coordinates_and_gets_the_report(tmp_path):
+    provider = Team(starter())
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")
+        assert thread["report"] == "Report on: Do it"
+        eventually(lambda: any(item.startswith("News: ") for item in words(client, lead)))
+        assert words(client, lead, "user") == ["Please get this done", "[Thread update] 1. Do the work is done"]
+        assert words(client, thread["conversation_id"], "user") == ["Do it"]
+    assert set(provider.tools["lead"]) == {"start_thread", "message_thread", "read_thread", "stop_thread"}
+    assert "Report on: Do it" in guidance(provider.lead_seen[-1])
+    # The thread's own conversation never reaches the lead, nor the lead's the thread.
+    assert not any("Please get this done" in json.dumps(messages) for messages in provider.work_seen)
+
+
+def test_a_normal_chat_has_no_thread_tools_and_the_switch_goes_both_ways(tmp_path):
+    provider = Team(lambda *_: text("lead"), lambda *_: text("chat"))
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert client.put(f"/api/conversations/{lead}/lead", json={"enabled": False}).status_code == 200
+        tell(client, lead, "And now?")
+        assert words(client, lead) == ["lead", "chat"]
+    assert "write_file" in provider.tools["And now?"] and "start_thread" not in provider.tools["And now?"]
+
+
+def test_only_a_regular_chat_can_lead(tmp_path):
+    with serve(tmp_path, Team(starter())) as client:
+        room = client.post("/api/conversations", json={"mode": "agent_room"}).json()["conversation"]["id"]
+        assert client.put(f"/api/conversations/{room}/lead", json={"enabled": True}).status_code == 422
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")["conversation_id"]
+        assert client.put(f"/api/conversations/{thread}/lead", json={"enabled": True}).status_code == 422
+        assert client.post("/api/goals", json={"text": "x", "conversation_id": lead}).status_code == 422
+        assert client.post(f"/api/conversations/{room}/threads", json={"task": "x"}).status_code == 422
+
+
+def test_a_thread_that_asks_waits_and_the_lead_can_answer_it(tmp_path):
+    def lead(message, turn, _):
+        if message.startswith(lead_work.UPDATE_PREFIX) and "needs an answer" in message:
+            return use("message_thread", thread=1, message="Use blue") if turn == 0 else text("Answered.")
+        return starter()(message, turn, _)
+
+    def work(message, turn, _):
+        return text("Done in blue.") if message == "Use blue" else text("Which colour do you want?")
+    with serve(tmp_path, Team(lead, work)) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        thread = ended(client, ident, "done")
+        assert thread["report"] == "Done in blue."
+        assert "Use blue" in words(client, thread["conversation_id"], "user")
+
+
+@pytest.mark.parametrize("reply,question", [
+    ("The card is not written yet.\n\n**Question for the user:** The name of your sister, for the card.",
+     "The name of your sister, for the card."),
+    ("I found no name, so there is no card yet. What is your sister's name?", "What is your sister's name?")])
+def test_a_report_that_asks_waits_for_an_answer(tmp_path, reply, question):
+    def work(message, turn, _):
+        return text("Done.") if message == "Mona" else text(reply)
+    with serve(tmp_path, Team(starter(), work)) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "needs_you")
+        assert thread["question"] == question
+        client.post(f"/api/threads/{thread['id']}/message", json={"text": "Mona"})
+        ended(client, lead, "done")
+
+
+def test_the_owner_writes_to_a_thread_directly(tmp_path):
+    with serve(tmp_path, Team(starter())) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")
+        tell(client, thread["conversation_id"], "Also this", provider="ollama", model="other")
+        assert eventually(lambda: ended(client, lead, "done")["report"] == "Report on: Also this")
+
+
+def test_a_lead_stops_going_on_by_itself(tmp_path, monkeypatch):
+    monkeypatch.setattr(lead_work, "MAX_LEAD_TURNS", 2)
+    # A lead that answers every report with more work.
+    def lead(message, turn, _):
+        return use("start_thread", title="More", task="Do it", worker="horizon") if turn == 0 else text("Started.")
+    with serve(tmp_path, Team(lead)) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        eventually(lambda: any("I wait here until you write" in item for item in words(client, ident)))
+        assert len(threads(client, ident)) == 3
+
+
+def test_a_lead_sends_out_a_limited_amount_of_work(tmp_path, monkeypatch):
+    monkeypatch.setattr(lead_work, "MAX_STARTS", 2)
+    def lead(message, turn, _):
+        if message.startswith(lead_work.UPDATE_PREFIX):
+            return text("ok")
+        return use("start_thread", title=f"Part {turn}", task="Do it", worker="horizon") if turn < 4 else text("Started.")
+    with serve(tmp_path, Team(lead)) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        assert len(threads(client, ident)) == 2
+
+
+def test_threads_wait_for_a_free_place(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_THREADS", "1")
+    going = {"on": False}
+
+    class Slow(Team):
+        async def complete(self, messages, tools=None):
+            import asyncio
+            while said(messages).startswith("Slow") and not going["on"]:
+                await asyncio.sleep(0.02)
+            return await super().complete(messages, tools)
+    with serve(tmp_path, Slow(lambda *_: text("ok"))) as client:
+        lead = open_lead(client)
+        for task in ("Slow one", "Slow two"):
+            assert client.post(f"/api/conversations/{lead}/threads", json={"task": task}).status_code == 200
+        ended(client, lead, "working")
+        assert eventually(lambda: threads(client, lead)[1]["note"] or threads(client, lead)[0]["note"]).startswith("Waiting for a free place")
+        assert sorted(item["status"] for item in threads(client, lead)) == ["queued", "working"]
+        going["on"] = True
+        ended(client, lead, "done", 1), ended(client, lead, "done", 2)
+
+
+def test_stopping_a_thread_cancels_its_run(tmp_path):
+    class Stuck(Team):
+        async def complete(self, messages, tools=None):
+            import asyncio
+            if said(messages) == "Forever":
+                await asyncio.sleep(60)
+            return await super().complete(messages, tools)
+    with serve(tmp_path, Stuck(lambda *_: text("ok"))) as client:
+        lead = open_lead(client)
+        client.post(f"/api/conversations/{lead}/threads", json={"task": "Forever"})
+        thread = ended(client, lead, "working")
+        assert client.post(f"/api/threads/{thread['id']}/stop").json()["thread"]["status"] == "stopped"
+        eventually(lambda: client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"][0]["status"] == "cancelled")
+        time.sleep(0.2)
+        assert threads(client, lead)[0]["status"] == "stopped"
+        assert client.post(f"/api/threads/{thread['id']}/stop").status_code == 409
+
+
+@pytest.mark.parametrize("resumes", ["0", "1"])
+def test_threads_go_on_after_a_restart(tmp_path, monkeypatch, resumes):
+    """Once, whoever does it: the runtime's own resume when it is on, else the lead's supervisor."""
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", resumes)
+    monkeypatch.setattr("horizon.ledger.LEASE_SECONDS", 1.5)
+    class Stuck(Team):
+        async def complete(self, messages, tools=None):
+            import asyncio
+            if said(messages) == "Long work":
+                await asyncio.sleep(60)
+            return await super().complete(messages, tools)
+    with serve(tmp_path, Stuck(lambda *_: text("ok"))) as client:
+        lead = open_lead(client)
+        client.post(f"/api/conversations/{lead}/threads", json={"task": "Long work"})
+        ended(client, lead, "working")
+    with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
+        thread = ended(client, lead, "done")
+        time.sleep(0.5)
+        assert words(client, thread["conversation_id"], "user") == ["Long work"] + ([] if resumes == "1" else [lead_work.CONTINUE])
+        assert len(client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"]) == 2
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_an_outside_program_is_sent_on_once_after_a_restart(tmp_path, monkeypatch, crash):
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setattr("horizon.ledger.LEASE_SECONDS", 1.5)
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+if len(LOG.read_text().splitlines()) == 1: time.sleep(60)
+say(type="result", is_error=False, result="Done.")
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "working")
+        eventually(lambda: (tmp_path / "claude.log").exists())
+        run = client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"][0]["id"]
+        eventually(lambda: client.app.state.runtime.leads.thread(thread["id"])["session"])
+    if crash:  # As a killed server leaves it: still running, with no one to let it go.
+        store = client.app.state.runtime.store
+        store._transaction(lambda conn: (
+            conn.execute("UPDATE runs SET status='running' WHERE id=?", (run,)),
+            conn.execute("UPDATE lead_threads SET status='working',message=NULL,restarts=0 WHERE id=?", (thread["id"],))))
+    with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
+        assert ended(client, lead, "done")["report"] == "Done."
+        time.sleep(0.5)
+    first, second = calls()
+    assert second["argv"][second["argv"].index("--resume") + 1] == "session-1"
+
+
+def test_a_thread_can_take_its_task_up_as_a_goal(tmp_path):
+    def work(message, turn, messages):
+        if message.startswith(goal_work.CHECK_PREFIX):
+            return text("It is all there.\nGOAL MET")
+        if message.startswith(goal_work.STEP_PREFIX):
+            return text("Step done.")
+        return use("start_goal", goal="Do it") if turn == 0 else text("I will work on it.")
+
+    class Planner(Team):
+        async def complete(self, messages, tools=None):
+            system = messages[0]["content"]
+            if system.startswith("You plan work"):
+                return text('{"steps": ["One"]}')
+            if system.startswith("You steer"):
+                return text('{"step_done": true, "next": []}')
+            return await super().complete(messages, tools)
+    with serve(tmp_path, Planner(starter(), work)) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert "It is all there." in ended(client, lead, "done")["report"]
+
+
+def test_the_memory_does_not_learn_from_the_leads_words(tmp_path, monkeypatch):
+    with serve(tmp_path, Team(starter())) as client:
+        runtime, scheduled = client.app.state.runtime, []
+        monkeypatch.setattr(runtime, "_schedule_after_run", lambda run_id, conversation, provider, content, *rest: scheduled.append(content))
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")
+        eventually(lambda: len(words(client, lead, "user")) == 2 and len(words(client, lead)) >= 2)
+        tell(client, thread["conversation_id"], "My own words")
+        eventually(lambda: "My own words" in scheduled)
+    assert set(scheduled) == {"Please get this done", "My own words"}
+
+
+# Subagents of a Horizon thread
+
+def test_a_thread_with_subagents_asks_read_only_helpers(tmp_path):
+    def work(message, turn, messages):
+        if message.startswith("Where"):
+            return use("read_file", path="notes.txt") if turn == 0 else text("In notes.txt: " + message)
+        return use("ask_helpers", questions=["Where is a?", "Where is b?"]) if turn == 0 else text(messages[-1]["content"])
+    provider = Team(starter(subagents=True), work)
+    with serve(tmp_path, provider) as client:
+        (tmp_path / "chat" / "notes.txt").write_text("a and b\n")
+        lead = open_lead(client)
+        tell(client, lead)
+        report = ended(client, lead, "done")["report"]
+    assert "In notes.txt: Where is a?" in report and "In notes.txt: Where is b?" in report
+    assert set(provider.tools["Where is a?"]) <= {"list_files", "read_file", "read_artifact"}
+    assert "ask_helpers" in provider.tools["Do it"]
+
+
+def test_a_thread_without_subagents_has_no_helpers(tmp_path):
+    provider = Team(starter())
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "done")
+    assert "ask_helpers" not in provider.tools["Do it"]
+
+
+# Claude Code and Hermes
+
+def test_only_installed_workers_are_offered(tmp_path):
+    provider = Team(starter())
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert client.post(f"/api/conversations/{lead}/threads", json={"task": "x", "worker": "hermes"}).status_code == 422
+    assert provider.tools["lead"]["start_thread"]["parameters"]["properties"]["worker"]["enum"] == ["horizon"]
+
+
+def test_claude_code_works_in_a_thread_and_remembers_its_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+    monkeypatch.setenv("HORIZON_GMAIL_CLIENT_SECRET", "secret")
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE_DONE)
+    with serve(tmp_path, Team(starter(worker="claude-code", subagents=True))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")
+        assert thread["report"] == "Claude did: Do it" and thread["worker_label"] == "Claude Code"
+        tell(client, thread["conversation_id"], "Go on")
+        ended(client, lead, "done")
+    first, second = calls()
+    assert first["prompt"] == "Do it" and "/chat/threads/do-the-work-" in first["cwd"]
+    assert not {"ANTHROPIC_API_KEY", "HORIZON_GMAIL_CLIENT_SECRET"} & set(first["env"])
+    assert "--resume" not in first["argv"] and second["argv"][second["argv"].index("--resume") + 1] == "session-1"
+    assert "Agent" in first["argv"][first["argv"].index("--tools") + 1]
+
+
+def test_claude_code_changes_a_repository_copy_and_horizon_tests_it(tmp_path, monkeypatch, repo, bubblewrap):  # noqa: F811
+    from conftest import git
+    (repo / "test_calc.py").write_text("import unittest, calc\nclass T(unittest.TestCase):\n    def test(self):\n"
+                                       "        self.assertEqual(calc.add(2, 3), 5)\n")
+    git(repo, "add", "."), git(repo, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "test")
+    # The first run commits, which it is told not to do. The second breaks the code.
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+import subprocess
+good = "break" not in prompt
+pathlib.Path("calc.py").write_text("def add(a, b):\\n    return a %s b\\n" % ("+" if good else "*"))
+if good: subprocess.run(["git", "-c", "user.name=C", "-c", "user.email=c@c", "commit", "-qam", "fix"], check=True)
+say(type="result", is_error=False, result="Fixed.")
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code", repository="repo"))) as client:
+        assert client.post("/api/repositories", json={"path": str(repo)}).status_code == 200
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "review")
+        assert "it passes" in thread["report"]
+        assert (repo / "calc.py").read_text().endswith("a - b\n")
+        client.post(f"/api/threads/{thread['id']}/message", json={"text": "break it"})
+        assert "does not pass" in ended(client, lead, "failed")["report"]
+        client.post(f"/api/threads/{thread['id']}/message", json={"text": "repair"})
+        ended(client, lead, "review")
+        run = client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"][0]
+        review = client.get(f"/api/coding/tasks/{run['task_id']}/review").json()
+        assert "+    return a + b" in review["diff"]
+        accepted = client.post(f"/api/coding/tasks/{run['task_id']}/decision", json={"decision": "accepted", "digest": review["digest"]})
+        assert accepted.status_code == 200, accepted.text
+        assert threads(client, lead)[0]["status"] == "accepted"
+        assert client.post(f"/api/threads/{thread['id']}/message", json={"text": "more"}).status_code == 409
+
+
+def test_a_horizon_thread_works_on_a_repository(tmp_path, repo, bubblewrap):  # noqa: F811
+    (repo / "test_calc.py").write_text("import unittest, calc\nclass T(unittest.TestCase):\n    def test(self):\n"
+                                       "        self.assertEqual(calc.add(2, 3), 5)\n")
+    from conftest import git
+    git(repo, "add", "."), git(repo, "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "test")
+
+    def work(message, turn, messages):
+        return use("apply_patch", patch=PATCH) if not any("apply_patch" in json.dumps(item) for item in messages
+                                                          if item["role"] in ("assistant", "tool")) else text("Fixed add.")
+    with serve(tmp_path, Team(starter(repository="repo"), work)) as client:
+        client.post("/api/repositories", json={"path": str(repo)})
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "review")
+
+
+def test_a_usage_limit_makes_the_thread_wait(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+if len(LOG.read_text().splitlines()) == 1:
+    say(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": time.time() + 3600, "utilization": 1})
+    say(type="result", is_error=True, result="You've hit your limit")
+else: say(type="result", is_error=False, result="Done.")
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        note = eventually(lambda: threads(client, lead)[0]["note"])
+        assert note.startswith("Waiting for Claude Code's usage limit to reset at") and len(calls()) == 1
+        client.app.state.runtime.leads.hold_worker("claude-code", 0)
+        assert ended(client, lead, "done")["report"] == "Done."
+    assert "Look at what is already there" in calls()[1]["prompt"]
+
+
+def test_the_runs_per_day_are_limited(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_WORKER_RUNS_PER_DAY", "1")
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE_DONE)
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "done")
+        client.post(f"/api/conversations/{lead}/threads", json={"task": "Two", "worker": "claude-code"})
+        assert "has had its 1 runs" in eventually(lambda: ended(client, lead, "queued", 2)["note"])
+        assert client.get("/api/leads").json()["workers"][1]["runs_today"] == 1
+    assert len(calls()) == 1
+
+
+def test_a_program_that_hangs_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setattr(lead_work, "limits", lambda: {"running": 3, "running_external": 2, "runs_per_day": 9, "minutes": 1 / 60})
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE + "log(pid=os.getpid())\ntime.sleep(60)\n")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert "was stopped after" in ended(client, lead, "failed")["report"]
+    pid = json.loads((tmp_path / "claude.log").read_text().splitlines()[1])["pid"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_a_failed_program_says_why(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE + 'say(type="result", is_error=True, result="Not signed in")\n')
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "failed")["report"] == "Not finished: Claude Code could not finish: Not signed in"
+
+
+def test_hermes_works_in_a_thread(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "hermes", """
+log(argv=sys.argv[1:], prompt=open(sys.argv[-1]).read())
+print("\u2502 calc.py\\r\\n\u2502 -    return a - b\\r\\n\u2502 +    return a + b\\r\\nHermes is done.")
+print("\\nsession_id: abc_1", file=sys.stderr)
+""")
+    with serve(tmp_path, Team(starter(worker="hermes"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")
+        assert thread["report"] == "Hermes is done."
+        tell(client, thread["conversation_id"], "Go on")
+        ended(client, lead, "done")
+    first, second = calls()
+    assert first["prompt"].endswith("\n\nDo it")
+    assert first["argv"][first["argv"].index("-t") + 1] == "file"
+    assert second["argv"][second["argv"].index("--resume") + 1] == "abc_1"
+
+
+def test_an_outside_worker_cannot_run_in_an_ordinary_chat(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_DONE)
+    with serve(tmp_path, Team(starter())) as client:
+        ident = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        response = client.post(f"/api/conversations/{ident}/runs", json={"content": "x", "provider": "claude-code"})
+        assert response.status_code == 422
+
+
+def test_commands_keep_the_programs_in_their_folder(tmp_path, monkeypatch):
+    repository = tmp_path / "source"
+    monkeypatch.setattr(workers, "shell_available", lambda worker: True)
+    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path, repository=repository, private=("/data/db",)))
+    settings = json.loads(command[command.index("--settings") + 1])["sandbox"]
+    assert settings["enabled"] and settings["failIfUnavailable"] and not settings["allowUnsandboxedCommands"]
+    assert settings["filesystem"]["denyWrite"] == [str(repository / ".git")] and "/data/db" in settings["filesystem"]["denyRead"]
+    tools = command[command.index("--tools") + 1].split(",")
+    assert "Bash" in tools and not {"WebFetch", "WebSearch", "Agent"} & set(tools)
+    assert "--restricted" in command and "--strict-mcp-config" in command
+    monkeypatch.setattr(workers, "shell_available", lambda worker: False)
+    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path))
+    assert "--settings" not in command and "Bash" not in command[command.index("--tools") + 1]
+    command = hermes_command("/bin/hermes", Job(prompt="x", folder=tmp_path, subagents=True), "p")
+    assert command[command.index("-t") + 1] == "file,delegation"
+
+
+def test_codex_starts_no_subagents_of_its_own():
+    """A model's catalog entry can turn them on whatever the feature flags say; only this setting is final."""
+    assert "agents.enabled=false" in CODEX_CONFIG
+
+
+def test_a_lead_reads_a_long_report_whole(tmp_path):
+    def lead(message, turn, messages):
+        if message == "Read it":
+            return use("read_thread", thread=1) if turn == 0 else text(str("THE END" in messages[-1]["content"]))
+        return starter()(message, turn, messages)
+    with serve(tmp_path, Team(lead, lambda *_: text("word " * 1500 + "THE END"))) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        ended(client, ident, "done")
+        eventually(lambda: len(words(client, ident, "user")) == 2 and len(words(client, ident)) == 2)
+        tell(client, ident, "Read it")
+        assert words(client, ident)[-1] == "True"
+
+
+def test_helpers_answers_come_back_whole(tmp_path):
+    def work(message, turn, messages):
+        if message.startswith("Where"):
+            return text("word " * 300 + message)
+        return use("ask_helpers", questions=["Where is a?", "Where is b?"]) if turn == 0 else text(
+            str(all(f"word Where is {name}?" in messages[-1]["content"] for name in "ab")))
+    with serve(tmp_path, Team(starter(subagents=True), work)) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "done")["report"] == "True"

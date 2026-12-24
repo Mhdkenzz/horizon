@@ -300,7 +300,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                  for i in range(4)]
         provider = QueueProvider([assistant("", calls), assistant("Summary")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start(self.c1, "inspect")
+        run = runtime.start(self.c1, "inspect", config={"budgets": {"tool_calls": 4}})
         await self.finish(runtime, run)
         self.assertEqual(len(self.toolbox.executed), 4)
         self.assertIsNone(provider.requests[1][1])
@@ -312,7 +312,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                   "arguments": json.dumps({"path": "dir " * 2_500})}} for i in range(4)]
         provider = QueueProvider([assistant("", calls), assistant("Summary")])
         runtime = Runtime(self.store, self.toolbox, provider)
-        run = runtime.start(self.c1, "inspect")
+        run = runtime.start(self.c1, "inspect", config={"budgets": {"tool_calls": 4}})
         await self.finish(runtime, run)
         self.assertEqual(len(provider.requests), 2)
         final_messages = provider.requests[-1][0]

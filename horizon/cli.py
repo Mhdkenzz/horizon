@@ -88,11 +88,21 @@ def parser():
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
     message_options(actions["start"])
     actions = subcommands(groups.add_parser("eval", help="Compare models on repository tasks, headless"),
-                          "run compare check")
+                          "run compare check memory")
+    actions["memory"].description = "Score automatic memory: what it saves from chats, and what it finds later."
+    source = actions["memory"].add_mutually_exclusive_group(required=True)
+    source.add_argument("--target", metavar="PROVIDER:MODEL", help="Model to test, e.g. codex:YOUR_MODEL")
+    source.add_argument("--no-model", action="store_true",
+                        help="Score only Horizon's own checks and search, using the proposals written in each case")
+    actions["memory"].add_argument("--case", action="append", help="Only this case. Repeat for more.")
+    actions["memory"].add_argument("--repeat", type=int, default=1, help="Times to play every case")
+    actions["memory"].add_argument("--jobs", type=int, default=1, help="Cases to play at once (default 1)")
+    actions["memory"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
+    actions["memory"].add_argument("--output", help="Write the full JSON report here")
     actions["run"].add_argument("--target", action="append", required=True, metavar="PROVIDER:MODEL",
                                 help="Model to evaluate, e.g. ollama:qwen3:4b-instruct. Repeat to compare.")
     for action in ("run", "check"):
-        actions[action].add_argument("--suite", help="Built-in suite name (core, hard, repair) or a suite JSON file. "
+        actions[action].add_argument("--suite", help="Built-in suite name (core, hard, holdout, repair) or a suite JSON file. "
                                                      "Defaults to core.")
         actions[action].add_argument("--task", action="append", help="Only this task. Repeat for more.")
         actions[action].add_argument("--tag", "--tags", dest="tag", action="append", nargs="+", metavar="TAG",
@@ -163,12 +173,29 @@ def parser():
         actions[action].add_argument("document", choices=DOCUMENTS)
     actions["edit"].add_argument("content", help="Complete replacement text or - to read stdin")
     actions = subcommands(groups.add_parser("suggestions", help="Review automatic memory and improvement suggestions"),
-                          "list accept dismiss")
+                          "list accept dismiss start")
     actions["list"].add_argument("--status", choices=("pending", "accepted", "dismissed", "all"), default="pending",
                                  help="Which suggestions to list (default: pending)")
     actions["list"].add_argument("--limit", type=int, choices=range(1, 501), metavar="1-500", default=100)
-    for action in ("accept", "dismiss"):
+    for action in ("accept", "dismiss", "start"):
         options(actions[action], "id")
+    actions = subcommands(groups.add_parser("goal", help="Give Horizon a goal to work on until it is met"),
+                          "start list show answer pause resume stop")
+    actions["start"].add_argument("text", help="The goal, or - to read stdin")
+    actions["start"].add_argument("--thread", help="Work in this thread (default: a new one)")
+    actions["start"].add_argument("--repo", dest="repository_id", help="Work in this registered repository; needs --verify")
+    actions["start"].add_argument("--verify", dest="verification", type=json.loads,
+                                  help='Approved check, e.g. \'["python3","-m","unittest"]\'')
+    actions["start"].add_argument("--criteria", action="append", help="One acceptance criterion. Repeat as needed.")
+    actions["start"].add_argument("--max-steps", type=int, help="Steps before Horizon asks to go on (default 12)")
+    options(actions["start"], "--provider --model")
+    for action in ("start", "answer"):
+        actions[action].add_argument("--allow", dest="access", action="append", choices=("web", "commands"),
+                                     help="Allow web pages or terminal commands for this goal")
+    actions["list"].add_argument("--all", action="store_true", help="Include finished and stopped goals")
+    for action in ("show", "answer", "pause", "resume", "stop"):
+        options(actions[action], "id")
+    actions["answer"].add_argument("text", nargs="?", default="")
     actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause reject")
     actions["list"].add_argument("--status", choices=("draft", "active", "paused", "rejected"))
     for action in ("show", "edit", "activate", "pause", "reject"):
@@ -184,7 +211,7 @@ def parser():
     actions = subcommands(groups.add_parser("code"), "list start review accept discard reconcile cleanup")
     options(actions["start"], "repository")
     message_options(actions["start"], new=False)
-    actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\'')
+    actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\' (default: a standard test command that works)')
     actions["start"].add_argument("--sandbox", type=json.loads,
                                   help='Verification sandbox, e.g. \'{"workspace":"scratch","mounts":["/opt/venv"],"memory_mb":2048}\'')
     for action in ("review", "accept", "discard"):
@@ -323,6 +350,20 @@ def follow(client, result, wait):
 def dispatch(client, args):
     group, action = args.group, getattr(args, "action", None)
     ident = quote(getattr(args, "id", ""), safe="")
+    if group == "goal":
+        if action == "start":
+            text = sys.stdin.read() if args.text == "-" else args.text
+            return client.call("POST", "goals", {"text": text, **({"conversation_id": args.thread} if args.thread else {}),
+                **fields(args, "repository_id verification criteria max_steps provider model access")})
+        if action == "list":
+            return client.call("GET", "goals", all=args.all)
+        if action == "show":
+            return client.call("GET", f"goals/{ident}")
+        if action == "answer":
+            return client.call("POST", f"goals/{ident}/answer", {"text": args.text, **fields(args, "access")})
+        return client.call("POST", f"goals/{ident}/{action}")
+    if group == "suggestions" and action == "start":
+        return client.call("POST", f"suggestions/{ident}/start")
     if group == "send" or action in {"send", "start"}:
         return send(client, args, {"room": "agent_room", "code": "coding"}.get(group))
     if group in {"thread", "room"}:
@@ -460,6 +501,14 @@ def run_eval(args):
             _print(comparison_markdown(compare(*(json.loads(Path(path).read_text(encoding="utf-8"))
                                                  for path in (args.baseline, args.report)))))
             return 0
+        if args.action == "memory":
+            from .memoryeval import evaluate_memory, memory_markdown
+            report = asyncio.run(evaluate_memory(args.target, names=args.case, repeat=args.repeat, jobs=args.jobs,
+                                                 provider_timeout=args.provider_timeout))
+            if args.output:
+                Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
+            _print(memory_markdown(report))
+            return 1 if report["summary"]["problems"] else 0
         suite = select_tasks(load_suite(args.suite), args.task,
                               [tag for group in args.tag or () for tag in group])
         if args.action == "check":

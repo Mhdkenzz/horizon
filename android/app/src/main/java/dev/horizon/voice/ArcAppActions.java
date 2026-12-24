@@ -40,6 +40,7 @@ final class ArcAppActions {
     private final ChatMemoryStore memory;
     private final long channel;
     private final boolean voiceChat;
+    private boolean acted;
     private final List<Action> unconfirmed = new ArrayList<>();
     private final List<String> questions = new ArrayList<>();
 
@@ -87,6 +88,9 @@ final class ArcAppActions {
         return found == null && name.matches("(?i)main|default|home") ? ArcChannels.byId(ArcChannels.all(context), ArcChannels.MAIN) : found;
     }
 
+    /** Whether this turn changed something in Arc, which the user saw happen. */
+    boolean acted() { return acted; }
+
     /** Actions that wait for a yes, to keep until the user's next message. */
     List<Action> unconfirmed() { return unconfirmed; }
 
@@ -128,7 +132,9 @@ final class ArcAppActions {
                 questions.add(question);
                 return Update.clarification("", question);
             }
-            return Update.of(State.COMPLETED, carryOut(action, channel));
+            String done = carryOut(action, channel);
+            acted = true;
+            return Update.of(State.COMPLETED, done);
         } catch (IllegalArgumentException refused) {
             return blocked(refused.getMessage());
         }

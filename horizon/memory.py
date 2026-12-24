@@ -10,7 +10,7 @@ import os
 import re
 from typing import Any, Callable
 
-from .store import MemoryRunInactive
+from .store import MemoryRunInactive, memory_embedding_text
 
 MAX_AUTO_MEMORIES = 5
 MAX_MEMORY_CHARS = 300
@@ -295,15 +295,14 @@ def memory_key(text: str) -> str:
     return f"auto-{slug}-{hashlib.sha1(_norm(text).encode()).hexdigest()[:6]}"
 
 
-def _resolve_scope(item: dict[str, str], repository_id: str | None) -> tuple[str, str, str | None] | None:
-    """(kind, scope, repository) an item would be saved under, or None when it must be dropped."""
+def _resolve_scope(item: dict[str, str], repository_id: str | None) -> tuple[str, str, str | None]:
+    """(kind, scope, repository) an item would be saved under."""
     kind = item["kind"] if item["kind"] in {"preference", "decision"} else "note"
     scope = item["scope"]
     if scope == "project" and not repository_id:
         if kind == "preference":
             scope = "user"  # A preference is about the user, not a project; keep it at user scope.
-        else:
-            return None  # A project memory with no project would leak into every repository; drop it.
+        # Anything else stays an unbound project memory: chats with no repository find it, repositories never do.
     return kind, scope, repository_id if scope == "project" else None
 
 
@@ -331,6 +330,25 @@ _SUBJECT = re.compile(r"^(?:(?:actually|now|currently|i|we|my|our|the) )+")
 _CHOICE_FRAME = re.compile(r"(prefer|use|like|decided on) (.+?)(?: ((?:as|for) .+))?")
 
 
+# "Moved from Porto to Ghent": the old value ends a plain claim such as "Lives in Porto".
+_MOVE = re.compile(r"\b(?:switch|mov|chang|migrat)(?:e|ed|ing)? (?:\w+ )?from (.+?) to (.+)")
+_NUMBER = re.compile(r"\b\d+(?: \d+)*\b")
+# Words that carry a claim's grammar, not its content, so the user need not have used them.
+_FUNCTION_WORDS = {"am", "an", "as", "at", "be", "by", "do", "if", "in", "is", "it", "me", "my", "no", "of", "on",
+                   "or", "so", "to", "up", "us", "we"}
+_LINK_WORDS = {"who", "whose", "which", "because"}
+_DISLIKE = re.compile(r"\bdislikes?\b", re.I)
+_WHAT_IF = re.compile(r"^(?:if|suppose|imagine)\b.*\bwould\b")
+_GENERIC_VERBS = {"chos", "choos", "pick", "select", "work", "liv", "get", "find", "keep", "hav", "being", "now", "current"}
+_LEAD_IN = r"(?:(?:actually|now|btw|by the way|also|and|but|so|well|ok|okay|oh|hey|fyi|yeah|please|just) )*"
+_OWN_CLAIM = re.compile(rf"^{_LEAD_IN}(?:(?:for|in|on|at) (?:\w+ ){{1,6}})?(?:i|im|ive|we|my|our)\b"
+                        rf"|^{_LEAD_IN}(?:always|never)\b")
+_RELATIVE = re.compile(rf"^{_LEAD_IN}(?:my|our) (?!\w+ and (?:i|me)\b)(?:\w+ )?(brother|sister|mother|mom|mum|father|dad|wife|"
+                       r"husband|partner|son|daughter|friend|colleague|coworker|boss|manager|neighbou?r)\b")
+# Text of some length in double quotes is usually pasted: someone else's words, or words to work on.
+_QUOTED = re.compile(r"[\"“][^\"“”]{20,}[\"”]")
+
+
 def _claim_frame(text: str) -> str:
     frame = _SUBJECT.sub("", _norm(text)).removesuffix(" now")
     return re.sub(r"^(prefer|use|like)s\b", r"\1", frame)
@@ -355,6 +373,64 @@ def _opposes_value(text: str, other: str, *keys: str | None) -> bool:
     return False
 
 
+def _root(word: str) -> str:
+    """A crude stem, enough to match "compare" with "comparing" and "moved" with "move"."""
+    word = re.sub(r"ies$", "y", word)
+    for ending in ("ing", "ed", "es", "s", "e"):
+        if word.endswith(ending) and len(word) - len(ending) >= 3:
+            return word[:-len(ending)]
+    return word
+
+
+def _content_roots(text: str) -> set[str]:
+    """The words that make up a claim's content. Negations are compared separately, by meaning."""
+    words = (word.replace("’", "'") for word in re.findall(r"\w+(?:['’]\w+)?", text.casefold()))
+    return {root for word in words if word not in _NEGATIONS
+            for part in re.findall(r"[a-z0-9]+", word) if len(part) >= 3 and part not in _STOP | _LINK_WORDS
+            if (root := _root(part)) not in _GENERIC_VERBS}
+
+
+def _plain(text: str) -> str:
+    """Spell out a hidden negation, and drop one that only sets a limit."""
+    return re.sub(r"\b(?:no|not) (?:more|longer|less|fewer) than\b", "", _DISLIKE.sub("do not like", text), flags=re.I)
+
+
+def _rests_on(text: str, claim: set[str], clause: str) -> bool:
+    """Every content word of the claim is in the clause. One rephrasing verb may be new when three others
+    match ("answers limited to two sentences"); a new name, number or thing may not."""
+    missing = claim - _content_roots(clause)
+    if not missing:
+        return True
+    verbs = {_root(word) for word in re.findall(r"\b([a-z]+(?:ed|ing)|built|made) (?:to|with|by|on|in)\b", text)}
+    return len(missing) == 1 and missing <= verbs and len(claim) >= 4
+
+
+def _only_numbers_differ(text: str, other: str) -> bool:
+    """"Rent is 900 euros" and "Rent is 1050 euros now": the same statement with a new amount."""
+    mine, theirs = (" ".join(w for w in _claim_frame(t).split() if w not in {"now", "currently"}) for t in (text, other))
+    return (mine != theirs and _NUMBER.sub("#", mine) == _NUMBER.sub("#", theirs)
+            and len(_stems(_NUMBER.sub(" ", mine))) >= 1)
+
+
+def _moved_on(text: str, other: str) -> bool:
+    """``text`` says the user moved from the value that ``other`` plainly claims."""
+    move = _MOVE.search(_norm(text))
+    if not move:
+        return False
+    old, target = re.escape(move[1]), move[2]
+    claim = re.fullmatch(rf"(?:m )?(?:uses?|prefers?|likes?|(?:lives?|works?|based) (?:in|at|for)) {old}"
+                         rf"(?: (?:as|for|every|at) (.+))?", _claim_frame(other))
+    qualifier = re.search(r"\bfor (.+)", target)
+    return bool(claim) and not (qualifier and claim[1] and not _stems(qualifier[1]) & _stems(claim[1]))
+
+
+def _different_details(text: str, other: str) -> bool:
+    """Each names a number or a name the other lacks, so near-identical wording is still not a duplicate."""
+    mine, theirs = ({word.casefold() for word in re.findall(r"(?<!^)\b(?:[A-Z]\w+|\d+)\b", value)}
+                    for value in (text, other))
+    return bool(mine - theirs) and bool(theirs - mine)
+
+
 def _opposes_statement(text: str, other: str, *keys: str | None) -> bool:
     if _opposes_value(text, other, *keys):
         return True
@@ -372,6 +448,8 @@ def _contradicts(text: str, other: dict[str, Any], key: str | None, *, kind: str
     other_key = other.get("key")
     # The grounding clause is raw user text, not a second extraction with its own topic.
     if _opposes_statement(text, previous, key, other_key if kind is not None else None):
+        return True
+    if _only_numbers_differ(text, previous) or _moved_on(text, previous) or _moved_on(previous, text):
         return True
     if not key or not key.startswith(_TOPIC_PREFIX) or other_key != key:
         return False
@@ -399,32 +477,39 @@ def _near_duplicate_of(text: str, bucket: list[dict[str, Any]], topic: str | Non
                        exact: bool = False) -> dict[str, Any] | None:
     for other in bucket:
         same = (_norm(text) == _norm(other["content"]) if exact else is_near_duplicate(text, [other["content"]]))
-        if same and not _contradicts(text, other, topic, kind=kind):
+        if (same and not _different_details(text, other["content"])
+                and not _contradicts(text, other, topic, kind=kind)):
             return other
     return None
 
 
 def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...], *, kind: str) -> tuple[bool, bool]:
     """Return supported and freshly asserted. Never pool words from different user messages."""
-    terms = _stems(text)
+    text = _plain(text)
+    terms = _content_roots(text)
     choice = _CHOICE_FRAME.fullmatch(_claim_frame(text)) if key and kind in _CHOICE_KINDS else None
     # Distinctive-word matching ignores short tokens, but they can distinguish choices (Go, R, version numbers).
-    short_values = {word for word in choice[2].split() if len(word) < 3} - _FILLER if choice else set()
+    short_values = {word for word in choice[2].split() if len(word) < 3} - _FILLER - _FUNCTION_WORDS if choice else set()
     if not terms and not short_values:
         return False, False
     for index, message in enumerate((current, *reversed(earlier))):
-        for clause in reversed(_CLAUSE_BREAK.split(message)):
-            clause = clause.strip(" ,")
-            if not clause or clause.endswith("?") or _PAST_VALUE.search(clause):
+        for clause in reversed(_CLAUSE_BREAK.split(_QUOTED.sub(" ", message))):
+            clause = _plain(clause.strip(" ,"))
+            if not clause or clause.endswith("?") or _PAST_VALUE.search(clause) or _WHAT_IF.match(_norm(clause)):
                 continue
             if _contradicts(text, {"content": clause, "key": key}, key):
                 return False, False  # A more recent user assertion rules out older evidence.
-            if not terms <= _stems(clause) or (terms and not supported_by(text, clause)):
+            shared = _stems(text) & _stems(clause)
+            if (not _rests_on(text, terms, clause) or _opposes_value(text, clause)
+                    or _negated_near(text, shared) != _negated_near(clause, shared)):
                 continue
             if (not short_values <= set(_norm(clause).split())
                     or _negated_near(text, short_values) != _negated_near(clause, short_values)):
                 continue
-            if (re.match(r"^(?:(?:actually|now) )?(?:i|we|my|our)\b", _norm(clause))
+            relative = _RELATIVE.match(_norm(clause))
+            if relative and relative[1] not in _norm(text).split():
+                continue  # "My brother hates cilantro" says nothing about the user.
+            if (_OWN_CLAIM.match(_norm(clause))
                     or _claim_frame(text) == _claim_frame(clause) or _CHANGE_CUE.search(clause)):
                 return True, index == 0
     return False, False
@@ -473,10 +558,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
         clean = sanitize(text)
         if clean != text or "[redacted" in clean or looks_unsafe(text):
             continue  # never store anything that looks like a credential, a link or a command
-        resolved = _resolve_scope(item, repository_id)
-        if resolved is None:
-            continue
-        kind, scope, repo = resolved
+        kind, scope, repo = _resolve_scope(item, repository_id)
         topic = _topic_key(item)
         fresh = False
         if user_text is not None:
@@ -508,7 +590,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
             if _near_duplicate_of(text, history.get((scope, repo), []), topic, kind) is not None:
                 continue
         if callable(embed):
-            vectors = embed([candidate[0] for candidate in candidates])
+            vectors = embed([memory_embedding_text(candidate[0], candidate[4]) for candidate in candidates])
             embed = None  # A duplicate-only extraction does not touch the embedder.
             if vectors:
                 try:
@@ -521,6 +603,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
                 text, 8, repository_id, min_score=DUPLICATE_SIMILARITY, vector=vector, backfill=False)
                 if score > DUPLICATE_SIMILARITY and found.get("scope") == scope
                 and found.get("repository_id") == repo
+                and not _different_details(text, found["content"])
                 and not _contradicts(text, found, topic, kind=kind)), None)
             if similar is not None:
                 if fresh or user_text is None:
@@ -559,16 +642,38 @@ RECALL_MIN_SCORE = 0.55
 RECALL_CHARS = 1_200
 
 
+# Topic words that say nothing about the subject: "commit-style" is about commits.
+_GENERIC_TOPIC = {"style", "type", "name", "time", "day", "week", "month", "length", "format", "choice", "preference",
+                  "tool", "setup", "location", "current", "home", "app", "new", "default", "general", "framework"}
+
+
+# How the user wants to be answered bears on every message, and no search would connect the two.
+_REPLY_STYLE = re.compile(r"\b(?:answers?|repl(?:y|ies)|responses?|explanations?)\b", re.I)
+RECALL_REPLY_STYLE = 2
+
+
+def _about(memory: dict[str, Any], wanted: set[str]) -> bool:
+    """The message uses the memory's topic, or a name in it, though it shares no other words."""
+    key = memory.get("key") or ""
+    topic = _stems(key[len(_TOPIC_PREFIX):]) - _GENERIC_TOPIC if key.startswith(_TOPIC_PREFIX) else set()
+    if topic and len(topic & wanted) / len(topic) >= 0.5:
+        return True
+    names = re.findall(r"(?<!^)(?<![.!?] )\b[A-Z][a-z]\w+", str(memory.get("content", "")))
+    return any(_stem_word(name.casefold()) in wanted for name in names)
+
+
 def recall_memories(store: Any, message: str, *, repository_id: str | None = None,
                     exclude_keys: Any = (), limit: int = RECALL_LIMIT) -> list[dict[str, Any]]:
     """Saved memories that bear on this message, found by search; [] when nothing clearly relates.
 
     A message with fewer than two distinctive words ("thanks", "go on") recalls nothing. A keyword hit
     must share at least two distinctive words with the message, or a third of its own; a semantic hit
-    must reach RECALL_MIN_SCORE. Blocking; call off the loop."""
-    wanted = _stems(message)
-    if len(wanted) < 2 or not callable(getattr(store, "search_memories", None)):
+    must reach RECALL_MIN_SCORE. A memory whose topic or a name in it comes up in the message also counts.
+    Up to RECALL_REPLY_STYLE of the user's newest preferences about replies come with every message, on
+    top of the limit. Blocking; call off the loop."""
+    if not callable(getattr(store, "search_memories", None)):
         return []
+    wanted = _stems(message)
     skip = {key.strip().casefold() for key in exclude_keys or () if isinstance(key, str)}
 
     def usable(memory: dict[str, Any]) -> bool:
@@ -578,6 +683,11 @@ def recall_memories(store: Any, message: str, *, repository_id: str | None = Non
                 and not (isinstance(key, str) and key.strip().casefold() in skip)
                 and not (memory.get("scope") == "project" and memory.get("repository_id") != repository_id))
 
+    newest = [memory for memory in reversed(store.list_memories()) if usable(memory)]
+    style = [memory for memory in newest if memory.get("kind") == "preference" and memory.get("scope") == "user"
+             and _REPLY_STYLE.search(memory["content"])][:RECALL_REPLY_STYLE]
+    if len(wanted) < 2:
+        return style
     chosen: dict[str, dict[str, Any]] = {}
     semantic = getattr(store, "semantic_memories", None)
     if callable(semantic) and getattr(store, "embedder", None) is not None:
@@ -589,7 +699,11 @@ def recall_memories(store: Any, message: str, *, repository_id: str | None = Non
         shared = len(own & wanted)
         if usable(memory) and own and (shared >= 2 or shared / len(own) >= 1 / 3):
             chosen.setdefault(memory["id"], memory)
-    return list(chosen.values())[:limit]
+    for memory in newest:
+        if _about(memory, wanted):
+            chosen.setdefault(memory["id"], memory)
+    found = list(chosen.values())[:limit]
+    return found + [memory for memory in style if memory not in found]
 
 
 def recall_section(memories: list[dict[str, Any]], cap: int = RECALL_CHARS) -> str:

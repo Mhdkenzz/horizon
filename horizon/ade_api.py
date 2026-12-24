@@ -63,6 +63,25 @@ def stored_web_on(profile):
     return value is None or value is True
 
 
+def resume_run(store, ledger, runtime, run_id, **options):
+    """Resume a stopped run with the stricter of the saved and current permissions: a profile made read-only or
+    web-off since the run started keeps its resumed runs that way, for the group members too."""
+    saved = (ledger.inputs(run_id) or {}).get("config") or {}
+    name = saved.get("agent_profile") or saved.get("bound_agent")
+    profile = load_agent(store, name) if name else None
+    if name and profile is None:
+        raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
+    members = {}
+    for member in saved.get("agent_profiles") or []:
+        current = load_agent(store, member["name"])
+        if current is None:
+            raise ValueError(f"Agent profile {member['name']} was deleted; start a new run instead")
+        members[member["name"]] = current
+    return runtime.resume(run_id, read_only=bool(profile) and not stored_writes_on(profile),
+                          web_off=bool(profile) and not stored_web_on(profile),
+                          member_profiles=members, **options)
+
+
 def run_config(body, store):
     profile_name = body.get("agent")
     profile = {}
@@ -345,23 +364,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             run_id = valid_id(run_id)
             if store.get_run(run_id) is None:
                 raise HTTPException(404, "Run not found")
-            saved = (ledger.inputs(run_id) or {}).get("config") or {}
-            name = saved.get("agent_profile") or saved.get("bound_agent")
-            profile = load_agent(store, name) if name else None
-            if name and profile is None:
-                raise ValueError(f"Agent profile {name} was deleted; start a new run instead")
-            # Resume applies the stricter of the saved and current permissions: a profile made read-only or
-            # web-off since the run started keeps its resumed runs that way, for the group members too.
-            members = {}
-            for member in saved.get("agent_profiles") or []:
-                current = load_agent(store, member["name"])
-                if current is None:
-                    raise ValueError(f"Agent profile {member['name']} was deleted; start a new run instead")
-                members[member["name"]] = current
-            return {"run": runtime.resume(
-                run_id, read_only=bool(profile) and not stored_writes_on(profile),
-                web_off=bool(profile) and not stored_web_on(profile),
-                member_profiles=members, **search_options)}
+            return {"run": resume_run(store, ledger, runtime, run_id, **search_options)}
         except HTTPException:
             raise
         except (ValueError, RuntimeError) as exc:

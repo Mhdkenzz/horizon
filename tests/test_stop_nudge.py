@@ -124,12 +124,100 @@ def test_chat_run_without_criteria_is_not_nudged(tmp_path):
 
 def run_with_events(tmp_path, repo, respond, **payload):
     provider = ScriptedProvider(respond)
+    return run_provider_with_events(tmp_path, repo, provider, **payload)
+
+
+def run_provider_with_events(tmp_path, repo, provider, **payload):
     with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
         registered = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
         task = client.post("/api/coding/tasks", json={"repository_id": registered["id"]}).json()["task"]
         run = start(client, mode="coding", task_id=task["id"], verification=ADD, **payload)
         detail = finish(client, run)
         return detail, client.app.state.store.events(run)
+
+
+@pytest.mark.parametrize("path", ["stop", "tool-budget", "model-budget"])
+def test_small_model_shared_pass_does_not_auto_verify_multiple_requirements(tmp_path, repo, bubblewrap, path):
+    def respond(turn, *_):
+        if turn == 1:
+            return use("replace_text", path="calc.py", before="a - b", after="a + b")
+        return text("All done.")
+
+    provider = ScriptedProvider(respond)
+    provider.profile = resolve_profile("ollama", "local:4b")
+    budgets = {"tool-budget": {"tool_calls": 1}, "model-budget": {"model_turns": 2}}.get(path, {})
+    detail, events = run_provider_with_events(tmp_path, repo, provider, budgets=budgets,
+                                              criteria=["Addition works", "Subtraction works"])
+    assert detail["run"]["status"] == "incomplete" and "shared check" in detail["run"]["error"]
+    assert all(item["status"] == "pending" for item in detail["criteria"])
+    [receipt] = [s for s in detail["steps"] if s["name"] == "run_verification"]
+    assert receipt["status"] == "succeeded" and receipt["input"]["harness"]
+    assert sum(e["kind"] == "stop_nudge" for e in events) == (2 if path == "stop" else 0)
+    assert len(provider.requests) == (4 if path == "stop" else 2)
+
+
+def test_small_model_confirming_one_requirement_does_not_sign_off_the_other(tmp_path, repo, bubblewrap):
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("replace_text", path="calc.py", before="a - b", after="a + b")
+        if turn == 2:
+            return use("run_verification", criteria=[criterion_of(messages)])
+        if turn == 3:
+            return use("check_criterion", criterion_id=criterion_of(messages), step_id=last_tool(messages)["step_id"],
+                       note="add() adds.")
+        return text("All done.")
+
+    provider = ScriptedProvider(respond)
+    provider.profile = resolve_profile("ollama", "local:4b")
+    detail, _ = run_provider_with_events(tmp_path, repo, provider, criteria=["Addition works", "Subtraction works"])
+    assert [item["status"] for item in detail["criteria"]] == ["verified", "pending"]
+    assert detail["run"]["status"] == "incomplete" and "shared check" in detail["run"]["error"]
+
+
+def test_small_model_saying_incomplete_stands_when_the_check_passes(tmp_path, repo, bubblewrap):
+    provider = ScriptedProvider(lambda turn, *_: use("replace_text", path="calc.py", before="a - b", after="a + b")
+                                if turn == 1 else text("Incomplete: rounding is missing."))
+    provider.profile = resolve_profile("ollama", "local:4b")
+    detail, _ = run_provider_with_events(tmp_path, repo, provider, criteria=["Addition works"])
+    assert detail["run"]["status"] == "incomplete" and "rounding is missing" in detail["run"]["error"]
+    assert len(provider.requests) == 2
+
+
+def test_small_model_can_use_the_shared_receipt_without_rerunning_the_check(tmp_path, repo, bubblewrap):
+    def respond(turn, messages, _):
+        if turn == 1:
+            return use("replace_text", path="calc.py", before="a - b", after="a + b")
+        if turn in (3, 4):
+            [nudge] = [m["content"] for m in messages if "the step_id for check_criterion is" in m.get("content", "")]
+            assert "full request" in nudge and "what the check actually exercises" in nudge
+            step = nudge.split("the step_id for check_criterion is ", 1)[1].split(",", 1)[0]
+            checklist = next(m["content"].split("Horizon saved checklist: ", 1)[1] for m in messages
+                             if m["role"] in {"system", "developer"} and "Horizon saved checklist: " in m["content"])
+            items, _ = json.JSONDecoder().raw_decode(checklist)
+            notes = ["The approved check asserts add(2, 3) == 5.", "calc.py still defines add(a, b)."]
+            return use("check_criterion", criterion_id=items[turn - 3]["id"], step_id=step, note=notes[turn - 3])
+        return text("Fixed addition without changing its signature.")
+
+    provider = ScriptedProvider(respond)
+    provider.profile = resolve_profile("lmstudio", "local-4b")
+    detail, events = run_provider_with_events(tmp_path, repo, provider,
+                                              criteria=["Addition works", "Keep the signature"])
+    assert detail["run"]["status"] == "completed" and len(provider.requests) == 5, detail["run"]
+    [receipt] = [s for s in detail["steps"] if s["name"] == "run_verification"]
+    assert {item["evidence"] for item in detail["criteria"]} == {receipt["id"]}
+    assert not any(e["kind"] == "completion_review" for e in events)
+
+
+@pytest.mark.parametrize("own_check", [False, True], ids=["single-fallback", "own-checks"])
+def test_small_model_does_not_need_confirmation_for_a_single_fallback_or_own_checks(
+        tmp_path, repo, bubblewrap, own_check):
+    edit = use("replace_text", path="calc.py", before="a - b", after="a + b")
+    provider = ScriptedProvider(lambda turn, *_: edit if turn == 1 else text("Fixed."))
+    provider.profile = resolve_profile("ollama", "local:4b")
+    criteria = ([{"description": name, "check": ADD} for name in ("Addition works", "The check passes")]
+                if own_check else ["Addition works"])
+    detail, _ = run_provider_with_events(tmp_path, repo, provider, criteria=criteria)
+    assert detail["run"]["status"] == "completed" and len(provider.requests) == 2
 
 
 def test_harness_check_emits_a_matching_tool_result(tmp_path, repo, bubblewrap):  # noqa: F811

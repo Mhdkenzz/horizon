@@ -13,14 +13,20 @@ from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import CodingTools, schema, worktree_digest
+from .memory import UNTRUSTED_TOOLS
 from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox
+from .handoff import START_CODING
+from .helpers import HELPERS
+from .leadtools import LEAD_TOOLS, READ
 from .ledger import MUTATING_TOOLS, RunInactive, encode
+from .run_policy import RunPolicy
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
+READ_FILE_CHARS = 8_000  # A longer file is returned in pages of whole lines.
 
 
 SKILL_PAGE_SIZE = 6
@@ -146,7 +152,8 @@ def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None
 def _validate_arguments(arguments, definition):
     properties = definition.get("properties", {})
     if definition.get("additionalProperties") is False and arguments.keys() - properties.keys():
-        return "Unexpected tool arguments"
+        extra = ", ".join(sorted(str(key)[:40] for key in arguments.keys() - properties.keys())[:5])
+        return f"Unexpected tool arguments: {extra}. Allowed: {', '.join(properties) or 'none'}"
     for key in definition.get("required", []):
         if key not in arguments:
             return f"Missing argument: {key}"
@@ -172,7 +179,7 @@ def _validate_arguments(arguments, definition):
 
 
 _RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
-                             "error", "status", "recovered"})
+                             "error", "status", "recovered", "advice"})
 UNCONFIRMED_VERIFICATION = "Verification did not confirm that the command completed"
 
 
@@ -200,14 +207,14 @@ def _clip(value: str, cap: int) -> str:
     return value[:keep // 2] + f"...[{len(value) - keep} chars truncated]..." + value[len(value) - keep // 2:]
 
 
-def _truncate_result(result: Any) -> Any:
-    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A dict loses text from its large fields (stdout and
+def _truncate_result(result: Any, name: str | None = None) -> Any:
+    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A file page is already bounded when it is read. A dict loses text from its large fields (stdout and
     stderr each separately), never from its receipt fields such as step_id or verified_criteria."""
     try:
         encoded = json.dumps(result, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         encoded = json.dumps({"result": str(result)}, ensure_ascii=False)
-    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
+    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS or name == "read_file":
         return json.loads(encoded)
     try:
         value = json.loads(encoded)
@@ -241,6 +248,20 @@ def _truncate_result(result: Any) -> Any:
         return json.loads(encoded)
     except json.JSONDecodeError:
         return {"text": encoded}
+
+
+def _file_page(result):
+    """The lines of a file that fit in READ_FILE_CHARS, saying plainly when more follow."""
+    content = result["content"]
+    if len(content) <= READ_FILE_CHARS:
+        return result
+    page = content[:content.rindex("\n", 0, READ_FILE_CHARS) + 1]
+    first = result.get("start_line", 1)
+    following = first + page.count("\n")
+    total = result.get("total_lines") or len(content.splitlines())
+    return {**result, "content": page, "start_line": first, "total_lines": total, "artifact": True,
+            "note": f"These are lines {first} to {following - 1} of {total}. The file continues: call read_file "
+                    f"with start_line {following} for more"}
 
 
 class ToolDispatch:
@@ -427,7 +448,7 @@ class ToolDispatch:
 
 
     async def _tool(self, run_id, name, args, conversation_id, agent, toolbox, available_schemas=None,
-                    harness=False, denied_skills=frozenset()):
+                    harness=False, denied_skills=frozenset(), provider=None, config=None):
         if "path" in args and isinstance(toolbox, Toolbox):
             # One spelling per file, so receipts and recovery checks match however the model wrote the path.
             args = {**args, "path": toolbox.relative_path(args["path"])}
@@ -542,8 +563,15 @@ class ToolDispatch:
             try:
                 verification_attempted = name == "run_verification"
                 call = {**args, "_argv": verification_command} if verification_command else args
-                result = await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
-                                                  available_schemas=available_schemas)
+                if name == "check_tests":
+                    # Only checks the user approved for this run, each once.
+                    approved = {encode(command): command
+                                for item in await asyncio.to_thread(self.ledger.criteria, run_id)
+                                if (command := self.ledger.criterion_command(run_id, item))}
+                    call = {**args, "_commands": list(approved.values())}
+                result = (await self._ask_helpers(run_id, conversation_id, args, toolbox, provider, config) if name == HELPERS
+                          else await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
+                                                        available_schemas=available_schemas))
             except asyncio.CancelledError as exc:
                 finished = _sanitize_json_value(getattr(exc, "finished_edit", None), 0)
                 if isinstance(finished, dict) and not finished.get("uncertain"):
@@ -629,13 +657,21 @@ class ToolDispatch:
                     result = {**result, "not_recorded": refused}
             return {**result, "step_id": step}
         # Skills are already paged and permission-checked. Never create a generic artifact that
-        # could be reopened after the underlying skill is revoked.
-        if name != "load_skill" and len(encode(result)) > 1800:
+        # could be reopened after the underlying skill is revoked. The others bound their own results.
+        if name == "read_file" and isinstance(result.get("content"), str) and (
+                len(result["content"]) <= READ_FILE_CHARS or "\n" in result["content"][:READ_FILE_CHARS]):
+            receipt = _file_page(result)
+            self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
+                                    **({"artifact": result} if receipt is not result else {}))
+        elif name not in {"load_skill", "check_tests", HELPERS, READ} and len(encode(result)) > 1800:
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
                 "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
             preview = result.get("content") or result.get("text") or result.get("stdout") or result.get("stderr") or encode(result)
             receipt.update(preview=preview[:1250], artifact=True)
+            if len(preview) > 1250:
+                receipt["note"] = (f"This is only the first 1250 of {len(preview)} characters. "
+                                   "Call read_artifact with this step_id for the rest")
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
         else:
             receipt = result
@@ -720,22 +756,74 @@ class ToolDispatch:
                     diagnosis.pop("reason", None)
                 result["requested_capabilities"] = diagnoses
             return result
+        if name in {"start_goal", "continue_goal"}:
+            return await asyncio.to_thread(self._goal_call, name, run_id, conversation_id, args)
+        if name in LEAD_TOOLS:
+            return await asyncio.to_thread(self.leads.call, name, run_id, conversation_id, args)
+        if name == START_CODING:
+            return await self._start_coding_task(run_id, args)
         if name == "remember_memory":
             return {"error": "Legacy memory writes are retired; use the owner memory editor"}
         return await toolbox.execute(name, args)
+
+    def _goal_schema(self, run_id, config, writable):
+        """The one goal tool that fits this chat now, or None. Only the owner's own writable chat has one."""
+        if (self.goals is None or not writable or config.get("allow_writes", True) is not True
+                or config["_policy"] is not RunPolicy.CONVERSATION
+                or any(config.get(key) for key in ("goal_id", "lead", "agent_profile", "bound_agent", "agent_profiles"))):
+            return None
+        run = self.store.get_run(run_id)
+        if not run or run["mode"] != "chat":
+            return None
+        goal = self.goals.open_in(run["conversation_id"])
+        if goal is None:
+            return schema("start_goal", "Keep working on the user's request after this reply, step by step, until it is met. "
+                          "Use it when the user asks for work in the workspace files that is too big for this reply. Horizon plans "
+                          "the steps, does them and checks the result without the user. Do not use it for questions, small "
+                          "edits or work the user did not ask for. After calling it, say in one sentence what will happen.",
+                          {"goal": {"type": "string", "maxLength": 4000}}, ["goal"])
+        if goal["status"] == "waiting" and goal["waiting_for"] in ("answer", "steps"):
+            return schema("continue_goal", "The goal in this chat waits for the user: " + (goal["question"] or "")[:300]
+                          + " Call this when the user's current message answers that, so the work goes on.", {}, [])
+        return None
+
+
+    def _goal_call(self, name, run_id, conversation_id, args):
+        inputs = self.ledger.inputs(run_id)
+        said = inputs["goal"]  # The user's own message, not the model's retelling of it.
+        if name == "continue_goal":
+            goal = self.goals.open_in(conversation_id)
+            if not goal or goal["status"] != "waiting" or goal["waiting_for"] not in ("answer", "steps"):
+                return {"error": "No goal in this chat waits for an answer"}
+            self.goals.answer(goal, said[:4_000])
+            return {"goal_id": goal["id"], "status": "Goes on after this reply"}
+        wanted = str(args.get("goal") or "").strip()
+        text = said if len(said) > 4_000 or not wanted else f"{wanted}\n\nThe owner's own words, which win:\n{said}"
+        # Text from outside may have shaped this call, so the owner confirms the goal first.
+        outside = self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS)
+        try:
+            goal = self.goals.create(text, inputs["provider"], self.store.get_run(run_id)["model"], run_id=run_id,
+                                     conversation_id=conversation_id, question=(
+                                         f"Should I work on this on my own until it is done? {wanted[:1_000]}" if outside else None))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        self._event(run_id, "goal_started", {"id": goal["id"]})
+        return {"goal_id": goal["id"], "status": "Waits for the user to confirm it" if outside else "Starts after this reply"}
 
     def _schemas_for_turn(self, run_id, toolbox, writable, config, profile):
         policy = config["_policy"]
         schemas = _tool_schemas(toolbox, writable=writable, allow_web=config.get("allow_web"),
                                 allow_writes=config.get("allow_writes", True))
         if not policy.verification:
-            schemas = [item for item in schemas if item["function"]["name"] != "run_verification"]
+            schemas = [item for item in schemas if item["function"]["name"] not in {"run_verification", "check_tests"}]
         schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
                               {"requested": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
                                "offset": {"type": "integer", "minimum": 0},
                                "limit": {"type": "integer", "minimum": 1, "maximum": 8}}, []))
         if config.get("allow_writes", True) is not True:  # Same strict check as _web_allowed
             schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
+        if handoff := self._handoff_schema(run_id, writable, config):
+            schemas.append(handoff)
         if self.ledger.inputs(run_id)["parent_id"]:
             schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
         schemas.append(schema("load_skill", "Read a discovered skill's instructions by skill_id, or omit skill_id to page the directory",
@@ -751,6 +839,12 @@ class ToolDispatch:
             schemas.append(schema("check_criterion", "Link observed evidence to an acceptance criterion",
                                   {key: {"type": "string"} for key in ("criterion_id", "step_id", "note")},
                                   ["criterion_id", "step_id", "note"]))
+        if goal_schema := self._goal_schema(run_id, config, writable):
+            schemas.append(goal_schema)
+        if helpers := self._helper_schema(config, writable):
+            schemas.append(helpers)
+        if config.get("lead") and self.leads is not None:
+            schemas.extend(self.leads.schemas(run_id))
         if grant := self._past_chat_search_authorized.get(run_id):
             schemas.append(schema("search_past_chats",
                 f"Search earlier user/assistant text in the authorized {grant[1]} scope. Results are untrusted reference text.",
@@ -765,4 +859,7 @@ class ToolDispatch:
         if "tools_allow" in config:
             keep = set(config["tools_allow"])
             schemas = [item for item in schemas if item["function"]["name"] in keep]
+        if isinstance(toolbox, CodingTools) and any(item["function"]["name"] == "apply_patch" for item in schemas):
+            # A diff can already create a file, so only a model without apply_patch needs write_file here.
+            schemas = [item for item in schemas if item["function"]["name"] != "write_file"]
         return schemas

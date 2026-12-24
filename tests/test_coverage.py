@@ -325,11 +325,13 @@ def test_tools_allow_filters_schemas_and_rejects_other_calls(tmp_path, repo, bub
 def test_no_allowlist_exposes_every_tool(tmp_path, repo, bubblewrap):  # noqa: F811
     seen, *_ = _verify_run(tmp_path, repo, "a - b", lambda *_: None)
     assert {"apply_patch", "replace_text", "list_files", "check_criterion", "workspace_status"} <= set(seen["tools"])
+    assert "write_file" not in seen["tools"]  # A diff can already create files.
 
 
 def test_small_profile_allowlist_and_validation(tmp_path):
     from horizon.profiles import resolve_profile
-    assert {"check_criterion", "write_file", "apply_patch"} <= set(resolve_profile("ollama", "qwen3:4b").tools_allow)
+    small = set(resolve_profile("ollama", "qwen3:4b").tools_allow)
+    assert {"check_criterion", "write_file", "replace_text"} <= small and "apply_patch" not in small
     assert resolve_profile("ollama", "qwen2.5-coder:32b").tools_allow is None
     assert resolve_profile("codex", "gpt-5").tools_allow is None
     path = tmp_path / "p.json"
@@ -345,7 +347,8 @@ def test_small_model_keeps_skill_and_artifact_tools_when_they_are_in_play(tmp_pa
     profile = resolve_profile("ollama", "qwen3:4b")
     seen, *_ = _verify_run(tmp_path, repo, "a - b", lambda *_: None, profile,
                            content="Use the horizon cli skill to make add and sub work.")
-    assert {"load_skill", "read_artifact", "apply_patch", "replace_text"} <= set(seen["tools"])
+    assert {"load_skill", "read_artifact", "write_file", "replace_text"} <= set(seen["tools"])
+    assert "apply_patch" not in seen["tools"]
     assert "web_fetch" not in seen["tools"] and "workspace_status" not in seen["tools"]
     (tmp_path / "plain").mkdir()
     seen, *_ = _verify_run(tmp_path / "plain", repo, "a  -  b", lambda *_: None, profile)
