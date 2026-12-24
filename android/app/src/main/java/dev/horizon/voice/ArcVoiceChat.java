@@ -16,6 +16,8 @@ final class ArcVoiceChat {
     private static final int MIN_CHUNK = 60;
     private static final int MAX_CHUNK = 160;
     private static final float GAIN = 1.4f;
+    private static final int RATE = 24_000;
+    private static final float LOUD = .22f;
     private static final float QUIET = .01f;
 
     private ArcVoiceChat() { }
@@ -66,15 +68,26 @@ final class ArcVoiceChat {
         if (!text.isEmpty()) parts.add(text);
     }
 
-    /** Converts model audio for playback. Peaks bend instead of clipping. */
-    static short[] pcm(float[] samples, int from) {
-        short[] pcm = new short[samples.length - from];
-        for (int i = 0; i < pcm.length; i++) {
-            float value = samples[from + i] * GAIN, size = Math.abs(value);
-            if (size > .8f) value = Math.signum(value) * (.8f + .2f * (float) Math.tanh((size - .8f) / .2f));
-            pcm[i] = (short) (value * Short.MAX_VALUE);
+    /** Converts one sentence of model audio for playback, piece by piece, turning down words the voice shouts. */
+    static final class Loudness {
+        private static final float ATTACK = 1f / (.01f * RATE), RELEASE = 1f / (.12f * RATE);
+        private float power;
+
+        short[] pcm(float[] samples, int from) {
+            short[] pcm = new short[samples.length - from];
+            for (int i = 0; i < pcm.length; i++) {
+                float value = samples[from + i], square = value * value;
+                power += (square - power) * (square > power ? ATTACK : RELEASE);
+                float over = power / (LOUD * LOUD);
+                // Above LOUD, 4 dB more from the model is about 1 dB more from the speaker.
+                value *= over > 1 ? GAIN * (float) Math.pow(over, -.375) : GAIN;
+                float size = Math.abs(value);
+                // Peaks bend instead of clipping.
+                if (size > .8f) value = Math.signum(value) * (.8f + .2f * (float) Math.tanh((size - .8f) / .2f));
+                pcm[i] = (short) (value * Short.MAX_VALUE);
+            }
+            return pcm;
         }
-        return pcm;
     }
 
     /** Where speech starts, less a short margin, or the length when all of it is quiet. */
