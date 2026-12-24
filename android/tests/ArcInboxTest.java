@@ -18,6 +18,7 @@ public final class ArcInboxTest {
         actionsNeedOneWholeMessage();
         theFinishedReplyReplacesItsWorkings();
         suggestionsAreShortAndPlain();
+        aReplyStaysInOneChannel();
         System.out.println("Arc inbox tests passed");
     }
 
@@ -30,6 +31,15 @@ public final class ArcInboxTest {
         check(ArcHarness.liveLaptopRequest("ask Hermes what my laptop temp"), "temp means temperature");
         List<ArcInbox.Item> saved = ArcInbox.joining(items("best 1B model?"), items("and is my laptop hot"), text -> false, true);
         check(saved.isEmpty(), "a live laptop reading can't join a turn that model history already holds");
+    }
+
+    private static void aReplyStaysInOneChannel() {
+        List<ArcInbox.Item> waiting = List.of(new ArcInbox.Item("and the tyres?", 1, 1), new ArcInbox.Item("best oven temperature for bread", 2, 2),
+                new ArcInbox.Item("and the rims?", 3, 1));
+        equal(List.of("and the tyres?"), ArcInbox.texts(ArcInbox.joining(items("what motor fits?"), waiting, text -> false, false)),
+                "stop at another channel's message");
+        List<ArcInbox.Item> next = ArcInbox.joining(List.of(), waiting.subList(1, 3), text -> false, false);
+        equal(List.of("best oven temperature for bread"), ArcInbox.texts(next), "the other channel gets its own turn");
     }
 
     private static void commandsApprovalsAndPrivateRequestsStayAlone() {
@@ -128,7 +138,7 @@ public final class ArcInboxTest {
 
     private static List<ArcInbox.Item> items(String... texts) {
         List<ArcInbox.Item> items = new ArrayList<>();
-        for (String text : texts) items.add(new ArcInbox.Item(text, items.size()));
+        for (String text : texts) items.add(new ArcInbox.Item(text, items.size(), 1));
         return items;
     }
 

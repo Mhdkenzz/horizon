@@ -25,4 +25,12 @@
     <item name="voice_chat_panel" type="id" />
     <item name="voice_chat_orb" type="id" />
     <item name="voice_chat_end" type="id" />
+    <item name="menu_button" type="id" />
+    <item name="channel_title" type="id" />
+    <item name="channel_drawer" type="id" />
+    <item name="new_channel" type="id" />
+    <item name="channel_name" type="id" />
+    <item name="channel_about" type="id" />
+    <item name="save_channel" type="id" />
+    <item name="delete_channel" type="id" />
 </resources>

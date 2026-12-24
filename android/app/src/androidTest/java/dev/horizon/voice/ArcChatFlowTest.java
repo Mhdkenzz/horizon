@@ -117,7 +117,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
         }
         waitFor("the reply", 30_000, () -> !ArcTaskService.isActive());
         List<ChatMemoryStore.Message> saved;
-        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) { saved = memory.getArcMessages(); }
+        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) { saved = memory.getArcMessages(ArcChannels.MAIN); }
         int size = saved.size();
         for (int i = 0; i < 3; i++) assertEquals(sent[i], saved.get(size - 4 + i).getContent());
         assertEquals("assistant", saved.get(size - 1).getRole());
