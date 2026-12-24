@@ -1,0 +1,45 @@
+ |  | 
+ |  | 
+android:id/content |  | 
+ |  | 
+ |  | 
+ |  | 
+ |  | 
+dev.horizon.voice:id/menu_button |  | Channels
+dev.horizon.voice:id/channel_title |  | 
+dev.horizon.voice:id/arc_avatar |  | 
+ | Everything | 
+dev.horizon.voice:id/voice_chat_button |  | Start voice chat
+ |  | 
+ |  | 
+ |  | 
+ |  | 
+ |  | 
+ | You: show arc failures | 
+ |  | 
+ |  | 
+ | Arc: • ARC_APP: blocked (TOOL_POLICY). Choose a supported tool and only authorized input from this turn.
+• CURRENT_EVIDENCE: blocked (INVALID_RESULT). The agent replied; inspect its format or missing  | 
+ |  | 
+ |  | 
+ | You: Check my email 264951430585 | 
+ |  | 
+ |  | 
+ | Arc: Configure Boris and approve the Slack channel in Arc Settings. Nothing was sent. | 
+ |  | 
+ |  | 
+ | You: hello | 
+ |  | 
+ |  | 
+ | Arc: Hey! What's up? | 
+ |  | 
+ |  | 
+ | You: hello | 
+ |  | 
+ |  | 
+ | Arc: Hey! What's up? | 
+ |  | 
+dev.horizon.voice:id/composer |  | 
+dev.horizon.voice:id/message_input | Message Arc | 
+ |  | 
+dev.horizon.voice:id/mic_button |  | Speak
