@@ -92,6 +92,41 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertFalse(start.isShown());
     }
 
+    public void testWakeWordOpensVoiceChat() {
+        android.content.SharedPreferences settings = activity.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE);
+        settings.edit().putBoolean("wake_enabled", true).putString("wake_token", "test").commit();
+        try {
+            getInstrumentation().runOnMainSync(() -> {
+                activity.onNewIntent(new Intent().putExtra(MainActivity.EXTRA_WAKE_WORD_TRIGGERED, "test")
+                        .putExtra(MainActivity.EXTRA_WAKE_GREETING_SPOKEN, true));
+                assertTrue(activity.findViewById(R.id.voice_chat_panel).isShown());
+            });
+        } finally {
+            settings.edit().putBoolean("wake_enabled", false).commit();
+        }
+        getInstrumentation().runOnMainSync(() -> {
+            View end = activity.findViewById(R.id.voice_chat_end);
+            if (end.isShown()) end.performClick();
+        });
+        assertFalse(activity.findViewById(R.id.voice_chat_panel).isShown());
+    }
+
+    public void testOnlyVoiceChatRepliesAreReadAloud() {
+        assertFalse("A typed message must get a silent reply", readsAloud(false));
+        assertTrue("Voice chat must answer aloud", readsAloud(true));
+    }
+
+    private boolean readsAloud(boolean voiceChat) {
+        boolean[] seen = {false, false};
+        getInstrumentation().runOnMainSync(() -> seen[0] = ArcTaskService.submit(activity, "hello", voiceChat));
+        assertTrue(seen[0]);
+        for (long until = SystemClock.elapsedRealtime() + 60_000; ArcTaskService.isActive(); SystemClock.sleep(5)) {
+            assertTrue("The reply never ended", SystemClock.elapsedRealtime() < until);
+            getInstrumentation().runOnMainSync(() -> seen[1] |= ArcTaskService.speaking() != null);
+        }
+        return seen[1];
+    }
+
     public void testMessagesSentWhileBusyAreAllAnswered() {
         // Answered on the device, so no credentials or network.
         String first = "show arc failures", second = "Check my email " + SystemClock.elapsedRealtimeNanos();

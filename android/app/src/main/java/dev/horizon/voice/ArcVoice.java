@@ -256,6 +256,7 @@ final class ArcVoice {
         long began = SystemClock.elapsedRealtime();
         long[] firstAt = {0}, waited = {0};
         int[] samples = {0};
+        ArcVoiceChat.Loudness loudness = new ArcVoiceChat.Loudness();
         engine.speak(ArcPronunciation.spoken(text), new Random(), audio -> {
             samples[0] += audio.length;
             Sound sound;
@@ -263,8 +264,8 @@ final class ArcVoice {
                 int start = ArcVoiceChat.speechStart(audio, RATE / 50);
                 if (start == audio.length) return true;
                 firstAt[0] = SystemClock.elapsedRealtime();
-                sound = new Sound(text, ArcVoiceChat.pcm(audio, start));
-            } else sound = new Sound(null, ArcVoiceChat.pcm(audio, 0));
+                sound = new Sound(text, loudness.pcm(audio, start));
+            } else sound = new Sound(null, loudness.pcm(audio, 0));
             long handed = SystemClock.elapsedRealtime();
             boolean more = sink.accept(sound);
             // On a long reply this waits for playback to catch up, which says nothing about the phone's speed.
@@ -286,7 +287,7 @@ final class ArcVoice {
     }
 
     private static File greetingFile(Context context) {
-        return new File(context.getCacheDir(), "greeting-pocket1.pcm");
+        return new File(context.getCacheDir(), "greeting-pocket2.pcm");
     }
 
     private static Sound greeting(Context context) throws IOException, OrtException, InterruptedException {
