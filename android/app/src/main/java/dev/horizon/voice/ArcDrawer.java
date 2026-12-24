@@ -70,7 +70,9 @@ final class ArcDrawer extends LinearLayout {
         rows = new LinearLayout(app);
         rows.setOrientation(VERTICAL);
         list.addView(rows);
-        addView(list, new LayoutParams(-1, 0, 1));
+        LayoutParams listSize = new LayoutParams(-1, 0, 1);
+        listSize.setMarginEnd(app.dp(10));
+        addView(list, listSize);
 
         LinearLayout settings = row(R.drawable.ic_settings, app.ui.onSurfaceVariant, "Settings", "", false);
         settings.setId(R.id.setup_toggle);

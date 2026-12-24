@@ -1,7 +1,7 @@
 ---
 version: alpha
 name: Arc Android
-description: A dark, single-thread conversation with a coral accent and an expressive Arc avatar.
+description: A dark chat, split into channels, with a coral accent and an expressive Arc avatar.
 colors:
   primary: "#FF886F"
   on-primary: "#21100D"
@@ -64,11 +64,13 @@ components:
 
 ## Overview
 
-Arc is one conversation. The avatar and name sit in the center of the header; the left menu opens Settings. A coral waveform on the right starts voice chat. No bottom tabs or agent picker. The chat is made of native Android Views.
+Arc is a chat with one main channel and any number of others that each keep to a subject. The header is one row of rounded controls: the menu, a pill with the avatar and the channel's icon and name, and a coral waveform that starts voice chat. The menu slides the chat aside to show the channel list, with Settings at the bottom. The chat pane keeps a rounded, outlined edge and can be tapped or dragged back. A coral dot marks a reply not yet seen, on the channel and on the menu. No bottom tabs or agent picker. The chat is made of native Android Views.
 
 ## Colors
 
 Use black for the canvas and charcoal for Arc replies and controls. Outgoing bubbles use a deeper coral gradient so white message text and links stay readable. The bright coral Send action keeps its dark icon. The avatar is an original Arc illustration, not the reference app's mascot.
+
+Each channel has a line icon in its own soft color; the main one is coral.
 
 ## Typography
 

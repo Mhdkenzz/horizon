@@ -39,7 +39,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
     }
 
     public void testSetupPanelCanBeOpenedAndClosed() throws Exception {
-        Button toggle = activity.findViewById(R.id.setup_toggle);
+        View toggle = activity.findViewById(R.id.setup_toggle);
         View panel = activity.findViewById(R.id.setup_panel);
         View composer = activity.findViewById(R.id.composer);
         assertEquals(View.GONE, panel.getVisibility());
@@ -195,7 +195,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
     }
 
     public void testSettingsOnlyOfferSlackForAgentHandoffs() throws Exception {
-        Button toggle = activity.findViewById(R.id.setup_toggle);
+        View toggle = activity.findViewById(R.id.setup_toggle);
         getInstrumentation().runOnMainSync(toggle::performClick);
         int oldTokenId = activity.getResources().getIdentifier("hermes_api_token", "id", activity.getPackageName());
         assertTrue("No direct Hermes gateway settings", oldTokenId == 0 || activity.findViewById(oldTokenId) == null);

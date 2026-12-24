@@ -1,8 +1,18 @@
 # Arc for Android
 
-Arc has one chat and voice composer. It gives the planner the current goal, relevant context, and configured tools. The planner can answer, ask for clarification, or call one or more tools. Arc validates each call on-device, carries it out, and gives the planner the result before it answers. Posting a Slack mention does not count as acceptance or completion.
+Arc has one composer for typing and voice, and a chat split into channels. It gives the planner the current goal, relevant context, and configured tools. The planner can answer, ask for clarification, or call one or more tools. Arc validates each call on-device, carries it out, and gives the planner the result before it answers. Posting a Slack mention does not count as acceptance or completion.
 
 Arc writes like a person texting back: short, plain sentences with the source linked in the text. Chat renders headings, emphasis, lists, code, and labeled web links. Pipe tables are shown as readable rows. Arc does not schedule alerts or monitor usage.
+
+## Channels
+
+The menu button opens the channel list. **Everything** is the main channel and holds all earlier history. **New channel** makes one for a single subject, with an icon and an optional description. Tap a channel to open it; hold it, or tap its name in the header, to edit or delete it. Deleting a channel also deletes its messages for good.
+
+- A reply goes to the channel its message was sent in, also if you have moved on. A dot marks a channel with a reply you haven't seen, and tapping Arc's notification opens that channel.
+- Arc works on one request at a time, so a message sent while it is busy in another channel waits, and messages from two channels never share a reply. Unsent text stays in its channel until Arc is closed.
+- The model is told the channel's name and description, and remembers only what was said in that channel. The main channel can recall every channel.
+
+`ArcChannels` is the interface for all of this; every change it makes also updates the screen. The database moves to version 2 on first start. An older Arc can't open it after that, so don't install an earlier build over this one.
 
 ## Sending several messages
 
@@ -12,7 +22,7 @@ A sent message appears at once, before Arc saves it. While Arc works, the end of
 
 ## Voice chat
 
-Tap the waveform button at the top right to talk with Arc hands-free. Arc listens, answers aloud, then listens again. Tap the orb to interrupt a reply or cancel a slow question. Say **“stop”** or **“goodbye”**, press back, or tap **End voice chat** to leave. After three silent tries the microphone rests until you tap the orb, or, if the wake word is on, voice chat closes and Arc waits for “Arc” again. Leaving the app ends voice chat, so the microphone never stays open behind another app. Answers in voice chat are phrased for listening and are saved in the same conversation.
+Tap the waveform button at the top right to talk with Arc hands-free in the open channel. Arc listens, answers aloud, then listens again. Tap the orb to interrupt a reply or cancel a slow question. Say **“stop”** or **“goodbye”**, press back, or tap **End voice chat** to leave. After three silent tries the microphone rests until you tap the orb, or, if the wake word is on, voice chat closes and Arc waits for “Arc” again. Leaving the app ends voice chat, so the microphone never stays open behind another app. Answers in voice chat are phrased for listening and are saved in the same channel.
 
 Arc speaks with [Pocket TTS](https://github.com/kyutai-labs/pocket-tts), a neural voice that runs on the phone: no account, no cost, and no text or audio leaves the device to produce speech. It starts playing about three frames (a quarter of a second of speech) into a sentence and keeps making the rest meanwhile. If the phone can't keep up, Arc finishes each sentence before playing it. It speaks English, in a British man's voice. If the model can't run, Arc falls back to Android's offline voice. Speech recognition is still Android's, which may use a remote service.
 
@@ -92,6 +102,6 @@ The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposa
 
 ## Arc wake word
 
-Open **Settings → Voice → Turn on wake word** to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Settings or its notification. If microphone permission was removed, Arc turns wake listening off and shows why when you open the app. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting and opens voice chat, so you can keep talking after the first answer. If Arc is minimized, tap the notification to open it. Voice chat uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, or the process restarts, listening resumes the next time Arc opens if it is still enabled and has permission.
+Open the menu, then **Settings → Voice → Turn on wake word** to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Settings or its notification. If microphone permission was removed, Arc turns wake listening off and shows why when you open the app. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting and opens voice chat, so you can keep talking after the first answer. If Arc is minimized, tap the notification to open it. Voice chat uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, or the process restarts, listening resumes the next time Arc opens if it is still enabled and has permission.
 
 The wake runtime and model are Apache-2.0 licensed. Model: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`. The vendored `app/libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar` has its own ONNX Runtime built in, so it can't clash with the one the speaking voice uses. It keeps only the `arm64-v8a` and `x86_64` libraries the build packages; the upstream x86 and armeabi-v7a libraries were removed.
