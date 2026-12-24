@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import math
-import os
 import re
 from typing import Any, Callable
 
+from .common import first_json, switched_on
 from .store import MemoryRunInactive, memory_embedding_text
 
 MAX_AUTO_MEMORIES = 5
@@ -37,14 +36,12 @@ EXTRACTION_PROMPT = (
 
 def auto_memory_enabled(env: dict[str, str] | None = None) -> bool:
     """On unless HORIZON_AUTO_MEMORY is 0/false/off/no."""
-    env = os.environ if env is None else env
-    return str(env.get("HORIZON_AUTO_MEMORY", "1")).strip().lower() not in {"0", "false", "off", "no"}
+    return switched_on("HORIZON_AUTO_MEMORY", env=env)
 
 
 def post_task_check_enabled(env: dict[str, str] | None = None) -> bool:
     """On unless HORIZON_POST_TASK_CHECK is 0/false/off/no."""
-    env = os.environ if env is None else env
-    return str(env.get("HORIZON_POST_TASK_CHECK", "1")).strip().lower() not in {"0", "false", "off", "no"}
+    return switched_on("HORIZON_POST_TASK_CHECK", env=env)
 
 
 def _parse_item(entry: Any) -> dict[str, str] | None:
@@ -77,21 +74,8 @@ def _parse_item(entry: Any) -> dict[str, str] | None:
 
 def parse_memory_items(text: Any) -> list[dict[str, str]]:
     """Leniently pull the first JSON array out of messy model output."""
-    if not isinstance(text, str):
-        return []
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    decoder = json.JSONDecoder()
-    parsed = None
-    for match in re.finditer(r"\[", text):
-        try:
-            value, _ = decoder.raw_decode(text, match.start())
-        except ValueError:
-            continue
-        if isinstance(value, list):
-            parsed = value
-            break
     items: list[dict[str, str]] = []
-    for entry in parsed or []:
+    for entry in first_json(text, "[") or []:
         item = _parse_item(entry)
         if item is None:
             continue  # one malformed item never discards the others
@@ -253,22 +237,6 @@ def _negated_near(text: str, terms: set[str]) -> bool:
     words = [word.replace("’", "'") for word in re.findall(r"[\w]+(?:['’][\w]+)?", text.casefold())]
     return any(_stem_word(word) in terms and any(negation in _NEGATIONS
                for negation in words[max(0, index - 4):index]) for index, word in enumerate(words))
-
-
-def supported_by(text: str, user_text: str) -> bool:
-    """The extracted item must rest on what the user wrote: at least half of its distinctive words
-    (and at least one) appear in the user's own messages."""
-    claim = _stems(text)
-    if not claim:
-        return False
-    given = _stems(user_text)
-    overlap = len(claim & given)
-    shared = claim & given
-    if _opposes_value(text, user_text):
-        return False
-    if _negated_near(text, shared) != _negated_near(user_text, shared):
-        return False
-    return overlap >= 1 and overlap / len(claim) >= 0.5
 
 
 def _norm(value: str) -> str:

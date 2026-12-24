@@ -10,7 +10,6 @@ import asyncio
 import html
 import ipaddress
 import json
-import os
 import re
 import socket
 import zlib
@@ -22,6 +21,7 @@ import httpcore
 import httpx
 
 from . import tools as _tools
+from .common import switched_on
 
 MAX_RESULTS = 8
 DEFAULT_FETCH_CHARS = 8_000
@@ -41,7 +41,7 @@ TEXT_TYPES = ("text/plain", "text/markdown", "text/csv", "text/xml", "applicatio
 
 
 def web_tools_enabled() -> bool:
-    return os.environ.get("HORIZON_WEB_TOOLS", "1").strip().lower() not in {"0", "false", "no", "off"}
+    return switched_on("HORIZON_WEB_TOOLS")
 
 
 async def _resolve_public(host: str, port: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:

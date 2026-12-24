@@ -11,9 +11,9 @@ import asyncio
 import contextvars
 import json
 import logging
-import re
 from typing import TYPE_CHECKING, Any
 
+from .common import first_json
 from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, looks_unsafe, parse_memory_items, recall_memories,
                      recall_section, store_auto_memories)
 from .runtime_support import _safe_error, _sanitize_text
@@ -46,25 +46,12 @@ POST_TASK_CHECK_PROMPT = (
 
 
 def _parse_check(text: Any) -> tuple[str, str] | None:
-    if not isinstance(text, str):
+    value = first_json(text, "{") or {}
+    noticed, suggest = value.get("noticed"), value.get("suggest")
+    if not isinstance(noticed, str) or not isinstance(suggest, str):
         return None
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r"\{", text):
-        try:
-            value, _ = decoder.raw_decode(text, match.start())
-        except ValueError:
-            continue
-        if not isinstance(value, dict):
-            continue
-        noticed, suggest = value.get("noticed"), value.get("suggest")
-        if not isinstance(noticed, str) or not isinstance(suggest, str):
-            return None
-        noticed, suggest = (" ".join(part.split())[:SUGGESTION_PART_CHARS] for part in (noticed, suggest))
-        if len(noticed) < 8 or len(suggest) < 8:
-            return None
-        return noticed, suggest
-    return None
+    noticed, suggest = (" ".join(part.split())[:SUGGESTION_PART_CHARS] for part in (noticed, suggest))
+    return (noticed, suggest) if len(noticed) >= 8 and len(suggest) >= 8 else None
 
 
 def _tool_log(events: list[dict[str, Any]]) -> list[dict[str, Any]]:

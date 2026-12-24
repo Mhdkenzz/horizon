@@ -13,12 +13,13 @@ from uuid import uuid4
 
 from .autonomy import candidate_checks, usable_check
 from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
+from .common import utc_stamp
 from .completion_review import _split_diff, parse_review, review_prompt
 from .ledger import ALREADY_PASSING, NOTHING_CHANGED, _may_edit, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
-from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
+from .runtime_tools import _command_completed, _confirmed_pass, _truncate_result
 from .testcheck import is_test, tested_sources
 
 
@@ -149,17 +150,35 @@ class TaskVerification:
         revision, clean = await self._verification_snapshot(task)
         if not clean:
             return []
-        now = datetime.datetime.now(datetime.timezone.utc)
-        facts = []
-        for argv in commands.values():
-            command_id, _ = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
-            saved = self.store.verification_fact(task["repository_id"], command_id, revision)
-            try:
-                if saved and datetime.datetime.fromisoformat(saved["expires_at"].replace("Z", "+00:00")) > now:
-                    facts.append(saved)
-            except (TypeError, ValueError, AttributeError):
-                pass
-        return facts
+        identities = [self._verification_identity(task["repository_id"], argv, config.get("sandbox"))[0]
+                      for argv in commands.values()]
+        return [saved for ident in identities if (saved := self._fresh_fact(task["repository_id"], ident, revision))]
+
+
+    def _fresh_fact(self, repository_id, command_id, revision):
+        """The saved result of a check at this revision, or None when there is none or it has expired."""
+        saved = self.store.verification_fact(repository_id, command_id, revision)
+        try:
+            if saved and (datetime.datetime.fromisoformat(saved["expires_at"].replace("Z", "+00:00"))
+                          > datetime.datetime.now(datetime.timezone.utc)):
+                return saved
+        except (TypeError, ValueError, AttributeError):
+            pass  # A saved result without a usable expiry counts as expired.
+        return None
+
+
+    def _save_check_fact(self, repository_id, command_id, key, revision, step, observed_at, passed):
+        """Keep a check's result for an hour. ``passed`` is None when it did not complete, which drops older results."""
+        checked_at = utc_stamp(observed_at, "microseconds")
+        if passed is None:
+            self.store.invalidate_verification_facts(repository_id, command_id, revision, checked_at)
+            return
+        self.store.record_verification_fact(
+            content=("Approved repository verification completed successfully (exit 0)." if passed
+                     else "Approved repository verification completed with a nonzero exit status."),
+            repository_id=repository_id, key=key, command_id=command_id, revision=revision, checked_at=checked_at,
+            expires_at=utc_stamp(observed_at + datetime.timedelta(hours=1), "microseconds"),
+            receipt_step_id=step, passed=passed)
 
 
     async def _choose_check(self, run_id, task, config):
@@ -201,14 +220,8 @@ class TaskVerification:
         command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
         revision, clean = await self._verification_snapshot(task)
         if clean and not (config.get("sandbox") or {}).get("mounts"):
-            saved = self.store.verification_fact(task["repository_id"], command_id, revision)
-            if saved:
-                try:
-                    expiry = datetime.datetime.fromisoformat(saved["expires_at"].replace("Z", "+00:00"))
-                    if expiry > datetime.datetime.now(datetime.timezone.utc):
-                        return saved
-                except (TypeError, ValueError, AttributeError):
-                    pass
+            if saved := self._fresh_fact(task["repository_id"], command_id, revision):
+                return saved
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
                                       {"command_id": command_id, "revision": revision})
         result = await CodingTools(task["path"], argv, config["budgets"]["verification_seconds"],
@@ -218,11 +231,8 @@ class TaskVerification:
         if not isinstance(result, dict):
             result = {}  # No usable result: recorded as an infrastructure error, never as a pass.
         observed_at = datetime.datetime.now(datetime.timezone.utc)
-        completed = (isinstance(result, dict) and result.get("command_completed") is True
-                     and type(result.get("returncode")) is int and result["returncode"] < 128
-                     and _no_failure_flags(result))
+        completed = _command_completed(result)
         passed = completed and result["returncode"] == 0
-        observed_stamp = observed_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
         status = "succeeded" if passed else "failed"
         summary = {"command_id": command_id, "revision": revision,
                    "outcome": ("passed" if passed else "failed") if completed else
@@ -232,17 +242,9 @@ class TaskVerification:
         self.ledger.finish_step(step, status, summary)
         after_revision, after_clean = await self._verification_snapshot(task)
         stable = clean and after_clean and revision == after_revision
-        if not completed and stable:
-            self.store.invalidate_verification_facts(task["repository_id"], command_id, revision, observed_stamp)
-        elif stable:
-            checked = observed_at
-            expires = checked + datetime.timedelta(hours=1)
-            self.store.record_verification_fact(content=("Approved repository verification completed successfully (exit 0)."
-                if result["returncode"] == 0 else "Approved repository verification completed with a nonzero exit status."),
-                repository_id=task["repository_id"], key=key, command_id=command_id, revision=revision,
-                checked_at=checked.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-                expires_at=expires.isoformat(timespec="microseconds").replace("+00:00", "Z"),
-                receipt_step_id=step, passed=result["returncode"] == 0)
+        if stable:
+            self._save_check_fact(task["repository_id"], command_id, key, revision, step, observed_at,
+                                  passed if completed else None)
         self._event(run_id, "repository_verification", summary)
         if completed and stable:
             return self.store.verification_fact(task["repository_id"], command_id, revision)
@@ -390,7 +392,7 @@ class TaskVerification:
                 "Then run the verification again and give your complete final answer.")
 
 
-    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config, *,
+    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, *,
                               confirm_shared_checks=False) -> str:
         """Run the approved check once for the unverified criteria and record it through the ledger.
 

@@ -1,0 +1,35 @@
+"""Small helpers that several parts of Horizon share. Imports nothing from the package."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any
+
+
+def switched_on(name: str, *, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
+    """An on/off setting from the environment. A value that is neither on nor off leaves the default."""
+    value = str((os.environ if env is None else env).get(name, "")).strip().lower()
+    return value not in {"0", "false", "no", "off"} if default else value in {"1", "true", "yes", "on"}
+
+
+def first_json(text: Any, opening: str) -> Any:
+    """The first JSON object (``opening`` is "{") or array ("[") in a model's reply, or None."""
+    if not isinstance(text, str):
+        return None
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    decoder = json.JSONDecoder()
+    for match in re.finditer(re.escape(opening), text):
+        try:
+            return decoder.raw_decode(text, match.start())[0]
+        except ValueError:
+            continue
+    return None
+
+
+def utc_stamp(moment: datetime, timespec: str = "milliseconds") -> str:
+    """A UTC time as the database keeps it, ending in Z."""
+    return moment.isoformat(timespec=timespec).replace("+00:00", "Z")

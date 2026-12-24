@@ -16,7 +16,7 @@ from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
 from .completion_review import findings_text
-from .ledger import MUTATING_TOOLS, budgets_for, encode
+from .ledger import EDIT_TOOLS, MUTATING_TOOLS, budgets_for, encode
 from .profiles import KNOWN_TOOLS
 from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
 from .runtime_compression import _omit_tool_exchanges, _serialized_size
@@ -56,7 +56,6 @@ class _RepeatedCalls:
     the model can still see an earlier copy."""
 
     READS = frozenset({"list_files", "read_file", "search_code", "read_artifact"})
-    EDITS = frozenset({"replace_text", "write_file", "apply_patch"})
 
     def __init__(self):
         self.visible: set[Any] = set()  # Tool results in the prompt the model is answering.
@@ -66,10 +65,10 @@ class _RepeatedCalls:
         if not isinstance(result, dict):
             return result
         failed = bool(result.get("error"))
-        if name in MUTATING_TOOLS and not (name in self.EDITS and failed and not result.get("uncertain")):
+        if name in MUTATING_TOOLS and not (name in EDIT_TOOLS and failed and not result.get("uncertain")):
             self._seen.clear()  # The files may have changed, so any call can now give something new.
             return result
-        if name not in self.READS and name not in self.EDITS:
+        if name not in self.READS and name not in EDIT_TOOLS:
             return result
         key = name + json.dumps(args, sort_keys=True, default=str)
         facts = json.dumps({field: value for field, value in result.items() if field != "step_id"},
@@ -177,7 +176,7 @@ class ConversationLoop:
         self._publish_message(run_id, conversation_id, agent, message)
 
 
-    def _may_decide(self, run_id, writable, config, definitions):
+    def _may_decide(self, writable, config, definitions):
         """Whether a plain chat may be sent back to work when it only asks. Read-only agents, rooms and groups
         advise, so their questions stand."""
         return (writable and config.get("allow_writes", True) is True and not config.get("agent_profiles")
@@ -377,7 +376,7 @@ class ConversationLoop:
         stop_rounds = nudged_edits = 0  # Edits made by the last stop nudge, to tell work from repeated stopping.
         recovery = config.get("_recovery")
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
-        may_decide = not policy.verification and self._may_decide(run_id, writable, config, definitions)
+        may_decide = not policy.verification and self._may_decide(writable, config, definitions)
         held = None  # A reply that only asked, kept in case the model cannot do better.
         while True:
             await self._keep_time(run_id, config)
@@ -478,7 +477,7 @@ class ConversationLoop:
                     name = call["function"]["name"]
                     if name == "search_past_chats":
                         call["function"]["arguments"] = "{}"
-                    elif name in {"apply_patch", "replace_text", "write_file"}:
+                    elif name in EDIT_TOOLS:
                         args = _parse_tool_arguments(call["function"]["arguments"], 100_000) or {}
                         call["function"]["arguments"] = encode({
                             "path": args["path"]} if isinstance(args.get("path"), str) else {})
@@ -528,7 +527,7 @@ class ConversationLoop:
                     # Give the model a second chance before the run is failed for unverified criteria.
                     if not auto_checked and isinstance(toolbox, CodingTools):
                         auto_checked = True
-                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config,
+                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified,
                                                           confirm_shared_checks=confirm_shared)
                         reason, unverified = await self._criteria_gap(run_id, policy)
                     else:
@@ -631,7 +630,7 @@ class ConversationLoop:
                     else:
                         self._tool_uses[run_id] = used + 1
                         self._member_tool_uses[member_key] = member_used + 1
-                    args = _parse_tool_arguments(raw_arguments, 100_000 if name in {"apply_patch", "replace_text", "write_file"} else 16_000)
+                    args = _parse_tool_arguments(raw_arguments, 100_000 if name in EDIT_TOOLS else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
@@ -750,7 +749,7 @@ class ConversationLoop:
                 reason, unverified = await self._criteria_gap(run_id, policy)
                 if unverified and not auto_checked and isinstance(toolbox, CodingTools):
                     auto_checked = True
-                    await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config,
+                    await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified,
                                                confirm_shared_checks=confirm_shared)
                     reason, unverified = await self._criteria_gap(run_id, policy)
                 if reason is None and reviews < review_limit:

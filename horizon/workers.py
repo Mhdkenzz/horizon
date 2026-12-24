@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .coding import CodingTools, git
+from .common import switched_on
 from .runtime_support import _safe_error, _sanitize_text
 from .runtime_tools import _confirmed_pass
 from .tools import trusted_executable
@@ -118,7 +119,7 @@ def program(worker: str) -> str | None:
 
 def shell_available(worker: str) -> bool:
     if worker == HERMES:
-        return os.environ.get("HORIZON_HERMES_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
+        return switched_on("HORIZON_HERMES_TERMINAL", default=False)
     return bool(trusted_executable("bwrap") and trusted_executable("socat"))
 
 

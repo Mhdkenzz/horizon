@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ade_api
 from .ade_api import resume_run
 from .coding import Workspaces, git
+from .common import switched_on
 from .embeddings import default_embedder
 from . import goals as goal_work
 from . import leads as lead_work
@@ -184,7 +185,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     data = state_root()
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
-    terminal = os.environ.get("HORIZON_ALLOW_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
+    terminal = switched_on("HORIZON_ALLOW_TERMINAL", default=False)
     store = Store(database, embedder=default_embedder())
     ledger = Ledger(store)
     monitor = AgentMonitor(store)
@@ -247,6 +248,13 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             await asyncio.sleep(MEMORY_PRUNE_INTERVAL)
             await prune_memory_history()
 
+    async def stop(*tasks):
+        """Cancel these tasks and wait for them to end. None stands for one that was never started."""
+        started = [task for task in tasks if task]
+        for task in started:
+            task.cancel()
+        await asyncio.gather(*started, return_exceptions=True)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ledger.recover()
@@ -266,31 +274,14 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
         lead_task = asyncio.create_task(supervisor.run()) if supervisor else None
         yield
-        if goal_task:  # Before the runs are cancelled below, so their steps start again next time.
-            goal_task.cancel()
-            await asyncio.gather(goal_task, return_exceptions=True)
-        if lead_task:
-            lead_task.cancel()
-            await asyncio.gather(lead_task, return_exceptions=True)
-        if tester_task:
-            tester_task.cancel()
-            await asyncio.gather(tester_task, return_exceptions=True)
-        for task in list(background):
-            task.cancel()
-        await asyncio.gather(*background, return_exceptions=True)
-        monitor_task.cancel()
-        memory_task.cancel()
-        if lease_task:
-            lease_task.cancel()
-        await asyncio.gather(monitor_task, memory_task, *([lease_task] if lease_task else []), return_exceptions=True)
+        await stop(goal_task)  # Before the runs are stopped below, so their steps start again next time.
+        await stop(lead_task)
+        await stop(tester_task)
+        await stop(*background)
+        await stop(monitor_task, memory_task, lease_task)
         try:
             if runtime is not None:
-                tasks = list(getattr(runtime, "tasks", {}).values())
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                await stop(*getattr(runtime, "tasks", {}).values())
                 if hasattr(runtime, "close"):
                     await runtime.close()
         finally:
@@ -302,7 +293,6 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     app.state.registry, app.state.runtime = registry, runtime
     app.state.ledger, app.state.workspaces = ledger, workspaces
     app.state.workspace = workdir.resolve()
-    app.state.terminal_enabled = terminal
     outcome_locks: dict[str, asyncio.Lock] = {}
 
     @app.middleware("http")

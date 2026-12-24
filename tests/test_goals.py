@@ -7,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon import goals as goal_work
-from horizon.goals import Goals, first_object, says_met, suggested_goal
+from horizon.common import first_json
+from horizon.goals import Goals, says_met, suggested_goal
 from horizon.providers import ProviderError
 from horizon.store import Store
 
@@ -524,8 +525,8 @@ def test_goals_can_be_turned_off(tmp_path, monkeypatch):
 @pytest.mark.parametrize("reply, found", [
     ('```json\n{"steps": ["a"]}\n```', {"steps": ["a"]}), ('<think>{"no": 1}</think>{"a": 1}', {"a": 1}),
     ("{broken {\"a\": 2}", {"a": 2}), ("none", None), (None, None)])
-def test_first_object(reply, found):
-    assert first_object(reply) == found
+def test_first_json(reply, found):
+    assert first_json(reply, "{") == found
 
 
 def test_suggested_goal_keeps_plain_text():

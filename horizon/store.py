@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from .common import utc_stamp
 from .embeddings import cosine, normalize, pack, unpack
 
 SKILLS_DEFINITION = """(
@@ -79,12 +80,11 @@ MEMORY_RETENTION = timedelta(days=90)
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return utc_stamp(datetime.now(timezone.utc))
 
 
 def _memory_cutoff(now: str) -> str:
-    cutoff = datetime.fromisoformat(now.replace("Z", "+00:00")) - MEMORY_RETENTION
-    return cutoff.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return utc_stamp(datetime.fromisoformat(now.replace("Z", "+00:00")) - MEMORY_RETENTION)
 
 
 class MemoryRunInactive(Exception):

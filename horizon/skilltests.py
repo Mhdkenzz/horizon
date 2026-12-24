@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .common import switched_on, utc_stamp
 from .providers import ProviderError, ProviderRegistry
 from .store import skill_hash
 
@@ -47,10 +48,6 @@ USAGE_WAIT_HOURS = 6  # outlasts the 5-hour window; a full weekly one ends the t
 
 class DefaultModelChanged(Exception):
     """The owner picked another default model while an automatic test was going."""
-
-
-def _enabled() -> bool:
-    return os.environ.get("HORIZON_SKILL_TESTS", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def max_usage() -> float:
@@ -90,8 +87,7 @@ async def wait_for_usage(read_usage: Any, limit: float, report=print) -> None:
 
 
 def _cutoff(**ago) -> str:
-    moment = datetime.now(timezone.utc) - timedelta(**ago)
-    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return utc_stamp(datetime.now(timezone.utc) - timedelta(**ago))
 
 
 def user_active(store: Any) -> bool:
@@ -264,7 +260,7 @@ class SkillTester:
         self.held: dict[tuple[str, str], float] = {}  # tests whose process failed, and when to try again
 
     def enabled(self) -> bool:
-        return _enabled() and self.database != ":memory:" and shutil.which("bwrap") is not None
+        return switched_on("HORIZON_SKILL_TESTS") and self.database != ":memory:" and shutil.which("bwrap") is not None
 
     async def run(self) -> None:
         while True:

@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import time
 from typing import TYPE_CHECKING, Any
 
-from .ledger import encode
+from .common import switched_on
+from .ledger import EDIT_TOOLS, encode
 from .providers import ProviderAllowance, ProviderUnavailable
 from .run_policy import RunPolicy
 
@@ -28,7 +28,6 @@ MAX_RUN_RETRIES = 12  # Repeats in one run, over all its requests.
 MIN_RETRY_SECONDS = 20  # What must be left of the run after waiting, or the wait is pointless.
 
 GROWING_BUDGETS = ("tool_calls", "model_turns", "seconds")
-EDITS = frozenset({"replace_text", "write_file", "apply_patch"})
 
 SAME_CHECK_FAILURES = 3  # The same failure after this many different edits: suggest another approach.
 STUCK_CHECK_FAILURES = 6  # Still the same: the run gets no more budget.
@@ -44,8 +43,7 @@ _NOISE = re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|seconds?)\b|0x[0-9a-fA-F]+|/tmp/
 
 
 def auto_resume_enabled(env=None) -> bool:
-    value = (os.environ if env is None else env).get("HORIZON_AUTO_RESUME", "1")
-    return value.strip().lower() not in {"0", "false", "no", "off"}
+    return switched_on("HORIZON_AUTO_RESUME", env=env)
 
 
 def _new_work(steps, first):
@@ -58,7 +56,7 @@ def _new_work(steps, first):
         key = step["name"] + encode(step["input"])
         if index >= first and key not in seen:
             fresh += 1
-            edits += step["name"] in EDITS
+            edits += step["name"] in EDIT_TOOLS
         seen.add(key)
     return len(steps) - first, fresh, edits
 
@@ -96,7 +94,7 @@ class RunRecovery:
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
         if name == "run_verification" and "returncode" in result:
             return self._note_check(result, failed)
-        if name in EDITS and not failed:
+        if name in EDIT_TOOLS and not failed:
             self._edited = True
         self._failed_calls = self._failed_calls + 1 if failed else 0
         if self._failed_calls and self._failed_calls % FAILED_CALLS == 0:
