@@ -27,6 +27,9 @@ from .store import skill_gate_valid, skill_hash
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
 READ_FILE_CHARS = 8_000  # A longer file is returned in pages of whole lines.
+CHECK_OUTPUT_CHARS = 6_000  # A failed check is what the model works from, so it gets more room than other results.
+WEB_PAGE_TOOLS = frozenset({"web_fetch", "browser_open"})  # Their text gets as much room as a file page.
+PAGE_CHARS = 3_000  # A preview or a read_artifact page, counted as the JSON the model receives.
 
 
 SKILL_PAGE_SIZE = 6
@@ -204,6 +207,26 @@ def _confirmed_pass(result: Any) -> bool:
 
 
 _STREAM_CAP = 1_200
+_CHECK_STREAM_CAP = 2_400
+
+
+def _readable(result: dict[str, Any]) -> str:
+    """The text of a saved result. Previews and read_artifact share it, so an offset means the same in both."""
+    for key in ("content", "text"):
+        if isinstance(result.get(key), str) and result[key]:
+            return result[key]
+    stdout, stderr = (value if isinstance(value := result.get(key), str) else "" for key in ("stdout", "stderr"))
+    if stdout and stderr:
+        return f"{stdout}\n[stderr]\n{stderr}"
+    return stdout or stderr or encode(result)
+
+
+def _fitting(text: str, cap: int) -> int:
+    """How many of the first characters of ``text`` stay within ``cap`` characters once written as JSON."""
+    count = min(len(text), cap)
+    while count > 1 and (size := len(encode(text[:count])) - 2) > cap:
+        count = max(1, min(count - 1, count * cap // size))
+    return count
 
 
 def _clip(value: str, cap: int) -> str:
@@ -214,24 +237,29 @@ def _clip(value: str, cap: int) -> str:
 
 
 def _truncate_result(result: Any, name: str | None = None) -> Any:
-    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A file page is already bounded when it is read. A dict loses text from its large fields (stdout and
-    stderr each separately), never from its receipt fields such as step_id or verified_criteria."""
+    """Bound a tool result. File and web pages are already bounded when they are saved. A dict loses text from its
+    large fields (stdout and stderr each separately), never from its receipt fields such as step_id or
+    verified_criteria."""
+    limit, stream_cap = ((CHECK_OUTPUT_CHARS, _CHECK_STREAM_CAP) if name == "run_verification" else
+                         (MAX_TOOL_OUTPUT_CHARS, _STREAM_CAP))
     try:
         encoded = json.dumps(result, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         encoded = json.dumps({"result": str(result)}, ensure_ascii=False)
-    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS or name == "read_file":
+    if len(encoded) <= limit or name == "read_file" or name in WEB_PAGE_TOOLS:
         return json.loads(encoded)
     try:
         value = json.loads(encoded)
     except json.JSONDecodeError:
         value = None
     if isinstance(value, dict):
+        if name == "run_verification" and value.get("step_id"):
+            value["note"] = "The output is shortened. Call read_artifact with this step_id for all of it"
         for name in ("stdout", "stderr"):
             if isinstance(value.get(name), str):
-                value[name] = _clip(value[name], _STREAM_CAP)
+                value[name] = _clip(value[name], stream_cap)
         for cap in (1_000, 600, 300, 120):
-            if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+            if len(json.dumps(value, ensure_ascii=False)) <= limit:
                 return value
             for name, item in list(value.items()):
                 if name in _RECEIPT_FIELDS:
@@ -242,14 +270,14 @@ def _truncate_result(result: Any, name: str | None = None) -> Any:
                     text = json.dumps(item, ensure_ascii=False)
                     if len(text) > cap:
                         value[name] = _clip(text, cap)
-        if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+        if len(json.dumps(value, ensure_ascii=False)) <= limit:
             return value
         kept = {name: item for name, item in value.items() if name in _RECEIPT_FIELDS}
         rest = json.dumps({name: item for name, item in value.items() if name not in _RECEIPT_FIELDS},
                           ensure_ascii=False)
         return {**kept, "truncated": True,
-                "text": rest[:max(0, MAX_TOOL_OUTPUT_CHARS - len(json.dumps(kept, ensure_ascii=False)) - 64)]}
-    encoded = encoded[:MAX_TOOL_OUTPUT_CHARS - 32] + '...[truncated]'
+                "text": rest[:max(0, limit - len(json.dumps(kept, ensure_ascii=False)) - 64)]}
+    encoded = encoded[:limit - 32] + '...[truncated]'
     try:
         return json.loads(encoded)
     except json.JSONDecodeError:
@@ -405,7 +433,7 @@ class ToolDispatch:
 
     @staticmethod
     def _page(value, offset):
-        end = offset + 700
+        end = offset + _fitting(value[offset:offset + PAGE_CHARS], PAGE_CHARS)
         return {"text": value[offset:end], "next_offset": end if end < len(value) else None}
 
 
@@ -572,7 +600,7 @@ class ToolDispatch:
         elif name == "read_artifact":
             artifact = next((value for origin in self.ledger.task_lineage(run_id)
                              if (value := self.ledger.artifact(origin, args["step_id"], for_model=True)) is not None), None)
-            result = self._page(encode(artifact), args.get("offset", 0)) if artifact is not None else {
+            result = self._page(_readable(artifact), args.get("offset", 0)) if artifact is not None else {
                 "error": "No artifact exists in this run or its predecessors"}
         elif name == "run_verification" and verification_error:
             result = {"error": verification_error}
@@ -664,25 +692,27 @@ class ToolDispatch:
                 if refused:
                     result = {**result, "not_recorded": refused}
             return {**result, "step_id": step}
+        outcome = "unknown" if unknown_command_outcome else "failed" if failed else "succeeded"
         # Skills are already paged and permission-checked. Never create a generic artifact that
         # could be reopened after the underlying skill is revoked. The others bound their own results.
         if name == "read_file" and isinstance(result.get("content"), str) and (receipt := _file_page(result, source)):
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
-        elif name not in {"load_skill", "check_tests", HELPERS, READ} and len(encode(result)) > 1800:
+        elif (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ}
+              and len(encode(result)) > (READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
-                "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
-            preview = result.get("content") or result.get("text") or result.get("stdout") or result.get("stderr") or encode(result)
-            receipt.update(preview=preview[:1250], artifact=True)
-            if len(preview) > 1250:
-                receipt["note"] = (f"This is only the first 1250 of {len(preview)} characters. "
-                                   "Call read_artifact with this step_id for the rest")
-            self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
+                "url", "title", "next_start", "query", "truncated", "untrusted_web_content", "outcome_unknown"}}
+            whole = _readable(result)
+            shown = _fitting(whole, READ_FILE_CHARS if name in WEB_PAGE_TOOLS else PAGE_CHARS)
+            receipt.update(preview=whole[:shown], artifact=True)
+            if len(whole) > shown:
+                receipt["note"] = (f"This is only the first {shown} of {len(whole)} characters. "
+                                   f"Call read_artifact with this step_id and offset {shown} for the rest")
+            self.ledger.finish_step(step, outcome, receipt, artifact=result)
         else:
             receipt = result
-            self.ledger.finish_step(step, "unknown" if unknown_command_outcome else
-                                    "failed" if failed else "succeeded", result)
+            self.ledger.finish_step(step, outcome, result)
         return {**receipt, "step_id": step}
 
 
@@ -859,8 +889,8 @@ class ToolDispatch:
                 ["query", "scope"] if grant[1] == "user" else ["query"]))
         allow = getattr(profile, "tools_allow", None)
         if allow is not None:
-            # Keep the coding profile's existing receipt reader exception; request limits apply afterwards.
-            keep = set(allow) | ({"read_artifact"} if isinstance(toolbox, CodingTools) else set())
+            # A shortened result names read_artifact, so it always stays; request limits apply afterwards.
+            keep = set(allow) | {"read_artifact"}
             schemas = [item for item in schemas if item["function"]["name"] in keep]
         if "tools_allow" in config:
             keep = set(config["tools_allow"])

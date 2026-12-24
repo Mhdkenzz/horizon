@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
-import difflib
 import fcntl
 import hashlib
 import json
@@ -21,7 +20,7 @@ from pathlib import Path
 
 from . import testcheck
 from .codexpatch import apply_changes, is_codex_patch, parse_patch, patch_paths
-from .tools import MAX_FILE_BYTES, Toolbox, trusted_executable
+from .tools import MAX_FILE_BYTES, Toolbox, _run_edit, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
@@ -770,57 +769,7 @@ def _fault_workers(memory_mb):
     return max(1, min(FAULT_WORKERS, free // 2 // memory_mb))
 
 
-async def _run_edit(function, *args):
-    """Run a file edit in a worker thread. A thread cannot be cancelled, so the caller never returns before it ends.
-
-    Cancellation waits for the edit, however often it is repeated (Stop, then the run's time limit). The result
-    of an edit that finished is attached to the raised CancelledError, so the caller can still record it."""
-    task = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError as cancelled:
-        while not task.done():
-            try:
-                await asyncio.wait({task})
-            except asyncio.CancelledError:
-                continue
-        if not task.cancelled():
-            error = task.exception()
-            if error is None:
-                cancelled.finished_edit = task.result()
-            elif isinstance(error, (ValueError, OSError, subprocess.TimeoutExpired)):
-                cancelled.finished_edit = {"error": str(error)}
-        raise
-
-
 SYNTAX_CHECK_BYTES = 200_000
-
-
-def _excerpt_problem(path, content, excerpt, count):
-    """Say why an excerpt cannot be replaced, and show the text the model probably meant."""
-    if count:
-        lines, start = [], content.find(excerpt)
-        while start >= 0 and len(lines) < 8:
-            lines.append(str(content.count("\n", 0, start) + 1))
-            start = content.find(excerpt, start + 1)
-        return (f"This excerpt occurs {count} times in {path}, starting at lines {', '.join(lines)}. "
-                "Supply a longer exact excerpt that occurs once")
-    message = f"This excerpt is not in {path}. Supply an exact excerpt that occurs once"
-    rows, wanted = content.split("\n")[:5000], [row.strip() for row in excerpt.strip("\n").split("\n")]
-    stripped = [row.strip() for row in rows]
-    found = next((index for index in range(len(rows) - len(wanted) + 1)
-                  if stripped[index:index + len(wanted)] == wanted), None)
-    if found is None:
-        anchor = next((row for row in wanted if row), "")
-        close = difflib.get_close_matches(anchor[:300], [row[:300] for row in stripped if row], 1, 0.6)
-        if not close:
-            return message
-        found = max(0, next(index for index, row in enumerate(stripped) if row[:300] == close[0]) - wanted.index(anchor))
-        reason = "The closest text"
-    else:
-        reason = "Only the spacing differs. The text"
-    shown = "\n".join(rows[found:found + min(len(wanted), 20)])[:1200]
-    return f"{message}. {reason} in the file, from line {found + 1}, is:\n{shown}"
 
 
 class CodingTools(Toolbox):
@@ -837,11 +786,7 @@ class CodingTools(Toolbox):
         self.readonly_binds = tuple(readonly_binds)
 
     def schemas(self):
-        tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
-        tools.append(schema("replace_text", "Replace one exact, unique text excerpt in an existing file",
-                            {key: {"type": "string"} for key in ("path", "before", "after")}, ["path", "before", "after"]))
-        tools.append(schema("write_file", "Create a file, or replace a whole file with new content",
-                            {key: {"type": "string"} for key in ("path", "content")}, ["path", "content"]))
+        tools = super().schemas()
         tools.append(schema("apply_patch", "Edit, add or delete files in this task workspace with a unified git diff "
                             "or a '*** Begin Patch' patch",
                             {"patch": {"type": "string"}}, ["patch"]))
@@ -1096,52 +1041,6 @@ class CodingTools(Toolbox):
         if missed:
             result["next"] = CLOSE_GAPS
         return result
-
-    def _replace(self, path, before, after):
-        if self.workspace_guard:
-            self.workspace_guard()
-        target = self._path(path)
-        if target != self.workspace / path or not target.is_file():
-            raise ValueError("Edit path must point to a regular file")
-        if not isinstance(before, str) or not isinstance(after, str) or not before or before == after:
-            raise ValueError("Provide a nonempty existing excerpt and different replacement")
-        try:
-            original, identity = self._read_snapshot(target)
-            content = original.decode("utf-8")
-        except ValueError as exc:
-            if "byte limit" in str(exc):
-                raise ValueError("File exceeds the allowed size for targeted replacement") from None
-            raise
-
-        def normalize(value):
-            pieces, offsets = [], []
-            cursor = 0
-            while cursor < len(value):
-                offsets.append(cursor)
-                if value.startswith("\r\n", cursor):
-                    pieces.append("\n")
-                    cursor += 2
-                elif value[cursor] == "\r":
-                    pieces.append("\n")
-                    cursor += 1
-                else:
-                    pieces.append(value[cursor])
-                    cursor += 1
-            offsets.append(len(value))
-            return "".join(pieces), offsets
-
-        normalized, offsets = normalize(content)
-        match, _ = normalize(before)
-        if (count := normalized.count(match)) != 1:
-            raise ValueError(_excerpt_problem(path, normalized, match, count))
-        start = normalized.index(match)
-        raw_start, raw_end = offsets[start], offsets[start + len(match)]
-        ending = next((content[index:index + 2] if content.startswith("\r\n", index) else content[index]
-                       for index, char in enumerate(content) if char == "\r" or char == "\n"), "\n")
-        replacement, _ = normalize(after)
-        replacement = replacement.replace("\n", ending)
-        updated = content[:raw_start] + replacement + content[raw_end:]
-        return self._write_file(path, updated, expected=(original, identity))
 
     def _diff_paths(self, patch):
         """The files a Git diff touches, and the extra ``git apply`` options it needs."""

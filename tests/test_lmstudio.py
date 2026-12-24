@@ -433,7 +433,7 @@ async def test_first_runtime_turn_uses_detected_window_and_small_model_profile(t
     assert SMALL_MODEL_GUIDANCE in prompt and "Current request" in prompt
     assert "History marker 0. " + "u" * 1400 not in prompt
     tools = {item["function"]["name"] for item in body["tools"]}
-    assert {"read_file", "list_files"} <= tools <= set(SMALL_MODEL_TOOLS)
+    assert {"read_file", "list_files"} <= tools <= set(SMALL_MODEL_TOOLS) | {"read_artifact"}
     assert body["temperature"] == 0.2 and body["max_tokens"] == 1024
     assert not ({"keep_alive", "think", "options"} & body.keys())
 

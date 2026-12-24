@@ -536,10 +536,12 @@ class Provider:
                 window = profile.context_tokens or int(self._env.get("OPENAI_CONTEXT_TOKENS", "0"))
             except ValueError:
                 window = 0
+            # Room for a long answer or a whole small file, but at most a quarter of a known window.
+            default = min(4096, max(1024, window // 4)) if window > 0 else 4096
             try:
-                output = profile.output_tokens or int(self._env.get("OPENAI_MAX_TOKENS", "1024"))
+                output = profile.output_tokens or int(self._env.get("OPENAI_MAX_TOKENS") or default)
             except ValueError:
-                output = 1024
+                output = default
             output = max(1, min(output, 8192))  # As requests clamp it.
             settings["output_tokens"] = output
             if window > 0:

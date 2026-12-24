@@ -28,7 +28,7 @@ from .runtime_verification import CONFIRM_WITH
 from .textcalls import parse_text_tool_calls
 
 
-MAX_ASSISTANT_CHARS = 8_000
+MAX_ASSISTANT_CHARS = 60_000  # Longer than any output limit allows in ordinary text: only a runaway reply is cut.
 
 
 MAX_CALLS_PER_RESPONSE = 16

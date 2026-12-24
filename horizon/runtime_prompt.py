@@ -120,7 +120,8 @@ class PromptAssembly:
             return transcript, summary, _reference_context(history, budget, agent=agent, shared=shared)
 
         history, summary, references = await asyncio.to_thread(load)
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        today = datetime.datetime.now().astimezone()
+        messages = [{"role": "system", "content": f"{SYSTEM_PROMPT} Today is {today:%A, %B} {today.day}, {today.year}."}]
         if summary:
             messages.append({"role": "developer", "history_summary": summary})
         if references:
