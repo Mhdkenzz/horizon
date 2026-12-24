@@ -43,7 +43,8 @@ final class PocketVoice implements AutoCloseable {
     private static final int LATENT = 32;
     private static final int TEXT_WIDTH = 1024;
     private static final float FRAMES_PER_SECOND = 12.5f;
-    private static final float NOISE = (float) Math.sqrt(.5);
+    /** Square root of the sampling temperature. */
+    private static final float NOISE = (float) Math.sqrt(.7);
     private static final float END_THRESHOLD = -4f;
     private static final int MIN_FRAMES = 6;
     private static final int DECODER_CONTEXT = 250;
