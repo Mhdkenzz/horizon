@@ -12,7 +12,7 @@ from horizon.providers import ProviderAllowance
 from horizon.runtime_compression import _bound_protocol_messages
 
 from test_ade import ScriptedProvider, finish, text, use
-from test_leads import (Team, _quick, ended, eventually, guidance, open_lead, said, serve, starter, tell,  # noqa: F401
+from test_leads import (CLAUDE_LEAD, HERMES_LEAD, Team, _quick, add_program, ended, eventually, guidance, open_lead, said, serve, starter, tell,  # noqa: F401
                         words)
 
 
@@ -351,3 +351,137 @@ def test_the_briefing_gives_way_before_the_instructions():
     blocks = [item["content"] for item in sent if item["role"] == "developer"]
     assert "i" * 1_800 in blocks and not any("b" * 1_000 in item for item in blocks)
     assert not any("team" in item for item in sent)
+
+
+# Claude Code and Hermes
+
+def helper(client, name="Bert"):
+    """A finished Horizon agent to talk to."""
+    work(client, name)
+    standing(client, name, "done")
+
+
+class Mixed(Office):
+    """A lead that starts one thread, beside the office."""
+
+    def __init__(self, lead, *args, **scripts):
+        super().__init__(*args, **scripts)
+        self.lead = lead
+
+    async def complete(self, messages, tools=None):
+        if any(item["function"]["name"] == "start_thread" for item in tools or []):
+            await asyncio.sleep(0.01)
+            at = max(index for index, item in enumerate(messages) if item["role"] == "user")
+            return self.lead(said(messages), sum(item["role"] == "assistant" for item in messages[at:]), messages)
+        return await super().complete(messages, tools)
+
+
+def test_claude_code_talks_in_the_middle_of_its_work(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + """
+sent = tool("message_agent", to="Bert", message="Which port?", wait_for_answer=True)
+log(tools=tools, sent=sent, room=tool("read_team_chat"), wrong=tool("message_agent", to="Zoe", message="Hi"))
+reply("It is " + sent["new_messages"][0]["text"])
+""")
+    office = Mixed(starter(worker="claude-code"), lambda prompt: "port 80" if "Which port?" in prompt else "NOTHING", Bert=look)
+    with serve(tmp_path, office) as client:
+        helper(client)
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "done")["report"] == "It is port 80"
+        assert [item[:2] for item in said_in_room(client)] == [("Do the work", "Bert"), ("Bert", "Do the work")]
+    started, noted = calls()
+    guidance_given = started["argv"][started["argv"].index("--append-system-prompt") + 1]
+    assert '"name":"Bert"' in guidance_given.replace(": ", ":") and started["prompt"] == "Do it"
+    assert "mcp__horizon__message_agent" in started["argv"][started["argv"].index("--allowedTools") + 1]
+    assert noted["tools"] == [TELL, READ_ROOM] and "Bert" in noted["wrong"]["error"]
+    assert any(item["text"] == "port 80" for item in noted["room"]["messages"])
+
+
+def test_the_owner_reaches_claude_code_while_it_works(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + """
+found = []
+while not found:
+    time.sleep(0.05)
+    found = tool("read_team_chat").get("new_messages", [])
+reply(found[0]["from"] + ": " + found[0]["text"])
+""")
+    with serve(tmp_path, Mixed(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = standing(client, "Do the work", "working")["conversation_id"]
+        client.post("/api/team-chat/messages", json={"text": "Make it blue", "to": thread})
+        assert ended(client, lead, "done")["report"] == "the user: Make it blue"
+        time.sleep(0.2)
+        assert words(client, thread, "user") == ["Do it"]  # Read, so it is no turn of its own.
+
+
+def test_hermes_reads_what_came_before_its_run_ends(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "hermes", HERMES_LEAD + """
+if "port 80" in prompt: print("Done with port 80.")
+else: print("I ask Bert."); ask(("message_agent", {"to": "Bert", "message": "Which port?", "wait_for_answer": True}))
+""")
+    office = Mixed(starter(worker="hermes"), lambda prompt: "port 80" if "Which port?" in prompt else "NOTHING", Bert=look)
+    with serve(tmp_path, office) as client:
+        helper(client)
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "done")["report"] == "Done with port 80."
+    assert len(calls()) == 2
+
+
+def test_a_plain_note_costs_hermes_no_further_run(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "hermes", HERMES_LEAD + """
+print("All done."); ask(("message_agent", {"to": "everyone", "message": "I changed the colours"}))
+""")
+    with serve(tmp_path, Mixed(starter(worker="hermes"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "done")["report"] == "All done."
+        assert said_in_room(client) == [("Do the work", None, "I changed the colours")]
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("worker", ["claude-code", "hermes"])
+def test_an_idle_program_answers_apart_from_its_session(tmp_path, monkeypatch, worker):
+    script = {"claude-code": CLAUDE_LEAD.split("spec =")[0] + """
+if "You are not working at the moment" in " ".join(sys.argv): say(type="result", is_error=False, result="Blue" if "Claude painted" in prompt else "?")
+else: say(type="result", is_error=False, result="Claude painted it.")
+""", "hermes": HERMES_LEAD + """
+if "You are not working at the moment" in prompt: print("Blue" if "Claude painted" in prompt else "?")
+else: print("Claude painted it.")
+"""}[worker]
+    calls = add_program(monkeypatch, tmp_path, "claude" if worker == "claude-code" else "hermes", script)
+    with serve(tmp_path, Mixed(starter(worker=worker), Bert=look)) as client:
+        helper(client)
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")
+        room = client.app.state.runtime.room
+        room.say(room.find("Bert")["conversation_id"], "Do the work", "Which colour?")
+        eventually(lambda: ("Do the work", "Bert", "Blue") in said_in_room(client))
+        assert room.messages()[-1]["web"] == 1  # Outside a repository it can read the web.
+        assert ended(client, lead, "done")["report"] == thread["report"] == "Claude painted it."
+        assert len(client.app.state.store.runs(thread["conversation_id"])) == 1
+    first, second = calls()
+    assert "--resume" not in second["argv"]
+    if worker == "hermes":
+        assert second["argv"][second["argv"].index("-t") + 1] == "todo"
+    else:
+        assert second["argv"][second["argv"].index("--tools") + 1] == "" and "--mcp-config" not in second["argv"]
+
+
+def test_a_program_at_its_limit_answers_after_the_reset(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD.split("import subprocess")[0] + """
+if "You are not working at the moment" in " ".join(sys.argv): say(type="result", is_error=True, result="usage limit reached")
+else: say(type="result", is_error=False, result="Painted.")
+""")
+    with serve(tmp_path, Mixed(starter(worker="claude-code"), Bert=look)) as client:
+        helper(client)
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "done")
+        room = client.app.state.runtime.room
+        room.say(room.find("Bert")["conversation_id"], "Do the work", "Which colour?")
+        held = eventually(lambda: next((item for item in room.messages() if item["waiting"] and item["hold_until"] > time.time() + 600), None))
+        eventually(lambda: client.app.state.runtime.leads.held_until("claude-code"))
+        assert held["text"] == "Which colour?" and not any(item["status"] == "refused" for item in room.messages())

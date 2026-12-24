@@ -56,6 +56,8 @@ CREATE INDEX IF NOT EXISTS team_messages_waiting ON team_messages(target) WHERE 
 
 OWNER = "You"
 EVERYONE = "everyone"
+THE_USER = "the user"  # How the owner is called towards agents.
+RESERVED = (OWNER.casefold(), EVERYONE, THE_USER)
 ACTIVE = ("working", "queued")
 QUIET_TOOLS = ("load_skill", "tool_status", "read_artifact", READ_ROOM)  # A chat that uses only these does no work.
 MAX_MESSAGE_CHARS = 4_000
@@ -121,7 +123,7 @@ class TeamChat:
         base, number = _name(title), 1
         while True:
             name = base if number == 1 else f"{base} {number}"
-            if name.casefold() not in (OWNER.casefold(), EVERYONE) and not conn.execute(
+            if name.casefold() not in RESERVED and not conn.execute(
                     "SELECT 1 FROM team_agents WHERE name=?", (name,)).fetchone():
                 break
             number += 1

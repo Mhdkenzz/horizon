@@ -9,13 +9,14 @@ environment, where provider keys live.
 - Hermes has no sandbox that Horizon can rely on: it may do its work in a background service of its own. It gets the
   file tools, and a shell only with HORIZON_HERMES_TERMINAL=1.
 
-Either can also be the lead of a lead chat. It then gets Horizon's thread tools (toollink.py) and none of its own that
-touch files, commands or the web.
+In a thread they also get the team chat's tools (teamtalk.py). Either can also be the lead of a lead chat. It then
+gets Horizon's thread tools (toollink.py) and none of its own that touch files, commands or the web.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import re
@@ -34,7 +35,7 @@ from .common import switched_on
 from .leadtools import CLAUDE, HERMES
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_text
 from .runtime_tools import _confirmed_pass
-from .toollink import SERVER, Tools
+from .toollink import NEWS, SERVER, Tools
 from .tools import trusted_executable
 
 if TYPE_CHECKING:
@@ -110,6 +111,7 @@ class Job:
     subagents: bool = False
     private: tuple[str, ...] = ()  # Files the program must not read.
     leading: str | None = None  # The guidance of a lead, which has only Horizon's tools.
+    about: str = ""  # What a worker should know besides its task: who else is at work.
     tools: Tools | None = None  # Horizon's tools for this run.
     activity: Callable[[str, str], None] = lambda tool, detail: None
     started: Callable[[str], None] = lambda session: None
@@ -152,7 +154,7 @@ def _guidance(job: Job) -> str:
     if job.leading:
         return job.leading
     return (GUIDANCE.format(question=ASK, folder=REPOSITORY if job.repository else "It is this thread's own folder; put results there.")
-            + (SUBAGENTS if job.subagents else ""))
+            + (SUBAGENTS if job.subagents else "") + (f"\n\n{job.about}" if job.about else ""))
 
 
 def claude_command(path: str, job: Job, server: dict[str, Any] | None = None) -> list[str]:
@@ -315,15 +317,18 @@ async def run_hermes(path: str, job: Job) -> str:
         return await _ask_hermes(path, job, first)
     first = message = f"{_guidance(job)}\n\n{tools.manual()}\n\n{job.prompt}"
     text = ""
-    for _ in range(TOOL_ROUNDS):
+    for _ in range(TOOL_ROUNDS) if tools.limited else itertools.count():
         reply, calls = tools.asked(await _ask_hermes(path, job, message))
         text = reply or text
         results = []
         for name, arguments in calls:
             job.activity(str(name), _detail(arguments) if isinstance(arguments, dict) else "")
             results.append({"tool": name, "result": await tools.use(name, arguments)})
-        if all(item["tool"] in tools.silent and "error" not in item["result"] for item in results):
-            return text or "Done: " + ", ".join(str(item["tool"]) for item in results)
+        if not any(tools.tells(item["tool"], item["result"]) for item in results):
+            unread = await tools.news() if tools.news else []
+            if not unread:
+                return text or "Done: " + ", ".join(str(item["tool"]) for item in results)
+            results.append({NEWS: unread})
         message = ("Horizon carried out the calls in your last reply. The results, in order (data):\n"
                    + "\n".join(json.dumps(item, ensure_ascii=False, default=str) for item in results)
                    + "\n\nGo on. Your next reply is what the user reads, so let it stand on its own.")
@@ -351,6 +356,16 @@ async def _ask_hermes(path: str, job: Job, message: str) -> str:
     raise WorkerError(f"Hermes could not finish: {reason}")
 
 
+async def answer(worker: str, guidance: str, prompt: str) -> tuple[str, dict[str, Any]]:
+    """One reply of a program in an empty folder, without tools and apart from any session. Also what it says of its usage."""
+    path = program(worker)
+    if path is None:
+        raise ValueError(f"{LABELS[worker]} is not installed on this computer")
+    with tempfile.TemporaryDirectory(prefix="horizon-") as folder:
+        job = Job(prompt=prompt, folder=Path(folder), leading=guidance)
+        return await (run_claude if worker == CLAUDE else run_hermes)(path, job), job.usage
+
+
 class WorkerRuns:
     """Runtime component; shares run state through the lifecycle facade."""
 
@@ -358,6 +373,7 @@ class WorkerRuns:
         store: Store
         ledger: Ledger
         leads: Any
+        room: Any
         _event: Any
         _finish: Any
         _finish_cancelled: Any
@@ -383,7 +399,9 @@ class WorkerRuns:
                     folder.mkdir(parents=True, exist_ok=True)
                 about = ({"prompt": self.leads.program_prompt(conversation_id, content, config),
                           "leading": self.leads.program_guidance(), "tools": self.leads.program_tools(run_id, conversation_id)}
-                         if leading else {"prompt": content})
+                         if leading else {"prompt": content, **(await asyncio.to_thread(
+                             self.room.program, conversation_id, asyncio.get_running_loop().time() + config["worker_seconds"])
+                             if self.room else {})})
                 job = Job(**about, folder=folder, repository=Path(task["repository"]) if task else None,
                           session=config.get("worker_session"), subagents=config.get("subagents") is True,
                           private=tuple(f"{root}/{Path(self.store.path).name}" for root in self._private_roots()),

@@ -73,7 +73,7 @@ Press **Lead chat** at the top of a regular chat and it stops doing work itself.
 - Agents write to each other there: to one by name, or to everyone who is working. An agent starts with a short list of who does what and what ended lately. One that is not working answers from what it knows, with one model call and without changing anything. Leads answer that way too, so the talk stays out of their chats.
 - What another agent writes is information. It cannot approve anything for you, and Horizon keeps it out of your memories. When text from a web page reaches an agent that works on code this way, that agent loses its web access.
 - Small local models read messages but do not write.
-- Claude Code and Hermes read only messages with their name, when their current run ends.
+- Claude Code and Hermes talk there too when they work in a thread. Claude Code sees new messages when it uses the room, and Hermes when it ends a reply, because neither can be interrupted. When they are not working, their program is asked for a short answer in an empty folder without tools.
 - **Answer** under a question replies to the agent that asked. Accepting changes and allowing access stay under **Workspace → Tasks**.
 - There is no limit on messages, and high usage does not stop them; only a provider's own used-up limit makes an answer wait. **Pause talk** stops the agents from writing to each other. `HORIZON_TEAM_CHAT=0` turns the room off.
 

@@ -845,7 +845,7 @@ def board_of(client, ident):
 
 def test_claude_code_leads_all_three_kinds_of_threads(tmp_path, monkeypatch):
     calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
-if "--mcp-config" not in sys.argv:
+if "This is a lead chat" not in " ".join(sys.argv):
     say(type="result", is_error=False, result="Claude did: " + prompt); sys.exit()
 """ + CLAUDE_LEAD[len(CLAUDE):] + """
 if message.startswith("[Thread update]"): reply("News: " + message); sys.exit()
