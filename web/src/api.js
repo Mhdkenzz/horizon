@@ -110,7 +110,7 @@ export const api = {
     return request(`/goals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });
   },
   leads() { return request("/leads", { cache: "no-store" }); },
-  setLead(id, enabled) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled }) }); },
+  setLead(id, enabled, leader) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled, ...(leader ? { leader } : {}) }) }); },
   startThread(id, payload) { return request(`/conversations/${encodeURIComponent(id)}/threads`, { method: "POST", body: JSON.stringify(payload) }); },
   changeThread(id, action, payload = {}) {
     return request(`/threads/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });

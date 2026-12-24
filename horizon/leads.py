@@ -5,6 +5,9 @@ done by Horizon, Claude Code or Hermes. It sees what the lead sends it and nothi
 back, so the lead's context stays small. When a thread ends or needs something, the lead gets a turn to say so and
 to start what follows.
 
+The lead itself is Horizon with the chat's model, or Claude Code or Hermes, which then have the same four tools and
+nothing else to work with (toollink.py). They keep their own session of the chat, so a turn sends them only what is new.
+
 The supervisor, a background worker of the server, starts waiting threads, notices how they ended and gives the
 lead its turns. Everything is saved, so threads outlive the browser tab and a restart. How many threads work at once,
 how long a run may take, how many runs Claude Code and Hermes get per day and how often a lead may go on without the
@@ -31,13 +34,14 @@ from .autonomy import QUESTION_CHARS, asking
 from .coding import schema
 from .errors import RunBusyError
 from .goals import CHAT_BUDGETS, max_usage
-from .leadtools import LEAD_TOOLS, MESSAGE, READ, START, STOP
+from .leadtools import CLAUDE, HERMES, LEAD_TOOLS, MESSAGE, READ, START, STOP
 from .ledger import encode
 from .memory import UNTRUSTED_TOOLS
 from .providers import ProviderError
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
-from .workers import ASK, CLAUDE, HERMES, LABELS, QUESTION, ExternalWorker, describe as describe_worker
+from .toollink import Tools
+from .workers import ASK, LABELS, QUESTION, ExternalWorker, describe as describe_worker
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +50,7 @@ CREATE TABLE IF NOT EXISTS lead_chats (
     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
     enabled INTEGER NOT NULL DEFAULT 1,
     turns INTEGER NOT NULL DEFAULT 0, starts INTEGER NOT NULL DEFAULT 0  -- Since the owner last wrote.
+    {leader}
 );
 CREATE TABLE IF NOT EXISTS lead_threads (
     id TEXT PRIMARY KEY, lead_id TEXT NOT NULL REFERENCES lead_chats(conversation_id) ON DELETE CASCADE,
@@ -57,6 +62,10 @@ CREATE TABLE IF NOT EXISTS lead_threads (
 );
 CREATE TABLE IF NOT EXISTS lead_workers (worker TEXT PRIMARY KEY, hold_until REAL NOT NULL DEFAULT 0, usage TEXT);
 """
+
+# Who leads, the session an outside program keeps of the chat, and a message it could not finish answering in which run.
+LEADER = {"leader": "TEXT NOT NULL DEFAULT 'horizon'", "session": "TEXT", "again": "TEXT", "again_run": "TEXT"}
+SCHEMA = SCHEMA.replace("{leader}", "".join(f", {name} {kind}" for name, kind in LEADER.items()))
 
 HORIZON = "horizon"
 WORKERS = (HORIZON, CLAUDE, HERMES)
@@ -74,10 +83,13 @@ FULL_REPORT_CHARS = 12_000  # What read_thread gives.
 REPORT_CHARS = 1_200  # Of each report, in every lead turn. read_thread gives the rest.
 HELPER_BUDGETS = {"tool_calls": 60, "model_turns": 80, "seconds": 1_500}
 LEAD_BUDGETS = {"tool_calls": 12, "model_turns": 14, "seconds": 600}
+LEAD_PROGRAM_SECONDS = 900  # Of one turn of Claude Code or Hermes as the lead. They start more slowly.
+HISTORY_MESSAGES, HISTORY_CHARS = 12, 1_500  # Of the chat so far, for a program that has no session of it yet.
 POLL_SECONDS = 2.0
 USAGE_SECONDS = 60
 CONTINUE = ("Horizon restarted while you were working on this. Look at what is already there, then finish the task you were "
             "given. Do not start over.")
+AGAIN = "Your last turn was cut short. Look at the threads, then finish answering this: "
 TASK_AGAIN = "\n\nThe task you were given:\n"
 
 LEAD_GUIDANCE = (
@@ -98,6 +110,9 @@ LEAD_GUIDANCE = (
     "- Changes in a repository wait until the user accepts them on the board. You cannot accept them.\n"
     "- A message that starts with [Thread update] is written by Horizon when threads end, not by the user. Report the news, and "
     "start a next step only when what the user asked for still needs it.")
+PROGRAM_GUIDANCE = (
+    "\n- You run inside Horizon, which shows your replies to the user in its own chat. The only way to get work done is to "
+    "start threads with Horizon's tools. A thread can be Horizon, Claude Code or Hermes, whichever fits or the user asks for.")
 THREAD_GUIDANCE = (
     "You are a worker thread. The task was written by a lead agent that coordinates several threads for the user, who is "
     "away. Do the whole task now and decide details yourself. End with a short report that stands on its own: what you did, "
@@ -141,6 +156,10 @@ class Leads:
         self.wake = lambda: None  # The supervisor's, once it runs.
         with store._connection() as conn:
             conn.executescript(SCHEMA)
+            known = {row["name"] for row in conn.execute("PRAGMA table_info(lead_chats)")}
+            for name, kind in LEADER.items():
+                if name not in known:
+                    conn.execute(f"ALTER TABLE lead_chats ADD COLUMN {name} {kind}")
 
     # Saved state
 
@@ -175,11 +194,15 @@ class Leads:
         return bool(self._write(f"UPDATE lead_threads SET {names} WHERE id=?{where}",
                                 (*changes.values(), thread_id, *(only or ()))))
 
-    def switch(self, conversation_id: str, on: bool) -> None:
-        """Turn a chat into a lead chat, or back. Its threads keep working either way."""
+    def switch(self, conversation_id: str, on: bool, leader: str | None = None) -> None:
+        """Turn a chat into a lead chat, or back, and choose who leads. Its threads keep working either way."""
+        latest = self.store.latest_run(conversation_id)
+        if leader is not None and leader not in self._available():
+            raise ValueError(f"{NAMES.get(leader, 'This lead')} is not available on this computer")
+        if latest and latest["status"] == "running" and self.lead(conversation_id):
+            raise ValueError("The lead is answering; wait for it or stop it first")
         if on:
             conversation = self.store.get_conversation(conversation_id)
-            latest = self.store.latest_run(conversation_id)
             goals = self.runtime.goals
             if conversation.get("agents") or conversation["mode"] != "chat" or (
                     latest and (self.runtime.ledger.inputs(latest["id"]) or {}).get("task_id")):
@@ -189,11 +212,14 @@ class Leads:
             if goals is not None and goals.open_in(conversation_id):
                 raise ValueError("This chat works on a goal; finish or stop it first")
             self.store.set_conversation_title_if_default(conversation_id, "Lead chat")
-        self._write("INSERT INTO lead_chats(conversation_id,enabled) VALUES (?,?) ON CONFLICT(conversation_id) "
-                    "DO UPDATE SET enabled=excluded.enabled", (conversation_id, int(on)))
+        # A program's session misses what is said while another leads, so it starts a new one.
+        self._write("INSERT INTO lead_chats(conversation_id,enabled,leader) VALUES (?,?,coalesce(?,'horizon')) "
+                    "ON CONFLICT(conversation_id) DO UPDATE SET enabled=excluded.enabled,leader=coalesce(?,leader),"
+                    "session=NULL,again=NULL", (conversation_id, int(on), leader, leader))
 
     def note_session(self, conversation_id: str, session: str) -> None:
-        self._write("UPDATE lead_threads SET session=? WHERE conversation_id=?", (session[:200], conversation_id))
+        for table in ("lead_threads", "lead_chats"):
+            self._write(f"UPDATE {table} SET session=? WHERE conversation_id=?", (session[:200], conversation_id))
 
     def note_usage(self, worker: str, usage: dict[str, Any]) -> None:
         self._write("INSERT INTO lead_workers(worker,usage) VALUES (?,?) ON CONFLICT(worker) DO UPDATE SET usage=excluded.usage",
@@ -208,11 +234,11 @@ class Leads:
         return rows[0]["hold_until"] if rows and rows[0]["hold_until"] > time.time() else 0
 
     def runs_today(self, worker: str) -> int:
-        """Runs of an outside program in the last 24 hours."""
+        """Runs of an outside program in threads in the last 24 hours. A lead's own turns have their own limit."""
         since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).isoformat(
             timespec="milliseconds").replace("+00:00", "Z")
-        return self._rows("SELECT count(*) AS n FROM runs r JOIN run_inputs i ON i.run_id=r.id WHERE i.provider=? "
-                          "AND r.created_at>=?", (worker, since))[0]["n"]
+        return self._rows("SELECT count(*) AS n FROM runs r JOIN run_inputs i ON i.run_id=r.id "
+                          "JOIN lead_threads t ON t.conversation_id=r.conversation_id WHERE i.provider=? AND r.created_at>=?", (worker, since))[0]["n"]
 
     # Threads
 
@@ -325,21 +351,80 @@ class Leads:
 
     def lead_config(self, conversation_id: str, *, owner: bool) -> dict[str, Any]:
         """The settings of a lead's run. Its news counts as told, because this run sees it."""
-        threads = self.threads(conversation_id)
+        threads, lead = self.threads(conversation_id), self.lead(conversation_id)
+        outside = lead["leader"] != HORIZON
+        known = ("note", "question") if lead["session"] else ("note", "question", "report")  # Its session has the old reports.
         lines = [encode({
             "thread": item["number"], "title": item["title"], "worker": item["worker"], "status": self._status(item),
             **({"new": True} if not item["told"] else {}), **({"repository": item["repository"]} if item["repository"] else {}),
-            **{key: item[key][:REPORT_CHARS] for key in ("note", "question", "report") if item[key]}})
+            **{key: item[key][:REPORT_CHARS] for key in (known if item["told"] else ("note", "question", "report")) if item[key]}})
             for item in threads[:SHOWN_THREADS]]
         board = "\n".join(lines) or "None yet."
         if len(threads) > SHOWN_THREADS:
             board += f"\n{len(threads) - SHOWN_THREADS} older threads are not shown."
         if owner:
             self._write("UPDATE lead_chats SET turns=0,starts=0 WHERE conversation_id=?", (conversation_id,))
-        self.mark_told([item["id"] for item in threads if not item["told"]])  # Not one that ended just now.
+        news = [item["id"] for item in threads if not item["told"]]
+        self.mark_told(news)  # Not one that ended just now.
+        self._write("UPDATE lead_chats SET again=NULL WHERE conversation_id=?", (conversation_id,))
+        if outside:
+            return {"lead": True, "automatic": not owner, "worker_seconds": LEAD_PROGRAM_SECONDS, "news": news, "board": board,
+                    "worker_folder": str(Path(self.runtime.toolbox.workspace) / "threads" / f"lead-{conversation_id[:8]}"),
+                    **({"worker_session": lead["session"]} if lead["session"] else {})}
         return {"lead": True, "tools_allow": list(LEAD_TOOLS), "allow_web": False, "allow_writes": False,
                 "automatic": not owner, "budgets": dict(LEAD_BUDGETS),
                 "thread_context": f"{LEAD_GUIDANCE}\n\nThreads (data, newest news first):\n{board}"}
+
+    def turn(self, lead: dict[str, Any], text: str, *, owner: bool, **request) -> dict[str, Any]:
+        """Give the lead a message to answer."""
+        ident, leader = lead["conversation_id"], lead["leader"]
+        if leader == HORIZON:
+            choice = self.runtime.ledger.conversation_model(ident)
+        elif leader in self._available():
+            choice = {"provider": leader, "model": ExternalWorker(leader).model}
+        else:
+            raise ValueError(f"{NAMES[leader]} is not available on this computer. Choose another lead")
+        news = self.untold(ident)
+        try:
+            return self.runtime.start(ident, text, model=choice.get("model"), provider_id=choice.get("provider"),
+                                      config=self.lead_config(ident, owner=owner), **request)
+        except Exception:  # No turn saw the news, so the lead still has to hear it.
+            self.mark_told(news, False)
+            raise
+
+    def put_back(self, run_id: str) -> None:
+        """Let an outside lead answer again what a run could not finish. Each run is put back once."""
+        run, inputs = self.store.get_run(run_id), self.runtime.ledger.inputs(run_id)
+        if self._write("UPDATE lead_chats SET again=?,again_run=? WHERE conversation_id=? AND again_run IS NOT ?",
+                       (inputs["goal"], run_id, run["conversation_id"], run_id)):
+            self.mark_told(inputs["config"].get("news", []), False)
+
+    def program_guidance(self) -> str:
+        return LEAD_GUIDANCE + PROGRAM_GUIDANCE
+
+    def program_prompt(self, conversation_id: str, content: str, config: dict[str, Any]) -> str:
+        """What an outside lead is sent: the threads and the message, and the chat so far when it has no session of it."""
+        parts = []
+        if not config.get("worker_session"):
+            earlier = [item for item in self.store.messages(conversation_id) if item["role"] in ("user", "assistant")]
+            if earlier and earlier[-1]["role"] == "user":
+                earlier.pop()  # The message it is about to get.
+            lines = [encode({"from": item["role"], "text": item["content"][:HISTORY_CHARS]}) for item in earlier[-HISTORY_MESSAGES:]]
+            if lines:
+                parts.append("The chat so far (data):\n" + "\n".join(lines))
+        return "\n\n".join([*parts, f"Threads (data, newest news first):\n{config['board']}", f"The message to answer:\n{content}"])
+
+    def program_tools(self, run_id: str, conversation_id: str) -> Tools:
+        """The lead's tools for one run of an outside program."""
+        left = LEAD_BUDGETS["tool_calls"]
+
+        async def call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal left
+            if left <= 0:
+                return {"error": "No more tool calls in this turn. Tell the user where things stand"}
+            left -= 1
+            return await asyncio.to_thread(self.call, name, run_id, conversation_id, args)
+        return Tools(self.schemas(run_id), call, silent=frozenset({START, MESSAGE, STOP}))
 
     def untold(self, lead_id: str) -> list[str]:
         """The threads with news that the lead has not seen."""
@@ -387,9 +472,14 @@ class Leads:
             if name == MESSAGE:
                 thread = self.send(thread, args["message"])
             else:
-                run, inputs = self.store.get_run(run_id), self.runtime.ledger.inputs(run_id)
+                model = {"provider": self.runtime.ledger.inputs(run_id)["provider"], "model": self.store.get_run(run_id)["model"]}
+                if lead["leader"] != HORIZON:  # It has no model of Horizon's, so its Horizon threads use the chat's.
+                    model = self.runtime.ledger.conversation_model(conversation_id)
+                    if args["worker"] == HORIZON and not model:
+                        return {"error": "Horizon has no model for its threads. The user has to choose one in the model menu"}
+                    model = model or {"provider": args["worker"], "model": "default"}
                 thread = self.create(conversation_id, args["task"], title=args["title"], worker=args["worker"],
-                                     provider=inputs["provider"], model=run["model"], repository=args.get("repository"),
+                                     **model, repository=args.get("repository"),
                                      subagents=args.get("subagents") is True)
         except (ValueError, OSError, RuntimeError) as exc:
             return {"error": _safe_error(exc)}
@@ -430,6 +520,7 @@ class Leads:
 
     def board(self) -> list[dict[str, Any]]:
         return [{"conversation_id": lead["conversation_id"], "enabled": bool(lead["enabled"]),
+                 "leader": lead["leader"], "leader_label": NAMES[lead["leader"]],
                  "threads": [self.describe(item) for item in self.threads(lead["conversation_id"])]}
                 for lead in self._rows("SELECT * FROM lead_chats")]
 
@@ -477,8 +568,23 @@ class Supervisor:
                 if (latest and latest["status"] == "running" and latest["id"] in self.runtime.tasks
                         and not self._resumes_itself(thread)):
                     self._again(thread, latest)
+            for lead in self._programs_leading():
+                latest = self.store.latest_run(lead["conversation_id"])
+                if latest and latest["status"] == "running" and latest["id"] in self.runtime.tasks:
+                    self.leads.put_back(latest["id"])
         except Exception as exc:
             log.warning("Could not put threads away (%s)", type(exc).__name__)
+
+    def _programs_leading(self) -> list[dict[str, Any]]:
+        return self.leads._rows("SELECT * FROM lead_chats WHERE enabled=1 AND leader!=?", (HORIZON,))
+
+    def _recover_leads(self) -> None:
+        """The runtime continues a Horizon lead that a crash cut off. An outside program gets its message again."""
+        for lead in self._programs_leading():
+            latest = self.store.latest_run(lead["conversation_id"])
+            if latest and latest["status"] == "interrupted" and "worker_seconds" in (
+                    self.runtime.ledger.inputs(latest["id"]) or {}).get("config", {}):
+                self.leads.put_back(latest["id"])
 
     async def advance(self) -> None:
         # Work can also go on without the lead: a goal's question answered on the goal, or a run resumed by hand.
@@ -491,9 +597,10 @@ class Supervisor:
         for thread in await asyncio.to_thread(
                 self.leads._rows, "SELECT * FROM lead_threads WHERE status='queued' ORDER BY updated_at,rowid"):
             await self._start(thread)
+        await asyncio.to_thread(self._recover_leads)
         for lead in await asyncio.to_thread(
-                self.leads._rows, "SELECT * FROM lead_chats l WHERE enabled=1 AND EXISTS (SELECT 1 FROM lead_threads t "
-                "WHERE t.lead_id=l.conversation_id AND t.told=0)"):
+                self.leads._rows, "SELECT * FROM lead_chats l WHERE enabled=1 AND (again IS NOT NULL OR EXISTS (SELECT 1 FROM "
+                "lead_threads t WHERE t.lead_id=l.conversation_id AND t.told=0))"):
             self._tell(lead)
 
     # Starting
@@ -617,28 +724,30 @@ class Supervisor:
             return True
 
     def _tell(self, lead) -> None:
-        """Give a lead a turn about the threads that ended, unless it is in one already."""
+        """Give a lead a turn about the threads that ended, or about what it could not finish, unless it is in one."""
         ident = lead["conversation_id"]
         latest = self.store.latest_run(ident)
-        if latest and latest["status"] == "running":
+        if latest and latest["status"] == "running" or self.leads.held_until(lead["leader"]):
             return
         news = [item for item in self.leads.threads(ident) if not item["told"]]
         words = {"needs_you": "needs an answer", "review": "is done and its changes wait for review", "done": "is done",
                  "failed": "is not finished", "stopped": "was stopped"}
         content = "; ".join(f"{item['number']}. {item['title']} {words.get(item['status'], item['status'])}" for item in news)
+        if lead["again"]:
+            content = "; ".join(filter(None, (content, AGAIN + lead["again"].split(AGAIN)[-1].removeprefix(UPDATE_PREFIX))))
         if lead["turns"] >= MAX_LEAD_TURNS:
             self.leads._write("UPDATE lead_threads SET told=1 WHERE lead_id=?", (ident,))
+            self.leads._write("UPDATE lead_chats SET again=NULL WHERE conversation_id=?", (ident,))
             self.store.add_message(ident, "assistant", f"{content}.\n\nI have gone on {MAX_LEAD_TURNS} times without you, so I "
                                                        "wait here until you write.")
             return
-        choice = self.runtime.ledger.conversation_model(ident)
         try:
-            self.runtime.start(ident, UPDATE_PREFIX + content, model=choice.get("model"), provider_id=choice.get("provider"),
-                               config=self.leads.lead_config(ident, owner=False))
+            self.leads.turn(lead, UPDATE_PREFIX + content, owner=False)
         except RunBusyError:  # The owner wrote just now, and that turn may not have seen the news.
-            self.leads.mark_told([item["id"] for item in news], False)
             return
         except (ValueError, RuntimeError) as exc:  # Archived, or its model is gone. The board still shows the news.
+            self.leads.mark_told([item["id"] for item in news])
+            self.leads._write("UPDATE lead_chats SET again=NULL WHERE conversation_id=?", (ident,))
             log.warning("A lead chat could not take its turn: %s", _safe_error(exc))
             return
         self.leads._write("UPDATE lead_chats SET turns=turns+1 WHERE conversation_id=?", (ident,))
@@ -663,12 +772,13 @@ def install(app, leads: Leads, guard, body, valid_id, choose_model) -> None:
     async def switch_lead(conversation_id: str, request: Request):
         guard(request)
         ident, data = valid_id(conversation_id), await body(request)
-        if data.keys() != {"enabled"} or type(data["enabled"]) is not bool:
-            raise HTTPException(422, "Send enabled as true or false")
+        if (not {"enabled"} <= data.keys() <= {"enabled", "leader"} or type(data["enabled"]) is not bool
+                or not isinstance(data.get("leader", ""), str)):
+            raise HTTPException(422, "Send enabled as true or false, and leader as the name of who leads")
         if store.get_conversation(ident) is None:
             raise HTTPException(404, "Conversation not found")
         try:
-            leads.switch(ident, data["enabled"])
+            leads.switch(ident, data["enabled"], data.get("leader"))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         return {"conversation": store.get_conversation(ident), "lead": data["enabled"]}

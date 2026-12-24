@@ -9,6 +9,7 @@ import uuid
 from contextlib import nullcontext
 
 from .errors import RunBusyError
+from .leadtools import CLAUDE, HERMES
 from .coding import worktree_digest
 from .run_policy import RunPolicy
 from .store import Store, _now
@@ -445,8 +446,8 @@ class Ledger:
             if choice is None:
                 choice = conn.execute(
                     "SELECT i.provider,r.model FROM runs r JOIN run_inputs i ON i.run_id=r.id "
-                    "WHERE r.conversation_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
-                    (conversation_id,)).fetchone()
+                    "WHERE r.conversation_id=? AND i.provider NOT IN (?,?) ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
+                    (conversation_id, CLAUDE, HERMES)).fetchone()  # Those two are programs, not models.
         return dict(choice) if choice else {}
 
     def set_conversation_model(self, conversation_id, choice):
