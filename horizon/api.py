@@ -617,9 +617,26 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 raise HTTPException(409, "A run is already active for this conversation") from None
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from None
-        leading = bool(leads and leads.lead(conversation_id))
+        lead = leads.lead(conversation_id) if leads else None
+        leading = lead is not None
         if leading:
             mode = "chat"
+        if leading and lead["leader"] != lead_work.HORIZON:
+            try:
+                # The page's model is not the lead's here. It is what the lead's Horizon threads use.
+                ledger.set_conversation_model(conversation_id, await choose_model(conversation_id, provider_id, model))
+            except (HTTPException, ProviderError, ValueError):
+                pass  # Horizon has no usable model. The lead can still start the outside programs' threads.
+            try:
+                run = leads.turn(lead, content, leads.lead_turn(conversation_id, owner=True), **({
+                    "request_id": request_id, "request_fingerprint": request_fingerprint, "expected_run_id": expected_run_id}
+                    if request_id else {}))
+            except RunBusyError:
+                raise HTTPException(409, "A run is already active for this conversation") from None
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from None
+            store.set_conversation_title_if_default(conversation_id, content.strip().splitlines()[0][:80])
+            return {"run": run}
         turn = None
         try:
             if getattr(runtime, "ledger", None):
