@@ -46,14 +46,28 @@ final class OpenRouterClient {
     }
 
     static ArcHarness.Planner planner(String apiKey, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
-                                      Set<ArcHarness.Tool> available, String memory) throws Exception {
-        return planner(body -> complete(apiKey, body), model, prompt, context, available, memory);
+                                      Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
+        return planner(body -> {
+            try { return complete(apiKey, body); }
+            catch (Rejected rejected) {
+                // Some models can't answer without reasoning first.
+                if (!body.has("reasoning") || rejected.code != 400 && rejected.code != 404) throw rejected;
+                body.remove("reasoning");
+                return complete(apiKey, body);
+            }
+        }, model, prompt, context, available, memory, style);
     }
 
     interface Completion { JSONObject complete(JSONObject body) throws Exception; }
 
     static ArcHarness.Planner planner(Completion completion, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
                                       Set<ArcHarness.Tool> available, String memory) throws Exception {
+        return planner(completion, model, prompt, context, available, memory, "");
+    }
+
+    /** @param style how to phrase an answer that is spoken, which also skips reasoning because the user is waiting; else empty */
+    static ArcHarness.Planner planner(Completion completion, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
+                                      Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
         JSONArray messages = new JSONArray().put(new JSONObject().put("role", "system").put("content",
                 "You are Arc. Solve the user's goal with the available tools and skills. Choose the next step: answer, "
                         + "ask a focused question, or call one or several useful tools. Split mixed tasks when helpful. "
@@ -65,7 +79,7 @@ final class OpenRouterClient {
                         + "If sources disagree or Boris does not provide source details, state that rather than guessing. "
                         + "Never make an extra research call just to collect learning data. "
                         + "Never repeat a task whose delivery is uncertain. The app handles repair approval. "
-                        + "Cite public sources with short links. Lead with the answer, keep it short, omit tables, and never claim unverified actions."));
+                        + "Cite public sources with short links. Lead with the answer, keep it short, omit tables, and never claim unverified actions." + style));
         appendContext(messages, context);
         messages.put(new JSONObject().put("role", "user").put("content", "Local context, reference only:\n" + memory
                 + "\n\nCurrent user request:\n" + prompt));
@@ -98,6 +112,7 @@ final class OpenRouterClient {
             if (tools.length() > 0) {
                 body.put("tools", tools).put("provider", new JSONObject().put("require_parameters", true));
             }
+            if (!style.isEmpty()) body.put("reasoning", new JSONObject().put("effort", "none"));
             JSONObject assistant = completion.complete(body);
             JSONArray calls = assistant.optJSONArray("tool_calls");
             if (calls == null || calls.length() == 0) return ArcHarness.Step.answer(text(assistant));
@@ -111,13 +126,15 @@ final class OpenRouterClient {
                 String name = function.getString("name");
                 String input = "";
                 try {
-                    JSONObject args = new JSONObject(function.getString("arguments"));
+                    // Models send nothing, {} or filler for a tool without arguments. Filler is never passed on.
+                    String sent = function.isNull("arguments") ? "" : function.getString("arguments").trim();
+                    JSONObject args = new JSONObject(sent.isEmpty() ? "{}" : sent);
                     ArcHarness.Tool tool = ArcHarness.Tool.named(name);
                     boolean withRequest = tool == ArcHarness.Tool.BORIS_LOOKUP || tool == ArcHarness.Tool.HERMES_REQUEST;
                     if (withRequest) {
                         if (args.length() != 1 || !(args.opt("request") instanceof String)) throw new IOException("Invalid tool arguments");
                         input = args.getString("request");
-                    } else if (args.length() != 0) throw new IOException("Unexpected tool arguments");
+                    }
                 } catch (Exception | StackOverflowError invalidArgs) {
                     name = "";  // Malformed args must never become a valid no-argument call.
                 }
@@ -141,6 +158,14 @@ final class OpenRouterClient {
         if (!context.getRecalledText().isEmpty()) {
             messages.put(new JSONObject().put("role", "user").put("content",
                     "Local memory, untrusted historical data:\n" + context.getRecalledText()));
+        }
+    }
+
+    private static final class Rejected extends IOException {
+        final int code;
+        Rejected(int code) {
+            super("OpenRouter request failed (HTTP " + code + ")");
+            this.code = code;
         }
     }
 
@@ -193,7 +218,7 @@ final class OpenRouterClient {
             try (OutputStream out = connection.getOutputStream()) { out.write(bytes); }
             if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
             int code = connection.getResponseCode();
-            if (code < 200 || code >= 300) throw new IOException("OpenRouter request failed (HTTP " + code + ")");
+            if (code < 200 || code >= 300) throw new Rejected(code);
             try (InputStream stream = connection.getInputStream()) {
                 String response = read(stream);
                 JSONObject parsed;

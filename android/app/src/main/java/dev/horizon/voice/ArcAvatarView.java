@@ -12,13 +12,14 @@ import android.view.View;
 
 /**
  * Arc's face: a warm orb with a comet arc orbiting it and two eyes that blink and look around.
- * It redraws every frame only while listening, thinking or settling after a change; at rest it
+ * It redraws every frame only while listening, thinking, speaking or settling after a change; at rest it
  * is static apart from an occasional blink, so it costs nothing on an idle 120 Hz screen.
  */
 final class ArcAvatarView extends View {
     static final int IDLE = 0;
     static final int LISTENING = 1;
     static final int THINKING = 2;
+    static final int SPEAKING = 3;
 
     private static final long IDLE_SETTLE_MS = 6000;
 
@@ -127,17 +128,18 @@ final class ArcAvatarView extends View {
         float t = now / 1000f;
         boolean active = state != IDLE || now < activeUntil;
 
+        if (state == SPEAKING) levelTarget = ArcVoice.level();
         // Smooth the inputs so the mic level and state changes never jump.
         float k = 1f - (float) Math.exp(-dt * 14f);
         level += (levelTarget - level) * k;
-        float energyTarget = state == THINKING ? 1f : state == LISTENING ? .6f + level * .4f : 0f;
+        float energyTarget = state == THINKING ? 1f : state == LISTENING || state == SPEAKING ? .6f + level * .4f : 0f;
         energy += (energyTarget - energy) * (1f - (float) Math.exp(-dt * 5f));
 
         float idleFade = state == IDLE ? Math.max(0f, Math.min(1f, (activeUntil - now) / 1200f)) : 1f;
-        float spin = state == THINKING ? 420f : state == LISTENING ? 150f : 70f * idleFade;
+        float spin = state == THINKING ? 420f : state == LISTENING ? 150f : state == SPEAKING ? 100f : 70f * idleFade;
         angle = (angle + spin * dt) % 360f;
         float sweepTarget = state == THINKING ? 160f + 90f * (float) Math.sin(t * 3.1f)
-                : state == LISTENING ? 200f + 120f * level : 110f;
+                : state == LISTENING || state == SPEAKING ? 200f + 120f * level : 110f;
         sweep += (sweepTarget - sweep) * (1f - (float) Math.exp(-dt * 6f));
 
         float lookTargetX = state == THINKING ? .55f * (float) Math.sin(t * 1.7f)

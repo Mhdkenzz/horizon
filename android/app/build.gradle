@@ -2,6 +2,87 @@ plugins {
     id 'com.android.application'
 }
 
+/**
+ * Arc's speaking voice. The models are too large for git, so the build downloads each one once and checks its hash.
+ * Two are then rebuilt from a recipe in voice/ that changes how they handle memory; see voice/make_recipes.py.
+ */
+abstract class FetchVoiceModel extends DefaultTask {
+    static final String BASE = 'https://huggingface.co/OpenVoiceOS-Model-Exports/pockettts-en-kyutai-2026_04-unicode/resolve/c1fe1f93a8c86b761c69e18bfd5348bcb7e6c11c/'
+    /** Packaged name: published name, its SHA-256 and, for a rebuilt model, the SHA-256 of the result. */
+    static final Map<String, List<String>> MODELS = [
+            'speech.onnx' : ['flow_lm_main_int8.onnx', 'f9bd8106b79a0192c1c43399ab938fb24900a95c1c599870d75a884e99000116',
+                             '86d3cb7ec43929058bda7c25bfdc5dc39c6dc4dc1e1b6ff2fa72a5932e4431cd'],
+            'decoder.onnx': ['mimi_decoder.onnx', '86f038caa02a96a0ff9c25526a0ff43a4906c418197ed72d3e30f720ac7ce802',
+                             'b7b4568da6da3895e571a3827701727fdf84f7eb2d2b405b26c247a9e0e4d058'],
+            'flow.onnx'   : ['flow_lm_flow_int8.onnx', '3dd781ee5abee9e195320bf0106bebd6372a852b3b36352524ee78b40554635d'],
+            'text.onnx'   : ['text_conditioner.onnx', '4ecee995fb69f85c7a7493d11f7b5ee15d9950facc7ab3f5c9c49ef1e03847bb'],
+    ]
+
+    // Outside build/, so a clean build doesn't download it again.
+    @Internal abstract DirectoryProperty getDownloads()
+    @InputDirectory @PathSensitive(PathSensitivity.NONE) abstract DirectoryProperty getRecipes()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+    @Input String getModels() { MODELS.toString() }
+
+    static String hash(File file) {
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        file.eachByte(1 << 16) { bytes, count -> digest.update(bytes, 0, count) }
+        digest.digest().encodeHex().toString()
+    }
+
+    static void check(File file, String expected) {
+        if (hash(file) == expected) return
+        file.delete()
+        throw new GradleException("${file.name} does not match its expected hash.")
+    }
+
+    @TaskAction void fetch() {
+        File voice = outputDirectory.get().dir('voice').asFile
+        voice.deleteDir()
+        voice.mkdirs()
+        MODELS.each { name, model ->
+            File saved = new File(downloads.get().asFile, model[0])
+            if (!saved.exists() || hash(saved) != model[1]) {
+                logger.lifecycle("Downloading ${model[0]} for Arc's voice (once)")
+                saved.parentFile.mkdirs()
+                File partial = new File(saved.path + '.part')
+                new URL(BASE + model[0]).newInputStream(connectTimeout: 30_000, readTimeout: 60_000).withCloseable { input -> partial.withOutputStream { it << input } }
+                check(partial, model[1])
+                java.nio.file.Files.move(partial.toPath(), saved.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            File packaged = new File(voice, name)
+            if (model.size() == 2) packaged.bytes = saved.bytes
+            else {
+                rebuild(saved, new File(recipes.get().asFile, name.replace('.onnx', '.recipe')), packaged)
+                check(packaged, model[2])
+            }
+        }
+    }
+
+    /** Follows "copy offset length", taken from the download, and "data base64" lines. */
+    static void rebuild(File source, File recipe, File target) {
+        byte[] original = source.bytes
+        target.withOutputStream { out ->
+            recipe.eachLine { line ->
+                String[] step = line.split(' ')
+                if (step[0] == 'copy') out.write(original, step[1] as int, step[2] as int)
+                else out.write(step[1].decodeBase64())
+            }
+        }
+    }
+}
+
+def fetchVoiceModel = tasks.register('fetchVoiceModel', FetchVoiceModel) {
+    downloads = rootProject.layout.projectDirectory.dir('.gradle/voice')
+    recipes = rootProject.layout.projectDirectory.dir('voice')
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.assets.addGeneratedSourceDirectory(fetchVoiceModel) { it.outputDirectory }
+    }
+}
+
 android {
     namespace 'dev.horizon.voice'
     compileSdk 36
@@ -10,18 +91,22 @@ android {
         applicationId 'dev.horizon.voice'
         minSdk 26
         targetSdk 35
-        versionCode 12
-        versionName '0.6.6'
+        versionCode 13
+        versionName '0.7.0'
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
         ndk {
             abiFilters 'arm64-v8a'
             if (project.hasProperty('arcEmulator')) abiFilters 'x86_64'
         }
     }
+
+    // Stored as they are, so the voice models can be read in place.
+    androidResources { noCompress += ['onnx'] }
 }
 
 dependencies {
-    implementation files('libs/sherpa-onnx-2.0.3.aar')
+    implementation files('libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar')  // Wake word. Its own ONNX Runtime is built in.
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.32.0'  // Speaking voice.
     implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.7.22'
     androidTestImplementation files(
             "${android.sdkDirectory}/platforms/android-36/optional/android.test.base.jar",

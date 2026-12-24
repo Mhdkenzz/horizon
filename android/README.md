@@ -4,6 +4,14 @@ Arc has one chat and voice composer. It gives the planner the current goal, rele
 
 Arc defaults to short, direct replies. Chat renders headings, emphasis, lists, code, and labeled web links. Pipe tables are shown as readable rows. Arc does not schedule alerts or monitor usage.
 
+## Voice chat
+
+Tap the waveform button at the top right to talk with Arc hands-free. Arc listens, answers aloud, then listens again. Tap the orb to interrupt a reply or cancel a slow question. Say **“stop”** or **“goodbye”**, press back, or tap **End voice chat** to leave. After three silent tries the microphone rests until you tap the orb. Leaving the app ends voice chat, so the microphone never stays open behind another app. Answers in voice chat are phrased for listening and are saved in the same conversation.
+
+Arc speaks with [Pocket TTS](https://github.com/kyutai-labs/pocket-tts), a neural voice that runs on the phone: no account, no cost, and no text or audio leaves the device to produce speech. It starts playing about three frames (a quarter of a second of speech) into a sentence and keeps making the rest meanwhile. If the phone can't keep up, Arc finishes each sentence before playing it. It speaks English, in a British man's voice. If the model can't run, Arc falls back to Android's offline voice. Speech recognition is still Android's, which may use a remote service.
+
+The build downloads the voice models once (127 MB, checked against pinned SHA-256 hashes) into `.gradle/voice/` and packages them, which makes the APK about 216 MB. Two of them are then rebuilt from the recipes in `voice/`, which make each step return only what is new. The audio is the same, and in a cloud test it took less than half the time. The model and the voice recording are CC-BY-4.0; `app/src/main/assets/voice/README.txt` has the credits. `ArcPronunciation` writes numbers, prices and dates as words first, because the model garbles some of them.
+
 ## Connections
 
 - **OpenRouter:** Set an API key and model in **Settings**. Slack handoffs need a tool-calling model; without configured tools Arc does not request tool calling. OpenRouter plans Arc's steps and can assess Boris's returned research, but Arc does not send web searches or fetch requests through OpenRouter. Planner calls have a 110-second deadline and a 1 MiB response limit. Grading calls have a 13-second deadline.
@@ -37,7 +45,7 @@ Say **“Remember that focus setup means open Calculator on my laptop.”** Arc 
 
 ## Background work and privacy
 
-- An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. Each agent result is saved to the conversation as soon as Arc reads it, so a slow or failed planner or grading call can't hide it; the final reply adds only new text. The full reply is read by Android TTS when an offline voice is installed, with any verification warning first. Lock-screen notifications contain no request or result text.
+- An Android foreground service owns active work, so Activity pause or recreation does not cancel it. Grant notifications for progress and cancellation outside Arc. Each agent result is saved to the conversation as soon as Arc reads it, so a slow or failed planner or grading call can't hide it; the final reply adds only new text. The reply is read aloud on-device, with any verification warning first; **Stop** in the app or notification ends the reading. Lock-screen notifications contain no request or result text.
 - Slack handoffs poll for replies for two minutes, retrying temporary read failures during that window. A final result can settle the task even if Arc could only read part of the thread, including when a later page fails. If it hasn't found a result and still can't read the full thread at the deadline, Arc reports a read failure. A definite send rejection is reported as not sent; if Slack didn't confirm delivery, check the original channel before retrying. Arc marks truncated long text results, omits links cut by truncation, and rejects oversized structured results as unverified. If Android kills the app process, Arc surfaces interruption rather than replaying the request or claiming success.
 - Credentials remain Keystore-backed. Conversation history stays in the existing app-private SQLite database; it is not separately encrypted. The unified transcript includes old route history, but only `openrouter` history can be recalled into OpenRouter. Arc sends only the relevant task to the approved Slack channel, not prior chat or mailbox clauses.
 
@@ -48,8 +56,8 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement}.java \
-  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest}.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement,ArcVoiceChat,ArcPronunciation}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest,ArcVoiceChatTest,ArcPronunciationTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
 java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 java -cp "$out" dev.horizon.voice.ArcReplyFormatTest
@@ -58,6 +66,8 @@ java -cp "$out" dev.horizon.voice.ArcRoutingLearningTest
 java -cp "$out" dev.horizon.voice.ArcDeliveryTest
 java -cp "$out" dev.horizon.voice.DesktopResultLabelTest
 java -cp "$out" dev.horizon.voice.DesktopPlacementTest
+java -cp "$out" dev.horizon.voice.ArcVoiceChatTest
+java -cp "$out" dev.horizon.voice.ArcPronunciationTest
 ```
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.
@@ -66,4 +76,4 @@ The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposa
 
 Open **Settings → Voice → Turn on wake word** to opt in. The microphone foreground service needs microphone and notification permissions and can be stopped from Settings or its notification. If microphone permission was removed, Arc turns wake listening off and shows why when you open the app. Sherpa-onnx 2.0.3 with the packaged GigaSpeech keyword model processes snippets of audio on-device without saving or sending them. A match triggers an Arc greeting. If Arc is minimized, tap the notification to open it and give the follow-up request. The follow-up uses Android's speech recognizer, which may use a remote service. Wake listening pauses while Arc handles a turn; if Arc is minimized when the reply finishes, or the process restarts, listening resumes the next time Arc opens if it is still enabled and has permission.
 
-The wake runtime and model are Apache-2.0 licensed. Model: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`. The vendored `app/libs/sherpa-onnx-2.0.3.aar` keeps only the `arm64-v8a` and `x86_64` libraries the build packages; the upstream x86 and armeabi-v7a libraries were removed.
+The wake runtime and model are Apache-2.0 licensed. Model: `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`. The vendored `app/libs/sherpa-onnx-static-link-onnxruntime-2.0.3.aar` has its own ONNX Runtime built in, so it can't clash with the one the speaking voice uses. It keeps only the `arm64-v8a` and `x86_64` libraries the build packages; the upstream x86 and armeabi-v7a libraries were removed.

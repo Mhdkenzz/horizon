@@ -17,8 +17,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
 
 import com.k2fsa.sherpa.onnx.KeywordSpotter;
@@ -27,7 +25,6 @@ import com.k2fsa.sherpa.onnx.OnlineStream;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.Locale;
 
 public final class WakeWordService extends Service {
     public static final String ACTION_START = "dev.horizon.voice.action.START_WAKE_WORD";
@@ -51,10 +48,7 @@ public final class WakeWordService extends Service {
     private boolean wakeCancelled;  // Main thread only. Stopped by the user or destroyed: a queued wake must not fire.
     private volatile AudioRecord recorder;
     private boolean workerStarted;
-    private TextToSpeech tts;
-    private boolean ttsReady;
-    private boolean ttsFailed;
-    private boolean greetingPending;
+    private ArcVoice.Speech greeting;
     private boolean greetingFinished;
 
     static boolean isActive() { return active; }
@@ -87,16 +81,7 @@ public final class WakeWordService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         createNotificationChannels();
-        tts = new TextToSpeech(this, result -> {
-            if (result == TextToSpeech.SUCCESS && tts != null) {
-                ttsReady = true;
-                tts.setLanguage(Locale.getDefault());
-                if (greetingPending) speakWakeGreeting();
-            } else {
-                ttsFailed = true;
-                if (greetingPending) finishWakeGreeting(false);
-            }
-        });
+        ArcVoice.prepareGreeting(this);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -208,33 +193,12 @@ public final class WakeWordService extends Service {
     private void postWakeDetected() {
         mainHandler.post(() -> {
             if (wakeCancelled) return;
-            greetingPending = true;
-            speakWakeGreeting();
+            greeting = ArcVoice.speak(this, WakeWordPhrase.GREETING, new ArcVoice.Listener() {
+                private boolean heard;
+                @Override public void onSentence(String text) { heard = true; }
+                @Override public void onDone() { finishWakeGreeting(heard); }
+            });
         });
-    }
-
-    private void speakWakeGreeting() {
-        if (!greetingPending || greetingFinished) return;
-        if (ttsFailed) {
-            // Speech output never started, so no callback will come. Continue without the greeting.
-            finishWakeGreeting(false);
-            return;
-        }
-        if (tts == null || !ttsReady) return;
-        greetingPending = false;
-        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override public void onStart(String utteranceId) { }
-            @Override public void onDone(String utteranceId) {
-                mainHandler.post(() -> finishWakeGreeting(true));
-            }
-            @Override public void onError(String utteranceId) {
-                mainHandler.post(() -> finishWakeGreeting(false));
-            }
-        });
-        if (tts.speak(WakeWordPhrase.GREETING, TextToSpeech.QUEUE_FLUSH,
-                null, "arc-wake-greeting") == TextToSpeech.ERROR) {
-            finishWakeGreeting(false);
-        }
     }
 
     private void finishWakeGreeting(boolean spoken) {
@@ -348,7 +312,10 @@ public final class WakeWordService extends Service {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         if (wakeDetected) {
-            open.putExtra(MainActivity.EXTRA_WAKE_WORD_TRIGGERED, true);
+            // Arc's screen is exported, so it opens the microphone only for a token issued by a real detection.
+            String token = java.util.UUID.randomUUID().toString();
+            getSharedPreferences("settings", MODE_PRIVATE).edit().putString("wake_token", token).apply();
+            open.putExtra(MainActivity.EXTRA_WAKE_WORD_TRIGGERED, token);
             open.putExtra(MainActivity.EXTRA_WAKE_GREETING_SPOKEN, greetingSpoken);
         }
         return PendingIntent.getActivity(this, wakeDetected ? 3 : 2, open,
@@ -364,10 +331,7 @@ public final class WakeWordService extends Service {
         active = false;
         getSystemService(NotificationManager.class).cancel(LISTENING_NOTIFICATION_ID);
         worker.shutdownNow();
-        if (tts != null) {
-            tts.stop();
-            tts.shutdown();
-        }
+        ArcVoice.stop(greeting);
         super.onDestroy();
     }
 }

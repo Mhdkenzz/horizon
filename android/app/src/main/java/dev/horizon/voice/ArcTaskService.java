@@ -9,16 +9,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
-import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
-import android.speech.tts.Voice;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -46,6 +42,7 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 public final class ArcTaskService extends Service {
     static final String CHANGED = "dev.horizon.voice.ARC_TASK_CHANGED";
     private static final String CANCEL = "dev.horizon.voice.ARC_TASK_CANCEL";
+    private static final String HUSH = "dev.horizon.voice.ARC_TASK_HUSH";
     private static final String CHANNEL = "arc_activity";
     private static final int PROGRESS_ID = 420;
     private static final int RESULT_ID = 421;
@@ -58,6 +55,9 @@ public final class ArcTaskService extends Service {
     private static final long LESSON_AGE = 24 * 60 * 60_000L;
     private static volatile boolean active;
     private static String activeTurn = "";
+    // The sentence being read aloud, or empty while speech is starting. Null when Arc is not speaking.
+    private static String speaking;
+    private static long startedAt;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -73,7 +73,9 @@ public final class ArcTaskService extends Service {
     private boolean rawFallback;
     private SharedPreferences journal;
     private NotificationManager notifications;
-    private TextToSpeech tts;
+    private ArcVoice.Speech speech;
+    private boolean hushed;
+    private final Runnable speechLimit = this::finish;
     private int turnStartId;
     private boolean ending;
     private boolean answerSaved;
@@ -84,14 +86,25 @@ public final class ArcTaskService extends Service {
 
     static boolean isActive() { return active; }
 
+    /** Main thread only. The sentence being read aloud, or null when Arc is not speaking. */
+    static String speaking() { return speaking; }
+
+    /** How long the current turn has been running. */
+    static long elapsed() { return active ? SystemClock.elapsedRealtime() - startedAt : 0; }
+
     // Only called by an Activity on the main thread. Never dispatch twice on recreation.
-    static boolean submit(Context context, String prompt) {
+    static boolean submit(Context context, String prompt) { return submit(context, prompt, false); }
+
+    /** @param voiceChat the answer will be heard in a live conversation, so it is phrased for speech */
+    static boolean submit(Context context, String prompt, boolean voiceChat) {
         if (active) return false;
         active = true;
+        startedAt = SystemClock.elapsedRealtime();
         activeTurn = UUID.randomUUID().toString();
         try {
             context.startForegroundService(new Intent(context, ArcTaskService.class)
-                    .putExtra("turn", activeTurn).putExtra("prompt", prompt));
+                    .putExtra("turn", activeTurn).putExtra("prompt", prompt)
+                    .putExtra("voice_chat", voiceChat));
             return true;
         } catch (RuntimeException unavailable) {
             active = false;
@@ -103,8 +116,15 @@ public final class ArcTaskService extends Service {
         if (active) context.startService(cancelIntent(context));
     }
 
-    private static Intent cancelIntent(Context context) {
-        return new Intent(context, ArcTaskService.class).setAction(CANCEL)
+    /** Stops reading the current turn aloud, or keeps it silent if it is still being worked on. */
+    static void hush(Context context) {
+        if (active) context.startService(turnIntent(context, HUSH));
+    }
+
+    private static Intent cancelIntent(Context context) { return turnIntent(context, CANCEL); }
+
+    private static Intent turnIntent(Context context, String action) {
+        return new Intent(context, ArcTaskService.class).setAction(action)
                 .setData(Uri.fromParts("arc-task", activeTurn, null));
     }
 
@@ -116,12 +136,16 @@ public final class ArcTaskService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && CANCEL.equals(intent.getAction())) {
+        if (intent != null && (CANCEL.equals(intent.getAction()) || HUSH.equals(intent.getAction()))) {
             if (turnStartId != 0) {
                 turnStartId = startId;
                 if (ending) stopSelf(startId);
                 else if (intent.getData() != null && activeTurn.equals(intent.getData().getSchemeSpecificPart())) {
-                    cancelled.set(true);
+                    if (CANCEL.equals(intent.getAction())) cancelled.set(true);
+                    else {
+                        hushed = true;
+                        if (speaking != null) finish();
+                    }
                 }
             } else {
                 stopSelf(startId);
@@ -137,9 +161,11 @@ public final class ArcTaskService extends Service {
         turnStartId = startId;
         ending = false;
         answerSaved = false;
+        hushed = false;
+        boolean voiceChat = intent.getBooleanExtra("voice_chat", false);
         cancelled.set(false);
         notifications.cancel(RESULT_ID);
-        try { startProgress("Working on your request", false, false); }
+        try { startProgress("Working on your request", true, false); }
         catch (RuntimeException unavailable) {
             journal.edit().putBoolean("service_failed", true).apply();
             finish();
@@ -149,12 +175,12 @@ public final class ArcTaskService extends Service {
         journal.edit().putBoolean("in_flight", true).putBoolean("service_failed", false).putString("rows", "[]").apply();
         worker.execute(() -> {
             if (interrupted) record("HARNESS", Update.problem(State.FAILED, "", "", Cause.INTERRUPTED));
-            execute(prompt);
+            execute(prompt, voiceChat);
         });
         return START_NOT_STICKY;
     }
 
-    private void execute(String prompt) {
+    private void execute(String prompt, boolean voiceChat) {
         String reply = "Arc couldn't complete the request.";
         boolean saved = false;
         jobs.clear();
@@ -207,7 +233,7 @@ public final class ArcTaskService extends Service {
                 } else if (prompt.trim().matches("(?i)(?:hey|hi|hello)(?:[, ]+arc)?[.!? ]*")) {
                     reply = "Hey! What can I help with?";
                 } else {
-                    reply = runHarness(prompt, settings, memory, turn, lessons);
+                    reply = runHarness(prompt, voiceChat, settings, memory, turn, lessons);
                 }
             } catch (Exception failure) {
                 record("HARNESS", Update.problem(State.FAILED, "", "", Cause.UNKNOWN));
@@ -256,7 +282,7 @@ public final class ArcTaskService extends Service {
         catch (RuntimeException ignored) { /* A storage error must not interrupt reply tracking. */ }
     }
 
-    private String runHarness(String prompt, SharedPreferences settings, ChatMemoryStore memory,
+    private String runHarness(String prompt, boolean voiceChat, SharedPreferences settings, ChatMemoryStore memory,
                               ChatMemoryStore.Turn turn, ArcDelegationSkills.Lessons lessons) throws Exception {
         String key = new SecretStore(this).get("openrouter_key");
         String model = settings.getString("model", DEFAULT_MODEL).trim();
@@ -286,7 +312,8 @@ public final class ArcTaskService extends Service {
                 + "Recent delivery and completion outcomes:\n" + diagnosticSummary(true);
         // Keep live laptop observations in the local transcript, not recallable model history.
         ChatMemoryStore.ContextSnapshot context = ArcHarness.liveLaptopRequest(prompt) ? null : memory.buildContext(turn, prompt);
-        ArcHarness.Planner planner = OpenRouterClient.planner(key, model, prompt, context, tools, hints);
+        ArcHarness.Planner planner = OpenRouterClient.planner(key, model, prompt, context, tools, hints,
+                voiceChat ? ArcVoiceChat.STYLE : "");
         boolean[] finishedAnswer = {false};
         List<ArcHarness.Result> outcomes = new ArrayList<>();
         List<ArcHarness.Result> steps = new ArrayList<>();
@@ -566,7 +593,7 @@ public final class ArcTaskService extends Service {
         main.post(() -> {
             if (ending) return;
             notifications.notify(PROGRESS_ID, notification(pending ? "Delegated work in progress" : "Working on your request",
-                    true, pending));
+                    true, true));
             changed();
         });
     }
@@ -583,6 +610,9 @@ public final class ArcTaskService extends Service {
             PendingIntent stop = PendingIntent.getService(this, 1, cancelIntent(this), PendingIntent.FLAG_IMMUTABLE);
             builder.addAction(new Notification.Action.Builder(null, "Cancel task", stop).build());
             builder.setProgress(0, 0, true);
+        } else if (speaking != null) {
+            PendingIntent hush = PendingIntent.getService(this, 2, turnIntent(this, HUSH), PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(new Notification.Action.Builder(null, "Stop reading", hush).build());
         }
         return builder.build();
     }
@@ -596,44 +626,33 @@ public final class ArcTaskService extends Service {
 
     private void speak(String result) {
         if (ending) return;
+        if (hushed || result.isEmpty()) { finish(); return; }
+        speaking = "";
         try { startProgress("Reading your result", false, true); }
         catch (RuntimeException unavailable) { finish(); return; }
-        main.postDelayed(this::finish, 35_000);
-        tts = new TextToSpeech(this, code -> main.post(() -> {
-            if (ending) return;
-            if (code != TextToSpeech.SUCCESS || !selectOfflineVoice()) { finish(); return; }
-            tts.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
-            tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                @Override public void onStart(String id) { }
-                @Override public void onDone(String id) { main.post(ArcTaskService.this::finish); }
-                @Override public void onError(String id) { main.post(ArcTaskService.this::finish); }
-            });
-            // finalReply already rendered this for speech; rendering again could expand literal table text.
-            String speech = result;
-            if (speech.length() > ArcDelivery.SPEECH_LIMIT) {
-                speech = speech.substring(0, ArcDelivery.SPEECH_LIMIT) + ". See Arc for the full result.";
+        // finalReply already rendered this for speech; rendering again could expand literal table text.
+        String text = result.length() <= ArcDelivery.SPEECH_LIMIT ? result
+                : result.substring(0, ArcDelivery.SPEECH_LIMIT) + ". See Arc for the full result.";
+        // Far longer than any real reading, in case audio output stalls.
+        main.postDelayed(speechLimit, 30_000 + text.length() * 150L);
+        changed();
+        speech = ArcVoice.speak(this, text, new ArcVoice.Listener() {
+            @Override public void onSentence(String sentence) {
+                if (ending) return;
+                speaking = sentence;
+                changed();
             }
-            if (tts.speak(speech, TextToSpeech.QUEUE_FLUSH, null, "arc-final") == TextToSpeech.ERROR) finish();
-        }));
-    }
-
-    private boolean selectOfflineVoice() {
-        if (tts == null || tts.getVoices() == null) return false;
-        Voice voice = tts.getVoice();
-        if (voice != null && !voice.isNetworkConnectionRequired()) return true;
-        for (Voice candidate : tts.getVoices()) {
-            if (!candidate.isNetworkConnectionRequired()
-                    && candidate.getLocale().getLanguage().equals(Locale.getDefault().getLanguage())
-                    && tts.setVoice(candidate) == TextToSpeech.SUCCESS) return true;
-        }
-        return false;
+            @Override public void onDone() { finish(); }
+        });
     }
 
     private void finish() {
         if (ending) return;
         ending = true;
         active = false;
+        speaking = null;
+        main.removeCallbacks(speechLimit);
+        ArcVoice.stop(speech);
         stopForeground(STOP_FOREGROUND_REMOVE);
         if (!answerSaved) notifyResult();
         stopSelf(turnStartId);
@@ -655,11 +674,12 @@ public final class ArcTaskService extends Service {
         if (!ending) {
             ending = true;
             active = false;
+            speaking = null;
+            ArcVoice.stop(speech);
             changed();
         }
         main.removeCallbacksAndMessages(null);
         worker.shutdownNow();
-        if (tts != null) { tts.stop(); tts.shutdown(); }
         super.onDestroy();
     }
 }
