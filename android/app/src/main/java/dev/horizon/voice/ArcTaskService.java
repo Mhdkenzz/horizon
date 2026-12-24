@@ -50,7 +50,10 @@ public final class ArcTaskService extends Service {
     private static final String LEARNING = "harness_routing_learning_v2";
     private static final String APPROVAL = "harness_approval_v1";
     private static final String SPECS = "harness_specs_v1";
-    private static final String DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free";
+    // What Arc asked before doing something in its own app that can't be undone.
+    private static final String APP_QUESTION = "app_question_v1";
+    private static final long APP_QUESTION_AGE = 10 * 60_000L;
+    static final String DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free";
     private static final long SPECS_AGE = 7 * 24 * 60 * 60_000L;
     private static final long LESSON_AGE = 24 * 60 * 60_000L;
     private static volatile boolean active;
@@ -121,10 +124,12 @@ public final class ArcTaskService extends Service {
     static boolean submit(Context context, String prompt) {
         if (!active) return submit(context, prompt, false);
         if (inbox.size() >= ArcInbox.MAX_WAITING) return false;
-        inbox.add(new ArcInbox.Item(prompt, System.currentTimeMillis()));
+        inbox.add(new ArcInbox.Item(prompt, System.currentTimeMillis(), ArcChannels.currentId(context)));
         sentLast = SystemClock.elapsedRealtime();
         saveInbox(context);
         if (speaking != null) hush(context);
+        // Waiting its turn would be no use: the user wants what is running now to end.
+        else if (ArcAppControl.stops(prompt)) cancel(context);
         return true;
     }
 
@@ -139,8 +144,14 @@ public final class ArcTaskService extends Service {
         return STOPPING.equals(step) ? STEP_NOTICE_MS : stepAt + STEP_NOTICE_MS - SystemClock.elapsedRealtime();
     }
 
-    /** Whether Arc has read everything sent so far. */
-    static boolean seen() { return active && inbox.isEmpty(); }
+    /** The channel Arc is answering in, or 0 when it isn't working. */
+    static long channel() {
+        List<ArcInbox.Item> answering = current;
+        return active && !answering.isEmpty() ? answering.get(0).channel : 0;
+    }
+
+    /** Whether Arc has read everything sent so far in the channel it is answering in. */
+    static boolean seen() { return active && pending(channel()).stream().noneMatch(message -> message.getTurnId().startsWith(WAITING)); }
 
     /** A message the user might send next, or empty. Only offered under the reply it came with. */
     static String suggestion(Context context, String turnId) {
@@ -148,14 +159,14 @@ public final class ArcTaskService extends Service {
         return !active && saved.length == 2 && saved[0].equals(turnId) ? saved[1] : "";
     }
 
-    /** Messages the transcript doesn't hold yet. Once the active turn is saved, its own carry the same turn ID. */
-    static List<ChatMemoryStore.Message> pending() {
+    /** One channel's messages that its transcript doesn't hold yet. Once the active turn is saved, its own carry the same turn ID. */
+    static List<ChatMemoryStore.Message> pending(long channel) {
         List<ChatMemoryStore.Message> messages = new ArrayList<>();
         if (!active) return messages;
         String turn = activeTurn;
-        for (ArcInbox.Item item : current) messages.add(new ChatMemoryStore.Message("user", item.text, WAITING, turn, item.sentAt));
+        for (ArcInbox.Item item : current) if (item.channel == channel) messages.add(new ChatMemoryStore.Message("user", item.text, WAITING, turn, item.sentAt));
         for (ArcInbox.Item item : inbox) {
-            messages.add(new ChatMemoryStore.Message("user", item.text, WAITING, WAITING + item.sentAt, item.sentAt));
+            if (item.channel == channel) messages.add(new ChatMemoryStore.Message("user", item.text, WAITING, WAITING + item.sentAt, item.sentAt));
         }
         return messages;
     }
@@ -192,7 +203,7 @@ public final class ArcTaskService extends Service {
         sentLast = SystemClock.elapsedRealtime();
         step = "";
         activeTurn = UUID.randomUUID().toString();
-        current = Collections.singletonList(new ArcInbox.Item(prompt, System.currentTimeMillis()));
+        current = Collections.singletonList(new ArcInbox.Item(prompt, System.currentTimeMillis(), ArcChannels.currentId(context)));
         currentSaved = false;
         inbox.clear();
         try {
@@ -321,7 +332,41 @@ public final class ArcTaskService extends Service {
         return ArcInbox.texts(joining);
     }
 
-    private boolean handledLocally(String text) { return ArcDelegationSkills.localOverride(text, loadLessons()) != null; }
+    private boolean handledLocally(String text) {
+        return ArcDelegationSkills.localOverride(text, loadLessons()) != null
+                || !ArcAppControl.parse(text, ArcAppActions.channelNames(this)).isEmpty()
+                || object(APP_QUESTION).length() > 0 && (ArcAppControl.yes(text) || ArcAppControl.no(text));
+    }
+
+    /** Puts a "stop" that ended this turn into it, so it isn't answered again on its own. Worker thread only. */
+    private void absorbStop(ChatMemoryStore memory, ChatMemoryStore.Turn turn) {
+        ArcInbox.Item next = cancelled.get() && !inbox.isEmpty() ? inbox.get(0) : null;
+        if (next == null || next.channel != channel() || !ArcAppControl.stops(next.text)) return;
+        synchronized (TRANSCRIPT) {
+            memory.addMessages(turn, Collections.singletonList(next.text), System.currentTimeMillis());
+            List<ArcInbox.Item> all = new ArrayList<>(current);
+            all.add(next);
+            current = all;
+            inbox.remove(next);
+        }
+        main.post(() -> saveInbox(this));
+    }
+
+    /**
+     * What Arc asked about in its last reply. Only the next message in that channel can answer, so this forgets it.
+     *
+     * @param sentAt when the user sent the message; one typed before the question appeared can't answer it
+     */
+    private List<ArcAppControl.Action> takeAppQuestion(long sentAt, long channel) {
+        JSONObject pending = object(APP_QUESTION);
+        long asked = pending.optLong("time");
+        // A "yes" in another channel is about something else, and leaves the question standing.
+        if (!pending.optString("binding").equals(Long.toString(channel))) return Collections.emptyList();
+        // Forgotten before anything is done, so a crash can't make one yes count twice.
+        if (pending.length() == 0 || sentAt < asked || !journal.edit().remove(APP_QUESTION).commit()
+                || sentAt - asked >= APP_QUESTION_AGE) return Collections.emptyList();
+        return ArcAppControl.read(pending.optString("detail"));
+    }
 
     /** Stops the turn, ending a model request in progress instead of waiting for it. */
     private void stopWork() {
@@ -372,21 +417,30 @@ public final class ArcTaskService extends Service {
         try (ChatMemoryStore memory = new ChatMemoryStore(this)) {
             ArcDelegationSkills.Lessons lessons = loadLessons();
             SharedPreferences settings = getSharedPreferences("settings", MODE_PRIVATE);
-            String repairThread = consumeApproval(prompt, messages.get(messages.size() - 1).sentAt, settings);
+            String repairThread = consumeApproval(prompt, messages.get(messages.size() - 1).sentAt, messages.get(0).channel, settings);
             boolean diagnostics = ArcInbox.asksForFailures(prompt);
             boolean showLearning = ArcInbox.asksForLearning(prompt);
             boolean resetLearning = ArcInbox.resetsLearning(prompt);
             ArcOrchestrator.Plan local = ArcDelegationSkills.localOverride(prompt, lessons);
             saveLessons(lessons);
             boolean approval = !repairThread.isEmpty() || (ArcHarness.approvesRepair(prompt) && prompt.toLowerCase(Locale.ROOT).contains("hermes"));
-            boolean privateTurn = local != null || diagnostics || approval || showLearning || resetLearning || ArcHarness.privateRequest(prompt);
+            ArcAppActions app = new ArcAppActions(this, memory, messages.get(0).channel, voiceChat);
+            List<ArcAppControl.Action> asked = takeAppQuestion(messages.get(messages.size() - 1).sentAt, messages.get(0).channel);
+            boolean confirmed = !asked.isEmpty() && ArcAppControl.yes(prompt), declined = !asked.isEmpty() && ArcAppControl.no(prompt);
+            List<ArcAppControl.Action> told = local != null ? Collections.emptyList()
+                    : ArcAppControl.parse(prompt, ArcAppActions.channelNames(this));
+            boolean privateTurn = confirmed || declined || !told.isEmpty() || local != null || diagnostics || approval || showLearning || resetLearning || ArcHarness.privateRequest(prompt);
             boolean liveLaptop = ArcHarness.liveLaptopRequest(prompt);
             ChatMemoryStore.Turn turn = memory.beginTurn(ArcInbox.texts(messages), privateTurn || liveLaptop ? "arc-private" : "openrouter",
-                    System.currentTimeMillis(), turnId);
+                    System.currentTimeMillis(), turnId, messages.get(0).channel);
             currentSaved = true;
             saveInbox(this);
             try {
-                if (approval) {
+                if (confirmed) {
+                    reply = app.runConfirmed(asked);
+                } else if (declined) {
+                    reply = "Okay, I left it as it was.";
+                } else if (approval) {
                     reply = repairThread.isEmpty() ? "There's nothing waiting on a yes from you right now."
                             : runRepair(repairThread, memory, turn, lessons);
                 } else if (diagnostics) {
@@ -408,6 +462,8 @@ public final class ArcTaskService extends Service {
                         if (ArcDelivery.hasUnchecked(delivered)) reply = ArcDelivery.afterEvidenceCheck(reply, true, delivered);
                         reply = offerRepair(reply, ArcHarness.Tool.HERMES_REQUEST, result, target, settings);
                     }
+                } else if (!told.isEmpty()) {
+                    reply = app.run(told);
                 } else if (privateTurn) {
                     // Straight to Boris: neither the question nor the answer goes to the online model.
                     ArcOrchestrator.Plan account = ArcHarness.accountPlan(prompt);
@@ -416,12 +472,14 @@ public final class ArcTaskService extends Service {
                 } else if (ArcInbox.greeting(prompt)) {
                     reply = "Hey! What's up?";
                 } else {
-                    reply = runHarness(ArcInbox.texts(messages), voiceChat, settings, memory, turn, lessons);
+                    reply = runHarness(ArcInbox.texts(messages), voiceChat, settings, memory, turn, lessons, app);
                 }
             } catch (Exception failure) {
                 record("HARNESS", Update.problem(State.FAILED, "", "", Cause.UNKNOWN));
                 reply = "Sorry, something went wrong on my side. Check your connection and try me again.";
             }
+            absorbStop(memory, turn);
+            if (answered) reply = ArcDelivery.withSources(reply, delivered);
             boolean replace = answered && ArcDelivery.standsAlone(reply, delivered);
             ArcDelivery.Reply last = ArcDelivery.finalReply(reply, replace ? Collections.emptyList() : delivered);
             // The evidence gate used to withhold a reply grading skipped as sensitive. Now that Boris's result is
@@ -434,8 +492,11 @@ public final class ArcTaskService extends Service {
             if (ArcDelivery.borisShown(delivered) && ArcRoutingLearning.sensitiveText(recall)) recall = ArcDelivery.SENSITIVE_RECALL;
             if (replace) memory.completeTurnReplacingResults(turn, last.saved, recall, System.currentTimeMillis());
             else memory.completeTurn(turn, last.saved, recall, System.currentTimeMillis());
+            // "Now in Work" is said in the channel being left, where it would look like a new reply.
+            if (app.acted()) memory.markRead(messages.get(0).channel);
             boolean repairOffered = !object(APPROVAL).optString("detail").isEmpty() && last.saved != null && last.saved.endsWith(REPAIR_OFFER);
-            String next = repairOffered ? "Yes, ask Hermes" : answered ? suggestion : "";
+            if (!app.unconfirmed().isEmpty()) saveObject(APP_QUESTION, Long.toString(messages.get(0).channel), ArcAppControl.write(app.unconfirmed()));
+            String next = !app.unconfirmed().isEmpty() ? "Yes, do it" : repairOffered ? "Yes, ask Hermes" : answered ? suggestion : "";
             journal.edit().putString(SUGGESTION, next.isEmpty() ? "" : turnId + "\n" + next).apply();
             spoken = last.spoken;
             saved = true;
@@ -465,7 +526,7 @@ public final class ArcTaskService extends Service {
     }
 
     private String runHarness(List<String> messages, boolean voiceChat, SharedPreferences settings, ChatMemoryStore memory,
-                              ChatMemoryStore.Turn turn, ArcDelegationSkills.Lessons lessons) throws Exception {
+                              ChatMemoryStore.Turn turn, ArcDelegationSkills.Lessons lessons, ArcAppActions app) throws Exception {
         String prompt = String.join("\n", messages);
         String key = new SecretStore(this).get("openrouter_key");
         String model = settings.getString("model", DEFAULT_MODEL).trim();
@@ -480,6 +541,8 @@ public final class ArcTaskService extends Service {
             if (SlackTaskClient.configured(settings, true)) tools.addAll(EnumSet.of(ArcHarness.Tool.HERMES_REQUEST,
                     ArcHarness.Tool.HERMES_SPECS, ArcHarness.Tool.HERMES_HEALTH));
         }
+        // Offered only when it could be needed: some models can chat but not call tools.
+        if (ArcAppControl.mentionsApp(prompt)) tools.add(ArcHarness.Tool.ARC_APP);
         String binding = binding(settings);
         String learningTarget = learningBinding(settings);
         ArcRoutingLearning learning = loadRoutingLearning(learningTarget);
@@ -487,10 +550,10 @@ public final class ArcTaskService extends Service {
         JSONObject specs = object(SPECS);
         boolean savedSpecs = binding.equals(specs.optString("binding")) && fresh(specs.optLong("time"), SPECS_AGE)
                 && prompt.matches("(?is).*\\b(?:laptop|computer|hardware|cpu|gpu|ram|vram|specs|models?)\\b.*");
-        String hints = (savedSpecs ? "Recent Hermes laptop specs: " + specs.optString("detail") + "\n" : "")
+        String hints = ArcChannels.focus(this, channel()) + (savedSpecs ? "Recent Hermes laptop specs: " + specs.optString("detail") + "\n" : "")
                 + (tools.contains(ArcHarness.Tool.HERMES_REQUEST) ? "" : "Hermes handoffs are not configured.\n")
                 + (tools.contains(ArcHarness.Tool.BORIS_LOOKUP) ? "" : "Boris handoffs are not configured.\n")
-                + "Recent delivery and completion outcomes:\n" + diagnosticSummary(true);
+                + "Recent tool problems:\n" + diagnosticSummary(true);
         // Keep live laptop observations in the local transcript, not recallable model history.
         ChatMemoryStore.ContextSnapshot context = ArcHarness.liveLaptopRequest(prompt) ? null : memory.buildContext(turn, prompt);
         ArcHarness.Planner planner = OpenRouterClient.planner(key, model, prompt, context, tools, hints,
@@ -517,7 +580,13 @@ public final class ArcTaskService extends Service {
                 ArcHarness.Step next = thinking(() -> planner.decide(results));
                 if (next.answer != null) {
                     suggestion = ArcDelivery.suggestionIn(next.answer);
-                    next = ArcHarness.Step.answer(ArcDelivery.withoutOffer(ArcDelivery.withoutSuggestion(next.answer)));
+                    String said = String.join("\n", asked);
+                    next = ArcHarness.Step.answer(ArcDelivery.withoutFalseCredit(
+                            ArcDelivery.withoutOffer(ArcDelivery.withoutSuggestion(next.answer)), said, results));
+                    // The model sometimes says it ended the call or made a channel without calling the tool.
+                    if (ArcAppControl.mentionsApp(said) && !app.used() && ArcAppControl.claimsAction(next.answer)) {
+                        next = ArcHarness.Step.answer(ArcAppControl.NOT_DONE);
+                    }
                 }
                 finishedAnswer[0] = next.answer != null && !next.answer.trim().isEmpty();
                 return next;
@@ -542,6 +611,7 @@ public final class ArcTaskService extends Service {
                     ArcOrchestrator.Job job = ArcHarness.supportedDesktop(plan);
                     return job == null ? Update.clarification("", plan.reply == null ? "Use an explicit laptop target." : plan.reply)
                             : runJob(job, memory, turn, lessons);
+                case ARC_APP: return app.run(ArcAppControl.command(input), false);
                 default: throw new IllegalStateException("Unsupported tool");
             }
         }, cancelled::get, result -> {
@@ -618,7 +688,15 @@ public final class ArcTaskService extends Service {
             // which is only reported in the reply.
             reply = ArcDelivery.afterEvidenceCheck(withhold ? unfinishedSteps(steps) : reply, sourceSupported, delivered);
         }
-        return repair[0] == null ? reply : offerRepair(reply, repair[0].tool, repair[0].update, binding, settings);
+        if (repair[0] != null) reply = offerRepair(reply, repair[0].tool, repair[0].update, binding, settings);
+        if (app.unconfirmed().isEmpty()) return reply;
+        // A yes must answer the app's own question, never the model's wording of it.
+        StringBuilder done = new StringBuilder();
+        for (ArcHarness.Result result : steps) {
+            if (result.tool != ArcHarness.Tool.ARC_APP) return reply + "\n\n" + app.questions();
+            if (result.update.state == State.COMPLETED) done.append(result.update.detail).append(' ');
+        }
+        return done + app.questions();
     }
 
     private static boolean timeMarked(ArcHarness.Result result) {
@@ -635,7 +713,7 @@ public final class ArcTaskService extends Service {
                     : step.update.detail.trim();
             if (text.length() > 0) text.append("\n\n");
             // Only the agent and its status: the planner's call may hold text the tool policy rejected.
-            text.append(ArcOrchestrator.outcome(step.tool == ArcHarness.Tool.BORIS_LOOKUP ? "Boris" : "Hermes", detail));
+            text.append(step.tool.outcome(detail));
         }
         return text.toString();
     }
@@ -650,7 +728,7 @@ public final class ArcTaskService extends Service {
 
     private String offerRepair(String reply, ArcHarness.Tool tool, Update update, String binding, SharedPreferences settings) {
         if (!ArcHarness.repairable(tool, update) || cancelled.get() || !binding.equals(binding(settings))) return reply;
-        saveObject(APPROVAL, binding, update.remoteId);
+        saveObject(APPROVAL, offerBinding(binding, channel()), update.remoteId);
         return reply + "\n\n" + REPAIR_OFFER;
     }
 
@@ -684,16 +762,20 @@ public final class ArcTaskService extends Service {
     }
 
     /** @param sentAt when the user sent the message; one typed before the offer appeared can't answer it */
-    private String consumeApproval(String prompt, long sentAt, SharedPreferences settings) {
+    private String consumeApproval(String prompt, long sentAt, long channel, SharedPreferences settings) {
         JSONObject pending = object(APPROVAL);
         if (pending.length() == 0 || sentAt < pending.optLong("time")) return "";
+        // A "yes" in another channel is about something else, and leaves the offer standing.
+        if (!pending.optString("binding").endsWith(offerBinding("", channel))) return "";
         String thread = pending.optString("detail");
         // Timed from when it was sent, so an approval that waited behind another message still counts.
-        boolean approved = ArcHarness.repairApproved(prompt, thread, pending.optString("binding"), binding(settings),
+        boolean approved = ArcHarness.repairApproved(prompt, thread, pending.optString("binding"), offerBinding(binding(settings), channel),
                 pending.optLong("time"), sentAt);
         // Persist consumption before sending the follow-up so process death can't replay an approval.
         return journal.edit().remove(APPROVAL).commit() && approved ? thread : "";
     }
+
+    private static String offerBinding(String binding, long channel) { return binding + "#" + channel; }
 
     private static String binding(SharedPreferences settings) {
         return settings.getString("slack_channel", "") + ":" + settings.getString("slack_hermes_member", "")
@@ -751,12 +833,12 @@ public final class ArcTaskService extends Service {
             if (fields.length != 5) continue;
             try {
                 State state = State.valueOf(fields[2]);
-                if (state == State.CANCELLED || (!hints && state == State.COMPLETED)) continue;
+                if (state == State.CANCELLED || state == State.COMPLETED) continue;
                 if (hints && (!fresh(Long.parseLong(fields[0]), LESSON_AGE) || perTool.getOrDefault(fields[1], 0) >= 3)) continue;
                 perTool.merge(fields[1], 1, Integer::sum);
                 Cause cause = Cause.valueOf(fields[3]);
-                text.append("- ").append(fields[1]).append(": ").append(state.name().toLowerCase(Locale.ROOT));
-                if (state != State.COMPLETED) text.append(" (").append(cause.name()).append("). ").append(cause.next);
+                text.append("- ").append(fields[1]).append(": ").append(state.name().toLowerCase(Locale.ROOT))
+                        .append(" (").append(cause.name()).append("). ").append(cause.next);
                 text.append('\n');
                 limit--;
             } catch (IllegalArgumentException ignored) { /* Ignore malformed local rows. */ }
@@ -801,10 +883,17 @@ public final class ArcTaskService extends Service {
         });
     }
 
-    private void changed() { sendBroadcast(new Intent(CHANGED).setPackage(getPackageName()), "dev.horizon.voice.permission.INTERNAL"); }
+    private void changed() { changed(this); }
+
+    /** Tells the screen to read the conversation, the channels and Arc's progress again. */
+    static void changed(Context context) {
+        context.sendBroadcast(new Intent(CHANGED).setPackage(context.getPackageName()), "dev.horizon.voice.permission.INTERNAL");
+    }
 
     private Notification notification(String text, boolean ongoing, boolean canCancel) {
-        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_CHANNEL, current.isEmpty() ? ArcChannels.MAIN : current.get(0).channel),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Arc").setContentText(text)
                 .setContentIntent(open).setOngoing(ongoing).setOnlyAlertOnce(true)
@@ -883,6 +972,7 @@ public final class ArcTaskService extends Service {
         ArcVoice.stop(speech);
         stopForeground(STOP_FOREGROUND_REMOVE);
         if (!answerSaved) notifyResult();
+        if (ArcAppActions.deleteLeftChannel(this)) notifications.cancel(RESULT_ID);
         stopSelf(turnStartId);
         changed();
     }

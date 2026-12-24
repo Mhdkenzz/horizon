@@ -1,4 +1,5 @@
 """Finished coding work gets a second look before it is marked complete."""
+import asyncio
 import json
 from dataclasses import replace
 
@@ -104,6 +105,15 @@ def test_failed_review_does_not_fail_checked_work(tmp_path, repo, bubblewrap, br
     assert detail["run"]["status"] == "completed" and detail["outcomes"] == ["skipped"]
 
 
+def test_failed_check_detail_shows_the_end_of_both_streams():
+    from horizon.runtime_verification import _verification_detail
+
+    detail = _verification_detail({"stdout": "start", "stdout_tail": "x" * 700 + "1 failed",
+                                   "stderr": "Traceback: boom"})
+    assert "1 failed" in detail and "Traceback: boom" in detail and "start" not in detail and len(detail) <= 601
+    assert _verification_detail({"error": "no bwrap"}) == "no bwrap" and _verification_detail(None) == ""
+
+
 def test_failed_second_review_does_not_clear_the_first(tmp_path, repo, bubblewrap):  # noqa: F811
     detail = run(tmp_path, repo, Reviewed(author, verdict(PROBLEM), RuntimeError("offline")))
     assert detail["run"]["status"] == "incomplete" and detail["outcomes"] == ["problems", "skipped"]
@@ -130,6 +140,21 @@ def test_small_models_do_not_review_and_the_limit_can_be_set(tmp_path):
     path = tmp_path / "profiles.json"
     path.write_text(json.dumps([{"provider": "ollama", "reviews": 1}]))
     assert resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)}).reviews == 1
+
+
+def test_slow_review_ends_at_the_profile_limit(tmp_path, repo, bubblewrap):  # noqa: F811
+    class Slow(Reviewed):
+        async def complete(self, messages, tools):
+            if tools is None:
+                await asyncio.sleep(30)
+            return await super().complete(messages, tools)
+
+    provider = Slow(author)
+    provider.profile = replace(provider.profile, review_seconds=1)
+    detail = run(tmp_path, repo, provider)
+    assert detail["run"]["status"] == "completed" and detail["outcomes"] == ["skipped"]
+    assert resolve_profile("lmstudio", "qwen3-4b-instruct").review_seconds == 900
+    assert resolve_profile("codex", "gpt-6-luna").review_seconds == 300
 
 
 def prompt_for(root, budget=100_000, **kw):

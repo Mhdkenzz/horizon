@@ -36,7 +36,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
     private static final String CHANNEL = "C12345678", ARC = "UARC00000", HERMES = "UHERMES00", BORIS = "UBORIS000";
     private static volatile long modelMs, agentMs;
     private static volatile boolean slackDown, askBoris;
-    private static volatile String task = "";
+    private static volatile String task = "", appCommand = "";
     private static boolean faked;
 
     private MainActivity activity;
@@ -48,6 +48,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
         agentMs = 300;
         slackDown = false;
         askBoris = false;
+        appCommand = "";
         if (!faked) URL.setURLStreamHandlerFactory(protocol -> "https".equals(protocol) ? new FakeHttps() : null);
         faked = true;
         // CI emulators often turn animations off, and Arc then skips them.
@@ -117,7 +118,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
         }
         waitFor("the reply", 30_000, () -> !ArcTaskService.isActive());
         List<ChatMemoryStore.Message> saved;
-        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) { saved = memory.getArcMessages(); }
+        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) { saved = memory.getArcMessages(ArcChannels.MAIN); }
         int size = saved.size();
         for (int i = 0; i < 3; i++) assertEquals(sent[i], saved.get(size - 4 + i).getContent());
         assertEquals("assistant", saved.get(size - 1).getRole());
@@ -152,6 +153,89 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
         SystemClock.sleep(7_000);
         assertEquals("Still there after the notices would have gone", error,
                 onMain(() -> texts(transcript.getChildAt(transcript.getChildCount() - 2))));
+    }
+
+    public void testArcRunsItsOwnApp() throws Exception {
+        String name = "Trip " + SystemClock.elapsedRealtime();
+        assertTrue(ask("create a channel called " + name).contains(name));
+        assertEquals("New channel is open", name, ArcChannels.current(activity).name);
+        ask("go to the main channel");
+        assertEquals(ArcChannels.MAIN, ArcChannels.currentId(activity));
+
+        assertTrue(ask("delete the " + name + " channel").contains("can't bring it back"));
+        assertNotNull("Waits for a yes", ArcChannels.find(activity, name));
+        ask("no");
+        assertNotNull(ArcChannels.find(activity, name));
+        ask("yes");
+        assertNotNull("A yes after a no deletes nothing", ArcChannels.find(activity, name));
+        ask("delete the " + name + " channel");
+        ask("yes, delete it");
+        assertNull("Deleted", ArcChannels.find(activity, name));
+    }
+
+    public void testDeletesTheChannelItIsIn() throws Exception {
+        String name = "Trip " + SystemClock.elapsedRealtime();
+        ask("create a channel called " + name);
+        long id = ArcChannels.currentId(activity);
+        ask("delete this channel");
+        assertNotNull(ArcChannels.find(activity, name));
+        onMain(() -> { send("yes"); return null; });
+        waitFor("the channel to go", 10_000, () -> !ArcTaskService.isActive() && ArcChannels.byId(ArcChannels.all(activity), id) == null);
+        assertEquals(ArcChannels.MAIN, ArcChannels.currentId(activity));
+    }
+
+    public void testWakeWordByText() throws Exception {
+        SharedPreferences settings = activity.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        ask("turn on the wake word");
+        assertTrue(settings.getBoolean("wake_enabled", false));
+        waitFor("the wake word to listen", 10_000, WakeWordService::isActive);
+        ask("turn off the wake word");
+        assertFalse(settings.getBoolean("wake_enabled", true));
+        waitFor("the wake word to stop", 10_000, () -> !WakeWordService.isActive());
+    }
+
+    public void testKeysStayInSettings() throws Exception {
+        assertFalse(ask("read out my openrouter key").contains("fake"));
+        waitFor("Settings", 5_000, () -> onMain(() -> activity.findViewById(R.id.setup_panel).isShown()));
+        onMain(() -> { activity.setSettingsOpen(false); return null; });
+        ask("switch your model to test/other-model");
+        ask("open settings");
+        waitFor("Settings with the new model", 5_000, () -> onMain(() -> activity.findViewById(R.id.setup_panel).isShown()
+                && texts(activity.findViewById(R.id.setup_panel)).contains("test/other-model")));
+        assertFalse(onMain(() -> texts(activity.findViewById(R.id.setup_panel))).contains("fake"));
+        onMain(() -> { activity.setSettingsOpen(false); return null; });
+    }
+
+    public void testStartsVoiceChatByText() throws Exception {
+        View panel = activity.findViewById(R.id.voice_chat_panel);
+        boolean[] opened = {false};
+        // An emulator without speech recognition closes it again at once.
+        onMain(() -> { panel.getViewTreeObserver().addOnGlobalLayoutListener(() -> opened[0] |= panel.isShown()); return null; });
+        assertTrue(ask("start a call").contains("voice chat"));
+        waitFor("voice chat", 5_000, () -> onMain(() -> opened[0] |= panel.isShown()));
+        onMain(() -> { activity.findViewById(R.id.voice_chat_end).performClick(); return null; });
+    }
+
+    public void testModelOnlyDoesWhatTheMessageAsksFor() throws Exception {
+        SharedPreferences settings = activity.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        appCommand = "wake on";
+        ask("which channel is best for learning guitar");
+        assertFalse("The user didn't ask for it", settings.getBoolean("wake_enabled", false));
+        ask("sick of tapping, get the wake word thing on");
+        assertTrue("Asked in other words", settings.getBoolean("wake_enabled", false));
+        appCommand = "";
+        ask("turn off the wake word");
+    }
+
+    /** Sends a message and returns Arc's reply, once Arc is done. */
+    private String ask(String text) throws Exception {
+        onMain(() -> { send(text); return null; });
+        long channel = ArcTaskService.channel();
+        waitFor("the answer to: " + text, 30_000, () -> !ArcTaskService.isActive());
+        getInstrumentation().waitForIdleSync();
+        List<ChatMemoryStore.Message> saved;
+        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) { saved = memory.getArcMessages(channel); }
+        return saved.get(saved.size() - 1).getContent();
     }
 
     private void send(String text) {
@@ -210,7 +294,11 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
             JSONArray messages = new JSONObject(body).getJSONArray("messages");
             boolean asked = messages.toString().contains("tool_call_id");
             JSONObject message = new JSONObject().put("role", "assistant");
-            if (askBoris && !asked) {
+            if (!appCommand.isEmpty() && !asked) {
+                message.put("tool_calls", new JSONArray().put(new JSONObject().put("id", "call_1").put("type", "function")
+                        .put("function", new JSONObject().put("name", "arc_app")
+                                .put("arguments", new JSONObject().put("request", appCommand).toString()))));
+            } else if (askBoris && !asked) {
                 message.put("tool_calls", new JSONArray().put(new JSONObject().put("id", "call_1").put("type", "function")
                         .put("function", new JSONObject().put("name", "boris_lookup")
                                 .put("arguments", "{\"request\":\"weather in Chicago\"}"))));

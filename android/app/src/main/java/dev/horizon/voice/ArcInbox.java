@@ -12,7 +12,8 @@ final class ArcInbox {
     static final class Item {
         final String text;
         final long sentAt;
-        Item(String text, long sentAt) { this.text = text; this.sentAt = sentAt; }
+        final long channel;
+        Item(String text, long sentAt, long channel) { this.text = text; this.sentAt = sentAt; this.channel = channel; }
     }
 
     private ArcInbox() { }
@@ -21,7 +22,7 @@ final class ArcInbox {
      * The waiting messages that join the ones already being answered, in order, stopping at the first that can't.
      * People split one thought over several messages, so ordinary requests share a reply. A command the app handles
      * itself, an approval and a private request each keep a turn of their own: their exact wording decides what
-     * happens, and a private one would block everything it was joined to.
+     * happens, and a private one would block everything it was joined to. A reply never spans two channels.
      *
      * @param local whether the app handles this text itself, such as a saved shortcut
      * @param saved the turn is already in model history, so a live laptop reading, which must stay out of it, can't join
@@ -38,7 +39,7 @@ final class ArcInbox {
                 if (!shareable(item.text, local)) break;
                 continue;
             }
-            if (!shareable(item.text, local)) break;
+            if (item.channel != all.get(0).channel || !shareable(item.text, local)) break;
             all.add(item);
             String text = join(all);
             // Two harmless messages can read as a private request once joined.

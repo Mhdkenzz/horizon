@@ -68,6 +68,13 @@ def skill_test_passed(skill: dict[str, Any]) -> bool:
 MEMORY_STOP_WORDS = set("a an and are can could did do does for from how i in is it me of on or please should that the to was what when where which who will with would you your".split())
 
 
+
+def memory_embedding_text(content: str, key: str | None) -> str:
+    """What to embed for a memory. Its topic names the subject the sentence may leave out ("editor: Uses Vim")."""
+    prefix, _, topic = (key or "").partition(":")
+    return f"{topic.replace('-', ' ')}: {content}" if prefix == "topic" and topic else content
+
+
 MEMORY_RETENTION = timedelta(days=90)
 
 
@@ -525,6 +532,8 @@ class Store:
             rows = [row for role, limit in (("user", user_limit), ("assistant", assistant_limit))
                     for row in c.execute("SELECT rowid,role,content FROM messages "
                                          "WHERE conversation_id=? AND rowid<? AND role=? "
+                                         # Steps of a goal are Horizon's words, not the owner's.
+                                         "AND NOT (role='user' AND content GLOB '[[]Goal *') "
                                          "ORDER BY rowid DESC LIMIT ?", (conversation_id, anchor[0], role, limit))]
             return [{"role": row["role"], "content": row["content"]} for row in sorted(rows, key=lambda row: row[0])]
 
@@ -769,7 +778,7 @@ class Store:
                 "repository_id": repository_id}
 
         if embedding is None:  # Callers that embedded a batch already pass the unit vector.
-            vector = self._embed_texts([content])
+            vector = self._embed_texts([memory_embedding_text(content, key)])
             embedding = vector[0] if vector else None
         blob = pack(embedding) if embedding else None
         model = self._embedding_fingerprint(len(embedding)) if blob else None
@@ -951,7 +960,7 @@ class Store:
         scope, scope_params = self._scope_clause(repository_id, every_scope)
         with self._connection() as c:
             rows = c.execute(
-                "SELECT m.id,m.content FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
+                "SELECT m.id,m.content,m.memory_key FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
                 "WHERE (m.embedding IS NULL OR m.embedding_model IS NULL OR "
                 "substr(m.embedding_model,1,?)!=? OR (? IS NOT NULL AND m.embedding_model!=?)) AND " + scope
                 + " ORDER BY m.created_at DESC LIMIT ?",
@@ -960,7 +969,7 @@ class Store:
         if not rows or self.embedder is None:
             return 0
         try:
-            vectors = self.embedder.embed([row["content"] for row in rows])
+            vectors = self.embedder.embed([memory_embedding_text(row["content"], row["memory_key"]) for row in rows])
         except Exception:
             return 0
         if not vectors or len(vectors) != len(rows):

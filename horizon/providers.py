@@ -16,18 +16,18 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from .profiles import ModelProfile, resolve_profile
+from .profiles import LOCAL_OUTPUT_TOKENS, ModelProfile, resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 DEFAULT_LMSTUDIO_ENDPOINT = "http://127.0.0.1:1234/v1"
-DEFAULT_LMSTUDIO_TIMEOUT = 300
-DEFAULT_LMSTUDIO_FIRST_TOKEN_TIMEOUT = 180
+DEFAULT_LMSTUDIO_TIMEOUT = 900
+DEFAULT_LMSTUDIO_FIRST_TOKEN_TIMEOUT = 600
 DEFAULT_LMSTUDIO_IDLE_TIMEOUT = 60
 DEFAULT_LMSTUDIO_CONTEXT = 8192
+LMSTUDIO_OUTPUT = 1024  # At least this much, up to LOCAL_OUTPUT_TOKENS in a larger window.
 LMSTUDIO_METADATA_TIMEOUT = 2
 DEFAULT_TIMEOUT = 90
-DEFAULT_IDLE_TIMEOUT = 120
 DEFAULT_KEEP_ALIVE = "30m"
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_LINE_BYTES = 1_000_000
@@ -41,8 +41,27 @@ class ProviderError(RuntimeError):
     """A safe, user-facing provider failure."""
 
 
+class ProviderUnavailable(ProviderError):
+    """A failure that asking again may well fix: a dropped connection, a busy or restarting server.
+
+    ``retries`` caps how often one request is repeated; a request that timed out was already given its full wait."""
+
+    def __init__(self, message: str, *, retries: int = 5):
+        super().__init__(message)
+        self.retries = retries
+
+
+class ProviderAllowance(ProviderError):
+    """The account's usage limit is reached, so asking again helps only after it resets."""
+
+
 class ProviderLimit(ProviderError):
     """The model reached a completion limit before producing output."""
+
+
+def _http_error(status: int) -> ProviderError:
+    message = f"Provider returned HTTP {status}"
+    return ProviderUnavailable(message) if status in (408, 425, 429) or status >= 500 else ProviderError(message)
 
 
 def _clean_base_url(value: str) -> str:
@@ -171,25 +190,25 @@ async def _json_request(url: str, *, method: str = "GET", body: dict | None = No
                     payload = b"".join(chunks)
                     status_code = response.status_code
         if status_code >= 400:
-            raise ProviderError(f"Provider returned HTTP {status_code}")
+            raise _http_error(status_code)
         try:
             return json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ProviderError("Provider returned invalid JSON") from None
+            raise ProviderUnavailable("Provider returned invalid JSON", retries=2) from None
     except (httpx.TimeoutException, TimeoutError):
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except httpx.HTTPError:
-        raise ProviderError("Could not connect to provider") from None
+        raise ProviderUnavailable("Could not connect to provider") from None
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise ProviderError("Provider returned invalid JSON") from None
+        raise ProviderUnavailable("Provider returned invalid JSON", retries=2) from None
 
 
 async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overall: int, idle: int,
                          transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
     """POST a streaming /api/chat request and fold the NDJSON chunks into one reply object.
 
-    Gives up after `idle` seconds without a byte (the model stalled or died) or `overall` seconds in
-    total, but a reply that keeps making progress is not cut short by the idle timer."""
+    Gives up after `idle` seconds without a byte, counted from the start of the response, or `overall`
+    seconds in total, but a reply that keeps making progress is not cut short by the idle timer."""
     if idle > overall:
         raise ProviderError(f"idle_timeout ({idle}s) is longer than the request timeout ({overall}s)")
 
@@ -209,9 +228,9 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
             try:
                 chunk = json.loads(line)
             except ValueError:
-                raise ProviderError("Provider returned invalid JSON") from None
+                raise ProviderUnavailable("Provider returned invalid JSON", retries=2) from None
             if not isinstance(chunk, dict):
-                raise ProviderError("Provider returned invalid JSON")
+                raise ProviderUnavailable("Provider returned invalid JSON", retries=2)
             if chunk.get("error"):
                 raise ProviderError(f"Provider error: {str(chunk['error'])[:200]}")
             message = chunk.get("message")
@@ -229,7 +248,7 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
         async with httpx.AsyncClient(timeout=overall, follow_redirects=False, transport=transport) as client:
             async with client.stream("POST", url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
-                    raise ProviderError(f"Provider returned HTTP {response.status_code}")
+                    raise _http_error(response.status_code)
                 # Raw bytes, so the caps apply before a line is buffered: aiter_lines would hold a whole
                 # unterminated line in memory first, and would count characters rather than bytes.
                 byte_stream = response.aiter_bytes()
@@ -241,7 +260,7 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError:
-                            raise ProviderError(f"Provider sent nothing for {idle} seconds") from None
+                            raise ProviderUnavailable(f"Provider sent nothing for {idle} seconds", retries=1) from None
                         size += len(data)
                         if size > MAX_RESPONSE_BYTES:
                             raise ProviderError("Provider response exceeded the configured size limit")
@@ -260,7 +279,7 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
                 if not done and pending.strip():
                     absorb(pending)
         if not done:
-            raise ProviderError("Provider stream ended before done")
+            raise ProviderUnavailable("Provider stream ended before done")
         message = {"role": "assistant", "content": "".join(content), "tool_calls": calls}
         if refusal is not None:
             message["refusal"] = refusal
@@ -269,11 +288,11 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
     try:
         return await asyncio.wait_for(run(), overall)
     except asyncio.TimeoutError:
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except httpx.TimeoutException:
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except httpx.HTTPError:
-        raise ProviderError("Could not connect to provider") from None
+        raise ProviderUnavailable("Could not connect to provider") from None
 
 
 _SSE_NEWLINE = re.compile(br"\r\n?|\n")
@@ -345,7 +364,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
         if not isinstance(packet, dict):
             raise ProviderError("LM Studio returned invalid SSE JSON")
         if packet.get("error"):
-            raise ProviderError("LM Studio returned an error in the chat stream")
+            raise ProviderUnavailable("LM Studio returned an error in the chat stream", retries=2)
         if isinstance(packet.get("usage"), dict):
             usage.update(packet["usage"])
         choices = packet.get("choices") or []
@@ -398,7 +417,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                                      trust_env=False) as client:
             async with client.stream("POST", url, json=body, headers=headers) as response:
                 if not response.is_success:
-                    raise ProviderError(f"Provider returned HTTP {response.status_code}")
+                    raise _http_error(response.status_code)
                 if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
                     raise ProviderError("LM Studio did not return an SSE chat stream")
                 frames = _SSEFrames()
@@ -407,7 +426,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                         if kind in _SSE_HEARTBEAT_TYPES or not payload.strip():
                             continue
                         if kind == b"error":
-                            raise ProviderError("LM Studio returned an error in the chat stream")
+                            raise ProviderUnavailable("LM Studio returned an error in the chat stream", retries=2)
                         if payload.strip() == b"[DONE]":
                             tools = []
                             for _, fields in sorted(calls.items()):
@@ -423,7 +442,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                             # Only generation replaces the request-start deadline with a rolling idle deadline.
                             generated = True
                             phase.reschedule(loop.time() + idle)
-        raise ProviderError("LM Studio stream ended before [DONE]")
+        raise ProviderUnavailable("LM Studio stream ended before [DONE]")
 
     try:
         async with asyncio.timeout(overall):
@@ -435,12 +454,12 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                 if not phase.expired():
                     raise
                 if not generated:
-                    raise ProviderError(f"LM Studio first-token deadline exceeded ({first_token}s)") from None
-                raise ProviderError(f"LM Studio stream idle timeout ({idle}s without generation)") from None
+                    raise ProviderUnavailable(f"LM Studio first-token deadline exceeded ({first_token}s)", retries=1) from None
+                raise ProviderUnavailable(f"LM Studio stream idle timeout ({idle}s without generation)", retries=1) from None
     except TimeoutError:
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except (httpx.HTTPError, httpx.InvalidURL):
-        raise ProviderError("Could not connect to provider") from None
+        raise ProviderUnavailable("Could not connect to provider") from None
 
 
 class Provider:
@@ -532,7 +551,9 @@ class Provider:
 
     def _lmstudio_token_settings(self, profile: ModelProfile, detected: int | None = None) -> dict[str, int]:
         window = profile.context_tokens or detected or self._lmstudio_cold_context
-        output = min(profile.output_tokens or 1024, 8192)
+        # A quarter of a larger window; a window of 4,096 or less keeps the prompt room it had.
+        default = max(LMSTUDIO_OUTPUT, min(window // 4, LOCAL_OUTPUT_TOKENS))
+        output = min(profile.output_tokens or default, 8192)
         if profile.context_tokens is not None:
             if window - output < 1024:
                 raise ValueError("The context window must leave room for the prompt after the output tokens (model profile)")
@@ -660,7 +681,9 @@ class Provider:
             url = f"{self.endpoint}/api/chat"
             request["stream"] = True
             request["keep_alive"] = DEFAULT_KEEP_ALIVE if profile.keep_alive in (None, "") else profile.keep_alive
-            idle = min(DEFAULT_IDLE_TIMEOUT, timeout) if profile.idle_timeout is None else profile.idle_timeout
+            # Ollama sends nothing while it writes a tool call, only the finished call, so silence is not a
+            # stall. Without an idle_timeout in the profile, only the overall limit applies.
+            idle = timeout if profile.idle_timeout is None else profile.idle_timeout
             native = await _ollama_stream(url, body=request, headers=headers, overall=timeout, idle=idle,
                                           transport=self._transport)
             return _normalize_ollama(native)
@@ -717,6 +740,15 @@ class Provider:
                 return []
             raise
 
+    async def allowance_resets_at(self) -> float | None:
+        """When the account's used-up allowance resets, in epoch seconds, if the provider says."""
+        if not self._codex:
+            return None
+        windows = (await self._codex.describe(refresh=True)).get("usage") or []
+        resets = [item["resets_at"] for item in windows
+                  if item["used_percent"] >= 99 and type(item.get("resets_at")) in (int, float)]
+        return max(resets) if resets else None
+
     # Convenient aliases for callers that prefer explicit operation names.
     async def list_models(self) -> list[str]:
         return await self.discover_models()
@@ -755,7 +787,7 @@ def _normalize_openai(result: Any) -> dict[str, Any]:
     else:
         raise ProviderError("Provider returned invalid assistant content")
     if not content.strip() and not calls:
-        raise ProviderError("Provider returned an empty assistant response")
+        raise ProviderUnavailable("Provider returned an empty assistant response", retries=2)
     # Return only the protocol fields consumed by the runtime.
     result_message = {"role": "assistant", "content": content, "finish_reason": finish_reason,
                       "usage": _usage(result.get("usage")), "refused": bool(refusal)}
@@ -768,9 +800,17 @@ def _usage(data: Any) -> dict[str, int]:
     if not isinstance(data, dict):
         return {}
     usage = {key: value for key, value in data.items()
-             if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and type(value) is int and value >= 0}
+             if key in {"prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "requests"} and type(value) is int and value >= 0}
+    details = data.get("prompt_tokens_details")  # Where OpenAI-style servers report input read from their cache.
+    if "cached_tokens" not in usage and isinstance(details, dict):
+        cached = details.get("cached_tokens")
+        if type(cached) is int and cached >= 0:
+            usage["cached_tokens"] = cached
     if "total_tokens" not in usage and {"prompt_tokens", "completion_tokens"} <= usage.keys():
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    cache_bound = usage.get("total_tokens", usage.get("prompt_tokens"))
+    if "cached_tokens" in usage and (cache_bound is None or usage["cached_tokens"] > cache_bound):
+        usage.pop("cached_tokens")
     return usage
 
 
@@ -809,7 +849,7 @@ def _normalize_ollama(data: Any) -> dict[str, Any]:
     if data.get("done_reason") == "length" and not content.strip() and not normalized:
         raise ProviderLimit("Provider reached its output limit without producing a final answer")
     if not content.strip() and not normalized:
-        raise ProviderError("Provider returned an empty assistant response")
+        raise ProviderUnavailable("Provider returned an empty assistant response", retries=2)
     result = {"role": "assistant", "content": content[:MAX_CONTENT_CHARS],
               "finish_reason": data.get("done_reason"), "refused": bool(refusal),
               "usage": _usage({"prompt_tokens": data.get("prompt_eval_count"),

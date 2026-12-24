@@ -85,6 +85,12 @@ def test_command_output_is_bounded(tmp_path):
     assert len(result["stdout"].encode()) <= MAX_OUTPUT_BYTES
 
 
+def test_command_output_keeps_the_tail_of_long_stderr(tmp_path):
+    box = Toolbox(tmp_path, allow_terminal=True)
+    result = call(box, "run_command", {"argv": [sys.executable, "-c", "import sys; sys.stderr.write('x' * 25000 + 'stderr-end')"]})
+    assert result["truncated"] is True and "stderr-end" in result["stderr_tail"]
+
+
 def test_command_timeout_and_cancellation_clean_up_process_group(tmp_path):
     import horizon.tools as tools_module
 

@@ -32,6 +32,8 @@ public final class ArcDeliveryTest {
         newPlannerTextIsStillSaved();
         lookupRequestAloneTriggersUncheckedLabel();
         clippingKeepsTheResultLabel();
+        retoldAnswerKeepsItsSourceAndReplacesTheResult();
+        agentsAreCreditedOnlyWhenTheyAnswered();
         plannerProseEndingInAColonIsKept();
         resultsAreSpokenInChatOrder();
         noGradeMeansNoCheckedNote();
@@ -245,6 +247,28 @@ public final class ArcDeliveryTest {
                 "Clipping keeps the unchecked label and stays within its limit");
         check("…ef".equals(ArcDelivery.clipKeepingLabel("abcdef", 3, "…")), "Other text is clipped to its tail as before");
         check("abc".equals(ArcDelivery.clipKeepingLabel("abc", 3, "…")), "Short text is unchanged");
+    }
+
+    private static void retoldAnswerKeepsItsSourceAndReplacesTheResult() {
+        ArcOrchestrator.Job job = new ArcOrchestrator.Job(Capability.CLOUD_LOOKUP, "Look up what Kotlin 2.4 adds", true);
+        List<ArcDelivery.Shown> shown = list(ArcDelivery.immediate(job, Update.of(State.COMPLETED,
+                "Kotlin 2.4 adds context parameters and explicit backing fields. [Kotlin](https://www.kotlinlang.org/docs/whatsnew24.html)"), false));
+        String retold = "Kotlin 2.4 brings context parameters and explicit backing fields.";
+        check(!ArcDelivery.standsAlone(retold, shown), "a reply without the source can't replace the result");
+        String sourced = ArcDelivery.withSources(retold, shown);
+        check(sourced.equals(retold + " ([kotlinlang.org](https://www.kotlinlang.org/docs/whatsnew24.html))")
+                && ArcDelivery.standsAlone(sourced, shown), "the source is added, so the answer shows once");
+        check(sourced.equals(ArcDelivery.withSources(sourced, shown)), "a source already there isn't repeated");
+        check("Done.".equals(ArcDelivery.withSources("Done.", shown)), "a reply that doesn't retell the result gets no source");
+    }
+
+    private static void agentsAreCreditedOnlyWhenTheyAnswered() {
+        ArcHarness.Result boris = new ArcHarness.Result(null, ArcHarness.Tool.BORIS_LOOKUP, DONE);
+        String claimed = "Tokyo. (Boris confirms.)";
+        check("Tokyo.".equals(ArcDelivery.withoutFalseCredit(claimed, "capital of Japan", List.of())), "false credit goes");
+        check("Tokyo.".equals(ArcDelivery.withoutFalseCredit("Tokyo. Boris confirmed it.", "capital of Japan", List.of())), "as a sentence too");
+        check(claimed.equals(ArcDelivery.withoutFalseCredit(claimed, "capital of Japan", List.of(boris))), "earned credit stays");
+        check(claimed.equals(ArcDelivery.withoutFalseCredit(claimed, "what did boris say", List.of())), "so does an answer about Boris");
     }
 
     private static void plannerProseEndingInAColonIsKept() {

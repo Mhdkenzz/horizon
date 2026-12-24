@@ -27,7 +27,7 @@ import java.util.regex.Pattern;
 /** App-private chat history with FTS4 retrieval and bounded request context. */
 public final class ChatMemoryStore extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "arc_memory.db";
-    private static final int DATABASE_VERSION = 1;
+    private static final int DATABASE_VERSION = 2;
 
     private static final long DEFAULT_IDLE_TIMEOUT_MS = 4L * 60L * 60L * 1000L;
     private static final int DEFAULT_SESSION_CHAR_LIMIT = 48000;
@@ -44,6 +44,7 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
     static final String REPLACED_ROLE = "replaced";
     private static final String ON_SCREEN = "role NOT IN ('" + RECALL_ROLE + "', '" + REPLACED_ROLE + "')";
     private static final int MAX_SEARCH_TERMS = 10;
+    private static final String IN_CHANNEL = "session_id IN (SELECT _id FROM sessions WHERE channel_id=?)";
 
     private static final Pattern WORD_PATTERN = Pattern.compile("[\\p{L}\\p{N}]{2,}");
     private static final Set<String> STOP_WORDS = new HashSet<>(Arrays.asList(
@@ -53,6 +54,8 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
             "or", "our", "please", "should", "so", "tell", "that", "the", "their", "them", "then",
             "there", "these", "they", "this", "to", "was", "we", "were", "what", "when", "where",
             "which", "who", "why", "will", "with", "would", "you", "your"));
+
+    private static final String CHANNEL_COLUMN = "channel_id INTEGER NOT NULL DEFAULT " + ArcChannels.MAIN;
 
     private final int sessionCharLimit;
     private final long idleTimeoutMs;
@@ -74,7 +77,8 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
                 + "started_at INTEGER NOT NULL,"
                 + "last_activity INTEGER NOT NULL,"
                 + "char_count INTEGER NOT NULL DEFAULT 0,"
-                + "previous_session_id INTEGER NOT NULL DEFAULT -1)");
+                + "previous_session_id INTEGER NOT NULL DEFAULT -1,"
+                + CHANNEL_COLUMN + ")");
         db.execSQL("CREATE TABLE messages ("
                 + "_id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 + "session_id INTEGER NOT NULL,"
@@ -87,18 +91,93 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX messages_turn ON messages(turn_id)");
         db.execSQL("CREATE INDEX sessions_route_activity ON sessions(route, last_activity)");
         db.execSQL("CREATE VIRTUAL TABLE messages_fts USING fts4(content, tokenize=unicode61)");
+        addChannels(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        // Version 1 is the first durable-memory schema. Keep history when future migrations are added.
+        if (oldVersion >= 2) return;
+        // The screen and the task service open the database separately, so both may try to upgrade it.
+        boolean upgraded = false;
+        try (Cursor columns = db.rawQuery("PRAGMA table_info(sessions)", null)) {
+            while (columns.moveToNext()) upgraded |= "channel_id".equals(columns.getString(1));
+        }
+        if (upgraded) return;
+        db.execSQL("ALTER TABLE sessions ADD COLUMN " + CHANNEL_COLUMN);
+        addChannels(db);
+    }
+
+    /** Everything said before channels existed belongs to the main one, and has been read. */
+    private static void addChannels(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE channels ("
+                + "_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "name TEXT NOT NULL,"
+                + "about TEXT NOT NULL,"
+                + "icon TEXT NOT NULL,"
+                + "read_up_to INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("INSERT INTO channels(_id, name, about, icon, read_up_to) "
+                + "VALUES (?, 'Everything', 'Your main channel', 'layers', (SELECT IFNULL(MAX(_id), 0) FROM messages))",
+                new Object[]{ArcChannels.MAIN});
+    }
+
+    /** Every channel, oldest first, so the main one leads. A channel is unread while it holds a reply not yet shown. */
+    List<ArcChannels.Channel> channels() {
+        List<ArcChannels.Channel> channels = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().rawQuery("SELECT c._id, c.name, c.about, c.icon, EXISTS("
+                + "SELECT 1 FROM messages m JOIN sessions s ON s._id=m.session_id "
+                + "WHERE s.channel_id=c._id AND m._id>c.read_up_to AND m.role='assistant') "
+                + "FROM channels c ORDER BY c._id", null)) {
+            while (cursor.moveToNext()) {
+                channels.add(new ArcChannels.Channel(cursor.getLong(0), cursor.getString(1), cursor.getString(2),
+                        cursor.getString(3), cursor.getInt(4) != 0));
+            }
+        }
+        return channels;
+    }
+
+    long addChannel(String name, String about, String icon) {
+        return getWritableDatabase().insertOrThrow("channels", null, channelValues(name, about, icon));
+    }
+
+    void updateChannel(long id, String name, String about, String icon) {
+        getWritableDatabase().update("channels", channelValues(name, about, icon), "_id=?", new String[]{Long.toString(id)});
+    }
+
+    private static ContentValues channelValues(String name, String about, String icon) {
+        ContentValues values = new ContentValues();
+        values.put("name", name);
+        values.put("about", about);
+        values.put("icon", icon);
+        return values;
+    }
+
+    /** Deletes a channel with everything said in it. */
+    synchronized void deleteChannel(long id) {
+        SQLiteDatabase db = getWritableDatabase();
+        String[] channel = {Long.toString(id)};
+        db.beginTransaction();
+        try {
+            db.delete("messages_fts", "docid IN (SELECT _id FROM messages WHERE " + IN_CHANNEL + ")", channel);
+            db.delete("messages", IN_CHANNEL, channel);
+            db.delete("sessions", "channel_id=?", channel);
+            db.delete("channels", "_id=?", channel);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    /** The user has this channel on screen, so nothing in it is new any more. */
+    synchronized void markRead(long id) {
+        getWritableDatabase().execSQL("UPDATE channels SET read_up_to=(SELECT IFNULL(MAX(_id), 0) FROM messages) WHERE _id=? "
+                + "AND read_up_to<(SELECT IFNULL(MAX(_id), 0) FROM messages WHERE " + IN_CHANNEL + ")", new Object[]{id, id});
     }
 
     public Turn beginTurn(String prompt, String route, long nowMillis) {
-        return beginTurn(Collections.singletonList(prompt), route, nowMillis, UUID.randomUUID().toString());
+        return beginTurn(Collections.singletonList(prompt), route, nowMillis, UUID.randomUUID().toString(), ArcChannels.MAIN);
     }
 
     /** Starts a turn that answers one or more messages sent in a row; each keeps its own place in the transcript. */
-    synchronized Turn beginTurn(List<String> messages, String route, long nowMillis, String turnId) {
+    synchronized Turn beginTurn(List<String> messages, String route, long nowMillis, String turnId, long channel) {
         String prompt = messages.get(0) == null ? null : String.join("\n", messages);
         if (prompt == null || prompt.trim().isEmpty()) throw new IllegalArgumentException("Prompt is empty");
         String safeRoute = route == null || route.trim().isEmpty() ? "openrouter" : route.trim();
@@ -110,8 +189,8 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
             long lastActivity = 0L;
             int charCount = 0;
             Cursor cursor = db.rawQuery("SELECT _id, last_activity, char_count, previous_session_id "
-                            + "FROM sessions WHERE route=? ORDER BY last_activity DESC, _id DESC LIMIT 1",
-                    new String[]{safeRoute});
+                            + "FROM sessions WHERE route=? AND channel_id=? ORDER BY last_activity DESC, _id DESC LIMIT 1",
+                    new String[]{safeRoute, Long.toString(channel)});
             try {
                 if (cursor.moveToFirst()) {
                     sessionId = cursor.getLong(0);
@@ -133,7 +212,7 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
                     newSession = true;
                 }
             }
-            if (sessionId < 0L) sessionId = insertSession(db, safeRoute, nowMillis, previousSessionId);
+            if (sessionId < 0L) sessionId = insertSession(db, safeRoute, nowMillis, previousSessionId, channel);
 
             for (String message : messages) insertMessage(db, sessionId, turnId, "user", safeRoute, message, nowMillis);
             ContentValues update = new ContentValues();
@@ -141,7 +220,7 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
             update.put("char_count", charCount + prompt.length());
             db.update("sessions", update, "_id=?", new String[]{Long.toString(sessionId)});
             db.setTransactionSuccessful();
-            return new Turn(sessionId, previousSessionId, turnId, safeRoute, newSession);
+            return new Turn(sessionId, previousSessionId, turnId, safeRoute, newSession, channel);
         } finally {
             db.endTransaction();
         }
@@ -219,13 +298,14 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         return new ContextSnapshot(recent, memory.text, memory.turnCount, turn.newSession);
     }
 
-    private long insertSession(SQLiteDatabase db, String route, long nowMillis, long previousSessionId) {
+    private long insertSession(SQLiteDatabase db, String route, long nowMillis, long previousSessionId, long channel) {
         ContentValues values = new ContentValues();
         values.put("route", route);
         values.put("started_at", nowMillis);
         values.put("last_activity", nowMillis);
         values.put("char_count", 0);
         values.put("previous_session_id", previousSessionId);
+        values.put("channel_id", channel);
         return db.insertOrThrow("sessions", null, values);
     }
 
@@ -258,20 +338,22 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         return readMessages(db, sql, args.toArray(new String[0]), maxChars);
     }
 
-    /** Unified on-device transcript. Model retrieval still uses only its original route. */
-    synchronized List<Message> getArcMessages() {
+    /** One channel's on-device transcript, over all routes. Model retrieval still uses only its original route. */
+    synchronized List<Message> getArcMessages(long channel) {
+        String[] args = {Long.toString(channel)};
         SQLiteDatabase db = getReadableDatabase();
         // The latest turn is always shown in full: its final reply leaves out results already shown earlier in the
         // turn, so none of them may fall outside the transcript window. The budget applies only to older turns.
         String latestTurn = null;
-        Cursor latest = db.rawQuery("SELECT turn_id FROM messages WHERE " + ON_SCREEN + " ORDER BY _id DESC LIMIT 1", null);
+        Cursor latest = db.rawQuery("SELECT turn_id FROM messages WHERE " + ON_SCREEN + " AND " + IN_CHANNEL
+                + " ORDER BY _id DESC LIMIT 1", args);
         try {
             if (latest.moveToFirst()) latestTurn = latest.getString(0);
         } finally {
             latest.close();
         }
-        return readMessages(db, "SELECT turn_id, role, content, route, created_at FROM messages WHERE " + ON_SCREEN + " "
-                + "ORDER BY _id DESC LIMIT 80", null, MAX_RECENT_UI_CHARS, latestTurn);
+        return readMessages(db, "SELECT turn_id, role, content, route, created_at FROM messages WHERE " + ON_SCREEN + " AND "
+                + IN_CHANNEL + " ORDER BY _id DESC LIMIT 80", args, MAX_RECENT_UI_CHARS, latestTurn);
     }
 
     /**
@@ -348,8 +430,11 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         if (!matchQuery.isEmpty()) {
             Cursor cursor = db.rawQuery("SELECT m.turn_id, m.created_at, matchinfo(messages_fts, 'pcx') "
                             + "FROM messages_fts JOIN messages m ON m._id=messages_fts.rowid "
-                            + "WHERE messages_fts MATCH ? AND m.route=? AND m.turn_id<>?",
-                    new String[]{matchQuery, turn.route, turn.turnId});
+                            + "WHERE messages_fts MATCH ? AND m.route=? AND m.turn_id<>?"
+                            // The main channel remembers every channel; the others keep to their own subject.
+                            + (turn.channel == ArcChannels.MAIN ? "" : " AND m." + IN_CHANNEL),
+                    turn.channel == ArcChannels.MAIN ? new String[]{matchQuery, turn.route, turn.turnId}
+                            : new String[]{matchQuery, turn.route, turn.turnId, Long.toString(turn.channel)});
             try {
                 while (cursor.moveToNext()) {
                     String turnId = cursor.getString(0);
@@ -551,13 +636,15 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         private final String turnId;
         private final String route;
         private final boolean newSession;
+        private final long channel;
 
-        Turn(long sessionId, long previousSessionId, String turnId, String route, boolean newSession) {
+        Turn(long sessionId, long previousSessionId, String turnId, String route, boolean newSession, long channel) {
             this.sessionId = sessionId;
             this.previousSessionId = previousSessionId;
             this.turnId = turnId;
             this.route = route;
             this.newSession = newSession;
+            this.channel = channel;
         }
 
         public long getSessionId() { return sessionId; }

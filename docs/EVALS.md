@@ -22,6 +22,7 @@ Small local models are slow, so start with a subset: `--tag easy`, `--tag memory
 |---|---|---|
 | `core` (default) | 20 | Comparing with earlier reports, and small models. |
 | `hard` | 12 | Models that already pass `core`: only here can a new skill or harness change still show a gain. |
+| `holdout` | 9 | Checking that a finished change helps on tasks it was not tuned on. |
 | `repair` | 3 | A quick smoke test. |
 
 ```bash
@@ -43,7 +44,7 @@ horizon skills gate SKILL --suite hard --tags hard --target codex:YOUR_MODEL
 | No tool calls | Runs where the model made no tool call at all, typically a model writing calls as plain text. |
 | Median s, tokens, model turns | Cost per attempt. |
 
-The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model). `reviews` lists how each review of finished work ended (`clean`, `problems` or `skipped`), and `review_tokens` is what they cost. For `hard` tasks, `failed_checks` names the hidden checks an attempt missed.
+The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model). `reviews` lists how each review of finished work ended (`clean`, `problems` or `skipped`), and `review_tokens` is what they cost. `token_phases` splits the tokens into the work, the reviews and the fixes that followed them; `uncached` leaves out input the provider read from its cache, and is null when the provider does not report that. For `hard` tasks, `failed_checks` names the hidden checks an attempt missed.
 
 ## How the suite maps to the roadmap
 
@@ -60,7 +61,7 @@ The JSON report also has `by_task` and `by_tag` for every model, and per attempt
 - The chance that a useless skill would do this well is at most 5% (an exact test, stratified by task).
 - No task loses 2 or more passes. A task that loses one is listed on the result but does not block.
 
-Passing never activates a skill. It waits as a draft until the owner approves it.
+Passing never activates a skill. It waits as a draft until the owner approves it. The result names the tasks the model used the skill on. A rule for some other kind of task was not tried, so read it before approving.
 
 | Result | Meaning | What happens next |
 |---|---|---|
@@ -70,9 +71,36 @@ Passing never activates a skill. It waits as a draft until the owner approves it
 | inconclusive, unused | The model never loaded it (or too rarely) on these tasks. | Same. You can still activate it yourself. |
 | inconclusive, outage | The provider failed or timed out, after 3 tries. | Tested again after 6 hours, then at growing intervals. |
 
-Tasks the model does not always pass run first, and the test stops as soon as the skill can no longer pass. Finished tasks are kept in `skill-tests/` beside the database for 30 days, so an interrupted test resumes and later skills reuse the without-skill results for the same model and Horizon version. Because skills share those results, an unlucky without-skill run can flatter several skills; delete the folder to measure again.
+Tasks the model does not always pass run first, and the test stops as soon as the skill can no longer pass. Finished tasks are kept in `skill-tests/` beside the database for 30 days, so an interrupted test resumes and later skills reuse the without-skill results for the same model and the same Horizon Python code (app, web and docs updates don't count as a change). Because skills share those results, an unlucky without-skill run can flatter several skills; delete the folder to measure again.
 
 Tests use the `core` and `hard` suites together when both are installed, so both small and strong models have room to improve. Set `HORIZON_SKILL_TEST_SUITE` to a comma-separated list to change that. Inconclusive skills are tested again when the tasks change. The suites run in full, whatever their tags. `horizon skills gate SKILL --target ...` runs one test with your own settings; it defaults to `--tags easy`, so pass a tag the suite has, such as `--suite hard --tags hard`.
+
+With a Codex model, a test waits before each run while any Codex usage window is at or above `HORIZON_SKILL_TEST_MAX_USAGE` (default 75%), then goes on by itself. If usage cannot be read, the test stops and finished tasks are kept.
+
+## Testing automatic memory
+
+`horizon eval memory` scores [automatic memory](../README.md#automatic-memory): what it saves from a chat, and whether a later chat finds it. All chats and people in it are made up, and it never opens your own memories.
+
+```bash
+horizon eval memory --target codex:YOUR_MODEL --output memory.json
+horizon eval memory --no-model
+```
+
+With `--target`, the chat replies are scripted and the model does two jobs: extracting facts after each message, and answering questions in a new chat. `--no-model` makes no chat-model calls. It feeds Horizon the proposals written in each case, good and bad, to score only Horizon's own checks. Those proposals are hand-written, so a real model may word a fact in a way that passes or fails differently.
+
+| Measure | Meaning |
+|---|---|
+| Facts saved | Facts a case says to remember that are in memory after its chats. |
+| Missed by the model | The model never proposed the fact. |
+| Proposed, but refused by Horizon | The model proposed it, and one of Horizon's checks dropped it. |
+| Wrong memories saved | Outdated facts, someone else's facts, one-off requests, guesses or secrets. |
+| Other memories saved | Neither expected nor forbidden. Read these yourself. |
+| Facts found when asked in a new chat | The search put the fact in front of the model. |
+| Right answers in a new chat | The reply matches the case's pattern. |
+
+"Search alone" looks up a fixed list of saved memories, with questions that share words with the memory, questions that don't, and unrelated questions. It uses embeddings when Ollama serves `nomic-embed-text`, as the server does, and the report says which kind of search ran and warns when embeddings failed part of the way. A timeout or outage is listed as a problem and makes the command exit with 1. Low scores do not.
+
+The cases are in `horizon/evals/memory/cases.json`. The patterns are matched against text, so read the details before trusting a small difference.
 
 ## Core tasks
 
@@ -99,6 +127,8 @@ Tests use the `core` and `hard` suites together when both are installed, so both
 | `log-levels` | feature, easy | Implement count_levels in logstats.py as its docstring describes. |
 | `build-order` | feature, hard | Implement build_order in deps.py as its docstring describes, and add tests for it. |
 
+Until 24 December 2026, the `rename-across-modules` grade also failed correct work whose tests called the deprecated `get_usr` alias. Earlier scores for that task may be too low.
+
 ## Hard tasks
 
 Each visible check fails before any work, so a run that does nothing cannot look finished. Passing it is not enough either: the hidden grade also checks what the prompt, docs and docstrings promise. Everything graded is written down in the task's repository.
@@ -119,6 +149,24 @@ Each visible check fails before any work, so a run that does nothing cannot look
 | `storage-get-raises` | refactor, multi-file, long-horizon, hard | Every caller keeps its behaviour, including indirect ones. |
 
 Tasks in the same family reward the same habit, so a skill learned on one can be tested on the others: `project-rules` (read the contributor docs first), `mutation-tests` (test every documented limit), `root-cause` (fix every place with the same fault) and `strict-spec` (go through the specification rule by rule).
+
+## Holdout tasks
+
+`holdout` is as strict as `hard`, but covers other kinds of work and is kept apart. Use it to confirm a change that is already finished. Don't read its failures to decide what to change, and don't write prompts, skills or checks from them: once a suite has been tuned on, a better score on it proves little. Skill tests don't use it.
+
+| Task | Tags | What makes it hard |
+|---|---|---|
+| `merge-two-branches` | integration, family:reconcile, hard | Two teams' changes that also clash where there is no conflict marker. |
+| `review-the-patch` | review, family:find-defects, hard | Every regression a patch introduces, at the right line, with no false alarms. |
+| `safe-archive-import` | security, family:untrusted-input, hard | A policy for untrusted ZIP files, and nothing left behind after a refusal. |
+| `remove-feature-flag` | cleanup, family:dead-code, hard | Retired code goes completely, while code that is only loaded by name stays. |
+| `backup-script` | bugfix, shell, family:robust-scripts, hard | Odd path names, failures partway and reruns, without losing an existing backup. |
+| `usage-from-events` | data, family:messy-data, hard | Replayed and corrected events, totalled as they stood at a past date. |
+| `ledger-schema-change` | database, migration, family:data-safety, hard | A SQLite table split that keeps every constraint, and undoes itself if it fails. |
+| `frame-stream-decoder` | feature, protocol, family:incremental, hard | Frames cut at any byte, recovery after damage, and bounded memory. |
+| `undo-redo-history` | feature, family:state-invariants, hard | Grouped edits as one step, and failed edits that leave no trace. |
+
+`tests/holdout_wrong.json` holds plausible wrong solutions that pass each task's visible check; the tests prove the hidden grade catches them.
 
 ## Suite format
 
