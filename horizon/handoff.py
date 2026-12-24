@@ -32,11 +32,13 @@ class CodeHandoff:
 
     def _handoff_schema(self, run_id, writable, config):
         """The tool for a plain, writable owner chat. A run with an agent profile or its own tool list never gets it,
-        because the coding run would have more tools than its owner gave the chat."""
+        because the coding run would have more tools than its owner gave the chat. Nor does a goal's step: the
+        goal reviews a step when it ends, and this work ends later."""
         run = self.store.get_run(run_id) or {}
         if (not writable or config.get("allow_writes", True) is not True or run.get("mode") != "chat"
                 or (self.ledger.inputs(run_id) or {}).get("task_id")
-                or any(config.get(key) for key in ("agent_profile", "agent_profiles", "bound_agent", "tools_allow"))):
+                or any(config.get(key) for key in ("agent_profile", "agent_profiles", "bound_agent", "tools_allow",
+                                                    "goal_id"))):
             return None
         names = self._repository_names()
         if not names:

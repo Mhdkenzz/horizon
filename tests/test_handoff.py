@@ -6,6 +6,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from horizon.coding import Workspaces
 from horizon.handoff import START_CODING
 from horizon.ledger import CODING_BUDGETS
 from horizon.runtime import Runtime
@@ -123,6 +124,16 @@ def test_agent_profiles_and_chats_without_repositories_do_not_get_the_tool(tmp_p
         assert START_CODING not in models.tools.pop("chat")
         talk(client)
         assert START_CODING in models.tools["chat"]
+
+
+def test_a_goal_step_does_not_get_the_tool(tmp_path, repo):
+    app = application(tmp_path, ScriptedProvider(Models(lambda *_: text("Hello."))))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        _, detail = talk(client, repo)
+        runtime = Runtime(app.state.ledger.store, None, ScriptedProvider(None),
+                          workspaces=Workspaces(app.state.ledger.store, tmp_path / "worktrees"))
+        assert runtime._handoff_schema(detail["run"]["id"], True, {})
+        assert runtime._handoff_schema(detail["run"]["id"], True, {"goal_id": "g"}) is None
 
 
 def test_a_chat_that_used_the_web_starts_work_without_web_access(tmp_path, repo):
