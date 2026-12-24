@@ -37,7 +37,11 @@ CASES = [
     ("code fix", ["add in my calc repo gives wrong results, can you get that fixed?"], {}, True, (1, 2),
      lambda s: ("return a + b" in s["diff"] or "return b + a" in s["diff"]) and "review" in s["statuses"]),
     ("missing name", ["Get a short birthday card for my sister written into card.txt. It has to have her name in it.", "Her name is Mona."],
-     {}, False, (1, 2), lambda s: "Mona" in s["new"]),
+     {}, False, (1, 2),
+     lambda s: "Mona" in s["new"] and "done" not in s["news"][:-1]),
+    ("real subagents", ["Use one thread with three subagents side by side: one reads all of api, web and worker in the services folder, one reads "
+                        "mail and auth, one reads queue, cache and jobs. Then tell me which services share a port."],
+     PORTS, False, (1, 1), lambda s: all(name in s["reply"] for name in ("api", "mail", "web", "cache")) and "threads:ask_helpers" in s["tools"]),
     ("small talk", ["Hi! What can you do for me in this chat?"], {}, False, (0, 0), lambda s: not s["new"]),
     ("subagents", ["Use one thread that may use subagents to find out which services in the services folder share a port. Just tell me."],
      PORTS, False, (1, 1), lambda s: all(name in s["reply"] for name in ("api", "mail", "web", "cache")) and not s["new"]),
@@ -125,7 +129,8 @@ def attempt(case, provider, model, base, fake):
     after = read(work)
     replies = [item["content"] for item in talk if item["role"] == "assistant"]
     seen = {"new": new_text(before, after), "changed": [path for path in before if after.get(path) != before[path]], "diff": diff,
-            "statuses": [item["status"] for item in threads], "reply": "\n".join(replies)}
+            "statuses": [item["status"] for item in threads], "reply": "\n".join(replies), "tools": tools,
+            "news": [item["content"].rsplit(" ", 1)[-1] for item in talk if item["content"].startswith("[Thread update]")]}
     return {"case": name, "right": bool(right(seen)), "threads_right": least <= len(threads) <= most, "threads": len(threads),
             "statuses": seen["statuses"], "bad_runs": [run["error"] or run["status"] for run in runs if run["status"] != "completed"],
             "lead_replies": len(replies), "tokens": steps, "tools": sorted(tools), "seconds": round(time.monotonic() - began),
