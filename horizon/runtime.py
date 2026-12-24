@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .builtin import BUILTIN_SKILL_IDS
 from .codex import RUN_ID, THREAD_SCOPE
+from .handoff import CodeHandoff
 from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools, worktree_digest
 from .ledger import Ledger, RunInactive, budgets_for
@@ -33,7 +34,7 @@ from .store import Store
 from .tools import Toolbox
 
 
-class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, Recovery, AfterRun):
+class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, Recovery, AfterRun, CodeHandoff):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
 
     def __init__(self, store: Store, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
@@ -307,6 +308,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._run_commitments[run_id] = self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True)
                 if task:
+                    config = await self._choose_check(run_id, task, config)
                     digest = await asyncio.to_thread(worktree_digest, task["path"])
                     facts = []
                     if config.get("verification"):
@@ -363,8 +365,12 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None, resume_at=None):
-        self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
+        finished = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
         self._terminal_runs.add(run_id)
+        # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
+        continues = self.auto_resume is not None and (resume_at is not None or status == "interrupted")
+        if finished and not continues:
+            self._report_back(run_id, status, error)
 
 
     def _finish_cancelled(self, run_id):

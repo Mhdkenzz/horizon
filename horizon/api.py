@@ -195,6 +195,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
            for item in guarded):
         raise ValueError("The workspace must not contain or sit inside Horizon's database or worktrees")
     toolbox = Toolbox(workdir, allow_terminal=terminal, protected=guarded)
+    toolbox.keep_replaced(database.resolve().parent / "replaced-files")
     if registry is None:
         try:
             from .providers import ProviderRegistry
