@@ -25,6 +25,7 @@ from .runtime_compression import MAX_CONTEXT_CHARS as MAX_CONTEXT_CHARS, _bound_
 from .runtime_loop import AGENT_ROLES as AGENT_ROLES, MAX_ASSISTANT_CHARS as MAX_ASSISTANT_CHARS
 from .runtime_loop import ConversationLoop, IncompleteRun
 from .runtime_prompt import PromptAssembly
+from .runtime_recovery import GROWING_BUDGETS, Recovery
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_json_value as _sanitize_json_value, _sanitize_text
 from .runtime_tools import ToolDispatch, _normalize_allow_web, _normalize_allow_writes, _tool_schemas as _tool_schemas, _truncate_result as _truncate_result
 from .runtime_verification import TaskVerification
@@ -33,7 +34,7 @@ from .store import Store
 from .tools import Toolbox
 
 
-class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, AfterRun, CodeHandoff):
+class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, Recovery, AfterRun, CodeHandoff):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
 
     def __init__(self, store: Store, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
@@ -64,6 +65,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self._run_commitments: dict[str, list[dict[str, Any]]] = {}
         self._session_documents: dict[str, dict[str, str]] = {}
         self._past_chat_search_authorized: dict[str, tuple[str, str, int]] = {}
+        self.auto_resume = None  # Set by a server that continues stopped runs: resumes a run id, returns the new run.
         self._outcome_lock = threading.RLock()
         self.owner = f"worker-{uuid4().hex}"
         self._heartbeat: asyncio.Task | None = None
@@ -119,6 +121,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         budget_overrides = config.get("budgets", {})
         if not isinstance(budget_overrides, dict):
             raise ValueError("Unknown execution budget")
+        # A limit the user chose is kept. A resumed run carries every value, so it also carries which were chosen.
+        config.setdefault("fixed_budgets", sorted(budget_overrides.keys() & set(GROWING_BUDGETS)))
         # The model's profile sets defaults; budgets the user gave win.
         profile = getattr(selected, "profile", None)
         defaults = profile.budgets_for(mode) if profile is not None else {}
@@ -182,9 +186,13 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
     async def watch_leases(self):
         """Interrupt runs whose leases expire while this worker is serving: other workers' runs, and this
-        worker's own runs whose task ended without recording a result."""
+        worker's own runs whose task ended without recording a result. Then continue what is due to resume."""
         from .ledger import LEASE_SECONDS
         while True:
+            try:
+                await self.resume_due()
+            except Exception:
+                pass
             await asyncio.sleep(LEASE_SECONDS)
             try:
                 active = {run_id for run_id, task in self.tasks.items() if not task.done()}
@@ -287,8 +295,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         config = {**config, "_policy": policy,
                   "_deadline": asyncio.get_running_loop().time() + config["budgets"]["seconds"]}
 
+        recovery = config["_recovery"] = self._run_recovery(mode, config, provider)
+
         try:
-            async with asyncio.timeout(config["budgets"]["seconds"]):
+            async with asyncio.timeout_at(config["_deadline"]) as recovery.timer:
                 await prepare_provider(provider)
                 task = await asyncio.to_thread(self._require_task_owned, task_id) if policy.verification and task_id else None
                 project_path = task.get("path") if task else None
@@ -332,7 +342,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._schedule_after_run(run_id, conversation_id, provider, content, result,
                                          task.get("repository_id") if task else None, "completed")
         except asyncio.CancelledError:
-            self._finish(run_id, "cancelled")
+            self._finish_cancelled(run_id)
             raise
         except RunInactive:
             pass  # Another worker recovered this run; its recorded state stands.
@@ -341,7 +351,12 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             if not config.get("goal_id"):
                 self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
         except Exception as exc:
-            self._finish(run_id, "failed", error=_safe_error(exc))
+            try:
+                resume_at, notice = await self._later(run_id, config, provider, exc) or (None, "")
+            except asyncio.CancelledError:
+                self._finish_cancelled(run_id)
+                raise
+            self._finish(run_id, "failed", error=_safe_error(exc) + notice, resume_at=resume_at)
         finally:
             self._run_commitments.pop(run_id, None)
             self._session_documents.pop(run_id, None)
@@ -352,11 +367,21 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._active_conversations.pop(conversation_id, None)
 
 
-    def _finish(self, run_id, status, *, error=None, episode=None):
-        finished = self.ledger.finish(run_id, status, error=error, episode=episode)
+    def _finish(self, run_id, status, *, error=None, episode=None, resume_at=None):
+        finished = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
         self._terminal_runs.add(run_id)
-        if finished:
+        # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
+        continues = self.auto_resume is not None and (resume_at is not None or status == "interrupted")
+        if finished and not continues:
             self._report_back(run_id, status, error)
+
+
+    def _finish_cancelled(self, run_id):
+        """End a run whose task was cancelled: by someone who asked for it, or because the server is stopping."""
+        if run_id in self._cancelled:
+            self._finish(run_id, "cancelled")
+        else:
+            self._finish(run_id, "interrupted", error="Horizon stopped while this run was active")
 
 
     def record_outcome(self, run_id: str, outcome: str) -> dict[str, Any] | None:
@@ -431,7 +456,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
     def _task_done(self, run_id: str, conversation_id: str, task: asyncio.Task) -> None:
         if task.cancelled() and run_id not in self._terminal_runs:
-            self._finish(run_id, "cancelled")
+            self._finish_cancelled(run_id)
         self._terminal_runs.discard(run_id)
         self.tasks.pop(run_id, None)
         self._cancelled.discard(run_id)

@@ -232,6 +232,15 @@ horizon code start REPO_ID "Make the build pass" --verify '["make","test"]' \
 
 `workspace` is `read_only` (default) or `scratch`. Read-only mode binds the real worktree without a copy-size cap; private paths (including `.git`), special files, and regular files that alias protected Horizon state are masked. Ordinary hard-linked files stay visible. Scratch mode makes a disposable writable copy capped at 512 MiB; it omits private paths, special files, and protected files, while copying ordinary hard-linked files. `mounts` are at most eight host directories bound read-only, never under home's private folders, temporary or runtime directories, or anything named like credentials. Mounts are scanned again immediately before launch, but their contents can still change after that scan and before Bubblewrap opens the bind source. `memory_mb`, `cpu_seconds`, `file_mb` and `open_files` apply per process; `processes` limits processes for the user. These are not aggregate CPU or memory limits for the check.
 
+### Long jobs and failures
+
+Horizon tries to finish a run without help, within fixed limits:
+
+- **Temporary model errors.** A dropped connection, a busy server (HTTP 408, 425, 429 or 5xx) or a restarted Codex app server is retried after 2, 8, 30, 60 and 120 seconds in a coding run, and after 2 and 8 seconds in a chat. A request that timed out is retried once. One run makes at most 12 retries, and none that would outlast its time budget. Sign-in errors and usage limits are not retried.
+- **Budgets.** While a run gets somewhere (new edits, or mostly successful calls it has not made before), its tool calls, model turns and seconds can each grow twice by their first size, once for small local models. A budget you set with `--budgets`, in an agent or through the API never grows. Set `extensions` (0 to 5) in a model profile to change how often.
+- **Repeated failures.** When the check fails the same way after three different edits, or four tool calls in a row fail, the model is told to try another approach. After six such edits, or 12 failed calls, the run gets no more budget.
+- **Restarts and outages.** A run that was active when the server stopped continues when it is back, on the same worktree and checklist. A run stopped by an outage or a usage limit after it did some work continues after 5, 20 and 60 minutes, or when the Codex limit resets if that is within 24 hours. Horizon does this at most three times in a row. It never does it for a run you cancelled, when you have written something since, or when an action has an unknown outcome. Set `HORIZON_AUTO_RESUME=0` to turn this off.
+
 ### Model profiles
 
 Each model gets settings matched by provider and model name. Small Ollama and LM Studio models (9B or fewer, read from the model ID) get temperature 0.2, extra step-by-step guidance, and a smaller coding tool set. Local models get replies of up to 2,048 tokens, 900 seconds per reply, and run budgets of 1,800 seconds and 40 tool calls for coding and 900 seconds for chat. Small models edit with `replace_text` and `write_file` instead of `apply_patch`. Ollama models also get a 16k window. Ollama sends nothing while a model writes a tool call, so it has no silence limit unless a profile sets `idle_timeout`. Codex gets a 600 second timeout and a larger coding context. Ollama profiles also accept tool calls a model writes as text (`<tool_call>` blocks, fenced or bare JSON naming an exposed tool), which would otherwise end the run as a final answer.
@@ -243,7 +252,7 @@ To change them, point `HORIZON_MODEL_PROFILES` at a JSON list. The first entry m
   "budgets": {"coding": {"seconds": 1200}, "chat": {"tool_calls": 8}}}]
 ```
 
-Settings include `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run) and `instructions`. LM Studio profiles (`"provider": "lmstudio"`) can also set `first_token_timeout` and `idle_timeout`. If a profile sets `context_tokens` for LM Studio, it tells Horizon how much of the window to budget; set the actual load context in LM Studio. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
+Settings include `timeout`, `context_tokens`, `output_tokens`, `temperature`, `text_tool_calls`, `budgets` (per `chat` or `coding`, under any budgets given for a run), `extensions` and `instructions`. LM Studio profiles (`"provider": "lmstudio"`) can also set `first_token_timeout` and `idle_timeout`. If a profile sets `context_tokens` for LM Studio, it tells Horizon how much of the window to budget; set the actual load context in LM Studio. An explicit `--provider-timeout` still wins. Eval reports record each target's profile.
 
 ### Comparing models
 

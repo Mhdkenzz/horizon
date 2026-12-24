@@ -177,7 +177,7 @@ def _validate_arguments(arguments, definition):
 
 
 _RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
-                             "error", "status", "recovered"})
+                             "error", "status", "recovered", "advice"})
 UNCONFIRMED_VERIFICATION = "Verification did not confirm that the command completed"
 
 
