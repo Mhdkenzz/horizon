@@ -1,0 +1,15 @@
+- PASS: Automated on-device tests. OK (32 tests)
+- FAIL: Reply formatting, long reply and jump to latest. AssertionError: not on screen: {'text': 'END OF REPLY'}
+- PASS: Empty message cannot be sent. 
+- PASS: Request without a key explains what to do. 
+- PASS: Show Arc failures and learning. 
+- PASS: Settings save a key. 
+- PASS: Requests can hang. name found on try 1
+- PASS: Cancel in the app. stopped after 1s
+- PASS: Cancel from the notification. stopped after 1s
+- PASS: Rotate, back and leave during a request; it finishes and is saved. last texts: You: Third slow question / Arc: I couldn't reach my model just now. Check the OpenRouter connection and selected tool-capable model. / Message Arc
+- PASS: Wake word on, off and fast taps. after 7 taps running=True, button='Turn off wake word'
+- PASS: Microphone permission removed while wake word is on. 
+- PASS: Large text and dark mode. 
+- PASS: New chat, recorded. OK (4 tests)
+commit 67cb243eb68da5e1a70314fed7d537cff6457912
