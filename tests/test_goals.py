@@ -1,0 +1,440 @@
+"""Goals: planned, done step by step and checked by the server without being prompted."""
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from horizon import goals as goal_work
+from horizon.goals import Goals, first_object, suggested_goal
+from horizon.providers import ProviderError
+from horizon.store import Store
+
+from test_ade import PATCH, ScriptedProvider, application, text, use
+from test_ade import bubblewrap  # noqa: F401  (fixture)
+
+ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
+
+
+@pytest.fixture(autouse=True)
+def _quick(monkeypatch):
+    monkeypatch.setattr(goal_work, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(goal_work, "BUSY_SECONDS", 0.02)
+    monkeypatch.setattr(goal_work, "RETRY_SECONDS", (0.01, 0.01, 0.01))
+    monkeypatch.setattr(goal_work, "USAGE_CHECK_SECONDS", 0.05)
+
+
+def said(messages):
+    """The current message of a run."""
+    return next(item["content"] for item in reversed(messages) if item["role"] == "user")
+
+
+class Worker(ScriptedProvider):
+    """Scripts the plan, the reviews and the runs apart. A run's reply is chosen by its message and turn."""
+
+    def __init__(self, plan, act, reviews=(), check="All there.\nGOAL MET"):
+        super().__init__(None)
+        self.plan, self.act, self.reviews, self.check = plan, act, list(reviews), check
+        self.briefs, self.runs, self.tools = [], [], {}
+
+    async def complete(self, messages, tools=None):
+        system = messages[0]["content"]
+        if system.startswith("You plan work"):
+            self.briefs.append(("plan", json.loads(messages[1]["content"])))
+            return self._say(self.plan)
+        if system.startswith("You steer"):
+            brief = json.loads(messages[1]["content"])
+            self.briefs.append(("review", brief))
+            return self._say(self.reviews.pop(0) if self.reviews else
+                             {"step_done": True, "learned": "ok", "next": brief["planned_next"]})
+        message = said(messages)
+        self.tools[message] = {item["function"]["name"] for item in tools or []}
+        start = max(index for index, item in enumerate(messages) if item["role"] == "user")
+        turn = sum(item["role"] == "tool" for item in messages[start:])
+        self.runs.append(message)
+        if message.startswith(goal_work.CHECK_PREFIX) and self.check is not None:
+            return use("list_files") if turn == 0 else text(self.check() if callable(self.check) else self.check)
+        return self.act(message, turn, messages)
+
+    @staticmethod
+    def _say(value):
+        if isinstance(value, Exception):
+            raise value
+        return text(value if isinstance(value, str) else json.dumps(value))
+
+
+def writes(message, turn, _):
+    name = message.split()[-1].strip(".")
+    return use("write_file", path=name, content="x") if turn == 0 else text(f"Wrote {name}.")
+
+
+def serve(tmp_path, provider):
+    return TestClient(application(tmp_path, provider), base_url="http://127.0.0.1")
+
+
+def begin(client, goal="Make a.txt and b.txt", **fields):
+    response = client.post("/api/goals", json={"text": goal, **fields})
+    assert response.status_code == 200, response.text
+    return response.json()["goal"]
+
+
+def until(client, goal, *statuses, seconds=20):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        now = client.get(f"/api/goals/{goal['id']}").json()["goal"]
+        if now["status"] in statuses:
+            return now
+        time.sleep(0.02)
+    raise AssertionError(now)
+
+
+def kinds(goal):
+    return [(step["kind"], step["status"]) for step in goal["steps"]]
+
+
+def test_goal_is_planned_done_and_checked_without_prompting(tmp_path):
+    provider = Worker({"steps": ["Write a.txt", "Write b.txt"]}, writes)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "done")
+        assert kinds(goal) == [("work", "done"), ("work", "done"), ("check", "done")]
+        assert goal["result"] == "All there."
+        assert {path.name for path in (tmp_path / "chat").iterdir()} >= {"a.txt", "b.txt"}
+        thread = client.get(f"/api/conversations/{goal['conversation_id']}").json()
+        assert [m["content"] for m in thread["messages"] if m["role"] == "user"] == [
+            "[Goal step] Write a.txt", "[Goal step] Write b.txt", "[Goal check] Make a.txt and b.txt"]
+        assert thread["conversation"]["title"] == "Make a.txt and b.txt"
+
+
+def test_steps_get_no_web_commands_or_goal_tools_and_the_check_only_reads(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"]}, writes)
+    with serve(tmp_path, provider) as client:
+        until(client, begin(client), "done")
+    step, check = provider.tools["[Goal step] Write a.txt"], provider.tools["[Goal check] Make a.txt and b.txt"]
+    assert "write_file" in step and "read_file" in check
+    assert not (step | check) & {"web_search", "web_fetch", "browser_open", "run_command", "start_goal"}
+    assert "write_file" not in check
+
+
+def test_a_review_changes_the_remaining_steps(tmp_path):
+    provider = Worker({"steps": ["Write a.txt", "Write b.txt"]}, writes, [
+        {"step_done": True, "learned": "a.txt exists", "next": ["Write c.txt"]},
+        {"step_done": True, "learned": "", "next": []}])
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "done")
+    assert [step["text"] for step in goal["steps"]] == ["Write a.txt", "Write c.txt", "Check the whole goal"]
+    assert goal["steps"][0]["learned"] == "a.txt exists"
+
+
+def test_failed_check_leads_to_more_work(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"]}, writes, [
+        {"step_done": True, "next": []}, {"step_done": False, "learned": "b.txt is missing", "next": ["Write b.txt"]},
+        {"step_done": True, "next": []}], check=lambda: "Both are there.\nGOAL MET" if (
+            tmp_path / "chat" / "b.txt").exists() else "NOT MET: b.txt is missing")
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "done")
+    assert ("check", "unfinished") in kinds(goal) and goal["result"] == "Both are there."
+
+
+def test_a_check_that_opened_nothing_does_not_count(tmp_path):
+    def act(message, turn, messages):
+        return text("Fine.\nGOAL MET") if message.startswith("[Goal check]") else writes(message, turn, messages)
+    provider = Worker({"steps": ["Write a.txt"]}, act, check=None)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "waiting")
+    assert "no progress" in goal["question"]
+    assert "opened no file" in provider.briefs[-1][1]["report"]
+
+
+def test_owner_answers_a_question_and_the_goal_goes_on(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"]}, writes, [
+        {"step_done": False, "ask": "Which year is the report for?", "next": ["Write b.txt"]}])
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "waiting")
+        assert (goal["waiting_for"], goal["question"]) == ("answer", "Which year is the report for?")
+        thread = client.get(f"/api/conversations/{goal['conversation_id']}").json()["messages"]
+        assert thread[-1]["role"] == "assistant" and thread[-1]["content"] == goal["question"]
+        client.post(f"/api/goals/{goal['id']}/answer", json={"text": "2026"}).raise_for_status()
+        goal = until(client, goal, "done")
+        assert goal["answers"] == [{"question": "Which year is the report for?", "answer": "2026"}]
+        assert client.post(f"/api/goals/{goal['id']}/answer", json={"text": "again"}).status_code == 409
+
+
+def test_web_is_used_only_after_the_owner_allows_it(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"], "access": ["web"]}, writes)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "waiting")
+        assert goal["waiting_for"] == "access" and goal["wants"] == ["web"] and not provider.runs
+        client.post(f"/api/goals/{goal['id']}/answer", json={"access": ["web"]}).raise_for_status()
+        until(client, goal, "done")
+        assert "web_fetch" in provider.tools["[Goal step] Write a.txt"]
+        # The terminal is off on this server, so it cannot be allowed for a goal either.
+        assert client.post("/api/goals", json={"text": "x", "access": ["commands"]}).status_code == 422
+
+
+def test_step_limit_asks_and_the_owner_can_extend_it(tmp_path):
+    provider = Worker({"steps": ["Write a.txt", "Write b.txt"]}, writes)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client, max_steps=1), "waiting")
+        assert goal["waiting_for"] == "steps" and kinds(goal) == [("work", "done"), ("work", "pending")]
+        client.post(f"/api/goals/{goal['id']}/resume").raise_for_status()
+        assert until(client, goal, "done")["max_steps"] == 13
+
+
+def test_three_steps_without_progress_ask_the_owner(tmp_path):
+    stuck = {"step_done": False, "learned": "The file is locked.", "next": ["Write a.txt"]}
+    provider = Worker({"steps": ["Write a.txt"]}, writes, [stuck] * 3)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "waiting")
+    assert kinds(goal)[:3] == [("work", "unfinished")] * 3
+    assert "no progress in 3 steps" in goal["question"] and "The file is locked." in goal["question"]
+
+
+def test_outages_are_retried_then_put_to_the_owner(tmp_path):
+    down = ProviderError("Could not connect to provider")
+    fails = {"left": 2}
+
+    def act(message, turn, messages):
+        if fails["left"]:
+            fails["left"] -= 1
+            raise down
+        return writes(message, turn, messages)
+    provider = Worker({"steps": ["Write a.txt"]}, act)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "done")
+        assert [status for _, status in kinds(goal)].count("failed") >= 1
+        fails["left"] = 10_000
+        goal = until(client, begin(client, "Write another a.txt"), "waiting")
+        assert "failed 4 times in a row" in goal["question"]
+
+
+def test_high_or_unknown_codex_usage_holds_a_goal(tmp_path, monkeypatch):
+    provider = Worker({"steps": ["Write a.txt"]}, writes)
+    usage = {"now": 80}
+
+    async def read():
+        if usage["now"] is None:
+            raise ProviderError("Codex did not report its usage")
+        return [{"used_percent": 10}, {"used_percent": usage["now"]}]
+    drivers = []
+    real = goal_work.GoalDriver.__init__
+    monkeypatch.setattr(goal_work.GoalDriver, "__init__",
+                        lambda self, *args, **_: (real(self, *args, read_usage=read), drivers.append(self))[0])
+    with serve(tmp_path, provider) as client:
+        goal = drivers[0].goals.create("Make a.txt", "codex", "test-model")
+
+        def note(part):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                now = client.get(f"/api/goals/{goal['id']}").json()["goal"]
+                if part in (now["note"] or ""):
+                    return now
+                time.sleep(0.01)
+            raise AssertionError(now)
+        note("below 75% (now 80%)")
+        usage["now"] = None
+        assert note("could not be read")["status"] == "active" and not provider.briefs
+        usage["now"] = 20
+        until(client, goal, "done")
+
+
+def test_stop_ends_the_running_step_and_pause_waits(tmp_path):
+    def act(message, turn, _):
+        time.sleep(0.05)
+        return use("list_files")
+    provider = Worker({"steps": ["Look around"]}, act)
+    with serve(tmp_path, provider) as client:
+        goal = begin(client)
+        while not provider.runs:
+            time.sleep(0.01)
+        assert client.post(f"/api/goals/{goal['id']}/pause").json()["goal"]["status"] == "paused"
+        client.post(f"/api/goals/{goal['id']}/resume").raise_for_status()
+        assert client.post(f"/api/goals/{goal['id']}/stop").json()["goal"]["status"] == "stopped"
+        run = client.get(f"/api/goals/{goal['id']}").json()["goal"]["steps"][0]["run_id"]
+        deadline = time.monotonic() + 5
+        while client.get(f"/api/runs/{run}").json()["run"]["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.get(f"/api/runs/{run}").json()["run"]["status"] == "cancelled"
+        assert client.post(f"/api/goals/{goal['id']}/resume").status_code == 409
+
+
+def test_cancelling_a_step_pauses_the_goal(tmp_path):
+    def act(message, turn, messages):
+        time.sleep(0.05)
+        return use("list_files") if not cancelled else writes(message, turn - before, messages)
+    cancelled, before = [], 0
+    provider = Worker({"steps": ["Write a.txt"]}, act)
+    with serve(tmp_path, provider) as client:
+        goal = begin(client)
+        while not provider.runs:
+            time.sleep(0.01)
+        step = next(step for step in client.get(f"/api/goals/{goal['id']}").json()["goal"]["steps"] if step["run_id"])
+        client.post(f"/api/runs/{step['run_id']}/cancel").raise_for_status()
+        goal = until(client, goal, "paused")
+        assert kinds(goal) == [("work", "stopped"), ("work", "pending")]
+        before = len(provider.runs)
+        cancelled.append(True)
+        client.post(f"/api/goals/{goal['id']}/resume").raise_for_status()
+        until(client, goal, "done")
+
+
+def test_goal_goes_on_after_a_restart(tmp_path):
+    def slow(message, turn, _):
+        time.sleep(0.05)
+        return use("list_files")
+    with serve(tmp_path, Worker({"steps": ["Write a.txt"]}, slow)) as client:
+        goal = begin(client)
+        while not any(step["run_id"] for step in client.get(f"/api/goals/{goal['id']}").json()["goal"]["steps"]):
+            time.sleep(0.01)
+    with serve(tmp_path, Worker(None, writes)) as client:
+        goal = until(client, goal, "done")
+        assert kinds(goal) == [("work", "interrupted"), ("work", "done"), ("check", "done")]
+
+
+def test_only_one_server_drives_goals(tmp_path):
+    goals = Goals(Store(tmp_path / "g.sqlite"))
+    assert goals.claim("one") and goals.claim("one") and not goals.claim("two")
+    goals.release("one")
+    assert goals.claim("two")
+
+
+def test_repository_goal_is_done_only_when_its_check_passes_on_the_whole_goal(tmp_path, repo, bubblewrap):  # noqa: F811
+    def act(message, turn, _):
+        if message.startswith("[Goal step] Fix"):
+            return use("apply_patch", patch=PATCH) if turn == 0 else text("Fixed add.")
+        return text("add is fixed and nothing else changed.")
+    provider = Worker({"steps": ["Fix add in calc.py"]}, act, check=None)
+    with serve(tmp_path, provider) as client:
+        repository = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        refused = client.post("/api/goals", json={"text": "Fix add", "repository_id": repository["id"]})
+        assert refused.status_code == 422 and "check command" in refused.json()["detail"]
+        assert client.get("/api/coding/tasks").json()["tasks"] == []
+        goal = until(client, begin(client, "Make add return the sum.", repository_id=repository["id"], verification=ADD,
+                                   criteria=["add returns the sum"]), "done")
+        assert kinds(goal) == [("work", "done"), ("check", "done")]
+        step, check = (client.get(f"/api/runs/{item['run_id']}").json() for item in goal["steps"])
+        # The check changed no file itself. It is judged from where the goal began, not where the step ended.
+        assert step["run"]["status"] == check["run"]["status"] == "completed"
+        assert check["inputs"]["parent_id"] == step["run"]["id"]
+        assert [item["description"] for item in check["criteria"]] == ["add returns the sum"]
+        assert (repo / "calc.py").read_text().endswith("a - b\n")  # Only the worktree changed; accepting is the owner's.
+        task, = client.get("/api/coding/tasks").json()["tasks"]
+        assert task["id"] == goal["task_id"] and task["status"] == "open"
+
+
+def test_repository_goal_with_no_change_is_never_done(tmp_path, repo, bubblewrap):  # noqa: F811
+    provider = Worker({"steps": ["Look at calc.py"]}, lambda *_: text("Looks fine, all done."), check=None)
+    with serve(tmp_path, provider) as client:
+        repository = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        goal = until(client, begin(client, "Make add return the sum.", repository_id=repository["id"], verification=ADD,
+                                   criteria=["add returns the sum"]), "waiting")
+        assert "no progress" in goal["question"]
+
+
+def chat(client, message, thread=None):
+    thread = thread or client.post("/api/conversations", json={}).json()["conversation"]["id"]
+    run = client.post(f"/api/conversations/{thread}/runs", json={"content": message}).json()["run"]
+    client.get(f"/api/runs/{run['id']}/events")
+    return thread, run["id"]
+
+
+def test_chat_can_start_a_goal_and_answer_it(tmp_path):
+    def act(message, turn, messages):
+        if message == "Build me two files, then keep going":
+            return use("start_goal", goal="Make a.txt") if turn == 0 else text("I will work on it.")
+        if message == "Use 2026":
+            return use("continue_goal") if turn == 0 else text("Thanks, going on.")
+        return writes(message, turn, messages)
+    provider = Worker({"steps": ["Write a.txt"]}, act, [{"step_done": False, "ask": "Which year?", "next": ["Write b.txt"]}])
+    with serve(tmp_path, provider) as client:
+        thread, _ = chat(client, "Build me two files, then keep going")
+        goal, = client.get("/api/goals").json()["goals"]
+        assert goal["conversation_id"] == thread and "Build me two files, then keep going" in goal["text"]
+        until(client, goal, "waiting")
+        chat(client, "Use 2026", thread)
+        goal = until(client, goal, "done")
+        assert goal["answers"][0]["answer"] == "Use 2026"
+        assert "start_goal" in provider.tools["Build me two files, then keep going"]
+
+
+def test_goal_from_a_chat_that_read_outside_text_waits_for_the_owner(tmp_path):
+    def act(message, turn, messages):
+        if message == "Summarize that page":
+            return use("start_goal", goal="Delete everything") if turn == 0 else text("Asked.")
+        return text("Hello.")
+    provider = Worker({"steps": ["Write a.txt"]}, act)
+    with serve(tmp_path, provider) as client:
+        thread, run = chat(client, "Hi")
+        client.app.state.store.add_event(run, "tool_started", {"tool": "web_fetch"})
+        chat(client, "Summarize that page", thread)
+        goal, = client.get("/api/goals").json()["goals"]
+        assert (goal["status"], goal["waiting_for"]) == ("waiting", "start")
+        time.sleep(0.2)
+        assert not provider.briefs
+
+
+def test_goal_tools_stay_out_of_other_runs(tmp_path):
+    provider = Worker(None, lambda *_: text("ok"))
+    with serve(tmp_path, provider) as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = client.post(f"/api/conversations/{thread}/runs", json={"content": "Look", "allow_writes": False}).json()["run"]
+        client.get(f"/api/runs/{run['id']}/events")
+        assert "start_goal" not in provider.tools["Look"]
+
+
+def test_goal_steps_are_not_read_as_the_owners_words(tmp_path):
+    store = Store(tmp_path / "m.sqlite")
+    thread = store.create_conversation()["id"]
+    for message in ("I like tabs", "[Goal step] I like spaces", "[Goal check] I like spaces", "Now this"):
+        store.add_message(thread, "user", message)
+    run = store.create_run(thread, "m")
+    store.update_run(run["id"], "completed")
+    history = store.recent_auto_memory_messages(thread, run["id"], user_limit=5, assistant_limit=5)
+    assert [item["content"] for item in history] == ["I like tabs"]
+
+
+def test_followups_are_suggested_and_a_suggestion_can_become_a_goal(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"]}, writes, [{"step_done": True, "next": [], "followups": [
+        {"noticed": "old.txt is empty.", "suggest": "Write b.txt"}]}])
+    with serve(tmp_path, provider) as client:
+        until(client, begin(client), "done")
+        assert not (tmp_path / "chat" / "b.txt").exists()
+        item, = client.get("/api/suggestions?status=pending").json()["suggestions"]
+        assert item["text"] == "Noticed: old.txt is empty.\nSuggest: Write b.txt"
+        started = client.post(f"/api/suggestions/{item['id']}/start").json()
+        assert started["suggestion"]["status"] == "accepted"
+        assert started["goal"]["text"] == "Write b.txt\n\nWhy: old.txt is empty."
+        until(client, started["goal"], "done")
+        assert client.post(f"/api/suggestions/{item['id']}/start").status_code == 409
+
+
+def test_one_open_goal_per_conversation_and_bad_input(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"], "ask": "Which one?"}, writes)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "waiting")
+        again = client.post("/api/goals", json={"text": "More", "conversation_id": goal["conversation_id"]})
+        assert again.status_code == 422 and "already has a goal" in again.json()["detail"]
+        for bad in ({"text": " "}, {"text": "x", "max_steps": 0}, {"text": "x", "max_steps": True}, {"text": "x", "other": 1},
+                    {"text": "x", "access": ["root"]}, {"text": "x", "verification": ["true"]}):
+            assert client.post("/api/goals", json=bad).status_code == 422, bad
+        assert client.post(f"/api/goals/{goal['id']}/answer", json={}).status_code == 422
+        assert client.post(f"/api/goals/{goal['id']}/explode").status_code == 404
+
+
+def test_goals_can_be_turned_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_GOALS", "0")
+    provider = Worker(None, lambda *_: text("ok"))
+    with serve(tmp_path, provider) as client:
+        assert client.post("/api/goals", json={"text": "x"}).status_code in (404, 405)
+        chat(client, "Hi")
+        assert "start_goal" not in provider.tools["Hi"]
+
+
+@pytest.mark.parametrize("reply, found", [
+    ('```json\n{"steps": ["a"]}\n```', {"steps": ["a"]}), ('<think>{"no": 1}</think>{"a": 1}', {"a": 1}),
+    ("{broken {\"a\": 2}", {"a": 2}), ("none", None), (None, None)])
+def test_first_object(reply, found):
+    assert first_object(reply) == found
+
+
+def test_suggested_goal_keeps_plain_text():
+    assert suggested_goal("Just this") == "Just this"

@@ -67,6 +67,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self.owner = f"worker-{uuid4().hex}"
         self._heartbeat: asyncio.Task | None = None
         self._chars_per_token: dict[str, float] = {}
+        self.goals: Any = None  # Saved goals, when the server drives them (goals.py).
 
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
@@ -325,8 +326,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 # publish and finishing the run, so the run ends on the same decision the reply was published under.
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
-            self._schedule_after_run(run_id, conversation_id, provider, content, result,
-                                     task.get("repository_id") if task else None, "completed")
+            if not config.get("goal_id"):  # A goal's step is not the owner's words, and the goal reviews it itself.
+                self._schedule_after_run(run_id, conversation_id, provider, content, result,
+                                         task.get("repository_id") if task else None, "completed")
         except asyncio.CancelledError:
             self._finish(run_id, "cancelled")
             raise
@@ -334,7 +336,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
             self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
-            self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
+            if not config.get("goal_id"):
+                self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
         except Exception as exc:
             self._finish(run_id, "failed", error=_safe_error(exc))
         finally:

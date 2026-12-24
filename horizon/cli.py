@@ -173,12 +173,29 @@ def parser():
         actions[action].add_argument("document", choices=DOCUMENTS)
     actions["edit"].add_argument("content", help="Complete replacement text or - to read stdin")
     actions = subcommands(groups.add_parser("suggestions", help="Review automatic memory and improvement suggestions"),
-                          "list accept dismiss")
+                          "list accept dismiss start")
     actions["list"].add_argument("--status", choices=("pending", "accepted", "dismissed", "all"), default="pending",
                                  help="Which suggestions to list (default: pending)")
     actions["list"].add_argument("--limit", type=int, choices=range(1, 501), metavar="1-500", default=100)
-    for action in ("accept", "dismiss"):
+    for action in ("accept", "dismiss", "start"):
         options(actions[action], "id")
+    actions = subcommands(groups.add_parser("goal", help="Give Horizon a goal to work on until it is met"),
+                          "start list show answer pause resume stop")
+    actions["start"].add_argument("text", help="The goal, or - to read stdin")
+    actions["start"].add_argument("--thread", help="Work in this thread (default: a new one)")
+    actions["start"].add_argument("--repo", dest="repository_id", help="Work in this registered repository; needs --verify")
+    actions["start"].add_argument("--verify", dest="verification", type=json.loads,
+                                  help='Approved check, e.g. \'["python3","-m","unittest"]\'')
+    actions["start"].add_argument("--criteria", action="append", help="One acceptance criterion. Repeat as needed.")
+    actions["start"].add_argument("--max-steps", type=int, help="Steps before Horizon asks to go on (default 12)")
+    options(actions["start"], "--provider --model")
+    for action in ("start", "answer"):
+        actions[action].add_argument("--allow", dest="access", action="append", choices=("web", "commands"),
+                                     help="Allow web pages or terminal commands for this goal")
+    actions["list"].add_argument("--all", action="store_true", help="Include finished and stopped goals")
+    for action in ("show", "answer", "pause", "resume", "stop"):
+        options(actions[action], "id")
+    actions["answer"].add_argument("text", nargs="?", default="")
     actions = subcommands(groups.add_parser("skill"), "list show create edit activate pause reject")
     actions["list"].add_argument("--status", choices=("draft", "active", "paused", "rejected"))
     for action in ("show", "edit", "activate", "pause", "reject"):
@@ -333,6 +350,20 @@ def follow(client, result, wait):
 def dispatch(client, args):
     group, action = args.group, getattr(args, "action", None)
     ident = quote(getattr(args, "id", ""), safe="")
+    if group == "goal":
+        if action == "start":
+            text = sys.stdin.read() if args.text == "-" else args.text
+            return client.call("POST", "goals", {"text": text, **({"conversation_id": args.thread} if args.thread else {}),
+                **fields(args, "repository_id verification criteria max_steps provider model access")})
+        if action == "list":
+            return client.call("GET", "goals", all=args.all)
+        if action == "show":
+            return client.call("GET", f"goals/{ident}")
+        if action == "answer":
+            return client.call("POST", f"goals/{ident}/answer", {"text": args.text, **fields(args, "access")})
+        return client.call("POST", f"goals/{ident}/{action}")
+    if group == "suggestions" and action == "start":
+        return client.call("POST", f"suggestions/{ident}/start")
     if group == "send" or action in {"send", "start"}:
         return send(client, args, {"room": "agent_room", "code": "coding"}.get(group))
     if group in {"thread", "room"}:

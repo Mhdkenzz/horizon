@@ -532,6 +532,8 @@ class Store:
             rows = [row for role, limit in (("user", user_limit), ("assistant", assistant_limit))
                     for row in c.execute("SELECT rowid,role,content FROM messages "
                                          "WHERE conversation_id=? AND rowid<? AND role=? "
+                                         # Steps of a goal are Horizon's words, not the owner's.
+                                         "AND NOT (role='user' AND content GLOB '[[]Goal *') "
                                          "ORDER BY rowid DESC LIMIT ?", (conversation_id, anchor[0], role, limit))]
             return [{"role": row["role"], "content": row["content"]} for row in sorted(rows, key=lambda row: row[0])]
 

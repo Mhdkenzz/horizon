@@ -33,6 +33,16 @@ Horizon freezes `SOUL.md`, `MEMORY.md` and `USER.md` from the owner state direct
 
 Revoked or changed skills are hidden immediately, even in existing conversations. The model can page the frozen directory by calling `load_skill` without a skill ID, or read a particular skill in pages by supplying its ID. A run request can narrow exposure with `tools_allow` and exclude skill IDs with `skills_deny`. Restrictions never add capabilities; the coding harness can still execute the checks the owner explicitly approved for the task.
 
+### Goals
+
+Give Horizon a goal and it works until the goal is met: it plans the steps, does the next one, looks at the result, changes the plan if needed, and ends with a check of the whole goal. You do not prompt each step. The server does the work, so you can close the page, and a restart goes on where it stopped.
+
+- Start one with `/goal …` in a chat, `horizon goal start "…"`, by asking for it in a chat, or with **Do it** on a suggestion under **Workspace → Memory**. Follow, answer, pause and stop goals under **Workspace → Tasks** or with `horizon goal list|show|answer|pause|resume|stop`.
+- In a repository a goal needs a check command (`horizon goal start "…" --repo ID --verify '["pytest","-q"]'`). It works in its own worktree and is done only when that check passes. Accepting the changes stays yours.
+- It asks before it uses the web or the terminal, after 12 steps, after 3 steps in a row without progress, and when a choice is yours. Terminal commands also need `HORIZON_ALLOW_TERMINAL=1`. Useful work outside the goal becomes a suggestion; it does not start by itself.
+- A goal started from a chat that has read web pages or other outside content waits for your confirmation.
+- One goal moves at a time. A goal on Codex holds while a usage window is at 75% or cannot be read (`HORIZON_GOAL_MAX_USAGE` changes the percentage). `HORIZON_GOALS=0` turns goals off.
+
 ### Automatic skill tests
 
 Marking a run as succeeded drafts a skill. When Horizon has been idle for 10 minutes it tests each new draft: the eval tasks run without and with the skill, on your default model. A skill that helps waits under **Workspace → Skills → Ready for your approval** with its results. It becomes active only when you approve it (or run `horizon skill activate ID`). [docs/EVALS.md](docs/EVALS.md#testing-skills) explains the rule.
