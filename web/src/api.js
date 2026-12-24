@@ -109,6 +109,8 @@ export const api = {
   changeGoal(id, action, payload = {}) {
     return request(`/goals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });
   },
+  teamChat(before) { return request(`/team-chat${before ? `?before=${encodeURIComponent(before)}` : ""}`, { cache: "no-store" }); },
+  writeToTeam(text, to) { return request("/team-chat/messages", { method: "POST", body: JSON.stringify({ text, to }) }); },
   leads() { return request("/leads", { cache: "no-store" }); },
   setLead(id, enabled, leader) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled, ...(leader ? { leader } : {}) }) }); },
   startThread(id, payload) { return request(`/conversations/${encodeURIComponent(id)}/threads`, { method: "POST", body: JSON.stringify(payload) }); },

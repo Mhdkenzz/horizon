@@ -80,6 +80,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self._chars_per_token: dict[str, float] = {}
         self.goals: Any = None  # Saved goals, when the server drives them (goals.py).
         self.leads: Any = None  # Lead chats and their threads, when the server runs them (leads.py).
+        self.room: Any = None  # The team chat, when the server keeps one (teamchat.py).
 
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
