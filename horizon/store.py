@@ -529,15 +529,16 @@ class Store:
                                "ORDER BY rowid DESC LIMIT 1", (conversation_id,)).fetchone()
             if anchor is None:
                 return None
-            # Steps of a goal, a thread's task and a lead's news are Horizon's words, not the owner's. Such a message is
-            # saved together with its run, at the same time.
+            # Steps of a goal, a thread's task, a lead's news and code work a chat started are Horizon's words, not the
+            # owner's. Such a message is saved together with its run, at the same time.
             rows = [row for role, limit in (("user", user_limit), ("assistant", assistant_limit))
                     for row in c.execute("SELECT rowid,role,content FROM messages m "
                                          "WHERE conversation_id=? AND rowid<? AND role=? AND NOT (role='user' AND EXISTS ("
                                          "SELECT 1 FROM runs r JOIN run_inputs i ON i.run_id=r.id "
                                          "WHERE r.conversation_id=m.conversation_id AND r.created_at=m.created_at "
                                          "AND i.goal=m.content AND (json_extract(i.config,'$.automatic')=1 "
-                                         "OR json_extract(i.config,'$.goal_id') IS NOT NULL))) "
+                                         "OR json_extract(i.config,'$.goal_id') IS NOT NULL "
+                                         "OR json_extract(i.config,'$.origin_conversation') IS NOT NULL))) "
                                          "ORDER BY rowid DESC LIMIT ?", (conversation_id, anchor[0], role, limit))]
             return [{"role": row["role"], "content": row["content"]} for row in sorted(rows, key=lambda row: row[0])]
 
