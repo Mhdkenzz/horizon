@@ -48,6 +48,15 @@ public final class ArcPlannerTest extends AndroidTestCase {
         assertTrue(answer.contains("couldn't confirm"));
     }
 
+    public void testAppNotesComeBeforeTheConversation() throws Exception {
+        OpenRouterClient.planner(body -> {
+            JSONArray messages = body.getJSONArray("messages");
+            assertTrue(messages.getJSONObject(1).getString("content").contains("Hermes notes"));
+            assertEquals("which of those is biggest", messages.getJSONObject(messages.length() - 1).getString("content"));
+            return new JSONObject().put("content", "The first.");
+        }, "test-model", "which of those is biggest", null, Collections.emptySet(), "Hermes notes").decide(Collections.emptyList());
+    }
+
     public void testPlannerWithoutToolsOmitsToolParameters() throws Exception {
         ArcHarness.Planner planner = OpenRouterClient.planner(body -> {
             assertFalse(body.has("tools"));

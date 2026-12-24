@@ -479,6 +479,7 @@ public final class ArcTaskService extends Service {
                 reply = "Sorry, something went wrong on my side. Check your connection and try me again.";
             }
             absorbStop(memory, turn);
+            if (answered) reply = ArcDelivery.withSources(reply, delivered);
             boolean replace = answered && ArcDelivery.standsAlone(reply, delivered);
             ArcDelivery.Reply last = ArcDelivery.finalReply(reply, replace ? Collections.emptyList() : delivered);
             // The evidence gate used to withhold a reply grading skipped as sensitive. Now that Boris's result is
@@ -491,6 +492,8 @@ public final class ArcTaskService extends Service {
             if (ArcDelivery.borisShown(delivered) && ArcRoutingLearning.sensitiveText(recall)) recall = ArcDelivery.SENSITIVE_RECALL;
             if (replace) memory.completeTurnReplacingResults(turn, last.saved, recall, System.currentTimeMillis());
             else memory.completeTurn(turn, last.saved, recall, System.currentTimeMillis());
+            // "Now in Work" is said in the channel being left, where it would look like a new reply.
+            if (app.acted()) memory.markRead(messages.get(0).channel);
             boolean repairOffered = !object(APPROVAL).optString("detail").isEmpty() && last.saved != null && last.saved.endsWith(REPAIR_OFFER);
             if (!app.unconfirmed().isEmpty()) saveObject(APP_QUESTION, Long.toString(messages.get(0).channel), ArcAppControl.write(app.unconfirmed()));
             String next = !app.unconfirmed().isEmpty() ? "Yes, do it" : repairOffered ? "Yes, ask Hermes" : answered ? suggestion : "";
@@ -550,7 +553,7 @@ public final class ArcTaskService extends Service {
         String hints = ArcChannels.focus(this, channel()) + (savedSpecs ? "Recent Hermes laptop specs: " + specs.optString("detail") + "\n" : "")
                 + (tools.contains(ArcHarness.Tool.HERMES_REQUEST) ? "" : "Hermes handoffs are not configured.\n")
                 + (tools.contains(ArcHarness.Tool.BORIS_LOOKUP) ? "" : "Boris handoffs are not configured.\n")
-                + "Recent delivery and completion outcomes:\n" + diagnosticSummary(true);
+                + "Recent tool problems:\n" + diagnosticSummary(true);
         // Keep live laptop observations in the local transcript, not recallable model history.
         ChatMemoryStore.ContextSnapshot context = ArcHarness.liveLaptopRequest(prompt) ? null : memory.buildContext(turn, prompt);
         ArcHarness.Planner planner = OpenRouterClient.planner(key, model, prompt, context, tools, hints,
@@ -577,7 +580,8 @@ public final class ArcTaskService extends Service {
                 ArcHarness.Step next = thinking(() -> planner.decide(results));
                 if (next.answer != null) {
                     suggestion = ArcDelivery.suggestionIn(next.answer);
-                    next = ArcHarness.Step.answer(ArcDelivery.withoutOffer(ArcDelivery.withoutSuggestion(next.answer)));
+                    next = ArcHarness.Step.answer(ArcDelivery.withoutFalseCredit(
+                            ArcDelivery.withoutOffer(ArcDelivery.withoutSuggestion(next.answer)), String.join("\n", asked), results));
                 }
                 finishedAnswer[0] = next.answer != null && !next.answer.trim().isEmpty();
                 return next;
@@ -824,12 +828,12 @@ public final class ArcTaskService extends Service {
             if (fields.length != 5) continue;
             try {
                 State state = State.valueOf(fields[2]);
-                if (state == State.CANCELLED || (!hints && state == State.COMPLETED)) continue;
+                if (state == State.CANCELLED || state == State.COMPLETED) continue;
                 if (hints && (!fresh(Long.parseLong(fields[0]), LESSON_AGE) || perTool.getOrDefault(fields[1], 0) >= 3)) continue;
                 perTool.merge(fields[1], 1, Integer::sum);
                 Cause cause = Cause.valueOf(fields[3]);
-                text.append("- ").append(fields[1]).append(": ").append(state.name().toLowerCase(Locale.ROOT));
-                if (state != State.COMPLETED) text.append(" (").append(cause.name()).append("). ").append(cause.next);
+                text.append("- ").append(fields[1]).append(": ").append(state.name().toLowerCase(Locale.ROOT))
+                        .append(" (").append(cause.name()).append("). ").append(cause.next);
                 text.append('\n');
                 limit--;
             } catch (IllegalArgumentException ignored) { /* Ignore malformed local rows. */ }
