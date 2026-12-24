@@ -148,7 +148,10 @@ class ConversationLoop:
                 "run_verification with ids of criteria that share one check; use separate calls for different "
                 "checks. A passing run verifies criteria with their own check; check_criterion with the latest "
                 "step_id is for the others. A check that passed before your changes does not prove them, so compare "
-                "your changes with each requirement first. Use standard git diff format and unique before/after excerpts."))
+                "your changes with each requirement first. Use unique before/after excerpts in edits. When the task is "
+                "to write tests, take the documentation one rule at a time: its ordinary case, both sides of each limit, "
+                "empty and unknown input, repeated calls, and what is kept or reset afterwards. In tests, use "
+                "public behaviour, never private or undocumented attributes."))
 
         dynamic = developer_context(sections)
         if dynamic:
@@ -275,6 +278,7 @@ class ConversationLoop:
         turn_notice = None  # Said once, on the next turn, so it never describes an older reply as the last one.
         denied = KNOWN_TOOLS - definitions.keys()  # Real tools this run may not use, so a call to one is refused.
         auto_checked = False
+        gaps_checked = False  # Tests this run wrote are tried against small faults once, before any review.
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
         findings: list[dict[str, str]] = []  # What the last review reported and no later one has cleared.
@@ -419,6 +423,14 @@ class ConversationLoop:
                         unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
                                                for item in unverified if item not in checkable)
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
+                if reason is None and not gaps_checked and "check_tests" in definitions and isinstance(toolbox, CodingTools):
+                    gaps_checked = True
+                    gaps = await self._test_gaps(run_id, conversation_id, agent, toolbox, config)
+                    if gaps:
+                        # New tests need their own check, as after a review.
+                        auto_checked, nudges = False, 0
+                        messages.append({"role": "user", "content": gaps})
+                        continue
                 if reason is None and reviews < review_limit:
                     reviews += 1
                     found = await self._review_work(run_id, provider, config, agent, findings,
