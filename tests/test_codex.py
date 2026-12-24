@@ -706,6 +706,8 @@ def test_codex_thread_reuse_requires_conversation_agent_and_instruction_identity
 
     assert provider._resume(history, [], "model", binding, _instructions_hash(system))[0] is session
     session.busy = False
+    assert provider._resume(history, [], "model", binding,
+                            _instructions_hash(system + "\nrepair handoff"))[0] is None
     assert provider._resume(history, [], "model", ("conversation-2", "reviewer", "reviewer"),
                             _instructions_hash(system))[0] is None
     assert provider._resume(history, [], "model", ("conversation-1", "other-agent", "other-agent"),
@@ -761,12 +763,117 @@ async def test_token_usage_counts_every_update_once():
     session = _queued_session([update(100, 100), update(150, 250), answer, done])
     reply = await asyncio.wait_for(Codex({})._collect(session), 5)
     # Both requests count; the prompt size is the latest request's, for Runtime's chars-per-token estimate.
-    assert reply["usage"] == {"prompt_tokens": 140, "completion_tokens": 20, "total_tokens": 250}
+    assert reply["usage"] == {"prompt_tokens": 140, "completion_tokens": 20, "total_tokens": 250, "requests": 2}
     session.turn_id = "turn-1"
     for message in (update(60, 310), answer, done):
         session.queue.put_nowait(message)
     reply = await asyncio.wait_for(Codex({})._collect(session), 5)
     assert reply["usage"]["total_tokens"] == 60  # Only what this reply spent.
+
+
+async def test_reply_without_tools_tells_codex_not_to_try_its_own(monkeypatch):
+    import asyncio
+
+    from horizon.codex import Codex
+
+    starts = []
+
+    class Server:
+        closed = True
+
+        def subscribe(self, thread_id):
+            return asyncio.Queue()
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def request(self, method, params=None):
+            if method == "thread/start":
+                starts.append(params)
+            return {"thread": {"id": "t"}, "turn": {"id": "turn-1"}}
+
+    async def collect(session):
+        return {"content": "Done", "usage": {}}
+
+    codex = Codex({})
+    monkeypatch.setattr(codex, "_collect", collect)
+    history = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "read"},
+               {"role": "assistant", "content": "", "tool_calls": [
+                   {"id": "call-1", "function": {"name": "read_file", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "call-1", "content": "file contents"},
+               {"role": "user", "content": "answer from that"}]
+    await codex._single_turn(Server(), history, "m")
+    instructions = starts[-1]["developerInstructions"]
+    assert instructions.startswith("Be brief.") and "No tools are available" in instructions
+
+
+async def test_toolless_json_reply_without_tool_history_gets_no_extra_note(monkeypatch):
+    import asyncio
+
+    from horizon.codex import Codex
+
+    starts = []
+
+    class Server:
+        closed = True
+
+        def subscribe(self, thread_id):
+            return asyncio.Queue()
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def request(self, method, params=None):
+            if method == "thread/start":
+                starts.append(params)
+            return {"thread": {"id": "t"}, "turn": {"id": "turn-1"}}
+
+    async def collect(session):
+        return {"content": '{"problems": []}', "usage": {}}
+
+    codex = Codex({})
+    monkeypatch.setattr(codex, "_collect", collect)
+    await codex._single_turn(Server(), [{"role": "system", "content": "Return only JSON."},
+                                        {"role": "user", "content": "review"}], "m")
+    assert starts[0]["developerInstructions"] == "Return only JSON."
+
+
+def test_cached_tokens_are_reported_per_reply_and_only_when_codex_sends_them():
+    from horizon.codex import _absorb_usage, _take_usage
+
+    def counts(total, cached):
+        return {"inputTokens": total - 10, "cachedInputTokens": cached, "outputTokens": 10, "totalTokens": total}
+
+    session = _queued_session([])
+    assert _take_usage(session, None) == {"requests": 0}  # The numbers have not arrived yet.
+    _absorb_usage(session, {"last": counts(100, 0), "total": counts(100, 0)})
+    assert _take_usage(session, 90)["cached_tokens"] == 0  # Codex said none, which is not the same as not saying.
+    _absorb_usage(session, {"last": counts(150, 80), "total": counts(250, 80)})
+    _absorb_usage(session, {"last": counts(150, 80), "total": counts(250, 80)})  # A repeat is not a request.
+    _absorb_usage(session, {"last": counts(200, 140), "total": counts(450, 220)})
+    usage = _take_usage(session, 190)
+    assert (usage["total_tokens"], usage["cached_tokens"], usage["requests"]) == (350, 220, 2)
+
+    session = _queued_session([])
+    _absorb_usage(session, {"last": counts(100, 40)})  # Without a running total, the updates are added up.
+    _absorb_usage(session, {"last": counts(120, 90)})
+    assert _take_usage(session, 110)["cached_tokens"] == 130
+
+    session = _queued_session([])
+    total_without_cache = {key: value for key, value in counts(100, 0).items() if key != "cachedInputTokens"}
+    _absorb_usage(session, {"last": counts(100, 40), "total": total_without_cache})
+    assert _take_usage(session, 90)["cached_tokens"] == 40
+
+
+def test_usage_drops_impossible_cached_token_counts():
+    from horizon.providers import _usage
+
+    assert "cached_tokens" not in _usage({"prompt_tokens": 100, "completion_tokens": 10,
+                                          "total_tokens": 110, "cached_tokens": 120})
+    assert "cached_tokens" not in _usage({"cached_tokens": 1})
+    # Codex reports cached tokens over all requests in a reply, while prompt_tokens is only the last request.
+    assert _usage({"prompt_tokens": 90, "completion_tokens": 10,
+                   "total_tokens": 200, "cached_tokens": 100})["cached_tokens"] == 100
 
 
 async def test_identical_runs_never_share_a_codex_thread():
