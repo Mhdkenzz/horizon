@@ -1,0 +1,48 @@
+name: Arc emulator tests
+
+on:
+  push:
+    branches: [claude/arc-app-emulator]
+
+permissions:
+  contents: write
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Build
+        working-directory: android
+        run: ./gradlew --no-daemon -ParcEmulator assembleDebug assembleDebugAndroidTest
+      - name: Test on a disposable emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          disable-animations: true
+          script: python3 android/tests/emulator.py
+      - name: Save the report and screenshots to a results branch
+        if: always()
+        run: |
+          mkdir -p out
+          echo "commit $GITHUB_SHA" >> out/report.md
+          cd out
+          git init -q -b results
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "Arc emulator results for $GITHUB_SHA"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" results:claude/arc-app-emulator-results
