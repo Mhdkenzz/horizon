@@ -800,9 +800,17 @@ def _usage(data: Any) -> dict[str, int]:
     if not isinstance(data, dict):
         return {}
     usage = {key: value for key, value in data.items()
-             if key in {"prompt_tokens", "completion_tokens", "total_tokens"} and type(value) is int and value >= 0}
+             if key in {"prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "requests"} and type(value) is int and value >= 0}
+    details = data.get("prompt_tokens_details")  # Where OpenAI-style servers report input read from their cache.
+    if "cached_tokens" not in usage and isinstance(details, dict):
+        cached = details.get("cached_tokens")
+        if type(cached) is int and cached >= 0:
+            usage["cached_tokens"] = cached
     if "total_tokens" not in usage and {"prompt_tokens", "completion_tokens"} <= usage.keys():
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    cache_bound = usage.get("total_tokens", usage.get("prompt_tokens"))
+    if "cached_tokens" in usage and (cache_bound is None or usage["cached_tokens"] > cache_bound):
+        usage.pop("cached_tokens")
     return usage
 
 

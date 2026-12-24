@@ -621,12 +621,41 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         "reviews": [event["data"].get("outcome") for event in events if event["kind"] == "completion_review"],
         "review_tokens": sum(int((event["data"].get("usage") or {}).get("total_tokens") or 0) for event in events
                              if event["kind"] == "model_step" and event["data"].get("phase") == "review"),
+        "token_phases": _token_phases(events),
         # Seeded memories the run actually put in front of the model; None when the task seeds none.
         "memories_retrieved": len(runtime.memory_exposed) if seeded else None,
         "diff_lines": None if diff is None else sum(
             line.startswith(("+", "-")) and not line.startswith(("+++", "---")) for line in diff.splitlines()),
         "seconds": round(time.monotonic() - started, 2),
     }
+
+
+def _token_phases(events) -> dict[str, dict[str, int | None]]:
+    """What a run spent on the work, on reviews of it, and on fixing what they found.
+
+    A reply can hold calls from a request already counted, so ``requests`` can be lower than ``replies``.
+    ``uncached`` leaves out input the provider read from its cache, which costs far less than new input. It is None
+    when any reply in the phase did not say how much was cached."""
+    phases = {name: {"tokens": 0, "uncached": 0, "replies": 0, "requests": 0} for name in ("work", "review", "fix")}
+    reviewed = False
+    for event in events:
+        if event["kind"] == "completion_review":
+            reviewed = reviewed or event["data"].get("outcome") == "problems"
+        if event["kind"] != "model_step":
+            continue
+        usage = event["data"].get("usage") or {}
+        phase = phases["review" if event["data"].get("phase") == "review" else "fix" if reviewed else "work"]
+        phase["replies"] += 1
+        if usage.get("requests") == 0 and "total_tokens" not in usage:
+            continue  # Its numbers come with the next reply.
+        total, cached = int(usage.get("total_tokens") or 0), usage.get("cached_tokens")
+        phase["tokens"] += total
+        phase["requests"] += int(usage.get("requests", 1))
+        phase["uncached"] = None if cached is None or phase["uncached"] is None else phase["uncached"] + total - cached
+    for phase in phases.values():
+        if phase["replies"] and not phase["requests"]:
+            phase["uncached"] = None  # The numbers never came, which is not the same as costing nothing.
+    return phases
 
 
 _INFRA_ERROR = re.compile(r"Provider returned HTTP (?:408|425|429|5\d\d)\b|Provider request timed out|"

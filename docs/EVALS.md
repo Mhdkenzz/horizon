@@ -43,7 +43,7 @@ horizon skills gate SKILL --suite hard --tags hard --target codex:YOUR_MODEL
 | No tool calls | Runs where the model made no tool call at all, typically a model writing calls as plain text. |
 | Median s, tokens, model turns | Cost per attempt. |
 
-The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model). `reviews` lists how each review of finished work ended (`clean`, `problems` or `skipped`), and `review_tokens` is what they cost. For `hard` tasks, `failed_checks` names the hidden checks an attempt missed.
+The JSON report also has `by_task` and `by_tag` for every model, and per attempt the tool calls, failed tool calls, diff size, and `memories_retrieved` (how many seeded memories retrieval put in front of the model). `reviews` lists how each review of finished work ended (`clean`, `problems` or `skipped`), and `review_tokens` is what they cost. `token_phases` splits the tokens into the work, the reviews and the fixes that followed them; `uncached` leaves out input the provider read from its cache, and is null when the provider does not report that. For `hard` tasks, `failed_checks` names the hidden checks an attempt missed.
 
 ## How the suite maps to the roadmap
 
