@@ -23,7 +23,7 @@ final class ArcDelegationSkills {
     private static final String HERMES = "(?:(?:ask|tell) hermes to |hermes,? +)";
     private static final String DEVICE = "(?:(?:my|the|this) )?(?:laptop|computer|desktop|pc)";
     private static final Pattern LOCAL = Pattern.compile("\\b(?:on|from|in) (?:" + DEVICE + "|(?:my )?downloads(?: folder)?|(?:my )?home folder)\\b");
-    private static final Pattern APP = Pattern.compile("^" + LEAD + "(?:" + HERMES + ")?(?:open|launch|bring up) (?:the )?"
+    private static final Pattern APP = Pattern.compile("^" + LEAD + "(?:" + HERMES + ")?(?:open(?: up)?|launch|start ?up|bring up) (?:the )?"
             + "([\\p{L}][\\p{L}\\p{N} -]{0,49}?)(?: app)?(?: on " + DEVICE + ")?[.!]?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern STATUS = Pattern.compile("^" + LEAD + "(?:" + HERMES + ")?(?:what(?:'s| is) (?:open|running)|"
             + "(?:show|list|check)(?: me)? (?:the |my )?(?:open (?:apps|windows)|running apps))(?: on " + DEVICE + ")?[?.!]?$");
@@ -31,7 +31,7 @@ final class ArcDelegationSkills {
             + "([\\p{L}][\\p{L}\\p{N} -]{0,49}?)(?: app)? (?:open|running) on " + DEVICE + "[?.!]?$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern ACTION = Pattern.compile("^" + LEAD + "(?:" + HERMES + ")?"
-            + "(?:open|launch|bring up|close|find|search|show|list|check|read|write|copy|move|delete|run|install|restart|switch|turn|"
+            + "(?:open|launch|start ?up|bring up|close|find|search|show|list|check|read|write|copy|move|delete|run|install|restart|switch|turn|"
             + "what(?:'s| is| are)|which)\\b");
     private static final Pattern NAMED = Pattern.compile("^" + LEAD + HERMES);
     private static final Pattern TEACH = Pattern.compile("^remember\\s*:?\\s*\"([^\"\\r\\n]{2,64})\"\\s+means\\s+\"([^\"\\r\\n]{1,240})\"[.!]?$", Pattern.CASE_INSENSITIVE);

@@ -41,6 +41,7 @@ final class ArcAppActions {
     private final long channel;
     private final boolean voiceChat;
     private boolean acted;
+    private boolean used;
     private final List<Action> unconfirmed = new ArrayList<>();
     private final List<String> questions = new ArrayList<>();
 
@@ -91,6 +92,9 @@ final class ArcAppActions {
     /** Whether this turn changed something in Arc, which the user saw happen. */
     boolean acted() { return acted; }
 
+    /** Whether this turn ran, tried or asked about any app action, so the reply has a real outcome to report. */
+    boolean used() { return used; }
+
     /** Actions that wait for a yes, to keep until the user's next message. */
     List<Action> unconfirmed() { return unconfirmed; }
 
@@ -115,6 +119,7 @@ final class ArcAppActions {
     }
 
     Update run(Action action, boolean confirmed) {
+        used = true;
         try {
             ArcChannels.Channel channel = null;
             if (action.kind == Kind.CHANNEL_OPEN || action.kind == Kind.CHANNEL_RENAME || action.kind == Kind.CHANNEL_TOPIC || action.kind == Kind.CHANNEL_DELETE) {

@@ -580,8 +580,13 @@ public final class ArcTaskService extends Service {
                 ArcHarness.Step next = thinking(() -> planner.decide(results));
                 if (next.answer != null) {
                     suggestion = ArcDelivery.suggestionIn(next.answer);
+                    String said = String.join("\n", asked);
                     next = ArcHarness.Step.answer(ArcDelivery.withoutFalseCredit(
-                            ArcDelivery.withoutOffer(ArcDelivery.withoutSuggestion(next.answer)), String.join("\n", asked), results));
+                            ArcDelivery.withoutOffer(ArcDelivery.withoutSuggestion(next.answer)), said, results));
+                    // The model sometimes says it ended the call or made a channel without calling the tool.
+                    if (ArcAppControl.mentionsApp(said) && !app.used() && ArcAppControl.claimsAction(next.answer)) {
+                        next = ArcHarness.Step.answer(ArcAppControl.NOT_DONE);
+                    }
                 }
                 finishedAnswer[0] = next.answer != null && !next.answer.trim().isEmpty();
                 return next;
