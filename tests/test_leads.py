@@ -179,6 +179,22 @@ def test_a_thread_that_asks_waits_and_the_lead_can_answer_it(tmp_path):
         assert "Use blue" in words(client, thread["conversation_id"], "user")
 
 
+@pytest.mark.parametrize("reply,question", [
+    ("The card is not written yet.\n\n**Question for the user:** The name of your sister, for the card.",
+     "The name of your sister, for the card."),
+    ("I found no name, so there is no card yet. What is your sister's name?", "What is your sister's name?")])
+def test_a_report_that_asks_waits_for_an_answer(tmp_path, reply, question):
+    def work(message, turn, _):
+        return text("Done.") if message == "Mona" else text(reply)
+    with serve(tmp_path, Team(starter(), work)) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "needs_you")
+        assert thread["question"] == question
+        client.post(f"/api/threads/{thread['id']}/message", json={"text": "Mona"})
+        ended(client, lead, "done")
+
+
 def test_the_owner_writes_to_a_thread_directly(tmp_path):
     with serve(tmp_path, Team(starter())) as client:
         lead = open_lead(client)
@@ -493,7 +509,7 @@ def test_a_failed_program_says_why(tmp_path, monkeypatch):
 def test_hermes_works_in_a_thread(tmp_path, monkeypatch):
     calls = add_program(monkeypatch, tmp_path, "hermes", """
 log(argv=sys.argv[1:], prompt=open(sys.argv[-1]).read())
-print("Hermes is done.")
+print("\u2502 calc.py\\r\\n\u2502 -    return a - b\\r\\n\u2502 +    return a + b\\r\\nHermes is done.")
 print("\\nsession_id: abc_1", file=sys.stderr)
 """)
     with serve(tmp_path, Team(starter(worker="hermes"))) as client:
