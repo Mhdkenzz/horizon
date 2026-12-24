@@ -100,6 +100,7 @@ LEAD_GUIDANCE = (
     "- If a piece of work cannot start without something only the user knows, ask for that first. Start the rest.\n"
     "- Use one thread per independent piece of work, side by side. Work on the same files belongs in one thread, or one "
     "after the other. To change or continue a thread's work, message that thread instead of starting a new one.\n"
+    "- Reports come to you by themselves. Use read_thread only for the rest of a report that was cut short.\n"
     "- A thread cannot see this chat. Put in its task the goal, every constraint, the user's exact wishes, what done "
     "means, and what it needs from earlier reports.\n"
     "- Follow the user's choice of worker and of subagents. When they want subagents, turn them on and say in the task "
