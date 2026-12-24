@@ -256,15 +256,26 @@ def _truncate_result(result: Any, name: str | None = None) -> Any:
         return {"text": encoded}
 
 
-def _file_page(result):
-    """The lines of a file that fit in READ_FILE_CHARS, saying plainly when more follow."""
+def _file_page(result, source=None):
+    """The lines of a file that fit in READ_FILE_CHARS, saying plainly when more follow. None when not even one does.
+
+    ``source`` is the text before secrets were taken out. Its lines are the ones read_file counts."""
     content = result["content"]
     if len(content) <= READ_FILE_CHARS:
         return result
-    page = content[:content.rindex("\n", 0, READ_FILE_CHARS) + 1]
+    lines = (content if source is None else source).splitlines(keepends=True)
+    count = size = 0
+    while count < len(lines) and size + len(lines[count]) <= READ_FILE_CHARS:
+        size += len(lines[count])
+        count += 1
+    # A page never ends inside a secret that spans lines: there it would read differently than in the whole text.
+    while count and not content.startswith(page := _sanitize_text("".join(lines[:count]))):
+        count -= 1
+    if not count or len(page) > READ_FILE_CHARS:
+        return None
     first = result.get("start_line", 1)
-    following = first + page.count("\n")
-    total = result.get("total_lines") or len(content.splitlines())
+    following = first + count
+    total = result.get("total_lines") or len(lines)
     return {**result, "content": page, "start_line": first, "total_lines": total, "artifact": True,
             "note": f"These are lines {first} to {following - 1} of {total}. The file continues: call read_file "
                     f"with start_line {following} for more"}
@@ -592,6 +603,7 @@ class ToolDispatch:
                     # The durable running step becomes unknown; a resume must not repeat it.
                     raise
                 result = {"error": _safe_error(exc)}
+        source = result.get("content") if name == "read_file" and isinstance(result, dict) else None
         result = _sanitize_json_value(result, 0)
         if name == "run_verification" and not isinstance(result, dict):
             result = {"error": "Verification returned no usable result"}  # Empty or malformed never counts as a pass.
@@ -654,9 +666,7 @@ class ToolDispatch:
             return {**result, "step_id": step}
         # Skills are already paged and permission-checked. Never create a generic artifact that
         # could be reopened after the underlying skill is revoked. The others bound their own results.
-        if name == "read_file" and isinstance(result.get("content"), str) and (
-                len(result["content"]) <= READ_FILE_CHARS or "\n" in result["content"][:READ_FILE_CHARS]):
-            receipt = _file_page(result)
+        if name == "read_file" and isinstance(result.get("content"), str) and (receipt := _file_page(result, source)):
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
         elif name not in {"load_skill", "check_tests", HELPERS, READ} and len(encode(result)) > 1800:

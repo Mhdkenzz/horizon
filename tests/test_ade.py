@@ -725,6 +725,8 @@ def test_resume_member_checks_use_stricter_permissions():
     seen = {}
 
     class Probe(Runtime):
+        leads = None
+
         def __init__(self):
             pass
 
@@ -750,6 +752,8 @@ def test_resume_group_member_flags_are_strict_on_saved_and_live_values():
     seen = {}
 
     class Probe(Runtime):
+        leads = None
+
         def __init__(self):
             pass
 

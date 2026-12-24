@@ -31,7 +31,7 @@ def test_leases_belong_to_one_worker_and_are_renewable_and_released(tmp_path):
     store, ledger, conversation = make(tmp_path)
     run = ledger.start(conversation, "ollama", "m", "chat", "goal", {}, owner="worker-a")["id"]
     assert ledger.renew("worker-a") == ({run}, set()) and ledger.renew("worker-b") == (set(), set())
-    assert ledger.request_cancel(run) and ledger.renew("worker-a") == ({run}, {run})
+    assert ledger.stop(run) == "requested" and ledger.renew("worker-a") == ({run}, {run})
     ledger.finish(run, "completed")
     with store._connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM run_leases").fetchone()[0] == 0

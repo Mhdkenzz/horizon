@@ -288,6 +288,16 @@ class Goals:
         self.store._transaction(lambda conn: conn.execute(
             f"UPDATE goal_steps SET {names} WHERE id=?", (*changes.values(), step_id)))
 
+    def finish(self, goal_id: str, step_id: str, result: str) -> bool:
+        """End a goal together with the check that found it met. False when the owner paused or stopped it meanwhile."""
+        def write(conn):
+            if not conn.execute("UPDATE goals SET status='done',result=?,note=NULL,updated_at=? WHERE id=? AND status='active'",
+                                (result, _now(), goal_id)).rowcount:
+                return False
+            conn.execute("UPDATE goal_steps SET status='done' WHERE id=?", (step_id,))
+            return True
+        return self.store._transaction(write)
+
     def again(self, step: dict[str, Any], status: str) -> None:
         """Close a step that never got its result and put the same work first in the plan."""
         self.set_step(step["id"], status=status)
@@ -388,12 +398,8 @@ class GoalDriver:
                 pass
 
     def _let_go(self) -> None:
-        """A stopping server cancels its runs. Steps cut off that way start again; the owner did not stop them."""
+        """Let another server drive the goals. The next one starts the steps again that this one's end cuts off."""
         try:
-            for goal in self.goals.list(open_only=True):
-                for step in self.goals.steps(goal["id"]):
-                    if step["status"] == "running" and step["run_id"] in self.runtime.tasks:
-                        self.goals.again(step, "interrupted")
             with self._claiming:
                 self._gone = True
                 self.goals.release(self.owner)
@@ -436,7 +442,8 @@ class GoalDriver:
             return self._hold(goal, USAGE_CHECK_SECONDS, note)
         if not steps:
             return await self._plan(goal)
-        if sum(step["status"] != "pending" for step in steps) >= goal["max_steps"]:
+        # A run that an outage or a restart ended comes back as a new step and used none of the owner's.
+        if sum(step["status"] not in ("pending", "failed", "interrupted") for step in steps) >= goal["max_steps"]:
             return self._ask(goal, "steps", f"I have used all {goal['max_steps']} steps and the goal is not met yet. "
                                             f"Should I go on for up to {MAX_STEPS} more?")
         step = next((step for step in steps if step["status"] == "pending"), None) or self.goals.add_check(goal["id"])
@@ -563,13 +570,16 @@ class GoalDriver:
     async def _start(self, goal, step) -> None:
         check, coding = step["kind"] == "check", bool(goal["task_id"])
         content = CHECK_PREFIX + goal["text"] if check else STEP_PREFIX + step["text"]
-        # The step's id is the request id, so a restart between these two writes finds the run instead of doubling it.
-        run = self.runtime.start(goal["conversation_id"], content, model=goal["model"], provider_id=goal["provider"],
-                                 mode="coding" if coding else "chat", config=self._config(goal, step),
-                                 task_id=goal["task_id"], request_id=step["id"], request_fingerprint=step["id"],
-                                 parent_id=self.runtime.ledger.latest_task_run(goal["task_id"]) if coding else None)
-        self.goals.set_step(step["id"], status="running", run_id=run["id"])
-        self.goals.update(goal["id"], only=("active",), note=None)
+
+        def attach(conn, run_id):
+            if not conn.execute("UPDATE goals SET note=NULL,updated_at=? WHERE id=? AND status='active'",
+                                (_now(), goal["id"])).rowcount:
+                raise RunBusyError("The goal was paused or stopped meanwhile")
+            conn.execute("UPDATE goal_steps SET status='running',run_id=? WHERE id=?", (run_id, step["id"]))
+        self.runtime.start(goal["conversation_id"], content, model=goal["model"], provider_id=goal["provider"],
+                           mode="coding" if coding else "chat", config=self._config(goal, step),
+                           task_id=goal["task_id"], request_id=step["id"], request_fingerprint=step["id"],
+                           parent_id=self.runtime.ledger.latest_task_run(goal["task_id"]) if coding else None, within=attach)
 
     async def _finished(self, step) -> dict[str, Any] | None:
         """Wait for the step's run. None while another server still works on it."""
@@ -661,7 +671,6 @@ class GoalDriver:
         return {**options, "followups": count}
 
     async def _done(self, goal, step, report: str) -> None:
-        self.goals.set_step(step["id"], status="done")
         left = goal["options"].get("left", [])
         reports = [{"step": item["text"][:300], "report": _sanitize_text(self._report(item["run_id"]))[-1_500:]}
                    for item in self.goals.steps(goal["id"]) if item["kind"] == "work" and item["status"] == "done"][-8:]
@@ -675,7 +684,7 @@ class GoalDriver:
             r"[\s*_`]*(?:GOAL MET[\s*_`.]*|\n[\s*_`]*NOT MET:.*)$", "", report, flags=re.I).strip()
         if left:
             result = f"{result}\n\nLeft for you: {' '.join(left)}"
-        if self.goals.update(goal["id"], only=("active",), status="done", result=result, note=None):
+        if self.goals.finish(goal["id"], step["id"], result):
             self.store.add_message(goal["conversation_id"], "assistant", " ".join(filter(None, (
                 "I did everything I can for this goal." if left else "The goal is met.", result, goal["task_id"] and "Review and accept the changes under Workspace > Tasks."))))
 
@@ -794,7 +803,7 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
                 if step["status"] == "running":
                     goals.set_step(step["id"], status="stopped")
                     if not runtime.cancel(step["run_id"]):
-                        runtime.ledger.request_cancel(step["run_id"])
+                        runtime.ledger.stop(step["run_id"])
         if changed is None:
             raise HTTPException(409, f"This goal is {goals.get(goal['id'])['status']}")
         return reply(changed)

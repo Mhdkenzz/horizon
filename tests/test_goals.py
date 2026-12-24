@@ -1,4 +1,5 @@
 """Goals: planned, done step by step and checked by the server without being prompted."""
+import asyncio
 import json
 import subprocess
 import time
@@ -9,8 +10,11 @@ from fastapi.testclient import TestClient
 from horizon import goals as goal_work
 from horizon.common import first_json
 from horizon.goals import Goals, says_met, suggested_goal
+from horizon.ledger import Ledger
 from horizon.providers import ProviderError
+from horizon.runtime import Runtime
 from horizon.store import Store
+from horizon.tools import Toolbox
 
 from test_ade import PATCH, ScriptedProvider, application, finish, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
@@ -64,7 +68,7 @@ class Worker(ScriptedProvider):
 
     @staticmethod
     def _say(value):
-        if isinstance(value, Exception):
+        if isinstance(value, BaseException):
             raise value
         return text(value if isinstance(value, str) else json.dumps(value))
 
@@ -476,13 +480,14 @@ def test_goal_tools_stay_out_of_other_runs(tmp_path):
 
 def test_goal_steps_are_not_read_as_the_owners_words(tmp_path):
     store = Store(tmp_path / "m.sqlite")
-    thread = store.create_conversation()["id"]
-    for message in ("I like tabs", "[Goal step] I like spaces", "[Goal check] I like spaces", "Now this"):
-        store.add_message(thread, "user", message)
-    run = store.create_run(thread, "m")
-    store.update_run(run["id"], "completed")
+    ledger, thread = Ledger(store), store.create_conversation()["id"]
+    for message, config in (("I like tabs", {}), ("Write that I like spaces", {"goal_id": "g"}),
+                            ("Fix it, I like spaces", {"origin_conversation": "c"}),
+                            ("[Goal step] is a bad name", {}), ("Now this", {})):
+        run = ledger.start(thread, "ollama", "m", "chat", message, config)
+        ledger.finish(run["id"], "completed")
     history = store.recent_auto_memory_messages(thread, run["id"], user_limit=5, assistant_limit=5)
-    assert [item["content"] for item in history] == ["I like tabs"]
+    assert [item["content"] for item in history] == ["I like tabs", "[Goal step] is a bad name"]
 
 
 def test_followups_are_suggested_and_a_suggestion_can_become_a_goal(tmp_path):
@@ -531,3 +536,64 @@ def test_first_json(reply, found):
 
 def test_suggested_goal_keeps_plain_text():
     assert suggested_goal("Just this") == "Just this"
+
+
+def test_failed_tries_do_not_use_up_the_steps(tmp_path):
+    tries = []
+
+    def act(message, turn, messages):
+        tries.append(message)
+        if len(tries) < 3:
+            raise ProviderError("Provider returned HTTP 500")
+        return writes(message, turn, messages)
+    with serve(tmp_path, Worker({"steps": ["Write a.txt"]}, act)) as client:
+        goal = until(client, begin(client, max_steps=2), "done", "waiting")
+        assert goal["status"] == "done", goal["question"]
+        assert kinds(goal) == [("work", "failed"), ("work", "failed"), ("work", "done"), ("check", "done")]
+
+
+def driven(tmp_path, reply):
+    """A goal with one step and a driver that only does what it is told."""
+    store = Store(tmp_path / "g.sqlite")
+    runtime = Runtime(store, Toolbox(tmp_path / "files"), Worker(None, writes, report=reply))
+    goals = runtime.goals = Goals(store)
+    goal = goals.create("Make a.txt", "ollama", "test-model", max_steps=1)
+    goals.plan(goal["id"], ["Write a.txt"])
+    return goals, goal_work.GoalDriver(goals, runtime), goal
+
+
+def test_a_goal_stopped_while_usage_is_read_starts_nothing(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+
+    async def usage(_):
+        goals.update(goal["id"], status="stopped")
+    driver._usage_note = usage
+    asyncio.run(driver.advance())
+    assert not goals.store.runs(goal["conversation_id"]) and goals.steps(goal["id"])[0]["status"] == "pending"
+
+
+def test_a_restart_during_the_last_report_keeps_the_passed_check(tmp_path):
+    goals, driver, goal = driven(tmp_path, asyncio.CancelledError())
+    ledger = driver.runtime.ledger
+    step = goals.steps(goal["id"])[0]
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Check", {"goal_id": goal["id"]})["id"]
+    ledger.finish(run, "completed")
+    goals.set_step(step["id"], kind="check", status="running", run_id=run)
+    driver._report = lambda _: "All there.\nGOAL MET"
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(driver.advance())
+    assert goals.steps(goal["id"])[0]["status"] == "running"
+    driver.runtime.provider.report = ""
+    asyncio.run(driver.advance())
+    assert goals.get(goal["id"])["status"] == "done" and kinds({"steps": goals.steps(goal["id"])}) == [("check", "done")]
+
+
+def test_an_interrupted_step_does_not_use_up_the_steps(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    goals.again(goals.steps(goal["id"])[0], "interrupted")
+
+    async def go():
+        await driver.advance()
+        await asyncio.gather(*driver.runtime.tasks.values())
+    asyncio.run(go())
+    assert kinds({"steps": goals.steps(goal["id"])}) == [("work", "interrupted"), ("work", "running")]

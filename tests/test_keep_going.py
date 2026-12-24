@@ -316,14 +316,14 @@ def resume_all(runtime):
 def test_resumes_in_a_row_are_limited(tmp_path):
     store, ledger, runtime, conversation, last = stopped(tmp_path, chain=3)
     resume_all(runtime)
-    assert len(store.runs(conversation)) == 4 and not ledger.due_resumes(3600)
+    assert len(store.runs(conversation)) == 4 and not ledger.due_resumes()
     assert "3 times in a row" in kinds(store, last, "auto_resume_skipped")[0]["reason"]
 
 
 def test_a_goals_own_runs_are_left_to_the_goal(tmp_path):
     store, ledger, runtime, conversation, _ = stopped(tmp_path, config={"goal_id": "g"})
     resume_all(runtime)
-    assert len(store.runs(conversation)) == 1 and not ledger.due_resumes(3600)
+    assert len(store.runs(conversation)) == 1 and not ledger.due_resumes()
 
 
 def test_a_newer_message_wins_over_a_planned_resume(tmp_path):
@@ -347,10 +347,62 @@ def test_an_action_with_an_unknown_outcome_still_waits_for_a_person(tmp_path):
 
 
 def test_an_old_or_cancelled_plan_is_dropped(tmp_path):
-    store, ledger, _, _, run = stopped(tmp_path)
-    assert ledger.clear_resume(run) and not ledger.clear_resume(run)
-    store._transaction(lambda conn: conn.execute("INSERT INTO run_resumes VALUES (?,?,?)", (run, time.time() - 7200, "x")))
-    assert not ledger.due_resumes(3600) and not ledger.clear_resume(run)
+    store, ledger, runtime, conversation, run = stopped(tmp_path)
+    assert ledger.stop(run) == "unplanned" and ledger.stop(run) is None
+    store._transaction(lambda conn: conn.execute("INSERT INTO run_resumes VALUES (?,?,?)", (run, time.time() - 90_000, "x")))
+    reported = []
+    runtime._report_back = lambda *args: reported.append(args)
+    resume_all(runtime)
+    assert len(store.runs(conversation)) == 1 and not ledger.due_resumes()
+    assert reported == [(run, "interrupted", "Process restarted")]  # The chat that waits for this work hears about it.
+
+
+def test_a_stop_in_the_last_moment_wins_over_the_resume(tmp_path):
+    store, ledger, runtime, conversation, run = stopped(tmp_path)
+    reported = []
+    runtime._report_back = lambda *args: reported.append(args)
+
+    def late(run_id):
+        assert ledger.stop(run_id) == "unplanned"
+        return runtime.resume(run_id, planned=True)
+    runtime.auto_resume = late
+    asyncio.run(runtime.resume_due())
+    assert len(store.runs(conversation)) == 1 and not reported
+
+
+def test_a_run_resumed_by_hand_is_not_resumed_again(tmp_path):
+    store, ledger, runtime, conversation, run = stopped(tmp_path)
+    child = ledger.start(conversation, "ollama", "test-model", "chat", "Do it", {}, parent_id=run)["id"]
+    assert ledger.stop(run) is None and ledger.stop(child) == "requested"
+
+
+def test_a_stop_that_an_outage_overtakes_still_counts(tmp_path):
+    store = Store(tmp_path / "ledger.sqlite")
+    ledger = Ledger(store)
+    for how in ("failed", "interrupted"):
+        run = ledger.start(store.create_conversation()["id"], "ollama", "m", "chat", "Do it", {})["id"]
+        ledger.stop(run)
+        assert ledger.finish(run, how, error="Outage", resume_at=time.time() if how == "failed" else None) == "cancelled"
+        assert store.get_run(run)["status"] == "cancelled" and not ledger.resume_planned(run)
+
+
+def test_a_run_can_be_cancelled_from_another_thread(tmp_path):
+    async def forever(*_, **__):
+        await asyncio.sleep(60)
+    store = Store(tmp_path / "ledger.sqlite")
+    provider = ScriptedProvider(lambda *_: text())
+    provider.complete = forever
+    runtime, conversation = Runtime(store, Toolbox(tmp_path / "files"), provider), store.create_conversation()["id"]
+
+    async def go():
+        asyncio.get_running_loop().set_debug(True)  # Then a task cancelled from the wrong thread raises.
+        run = runtime.start(conversation, "Wait")["id"]
+        task = runtime.tasks[run]
+        await asyncio.sleep(0.1)
+        assert await asyncio.to_thread(runtime.cancel, run)
+        await asyncio.wait({task}, timeout=5)
+        return store.get_run(run)["status"]
+    assert asyncio.run(go()) == "cancelled"
 
 
 def worked_then(error):
@@ -422,3 +474,13 @@ def test_code_work_that_cannot_resume_is_reported_then(tmp_path):
     ledger.finish(run, "interrupted", error="Process restarted")
     resume_all(Runtime(store, Toolbox(tmp_path / "files"), ScriptedProvider(lambda *_: text())))
     assert "is not finished" in replies(store, chat_thread)[0]
+
+
+def test_stopping_code_work_before_its_resume_is_reported(tmp_path):
+    with serve(tmp_path, ScriptedProvider(lambda *_: text())) as client:
+        store, ledger = client.app.state.store, client.app.state.ledger
+        chat_thread, work = store.create_conversation()["id"], store.create_conversation()["id"]
+        run = ledger.start(work, "ollama", "test-model", "chat", "Do it", {"origin_conversation": chat_thread})["id"]
+        ledger.finish(run, "failed", error="Outage", resume_at=time.time() + 600)
+        assert client.post(f"/api/runs/{run}/cancel").json()["cancelled"]
+        assert "was stopped" in replies(store, chat_thread)[0]

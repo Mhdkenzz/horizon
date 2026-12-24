@@ -36,6 +36,9 @@ from .tools import Toolbox
 from .workers import LABELS as WORKER_LABELS, ExternalWorker, WorkerRuns
 
 
+CANCEL_SECONDS = 10  # How long another thread waits for the event loop to take a cancellation.
+
+
 class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, Recovery, AfterRun, CodeHandoff, Helpers,
               WorkerRuns):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
@@ -81,7 +84,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
               mode: str = "chat", provider_id: str | None = None, *,
               config=None, task_id=None, parent_id=None, request_id=None,
               request_fingerprint=None, expected_run_id=None, past_chat_search=None,
-              owner_authorized=False) -> dict[str, Any]:
+              owner_authorized=False, planned=False, within=None) -> dict[str, Any]:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("content must be a non-empty string")
         if task_id and self.workspaces is not None:
@@ -146,7 +149,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             conversation_id, selected.provider_id, selected.model, mode, content, config,
             parent_id=parent_id, task_id=task_id, request_id=request_id,
             request_fingerprint=request_fingerprint, expected_run_id=expected_run_id,
-            return_created=True, owner=self.owner)
+            return_created=True, owner=self.owner, planned=planned, within=within)
         if not created:
             return run
         run_id = run["id"]
@@ -223,7 +226,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def resume(self, run_id, *, read_only=False, web_off=False, member_profiles=None,
-               past_chat_search=None, owner_authorized=False):
+               past_chat_search=None, owner_authorized=False, planned=False):
         ledger = self.ledger
         run, inputs = self.store.get_run(run_id), ledger.inputs(run_id)
         if not run or not inputs or run["status"] not in {"interrupted", "incomplete", "failed", "cancelled"}:
@@ -263,13 +266,22 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             config["agent_profiles"] = members
         return self.start(run["conversation_id"], inputs["goal"], model=run["model"], mode=run["mode"],
                           provider_id=inputs["provider"], config=config, task_id=inputs["task_id"],
-                          parent_id=run_id, past_chat_search=past_chat_search, owner_authorized=owner_authorized)
+                          parent_id=run_id, past_chat_search=past_chat_search, owner_authorized=owner_authorized,
+                          planned=planned, within=self.leads.taken_up(run_id) if self.leads else None)
 
 
     def cancel(self, run_id: str) -> bool:
         task = self.tasks.get(run_id)
         if task is None or task.done() or run_id in self._cancelled:
             return False
+        try:
+            here = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if here is not (home := task.get_loop()):  # From a tool's thread. A task may only be cancelled on its own loop.
+            async def cancel():
+                return self.cancel(run_id)
+            return asyncio.run_coroutine_threadsafe(cancel(), home).result(CANCEL_SECONDS)
         self._cancelled.add(run_id)
         task.cancel()
         return True
@@ -379,12 +391,13 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None, resume_at=None):
-        finished = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
+        ended = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
         self._terminal_runs.add(run_id)
         # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
-        continues = self.auto_resume is not None and (resume_at is not None or status == "interrupted")
-        if finished and not continues:
-            self._report_back(run_id, status, error)
+        continues = self.auto_resume is not None and ended != "cancelled" and (
+            resume_at is not None or ended == "interrupted")
+        if ended and not continues:
+            self._report_back(run_id, ended, error)
 
 
     def _finish_cancelled(self, run_id):

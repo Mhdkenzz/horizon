@@ -208,8 +208,11 @@ class Recovery:
                 exc, (ProviderUnavailable, ProviderAllowance)):
             return None
         try:
-            if not any(step["status"] == "succeeded" for step in self.ledger.steps(run_id)):
-                return None  # Nothing was done yet, so nothing is lost by asking again.
+            # Nothing was done yet, so nothing is lost by asking again. Nobody would ask again for a lead chat or its
+            # thread that Horizon itself gave this turn.
+            if not config.get("automatic") and not any(
+                    step["status"] == "succeeded" for step in self.ledger.steps(run_id)):
+                return None
             attempt = self._auto_resumes(run_id)
             if attempt >= MAX_AUTO_RESUMES:
                 return None
@@ -240,24 +243,27 @@ class Recovery:
         """Continue the runs whose time has come. A run that may not resume is left as it is, with the reason."""
         if self.auto_resume is None:
             return
-        for item in await asyncio.to_thread(self.ledger.due_resumes, RESUME_WINDOW):
+        for item in await asyncio.to_thread(self.ledger.due_resumes):
             run_id = item["run_id"]
+            config = (self.ledger.inputs(run_id) or {}).get("config") or {}
+            if config.get("goal_id") or config.get("worker_seconds"):
+                self.ledger.clear_resume(run_id)
+                continue  # The goal, or the lead chat's supervisor, decides what follows its own runs.
             try:
                 attempt = self._auto_resumes(run_id) + 1
-                config = (self.ledger.inputs(run_id) or {}).get("config") or {}
-                if config.get("goal_id") or config.get("worker_seconds"):
-                    continue  # The goal, or the lead chat's supervisor, decides what follows its own runs.
+                if item["resume_at"] < time.time() - RESUME_WINDOW:
+                    raise ValueError("It was stopped, or Horizon was off when it should have gone on")
                 if attempt > MAX_AUTO_RESUMES:
                     raise ValueError(f"Horizon already continued this {MAX_AUTO_RESUMES} times in a row")
                 run = self.auto_resume(run_id)
                 self._event(run["id"], "auto_resumed", {"from": run_id, "reason": item["reason"], "attempt": attempt})
             except Exception as exc:
+                if not self.ledger.clear_resume(run_id):
+                    continue  # Stopped or continued since the list was read; whoever did that reports it.
                 self._event(run_id, "auto_resume_skipped", {"reason": str(exc)[:300]})
                 run = self.store.get_run(run_id)
                 if run and self.store.latest_run(run["conversation_id"])["id"] == run_id:
                     self._report_back(run_id, run["status"], run["error"])
-            finally:
-                self.ledger.clear_resume(run_id)
 
     def _continuation_note(self, run_id):
         """What a run that continues stopped work should know about how that work stopped."""
