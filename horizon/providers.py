@@ -41,8 +41,27 @@ class ProviderError(RuntimeError):
     """A safe, user-facing provider failure."""
 
 
+class ProviderUnavailable(ProviderError):
+    """A failure that asking again may well fix: a dropped connection, a busy or restarting server.
+
+    ``retries`` caps how often one request is repeated; a request that timed out was already given its full wait."""
+
+    def __init__(self, message: str, *, retries: int = 5):
+        super().__init__(message)
+        self.retries = retries
+
+
+class ProviderAllowance(ProviderError):
+    """The account's usage limit is reached, so asking again helps only after it resets."""
+
+
 class ProviderLimit(ProviderError):
     """The model reached a completion limit before producing output."""
+
+
+def _http_error(status: int) -> ProviderError:
+    message = f"Provider returned HTTP {status}"
+    return ProviderUnavailable(message) if status in (408, 425, 429) or status >= 500 else ProviderError(message)
 
 
 def _clean_base_url(value: str) -> str:
@@ -171,17 +190,17 @@ async def _json_request(url: str, *, method: str = "GET", body: dict | None = No
                     payload = b"".join(chunks)
                     status_code = response.status_code
         if status_code >= 400:
-            raise ProviderError(f"Provider returned HTTP {status_code}")
+            raise _http_error(status_code)
         try:
             return json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ProviderError("Provider returned invalid JSON") from None
+            raise ProviderUnavailable("Provider returned invalid JSON", retries=2) from None
     except (httpx.TimeoutException, TimeoutError):
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except httpx.HTTPError:
-        raise ProviderError("Could not connect to provider") from None
+        raise ProviderUnavailable("Could not connect to provider") from None
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise ProviderError("Provider returned invalid JSON") from None
+        raise ProviderUnavailable("Provider returned invalid JSON", retries=2) from None
 
 
 async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overall: int, idle: int,
@@ -209,9 +228,9 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
             try:
                 chunk = json.loads(line)
             except ValueError:
-                raise ProviderError("Provider returned invalid JSON") from None
+                raise ProviderUnavailable("Provider returned invalid JSON", retries=2) from None
             if not isinstance(chunk, dict):
-                raise ProviderError("Provider returned invalid JSON")
+                raise ProviderUnavailable("Provider returned invalid JSON", retries=2)
             if chunk.get("error"):
                 raise ProviderError(f"Provider error: {str(chunk['error'])[:200]}")
             message = chunk.get("message")
@@ -229,7 +248,7 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
         async with httpx.AsyncClient(timeout=overall, follow_redirects=False, transport=transport) as client:
             async with client.stream("POST", url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
-                    raise ProviderError(f"Provider returned HTTP {response.status_code}")
+                    raise _http_error(response.status_code)
                 # Raw bytes, so the caps apply before a line is buffered: aiter_lines would hold a whole
                 # unterminated line in memory first, and would count characters rather than bytes.
                 byte_stream = response.aiter_bytes()
@@ -241,7 +260,7 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError:
-                            raise ProviderError(f"Provider sent nothing for {idle} seconds") from None
+                            raise ProviderUnavailable(f"Provider sent nothing for {idle} seconds", retries=1) from None
                         size += len(data)
                         if size > MAX_RESPONSE_BYTES:
                             raise ProviderError("Provider response exceeded the configured size limit")
@@ -260,7 +279,7 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
                 if not done and pending.strip():
                     absorb(pending)
         if not done:
-            raise ProviderError("Provider stream ended before done")
+            raise ProviderUnavailable("Provider stream ended before done")
         message = {"role": "assistant", "content": "".join(content), "tool_calls": calls}
         if refusal is not None:
             message["refusal"] = refusal
@@ -269,11 +288,11 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
     try:
         return await asyncio.wait_for(run(), overall)
     except asyncio.TimeoutError:
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except httpx.TimeoutException:
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except httpx.HTTPError:
-        raise ProviderError("Could not connect to provider") from None
+        raise ProviderUnavailable("Could not connect to provider") from None
 
 
 _SSE_NEWLINE = re.compile(br"\r\n?|\n")
@@ -345,7 +364,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
         if not isinstance(packet, dict):
             raise ProviderError("LM Studio returned invalid SSE JSON")
         if packet.get("error"):
-            raise ProviderError("LM Studio returned an error in the chat stream")
+            raise ProviderUnavailable("LM Studio returned an error in the chat stream", retries=2)
         if isinstance(packet.get("usage"), dict):
             usage.update(packet["usage"])
         choices = packet.get("choices") or []
@@ -398,7 +417,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                                      trust_env=False) as client:
             async with client.stream("POST", url, json=body, headers=headers) as response:
                 if not response.is_success:
-                    raise ProviderError(f"Provider returned HTTP {response.status_code}")
+                    raise _http_error(response.status_code)
                 if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
                     raise ProviderError("LM Studio did not return an SSE chat stream")
                 frames = _SSEFrames()
@@ -407,7 +426,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                         if kind in _SSE_HEARTBEAT_TYPES or not payload.strip():
                             continue
                         if kind == b"error":
-                            raise ProviderError("LM Studio returned an error in the chat stream")
+                            raise ProviderUnavailable("LM Studio returned an error in the chat stream", retries=2)
                         if payload.strip() == b"[DONE]":
                             tools = []
                             for _, fields in sorted(calls.items()):
@@ -423,7 +442,7 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                             # Only generation replaces the request-start deadline with a rolling idle deadline.
                             generated = True
                             phase.reschedule(loop.time() + idle)
-        raise ProviderError("LM Studio stream ended before [DONE]")
+        raise ProviderUnavailable("LM Studio stream ended before [DONE]")
 
     try:
         async with asyncio.timeout(overall):
@@ -435,12 +454,12 @@ async def _lmstudio_stream(url: str, *, body: dict, headers: dict[str, str], ove
                 if not phase.expired():
                     raise
                 if not generated:
-                    raise ProviderError(f"LM Studio first-token deadline exceeded ({first_token}s)") from None
-                raise ProviderError(f"LM Studio stream idle timeout ({idle}s without generation)") from None
+                    raise ProviderUnavailable(f"LM Studio first-token deadline exceeded ({first_token}s)", retries=1) from None
+                raise ProviderUnavailable(f"LM Studio stream idle timeout ({idle}s without generation)", retries=1) from None
     except TimeoutError:
-        raise ProviderError("Provider request timed out") from None
+        raise ProviderUnavailable("Provider request timed out", retries=1) from None
     except (httpx.HTTPError, httpx.InvalidURL):
-        raise ProviderError("Could not connect to provider") from None
+        raise ProviderUnavailable("Could not connect to provider") from None
 
 
 class Provider:
@@ -721,6 +740,15 @@ class Provider:
                 return []
             raise
 
+    async def allowance_resets_at(self) -> float | None:
+        """When the account's used-up allowance resets, in epoch seconds, if the provider says."""
+        if not self._codex:
+            return None
+        windows = (await self._codex.describe(refresh=True)).get("usage") or []
+        resets = [item["resets_at"] for item in windows
+                  if item["used_percent"] >= 99 and type(item.get("resets_at")) in (int, float)]
+        return max(resets) if resets else None
+
     # Convenient aliases for callers that prefer explicit operation names.
     async def list_models(self) -> list[str]:
         return await self.discover_models()
@@ -759,7 +787,7 @@ def _normalize_openai(result: Any) -> dict[str, Any]:
     else:
         raise ProviderError("Provider returned invalid assistant content")
     if not content.strip() and not calls:
-        raise ProviderError("Provider returned an empty assistant response")
+        raise ProviderUnavailable("Provider returned an empty assistant response", retries=2)
     # Return only the protocol fields consumed by the runtime.
     result_message = {"role": "assistant", "content": content, "finish_reason": finish_reason,
                       "usage": _usage(result.get("usage")), "refused": bool(refusal)}
@@ -813,7 +841,7 @@ def _normalize_ollama(data: Any) -> dict[str, Any]:
     if data.get("done_reason") == "length" and not content.strip() and not normalized:
         raise ProviderLimit("Provider reached its output limit without producing a final answer")
     if not content.strip() and not normalized:
-        raise ProviderError("Provider returned an empty assistant response")
+        raise ProviderUnavailable("Provider returned an empty assistant response", retries=2)
     result = {"role": "assistant", "content": content[:MAX_CONTENT_CHARS],
               "finish_reason": data.get("done_reason"), "refused": bool(refusal),
               "usage": _usage({"prompt_tokens": data.get("prompt_eval_count"),
