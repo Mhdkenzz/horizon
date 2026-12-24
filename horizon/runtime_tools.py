@@ -16,7 +16,7 @@ from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import EDIT_TOOLS, CodingTools, git, schema, worktree_digest
 from .memory import UNTRUSTED_TOOLS
 from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
-from .tools import Toolbox
+from .tools import Toolbox, content_digest
 from .handoff import START_CODING
 from .helpers import HELPERS
 from .leadtools import LEAD_TOOLS, READ
@@ -61,7 +61,7 @@ def _patch_path(header):
         except UnicodeDecodeError:
             return None
     else:
-        header = header.split("\t", 1)[0].strip()
+        header = header.split("\t", 1)[0].rstrip("\r")  # Git ends a name that has a space with a tab, so spaces count.
     if header == "/dev/null" or not header:
         return None
     return header[2:] if header[:2] in ("a/", "b/") else header
@@ -215,7 +215,11 @@ def _readable(result: dict[str, Any]) -> str:
     for key in ("content", "text"):
         if isinstance(result.get(key), str) and result[key]:
             return result[key]
-    stdout, stderr = (value if isinstance(value := result.get(key), str) else "" for key in ("stdout", "stderr"))
+    def stream(key):
+        value, tail = (part if isinstance(part := result.get(name), str) else "" for name in (key, f"{key}_tail"))
+        # Of very long output only the start and the end were kept. The end often holds the result.
+        return f"{value}\n[{key} was too long to keep whole. This is its end]\n{tail}" if tail else value
+    stdout, stderr = stream("stdout"), stream("stderr")
     if stdout and stderr:
         return f"{stdout}\n[stderr]\n{stderr}"
     return stdout or stderr or encode(result)
@@ -434,7 +438,7 @@ class ToolDispatch:
     @staticmethod
     def _page(value, offset):
         end = offset + _fitting(value[offset:offset + PAGE_CHARS], PAGE_CHARS)
-        return {"text": value[offset:end], "next_offset": end if end < len(value) else None}
+        return {"text": value[offset:end], "offset": offset, "next_offset": end if end < len(value) else None}
 
 
     @staticmethod
@@ -452,6 +456,21 @@ class ToolDispatch:
                 or toolbox.relative_path(spelled) != args.get("path")):
             return False
         return recorded.get("fingerprint") == self._fingerprint({**args, "path": spelled})
+
+
+    @staticmethod
+    def _files_match(digests, toolbox):
+        """Whether these files are exactly as an edit left them (None for a file it deleted)."""
+        for path, digest in digests.items():
+            try:
+                content = toolbox._read_bytes(toolbox._path(path, allow_missing=True))
+            except FileNotFoundError:
+                content = None
+            except (OSError, ValueError):
+                return False
+            if digest != (None if content is None else content_digest(content)):
+                return False
+        return True
 
 
     @staticmethod
@@ -535,17 +554,24 @@ class ToolDispatch:
                 if (not overwritten and (old["status"] == "succeeded" or
                                          (old.get("result") or {}).get("resolution") == "not_applied")):
                     latest = old
-            if latest is None and replaced is not None and await asyncio.to_thread(
-                    self._edit_in_effect, name, args, toolbox):
+            digests = (replaced["result"] or {}).get("digests") if replaced is not None else None
+            exact = isinstance(digests, dict) and isinstance(toolbox, Toolbox) and await asyncio.to_thread(
+                self._files_match, digests, toolbox)
+            # A patch says too little about its place to find it again in a file that has changed. The model looks.
+            unsure = name == "apply_patch" and bool(digests) and not exact
+            if latest is None and replaced is not None and not unsure and (exact or await asyncio.to_thread(
+                    self._edit_in_effect, name, args, toolbox)):
                 latest = replaced  # The edit is still in place.
-            elif latest is None and undone and isinstance(toolbox, Toolbox):
-                # No step of Horizon's explains the change, so someone made it. Repeating it could undo their work, so the model looks first.
-                if (told := (run_id, inputs["fingerprint"])) not in self._undone_edits:
-                    self._undone_edits.add(told)
+            elif latest is None and (undone or unsure) and isinstance(toolbox, Toolbox):
+                # Repeating the edit could undo someone's work or insert the same lines twice, so the model looks first.
+                # Another copy of the call in the same reply was written before the model could look.
+                turn = self._turns.get(run_id, 0)
+                if self._undone_edits.setdefault((run_id, inputs["fingerprint"]), turn) == turn:
                     return {"error": "An earlier run already made this edit, and the file has changed since then. "
                                      "Read the file. If the edit is still needed, make it again"}
             if latest is not None and latest["status"] == "succeeded":
-                return {**latest["result"], "step_id": latest["id"], "recovered": True}
+                return {**{key: item for key, item in latest["result"].items() if key != "digests"},
+                        "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
         if name == "run_verification" and isinstance(toolbox, CodingTools):
             saved = {item["id"]: item for item in await asyncio.to_thread(self.ledger.criteria, run_id)}
@@ -647,6 +673,8 @@ class ToolDispatch:
                     # The durable running step becomes unknown; a resume must not repeat it.
                     raise
                 result = {"error": _safe_error(exc)}
+        # Kept in the step for a later run, not shown to the model.
+        digests = result.pop("digests", None) if name in EDIT_TOOLS and isinstance(result, dict) else None
         source = result.get("content") if name == "read_file" and isinstance(result, dict) else None
         result = _sanitize_json_value(result, 0)
         if name == "run_verification" and not isinstance(result, dict):
@@ -716,7 +744,8 @@ class ToolDispatch:
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
         elif (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ}
-              and len(encode(result)) > (READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
+              and len(json.dumps(result, ensure_ascii=False, default=str)) > (  # As _truncate_result measures it.
+                  READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
                 "url", "title", "next_start", "query", "truncated", "untrusted_web_content", "outcome_unknown", "uncertain"}}
@@ -728,10 +757,10 @@ class ToolDispatch:
                                    f"Call read_artifact with this step_id and offset {shown} for the rest")
                 if following := receipt.pop("next_start", None):  # Only true once the rest has been read.
                     receipt["note"] += f", then web_fetch with start {following} for what follows"
-            self.ledger.finish_step(step, outcome, receipt, artifact=result)
+            self.ledger.finish_step(step, outcome, {**receipt, **({"digests": digests} if digests else {})}, artifact=result)
         else:
             receipt = result
-            self.ledger.finish_step(step, outcome, result)
+            self.ledger.finish_step(step, outcome, {**result, **({"digests": digests} if digests else {})})
         return {**receipt, "step_id": step}
 
 

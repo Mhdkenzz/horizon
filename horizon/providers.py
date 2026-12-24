@@ -25,6 +25,7 @@ DEFAULT_LMSTUDIO_TIMEOUT = 900
 DEFAULT_LMSTUDIO_FIRST_TOKEN_TIMEOUT = 600
 DEFAULT_LMSTUDIO_IDLE_TIMEOUT = 60
 DEFAULT_LMSTUDIO_CONTEXT = 8192
+SMALL_OUTPUT = 1024  # What is asked for when a server of unknown size refuses the usual answer length.
 LMSTUDIO_OUTPUT = 1024  # At least this much, up to LOCAL_OUTPUT_TOKENS in a larger window.
 LMSTUDIO_METADATA_TIMEOUT = 2
 DEFAULT_TIMEOUT = 90
@@ -39,6 +40,8 @@ PROVIDER_LABELS = {"ollama": "Ollama", "openai": "OpenAI compatible", "lmstudio"
 
 class ProviderError(RuntimeError):
     """A safe, user-facing provider failure."""
+
+    status: int | None = None  # The HTTP status, when the provider answered with one.
 
 
 class ProviderUnavailable(ProviderError):
@@ -61,7 +64,9 @@ class ProviderLimit(ProviderError):
 
 def _http_error(status: int) -> ProviderError:
     message = f"Provider returned HTTP {status}"
-    return ProviderUnavailable(message) if status in (408, 425, 429) or status >= 500 else ProviderError(message)
+    error = ProviderUnavailable(message) if status in (408, 425, 429) or status >= 500 else ProviderError(message)
+    error.status = status
+    return error
 
 
 def _clean_base_url(value: str) -> str:
@@ -543,7 +548,8 @@ class Provider:
             except ValueError:
                 output = default
             output = max(1, min(output, 8192))  # As requests clamp it.
-            settings["output_tokens"] = output
+            settings.update(output_tokens=output, guessed_output=(
+                window <= 0 and not profile.output_tokens and not self._env.get("OPENAI_MAX_TOKENS")))
             if window > 0:
                 if window - output < 1024:
                     source = "OPENAI_CONTEXT_TOKENS, OPENAI_MAX_TOKENS or the model profile"
@@ -613,6 +619,7 @@ class Provider:
         self.context_tokens = settings["context_tokens"]
         self.output_tokens = settings["output_tokens"]
         self.prompt_tokens = settings["prompt_tokens"]  # Tokens for the prompt; None means not known.
+        self.guessed_output = bool(settings.get("guessed_output"))  # Nobody set the answer's length or the window.
 
     def get_profile(self) -> dict[str, Any]:
         if self._codex:
@@ -650,7 +657,8 @@ class Provider:
                        model: str | None = None) -> dict[str, Any]:
         """Return an OpenAI-style assistant message, issuing one bounded chat request."""
         settings: dict[str, Any] = {"profile": self.profile, "timeout": self.timeout,
-                                    "context_tokens": self.context_tokens, "output_tokens": self.output_tokens}
+                                    "context_tokens": self.context_tokens, "output_tokens": self.output_tokens,
+                                    "guessed_output": self.guessed_output}
         if model and model != self.model:
             try:
                 settings = self._settings(model)  # Another model's own limits, not this one's.
@@ -711,8 +719,20 @@ class Provider:
                                             first_token=profile.first_token_timeout, idle=profile.idle_timeout,
                                             transport=self._transport)
         else:
-            result = await _json_request(url, method="POST", body=request, headers=headers,
-                                         timeout=timeout, transport=self._transport)
+            async def send():
+                return await _json_request(url, method="POST", body=request, headers=headers,
+                                           timeout=timeout, transport=self._transport)
+            try:
+                result = await send()
+            except ProviderError as exc:
+                # A server refuses a prompt and answer that do not fit its window together. When nobody told Horizon
+                # the window or the answer's length, a shorter answer may still fit.
+                if exc.status != 400 or not settings.get("guessed_output") or request[token_field] <= SMALL_OUTPUT:
+                    raise
+                request[token_field] = SMALL_OUTPUT
+                result = await send()
+                if request["model"] == self.model:
+                    self.output_tokens = SMALL_OUTPUT  # It fits, so the next request asks for this at once.
         return _normalize_openai(result)
 
     async def discover_models(self) -> list[str]:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
+import hashlib
 import ipaddress
 import os
 import shutil
@@ -11,6 +13,7 @@ import signal
 import socket
 import stat
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -30,6 +33,7 @@ MAX_SEARCH_ENTRIES = 20_000
 MAX_BROWSER_TEXT = 12_000
 MAX_BROWSER_RESULTS = 8
 MAX_BROWSER_SECONDS = 20
+MAX_BROWSER_CLOSE_SECONDS = 5
 MAX_REPLACED_BYTES = 50_000_000
 REPLACED_DAYS = 30  # How long the copies of overwritten files are kept.
 
@@ -242,12 +246,24 @@ class _PublicBrowserProxy:
         await asyncio.gather(*done, *pending, return_exceptions=True)
 
 
+_EDITING = threading.Lock()  # Two chats can edit one file. Each edit reads, keeps a copy and writes with nobody in between.
+
+
+def content_digest(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()[:32]
+
+
+def _one_edit(function, *args):
+    with _EDITING:
+        return function(*args)
+
+
 async def _run_edit(function, *args):
     """Run a file edit in a worker thread. A thread cannot be cancelled, so the caller never returns before it ends.
 
     Cancellation waits for the edit, however often it is repeated (Stop, then the run's time limit). The result
     of an edit that finished is attached to the raised CancelledError, so the caller can still record it."""
-    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    task = asyncio.create_task(asyncio.to_thread(_one_edit, function, *args))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError as cancelled:
@@ -265,14 +281,20 @@ async def _run_edit(function, *args):
         raise
 
 
-def _excerpt_problem(path, content, excerpt, count):
+def _occurrences(content: str, excerpt: str, most: int = 1_000) -> list[int]:
+    """Where an excerpt starts, copies that overlap included: "ana" is in "banana" twice."""
+    found, start = [], content.find(excerpt)
+    while start >= 0 and len(found) < most:
+        found.append(start)
+        start = content.find(excerpt, start + 1)
+    return found
+
+
+def _excerpt_problem(path, content, excerpt, starts):
     """Say why an excerpt cannot be replaced, and show the text the model probably meant."""
-    if count:
-        lines, start = [], content.find(excerpt)
-        while start >= 0 and len(lines) < 8:
-            lines.append(str(content.count("\n", 0, start) + 1))
-            start = content.find(excerpt, start + 1)
-        return (f"This excerpt occurs {count} times in {path}, starting at lines {', '.join(lines)}. "
+    if starts:
+        lines = [str(content.count("\n", 0, start) + 1) for start in starts[:8]]
+        return (f"This excerpt occurs {len(starts)} times in {path}, starting at lines {', '.join(lines)}. "
                 "Supply a longer exact excerpt that occurs once")
     message = f"This excerpt is not in {path}. Supply an exact excerpt that occurs once"
     rows, wanted = content.split("\n")[:5000], [row.strip() for row in excerpt.strip("\n").split("\n")]
@@ -653,7 +675,9 @@ class Toolbox:
                         return {"error": f"Page returned HTTP {response.status}", "url": page.url}
                     return await extract(page)
                 finally:
-                    await browser.close()
+                    # The page is already read. A browser that hangs while closing must not lose it.
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(browser.close(), MAX_BROWSER_CLOSE_SECONDS)
 
     async def _browser_route(self, route):
         request_url = route.request.url
@@ -837,7 +861,9 @@ class Toolbox:
             except OSError:
                 pass
             os.close(directory)
-        return {"path": path.relative_to(self.workspace).as_posix(), "bytes_written": len(content.encode("utf-8")),
+        name = path.relative_to(self.workspace).as_posix()
+        return {"path": name, "bytes_written": len(content.encode("utf-8")),
+                "digests": {name: content_digest(content.encode("utf-8"))},
                 **({"previous_version": kept} if kept else {})}
 
     def _replace(self, path, before, after):
@@ -876,9 +902,10 @@ class Toolbox:
 
         normalized, offsets = normalize(content)
         match, _ = normalize(before)
-        if (count := normalized.count(match)) != 1:
-            raise ValueError(_excerpt_problem(path, normalized, match, count))
-        start = normalized.index(match)
+        starts = _occurrences(normalized, match)
+        if len(starts) != 1:
+            raise ValueError(_excerpt_problem(path, normalized, match, starts))
+        start = starts[0]
         raw_start, raw_end = offsets[start], offsets[start + len(match)]
         ending = next((content[index:index + 2] if content.startswith("\r\n", index) else content[index]
                        for index, char in enumerate(content) if char == "\r" or char == "\n"), "\n")

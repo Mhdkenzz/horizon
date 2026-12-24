@@ -50,8 +50,10 @@ def _aliased(root: Path, name: str) -> bool:
     """Whether a file has a second name, which may be outside the workspace. The file tools refuse those too."""
     try:
         return (root / name).lstat().st_nlink > 1
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # A deleted file. Its old text comes from Git.
     except OSError:
-        return False
+        return True  # Nobody could look, so it is not shown.
 
 
 def _read(root: Path, name: str) -> str | None:

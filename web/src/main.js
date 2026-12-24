@@ -1537,9 +1537,11 @@ async function submitMessage(event) {
     const runPayload = activeAgents.length ? { content: text, ...setup } : inThread ? { content: text } : { content: text, ...model, mode: state.mode, ...setup };
     if (memoryOverrides.length) runPayload.memory_overrides = memoryOverrides;
     // When the answer to a send got lost, the run may have started. The same message sent again then finds that run.
-    const attempt = JSON.stringify([conversationId, state.latestRun, runPayload]);
-    if (state.unanswered?.attempt !== attempt) state.unanswered = { attempt, requestId: crypto.randomUUID() };
-    const run = await api.createRun(conversationId, { ...runPayload, request_id: state.unanswered.requestId });
+    // The latest run may be that very one by now, so it does not make the message a new one, and what was sent is sent again.
+    const { parent_id: _parent, ...same } = runPayload;
+    const attempt = JSON.stringify([conversationId, same]);
+    if (state.unanswered?.attempt !== attempt || Date.now() - state.unanswered.at > 600_000) state.unanswered = { attempt, at: Date.now(), payload: { ...runPayload, request_id: crypto.randomUUID() } };
+    const run = await api.createRun(conversationId, state.unanswered.payload);
     const runId = run?.id ?? run?.run_id;
     if (!runId) throw new Error("The server did not return a run ID.");
     state.unanswered = null;
@@ -1548,6 +1550,7 @@ async function submitMessage(event) {
     if (state.optimistic?.id === optimisticId) state.optimistic = null;
     reconnectRun(run);
   } catch (error) {
+    if (error.status >= 400 && error.status < 500) state.unanswered = null; // Refused, so nothing was started.
     restoreComposer();
     state.running = false; state.activity = { title: "Could not start run", detail: error.message, status: "failed" }; showNotice(`Could not send message: ${error.message}`); renderActivity();
   } finally {

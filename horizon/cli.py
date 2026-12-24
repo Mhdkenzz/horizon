@@ -271,7 +271,10 @@ class Client:
                     connected = True
                     for line in response.iter_lines():
                         if line.startswith("data: "):
-                            event = json.loads(line[6:])
+                            try:
+                                event = json.loads(line[6:])
+                            except ValueError:  # Cut off in the middle of an event, which the next connection sends again.
+                                raise httpx.ReadError("The event stream was cut off") from None
                             print(json.dumps(event, ensure_ascii=_ascii_only()), flush=True)
                             after, misses = event.get("id", after), 0
                 run = self.call("GET", path)["run"]

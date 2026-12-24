@@ -375,6 +375,9 @@ class Leads:
             if task_id and self._touched_by_web(thread["lead_id"]):
                 config["allow_web"] = False
             config.update(dict.fromkeys(without, False))
+            if thread["retries"]:  # Work that is sent again keeps what the owner turned off for it.
+                before = (self.runtime.ledger.inputs(thread["retries"]) or {}).get("config") or {}
+                config.update({name: False for name in ("allow_writes", "allow_web") if before.get(name) is False})
 
         def begin(conn, _):
             # Checked and changed together with the new run, so a stop or a newer message in between is not lost.

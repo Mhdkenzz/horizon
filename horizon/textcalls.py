@@ -29,6 +29,9 @@ _LEAD_IN = re.compile(r"(?i)\b(for example|for instance|e\.g\.?|example|examples
 _DOUBLE_QUOTED = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
 MAX_TEXT_CALLS = 8
 UNREADABLE_CALL = "its JSON could not be read"
+OVER_LIMIT = f"no more than {MAX_TEXT_CALLS} calls run from one reply"
+_NAMED = re.compile(r'"(?:name|tool|tool_name)"\s*:\s*"([^"\\]{1,100})"')
+_ARGUMENTS = re.compile(r'"(?:arguments|parameters|args|input)"\s*:')
 MAX_TEXT_CALL_INPUT = 100_000
 
 
@@ -49,6 +52,12 @@ def _call(value: Any) -> tuple[str, dict[str, Any]] | None:
     if not isinstance(name, str) or not name.strip() or not isinstance(arguments, dict):
         return None
     return name.strip(), arguments
+
+
+def _broken(text: str, known: set[str]) -> str | None:
+    """The tool that JSON-like text asks for when that text is no usable call: broken itself, or with broken arguments."""
+    named = _NAMED.search(text)
+    return named[1] if named and named[1] in known and text[:1] in ("{", "[") and _ARGUMENTS.search(text) else None
 
 
 def _calls(values: Iterable[Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -96,8 +105,6 @@ def _envelope_calls(body: str) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
         except (ValueError, RecursionError):
             return [], False
         values.append(value)
-        if len(values) > MAX_TEXT_CALLS:
-            return [], False
     return _calls(values), False
 
 
@@ -208,6 +215,10 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
                     # A reply that is only a broken call is no answer. Nothing of it runs, but the model is told.
                     rejected.append(("tool_call", UNREADABLE_CALL))
                     spans.append((start, end))
+                elif rejected is not None and not _calls(values) and (
+                        broken := _broken(_TAG_OPEN.sub("", content[start:end], count=1).strip(), exposed | refused)):
+                    rejected.append((broken, UNREADABLE_CALL))
+                    spans.append((start, end))
                 continue
             accepted += _accept(found, mutating, refused, sole, coding_run, rejected)
             spans.append((start, end))  # A block that held a call leaves the text, whether or not it ran.
@@ -221,10 +232,13 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
         calls, complete_envelope = _envelope_calls(body)
         found = [call for call in calls if call[0] in exposed or call[0] in refused]
         accepted = _accept(found, mutating, refused, complete_envelope and len(calls) == 1, coding_run, rejected)
+        if not calls and rejected is not None and (broken := _broken(body, exposed | refused)):
+            rejected.append((broken, UNREADABLE_CALL))
+            found = [(broken, {})]
         spans = [(0, len(content))] if found else []  # The whole reply was the call.
     calls = accepted[:MAX_TEXT_CALLS]
     if rejected is not None:
-        rejected += [(name, f"no more than {MAX_TEXT_CALLS} calls run from one reply") for name, _ in accepted[MAX_TEXT_CALLS:]]
+        rejected += [(name, OVER_LIMIT) for name, _ in accepted[MAX_TEXT_CALLS:]]
     if not calls and not (strip_rejected and spans):
         return [], content
     pieces, kept = [], 0

@@ -243,6 +243,18 @@ def _norm(value: str) -> str:
     return " ".join(re.findall(r"\w+", value.casefold()))
 
 
+_TASK_FILLER = {"a", "an", "the", "and", "to", "still", "has", "have", "needs", "need", "must", "owner", "user", "you", "yet",
+                "is", "be", "only", "can", "do", "this", "that", "for", "left", "it", "s"}
+
+
+def same_words(text: str, tasks: list[str]) -> bool:
+    """Whether a text names nothing beyond these tasks. One other word can make it another task."""
+    def words(value):
+        return {_stem_word(word) for word in _norm(value).split()} - _TASK_FILLER
+    mine = words(text)
+    return bool(mine) and mine <= words(" ".join(tasks))
+
+
 def is_near_duplicate(text: str, existing: list[str]) -> bool:
     """Exact or near-exact text match (token Jaccard >= 0.85) against existing memory text."""
     tokens = set(_norm(text).split())
@@ -457,28 +469,62 @@ _NUMBER_WORDS = {word: str(index) for index, word in enumerate(
 
 def _numbers(text: str) -> set[str]:
     words = text.casefold()
-    return {*re.findall(r"\d+(?:[.,:]\d+)*", words), *(_NUMBER_WORDS[word] for word in re.findall(r"[a-z]+", words) if word in _NUMBER_WORDS)}
+    return {*_NUMBER.findall(words), *(_NUMBER_WORDS[word] for word in re.findall(r"[a-z]+", words) if word in _NUMBER_WORDS)}
+
+
+_NUMBER = re.compile(r"(?<![\w.,:])-\d+(?:[.,:]\d+)*|\d+(?:[.,:]\d+)*")
+_NUMBER_PARTS = re.compile(r"[,;:]\s|\b(?:and|but|while|then|versus|vs)\b", re.I)
+
+
+def _signed(text: str) -> str:
+    return re.sub(r"\bminus\s+(?=\d)", "-", text.replace("\u2212", "-"), flags=re.I)
+
+
+def _numbers_agree(text: str, clause: str) -> bool:
+    """Every number of the claim is in the user's clause, with its sign, and about the same thing."""
+    text, clause = _signed(text), _signed(clause)
+    wanted = set(_NUMBER.findall(text))
+    if not wanted <= _numbers(clause):
+        return False
+    parts = [(_numbers(part), _content_roots(part) - _NUMBER_WORDS.keys()) for part in _NUMBER_PARTS.split(clause)]
+    parts = [(numbers, words) for numbers, words in parts if numbers]
+    mine = _content_roots(text)
+    for number in wanted:
+        own = [words for numbers, words in parts if number in numbers]
+        others = set().union(*(words for numbers, words in parts if number not in numbers))
+        # "Python 80 and JavaScript 20" does not support "Python 20": the 20 belongs to a word the claim leaves out,
+        # and the claim's word belongs to the other number.
+        if own and all(words - mine - others and mine & (others - words) for words in own):
+            return False
+    return True
 
 
 def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...], *, kind: str) -> tuple[bool, bool]:
-    """Return supported and freshly asserted. Never pool words from different user messages."""
+    """Return supported and freshly asserted."""
+    index = _support(text, key, current, earlier, kind=kind)
+    return index is not None, index == 0
+
+
+def _support(text: str, key: str | None, current: str, earlier: tuple[str, ...], *, kind: str) -> int | None:
+    """The user's message that says this: 0 for the current one, 1 for the one before it, and so on. None when none
+    does. Never pool words from different user messages."""
     text = _plain(text)
     terms = _content_roots(text)
     choice = _CHOICE_FRAME.fullmatch(_claim_frame(text)) if key and kind in _CHOICE_KINDS else None
     # Distinctive-word matching ignores short tokens, but they can distinguish choices (Go, R, version numbers).
     short_values = {word for word in choice[2].split() if len(word) < 3} - _FILLER - _FUNCTION_WORDS if choice else set()
     if not terms and not short_values:
-        return False, False
+        return None
     for index, message in enumerate((current, *reversed(earlier))):
         for clause in reversed(_CLAUSE_BREAK.split(_QUOTED.sub(" ", message))):
             clause = _plain(clause.strip(" ,"))
             if not clause or clause.endswith("?") or _PAST_VALUE.search(clause) or _WHAT_IF.match(_norm(clause)):
                 continue
             if _contradicts(text, {"content": clause, "key": key}, key):
-                return False, False  # A more recent user assertion rules out older evidence.
+                return None  # A more recent user assertion rules out older evidence.
             shared = _stems(text) & _stems(clause)
             # A short number is no content word, but "80 characters" does not support "20 characters".
-            if (not set(re.findall(r"\d+(?:[.,:]\d+)*", text)) <= _numbers(clause)
+            if (not _numbers_agree(text, clause)
                     or not _rests_on(text, terms, clause) or _opposes_value(text, clause)
                     or _negated_near(text, shared) != _negated_near(clause, shared)):
                 continue
@@ -490,19 +536,19 @@ def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...
                 continue  # "My brother hates cilantro" says nothing about the user.
             if (_OWN_CLAIM.match(_norm(clause))
                     or _claim_frame(text) == _claim_frame(clause) or _CHANGE_CUE.search(clause)):
-                return True, index == 0
-    return False, False
+                return index
+    return None
 
 
 def _note_sighting(store: Any, memory: dict[str, Any], conversation_id: str | None, run_id: str | None,
-                   report: dict[str, list] | None) -> None:
+                   report: dict[str, list] | None, supported_by: str | None = None) -> None:
     """Count recurrences; only user-scoped automatic memories can be proposed as global owner guidance."""
     recorder = getattr(store, "record_memory_sighting", None)
     memory_id = memory.get("id")
     if not memory_id or not conversation_id or not callable(recorder) or _verification_memory(memory):
         return
     try:
-        count = recorder(memory_id, conversation_id, run_id)
+        count = recorder(memory_id, conversation_id, run_id, **({"supported_by": supported_by} if supported_by else {}))
         if (count >= RECURRING_CONVERSATIONS and memory.get("scope") == "user" and memory.get("source") == "auto"
                 and callable(getattr(store, "add_suggestion", None))):
             suggestion = store.add_suggestion("memory_md", memory["content"], memory_id=memory_id, run_id=run_id)
@@ -515,7 +561,7 @@ def _note_sighting(store: Any, memory: dict[str, Any], conversation_id: str | No
 def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_id: str | None = None,
                         sanitize: Callable[[str], str] = lambda value: value,
                         user_text: str | None = None, earlier_user_texts: tuple[str, ...] = (),
-                        run_id: str | None = None,
+                        earlier_run_ids: tuple[str | None, ...] = (), run_id: str | None = None,
                         run_statuses: tuple[str, ...] = ("running", "completed"),
                         conversation_id: str | None = None,
                         report: dict[str, list] | None = None) -> list[dict[str, Any]]:
@@ -525,6 +571,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
     cannot supersede a current memory, restore a superseded statement, or refresh an existing sighting.
     A freshly supported contradiction replaces the earlier memory within the same scope, using the
     store's audited supersession path. Project-scoped items use current-message evidence only.
+    ``earlier_run_ids`` names the run of each earlier message, so that a memory is dated by the message that says it.
     Texts are embedded in one batch; with ``run_id`` each write is refused once that run is no longer active."""
     existing: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
     history: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
@@ -539,20 +586,22 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
             continue  # never store anything that looks like a credential, a link or a command
         kind, scope, repo = _resolve_scope(item, repository_id)
         topic = _topic_key(item)
-        fresh = False
+        fresh, said_in = False, None
         if user_text is not None:
-            supported, fresh = _grounding(text, topic, user_text, earlier_user_texts if scope == "user" else (),
-                                           kind=kind)
-            if not supported:
+            index = _support(text, topic, user_text, earlier_user_texts if scope == "user" else (), kind=kind)
+            if index is None:
                 continue
-        candidates.append((text, kind, scope, repo, topic, fresh))
+            fresh = index == 0
+            if index and len(earlier_run_ids) == len(earlier_user_texts):
+                said_in = earlier_run_ids[-index]
+        candidates.append((text, kind, scope, repo, topic, fresh, said_in))
     if not candidates:
         return []
     embed = getattr(store, "_embed_texts", None)
     vectors = None
     saved: list[dict[str, Any]] = []
-    sightings: dict[str, dict[str, Any]] = {}
-    for index, (text, kind, scope, repo, topic, fresh) in enumerate(candidates):
+    sightings: dict[str, tuple[dict[str, Any], str | None]] = {}
+    for index, (text, kind, scope, repo, topic, fresh, said_in) in enumerate(candidates):
         bucket = existing.setdefault((scope, repo), [])
         replaced = next((other for other in reversed(bucket)
                          if not _verification_memory(other) and _contradicts(text, other, topic, kind=kind)), None)
@@ -560,7 +609,7 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
         duplicate = _near_duplicate_of(text, bucket, topic, kind, exact=fresh and replaced is not None)
         if duplicate is not None:
             if fresh or user_text is None:
-                sightings[duplicate["id"]] = duplicate
+                sightings[duplicate["id"]] = duplicate, None
             continue
         if not fresh:
             if replaced is not None:
@@ -586,12 +635,14 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
                 and not _contradicts(text, found, topic, kind=kind)), None)
             if similar is not None:
                 if fresh or user_text is None:
-                    sightings[similar["id"]] = similar
+                    sightings[similar["id"]] = similar, None
                 continue
         key = topic or (memory_key(text) if kind != "note" else None)
         kwargs: dict[str, Any] = {"embedding": vector} if vector is not None else {}
         if run_id is not None:
             kwargs.update(run_id=run_id, run_statuses=run_statuses)
+            if conversation_id:  # In one step with the memory, so that a crash cannot leave it without its date.
+                kwargs.update(supported_by=said_in, seen_in=conversation_id)
         if replaced is not None:
             kwargs["supersedes_id"] = replaced["id"]
         try:
@@ -610,9 +661,9 @@ def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_i
             if report is not None:
                 report.setdefault("replaced", []).append({"old": replaced["id"], "new": memory["id"]})
         bucket.append(memory)
-        sightings[memory["id"]] = memory
-    for memory in sightings.values():
-        _note_sighting(store, memory, conversation_id, run_id, report)
+        sightings[memory["id"]] = memory, said_in
+    for memory, said_in in sightings.values():
+        _note_sighting(store, memory, conversation_id, run_id, report, said_in)
     return saved
 
 

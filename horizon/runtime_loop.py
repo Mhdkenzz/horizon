@@ -25,7 +25,7 @@ from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
                             _validate_arguments, _web_allowed)
 from .runtime_verification import CONFIRM_WITH
-from .textcalls import UNREADABLE_CALL, parse_text_tool_calls
+from .textcalls import OVER_LIMIT, UNREADABLE_CALL, parse_text_tool_calls
 
 
 MAX_ASSISTANT_CHARS = 60_000  # Longer than any output limit allows in ordinary text: only a runaway reply is cut.
@@ -101,10 +101,16 @@ def _rejection_notice(rejected: list[tuple[str, str]]) -> dict[str, Any]:
     """Runtime metadata saying which text-form calls were not run. It is a developer message, not a user turn,
     so context trimming keeps the user's request and the tool results where they are."""
     listing = "; ".join(f"{name[:100]} ({reason})" for name, reason in rejected)
-    unreadable = any(reason == UNREADABLE_CALL for _, reason in rejected)
-    return {"role": "developer", "content": "These calls written as text were not run: " + listing + (
-        ". Send the call again as one valid call, or answer in text." if unreadable else
-        ". Do not wait for their results; answer in text without repeating them.")}
+    reasons = {reason for _, reason in rejected}
+    advice = []
+    if UNREADABLE_CALL in reasons:
+        advice.append("Send an unreadable call again as one valid call, or answer in text.")
+    if OVER_LIMIT in reasons:
+        advice.append("Send the ones over the limit again in your next reply if you still need them.")
+    if reasons - {UNREADABLE_CALL, OVER_LIMIT}:
+        advice.append("Do not wait for the results of the refused ones; go on without repeating them." if advice else
+                      "Do not wait for their results; answer in text without repeating them.")
+    return {"role": "developer", "content": f"These calls written as text were not run: {listing}. {' '.join(advice)}"}
 
 
 async def _gather_fail_fast(*awaitables: Any) -> list[Any]:
@@ -142,7 +148,7 @@ def _check_groups(ledger, run_id, unverified):
 
 # Only the opening words count: later on, "incomplete" may describe what the model found and fixed.
 _SAID_INCOMPLETE = re.compile(
-    r"[\s*_#]*(?:(?:the|this) (?:work|task|run|change) is )?(?:still )?(?:incomplete|not (?:yet )?(?:complete|done|finished))"
+    r"[\s*_#]*(?:(?:the|this) (?:work|task|run|change) is )?(?:still )?(?:incomplete|not (?:yet )?(?:complete|done|finished)(?: yet)?)"
     r"[\s*_]*[:.;,][\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
 
 

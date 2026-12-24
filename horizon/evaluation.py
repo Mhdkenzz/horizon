@@ -750,6 +750,9 @@ def _row(mine) -> dict[str, Any]:
         # Attempts where the candidate (extra) skill was retrieved or loaded; None when no candidate was seeded.
         "candidate_exposed": (sum(item.get("candidate_exposed") is True for item in mine)
                               if any("candidate_exposed" in item for item in mine) else None),
+        # Passing attempts that loaded it. Only these can be the skill's doing.
+        "candidate_passes": (sum(item.get("candidate_exposed") is True and bool(item["graded"]) for item in mine)
+                             if any("candidate_exposed" in item for item in mine) else None),
         # Runs that never made a tool call: often a model writing calls as plain text.
         "no_tool_runs": sum(item.get("tool_calls") == 0 for item in mine if not item.get("grade_error")),
         "failed_tool_calls": sum(item.get("failed_tool_calls") or 0 for item in mine),
@@ -885,6 +888,8 @@ def compare(baseline, report) -> dict[str, Any]:
     old, new = rows(baseline), rows(report)
     was, now = baseline.get("task_hashes") or {}, report.get("task_hashes") or {}
     changed = sorted(task for task in was.keys() & now.keys() if was[task] != now[task])
+    # Without a hash for each task on both sides, only the whole suite's hash can show that the tasks are the same.
+    same_suite = bool(baseline.get("tasks_hash")) and baseline.get("tasks_hash") == report.get("tasks_hash")
     models = []
     for name in [name for name in new if name in old]:
         both = [task for task in new[name].get("by_task", {})
@@ -907,18 +912,35 @@ def compare(baseline, report) -> dict[str, Any]:
             return sum(item["graded_pass"] for item in items), sum(item["graded_attempts"] for item in items)
 
         def shared(row):
-            pair = counts(row)
-            return round(pair[0] / pair[1], 3) if pair and pair[1] else None
+            if not tasks:
+                pair = counts(row)
+                return round(pair[0] / pair[1], 3) if pair and pair[1] else None
+            # Each task weighs the same on both sides. Else a lost attempt at an easy task looks like a change.
+            weights = {task: sum(side[name]["by_task"][task]["graded_attempts"] for side in (old, new)) for task in tasks}
+            return round(sum(weights[task] * rate(row["by_task"][task]) for task in tasks) / sum(weights.values()), 3)
+
+        def over_tasks(item, row):
+            """False completions and median seconds over the same tasks as the rates; None when the report cannot say."""
+            if set(tasks) == set(row.get("by_task") or ()):
+                return row["false_completions"], row["median_seconds"]
+            mine = [row["by_task"][task] for task in tasks]
+            wrong = [part.get("false_completions") for part in mine]
+            seconds = [attempt["seconds"] for attempt in item.get("attempts", ())
+                       if f"{attempt.get('provider')}:{attempt.get('model')}" == name and attempt.get("task") in tasks
+                       and "seconds" in attempt]
+            return None if None in wrong or not mine else sum(wrong), _median(seconds)
         before, after = shared(old[name]), shared(new[name])
         raw_before, raw_after = counts(old[name]), counts(new[name])
+        wrong_before, seconds_before = over_tasks(baseline, old[name])
+        wrong_after, seconds_after = over_tasks(report, new[name])
         models.append({"model": name, "tasks": len(tasks), "comparable": before is not None and after is not None,
                        "raw_before": raw_before, "raw_after": raw_after,
                        "pass_rate_before": before, "pass_rate_after": after,
                        "change": None if before is None or after is None else round(after - before, 3),
-                       "false_completions_before": old[name]["false_completions"],
-                       "false_completions_after": new[name]["false_completions"],
-                       "median_seconds_before": old[name]["median_seconds"],
-                       "median_seconds_after": new[name]["median_seconds"],
+                       "false_completions_before": wrong_before, "false_completions_after": wrong_after,
+                       "median_seconds_before": seconds_before, "median_seconds_after": seconds_after,
+                       "unverified": [] if same_suite else [
+                           task for task in tasks if task not in was or task not in now],
                        "ungraded": [task for task in both if task not in tasks],
                        "fixed": fixed, "regressed": regressed})
     return {"baseline": {key: baseline.get(key) for key in ("suite", "finished_at", "horizon_revision")},
@@ -934,13 +956,16 @@ def comparison_markdown(result) -> str:
     def number(value, sign=False):
         return "-" if value is None else (f"{value:+.3f}" if sign else f"{value:.3f}")
 
+    def count(value):
+        return "-" if value is None else str(value)
+
     lines = [f"Baseline {label(result['baseline'])} -> {label(result['report'])}", "",
              "| Model | Tasks | Pass rate before | After | Change | False completions | Fixed | Regressed |",
              "|---|---|---|---|---|---|---|---|"]
     for row in result["models"]:
         lines.append(f"| {row['model']} | {row['tasks']} | {number(row['pass_rate_before'])} | "
                      f"{number(row['pass_rate_after'])} | {number(row['change'], True)} | "
-                     f"{row['false_completions_before']} -> {row['false_completions_after']} | "
+                     f"{count(row['false_completions_before'])} -> {count(row['false_completions_after'])} | "
                      f"{', '.join(row['fixed']) or '-'} | {', '.join(row['regressed']) or '-'} |")
     for key, text in (("only_in_baseline", "Only in the baseline"), ("only_in_report", "Only in this report")):
         if result[key]:
@@ -949,6 +974,9 @@ def comparison_markdown(result) -> str:
         lines += ["", "Left out because the task itself changed: " + ", ".join(result["changed_tasks"])]
     if ungraded := sorted({task for row in result["models"] for task in row.get("ungraded", ())}):
         lines += ["", "Left out because one side has no graded attempt: " + ", ".join(ungraded)]
+    if unverified := sorted({task for row in result["models"] for task in row.get("unverified", ())}):
+        lines += ["", "Compared without proof that the task is the same, because a report has no hash for it: "
+                  + ", ".join(unverified)]
     return "\n".join(lines)
 
 

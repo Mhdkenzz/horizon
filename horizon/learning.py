@@ -125,6 +125,12 @@ def _clean(value: Any, limit: int) -> str:
     return " ".join(text.split())[:limit].strip()
 
 
+def _both_ends(value: Any, limit: int) -> str:
+    """Like _clean, but a longer text loses its middle: its last lines often hold the rules."""
+    text = _clean(value, 1_000_000)
+    return text if len(text) <= limit else f"{text[:limit // 2]} [...] {text[-(limit - limit // 2 - 7):]}"
+
+
 def _title(goal: str) -> str:
     words = _WORD.sub("", goal).split()
     if not words:
@@ -199,7 +205,7 @@ async def write_skill_with_model(store: Any, episode: dict[str, Any], provider: 
     try:
         steps = _tool_steps(store, episode)
         trace = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1)) or "(no tool calls observed)"
-        content = (f"Task: {_clean(episode.get('goal'), MAX_TASK_CHARS)}\nOutcome: {_clean(episode.get('result'), 800)}\n"
+        content = (f"Task: {_both_ends(episode.get('goal'), MAX_TASK_CHARS)}\nOutcome: {_clean(episode.get('result'), 800)}\n"
                    f"Tool trace:\n{trace}")
         reply = await provider.complete([{"role": "system", "content": _WRITER_PROMPT},
                                          {"role": "user", "content": content}], None)

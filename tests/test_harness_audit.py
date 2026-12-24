@@ -206,8 +206,8 @@ def test_tested_sources_follow_what_a_package_passes_on(tmp_path):
                           "tests/test_left.py": "from shop import left"}.items():
         (tmp_path / name).parent.mkdir(exist_ok=True)
         (tmp_path / name).write_text(content)
-    assert testcheck.tested_sources(tmp_path, ["tests/test_total.py"]) == ["shop/__init__.py", "shop/prices.py"]
-    assert testcheck.tested_sources(tmp_path, ["tests/test_left.py"]) == ["shop/__init__.py", "shop/stock.py"]
+    assert testcheck.tested_sources(tmp_path, ["tests/test_total.py"]) == ["shop/prices.py", "shop/__init__.py"]
+    assert testcheck.tested_sources(tmp_path, ["tests/test_left.py"]) == ["shop/stock.py", "shop/__init__.py"]
 
 
 # Scores
@@ -298,14 +298,14 @@ def test_a_cut_off_command_is_not_repeated_by_a_goal(tmp_path):
     assert now["status"] == "waiting" and "`pay --now`" in now["question"]
 
 
-def test_a_goal_says_what_its_last_check_found_open(tmp_path):
+def test_a_goal_with_something_open_is_not_called_done(tmp_path):
     provider = Worker({"steps": ["Write a.txt"], "left": ["Email a.txt to Sam."]},
                       lambda message, turn, _: use("write_file", path="a.txt", content="x") if turn == 0 else text("Wrote it."),
                       [{"step_done": True, "next": []}, {"step_done": False, "next": []}],
                       check="a.txt is short.\nNOT MET: a.txt lacks the prices.")
     with serve(tmp_path, provider) as client:
-        goal = until(client, begin(client, "Write a.txt and email it to Sam"), "done")
-    assert kinds(goal)[-1] == ("check", "done") and "still found this open: a.txt lacks the prices" in goal["result"]
+        goal = until(client, begin(client, "Write a.txt and email it to Sam"), "waiting")
+    assert "still found this open: a.txt lacks the prices" in goal["question"]
 
 
 def test_reading_a_working_thread_does_not_return_its_old_report(tmp_path):
@@ -383,10 +383,12 @@ def test_a_cancelled_start_leaves_no_worktree_open(tmp_path, repo):
         work = asyncio.create_task(runtime._start_coding_task(run, {"task": "Fix", "repository": repo.name}))
         await asyncio.sleep(0.05)
         work.cancel()
+        await asyncio.sleep(0.05)
+        work.cancel()  # Stopped, and then out of time.
         with pytest.raises(asyncio.CancelledError):
             await work
+        assert [task["status"] for task in workspaces.tasks()] == ["discarded"]
     asyncio.run(cancelled())
-    assert [task["status"] for task in workspaces.tasks()] == ["discarded"]
 
 
 def test_a_stop_is_saved_before_the_run_ends(tmp_path):
@@ -441,7 +443,8 @@ def test_watch_does_not_call_a_running_run_ended(monkeypatch):
         client.watch("r")
 
 
-def test_mail_read_before_an_error_is_kept(tmp_path):
+@pytest.mark.parametrize("broken, error", ((FakeResponse({}, status=429), "HTTP 429"), (FakeResponse(["no message"]), "AttributeError")))
+def test_mail_read_before_an_error_is_kept(tmp_path, broken, error):
     store = Store(tmp_path / "monitor.sqlite")
     Ledger(store)
     _profile(store, "reader", ["gmail"])
@@ -449,14 +452,14 @@ def test_mail_read_before_an_error_is_kept(tmp_path):
     routes = {"https://oauth2.googleapis.com/token": FakeResponse({"access_token": "t"}),
               url: FakeResponse({"messages": [{"id": "1"}, {"id": "2"}]}),
               f"{url}/1": FakeResponse({"payload": {"headers": [{"name": "Subject", "value": "Hello"}]}}),
-              f"{url}/2": FakeResponse({}, status=429)}
+              f"{url}/2": broken}
     monitor = AgentMonitor(store, environ={"HORIZON_GMAIL_CLIENT_ID": "i", "HORIZON_GMAIL_CLIENT_SECRET": "s",
                                            "HORIZON_GMAIL_REFRESH_TOKEN": "r"},
                            client_factory=lambda **_: FakeClient(routes, []))
     asyncio.run(monitor.scan_once())
     with store._connection() as conn:
         assert [row["item_id"] for row in conn.execute("SELECT item_id FROM agent_monitor_cache")] == ["1"]
-        assert "HTTP 429" in conn.execute("SELECT error FROM agent_monitor_sources").fetchone()["error"]
+        assert error in conn.execute("SELECT error FROM agent_monitor_sources").fetchone()["error"]
 
 
 def test_large_results_keep_more_than_before():

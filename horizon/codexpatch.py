@@ -107,10 +107,8 @@ DECLARATION = re.compile(r"(?:(?:export|default|public|private|protected|static|
                          r"(?:def|class|function|func|fn|interface|struct|enum|impl)\b")
 
 
-def _scope_end(lines, chunk, start):
-    """Where the class or function named by the chunk's last ``@@`` line ends: at the next one beside or above it."""
-    if not chunk.anchors or start >= len(lines) or lines[start].strip() != chunk.anchors[-1]:
-        return len(lines)
+def _scope_end(lines, start):
+    """Where the class or function on this ``@@`` line ends: at the next one beside or above it."""
     def indent(line):
         return len(line) - len(line.lstrip())
     if not DECLARATION.match(lines[start].strip()):
@@ -119,11 +117,17 @@ def _scope_end(lines, chunk, start):
                  if indent(lines[index]) <= indent(lines[start]) and DECLARATION.match(lines[index].strip())), len(lines))
 
 
-def _find(lines, wanted, start, chunk, path):
-    """Where ``wanted`` starts at or after ``start``. An exact match wins over one that ignores trailing spaces."""
-    last = _scope_end(lines, chunk, start) - len(wanted)
+def _find(lines, edits, start, end, chunk, path):
+    """Where the unchanged and removed lines of ``edits`` start, at or after ``start``. An exact match wins over one
+    that ignores trailing spaces. Every changed line has to come before ``end``; the lines after them may go past it."""
+    wanted = [text for mark, text in edits if mark != "+"]
+    changed = max((index for index, (mark, _) in enumerate(edits) if mark != " "), default=0)
+    reach = max(1, sum(mark != "+" for mark, _ in edits[:changed + 1]))
+    last = min(len(lines) - len(wanted), end - reach)
     if chunk.at_end:
         last = len(lines) - len(wanted)
+        if last > end - reach:
+            return None
     for clean in (lambda text: text.removesuffix("\r"), str.rstrip):
         target = [clean(text) for text in wanted]
         found = [index for index in ([last] if chunk.at_end else range(start, last + 1))
@@ -144,19 +148,23 @@ def _update(content, change):
         lines[-1] += ending  # So a line added after it still leaves it with the file's own line ending.
     cursor = 0
     for chunk in change.chunks:
-        for anchor in chunk.anchors:
-            cursor = next((index for index in range(cursor, len(lines)) if lines[index].strip() == anchor), None)
+        end = len(lines)
+        for anchor in chunk.anchors:  # Each names something inside the one before it.
+            cursor = next((index for index in range(cursor, end) if lines[index].strip() == anchor), None)
             if cursor is None:
                 raise ValueError(f"The line '@@ {anchor[:120]}' was not found in {change.path}; read the file again")
+            end = min(end, _scope_end(lines, cursor))
         edits, before = chunk.lines, chunk.before()
         if before:
-            start = _find(lines, before, cursor, chunk, change.path)
+            start = _find(lines, edits, cursor, end, chunk, change.path)
             if start is None and edits[-1] == (" ", ""):  # A blank line before the next header is not part of the file.
                 edits, before = edits[:-1], before[:-1]
-                start = _find(lines, before, cursor, chunk, change.path) if before else None
+                start = _find(lines, edits, cursor, end, chunk, change.path) if before else None
             if start is None:
                 raise ValueError(f"The lines to change were not found in {change.path}, or its changes are not in file "
                                  f"order; read the file again. First line: {next(filter(str.strip, before), '')[:120]!r}")
+        elif chunk.at_end and end < len(lines):
+            raise ValueError(f"The end of {change.path} is not inside '@@ {chunk.anchors[-1][:120]}'")
         else:
             start = cursor + 1 if chunk.anchors and not chunk.at_end else len(lines)
         position, replacement = start, []

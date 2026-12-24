@@ -67,7 +67,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self.tasks: dict[str, asyncio.Task] = {}
         self._active_conversations: dict[str, str] = {}
         self._cancelled: set[str] = set()
-        self._undone_edits: set[tuple[str, str]] = set()  # Edits a resumed run was told someone had since undone.
+        self._undone_edits: dict[tuple[str, str], int] = {}  # The turn in which a resumed run was told an edit may be undone.
         self._terminal_runs: set[str] = set()
         self._run_skills: dict[str, list[dict[str, str]]] = {}
         self._run_commitments: dict[str, list[dict[str, Any]]] = {}
@@ -191,7 +191,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 for run_id in active:
                     task = self.tasks.get(run_id)
                     if task is not None and not task.done() and (run_id not in held or run_id in cancel):
-                        self.cancel(run_id)
+                        self.cancel(run_id, requested=run_id in cancel)
             except Exception:  # A missed renewal is retried; the lease has slack for it.
                 pass
             await asyncio.sleep(LEASE_SECONDS / 3)
@@ -272,7 +272,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                           planned=planned, within=self.leads.taken_up(run_id) if self.leads else None)
 
 
-    def cancel(self, run_id: str) -> bool:
+    def cancel(self, run_id: str, *, requested: bool = True) -> bool:
+        """Stop a run. ``requested`` is false when nobody asked for it, only this worker no longer holds the run."""
         task = self.tasks.get(run_id)
         if task is None or task.done() or run_id in self._cancelled:
             return False
@@ -282,11 +283,12 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             here = None
         if here is not (home := task.get_loop()):  # From a tool's thread. A task may only be cancelled on its own loop.
             async def cancel():
-                return self.cancel(run_id)
+                return self.cancel(run_id, requested=requested)
             return asyncio.run_coroutine_threadsafe(cancel(), home).result(CANCEL_SECONDS)
         self._cancelled.add(run_id)
         try:  # Saved first, so that a crash before the run ends cannot bring it back.
-            self.ledger.stop(run_id)
+            if requested:  # Otherwise the worker that recovered the run may have planned to go on with it.
+                self.ledger.stop(run_id)
         except Exception as exc:
             logging.getLogger(__name__).warning("Could not save a stop (%s)", type(exc).__name__)
         task.cancel()
@@ -496,8 +498,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self._terminal_runs.discard(run_id)
         self.tasks.pop(run_id, None)
         self._cancelled.discard(run_id)
-        self._undone_edits = {item for item in self._undone_edits if item[0] != run_id}
-        if codex := getattr(self.provider, "codex", None):
+        self._undone_edits = {item: turn for item, turn in self._undone_edits.items() if item[0] != run_id}
+        if codex := getattr(self.provider, "codex", None) or getattr(self.provider, "_codex", None):
             codex.release_run(run_id)
         self._past_chat_search_authorized.pop(run_id, None)  # Also clear a task cancelled before entering _run.
         self._run_skills.pop(run_id, None)

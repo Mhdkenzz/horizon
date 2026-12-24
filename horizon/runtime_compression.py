@@ -50,8 +50,10 @@ def _retain(entries):
     return unique
 
 
-def summarize_omitted_turns(groups, selected):
-    return _entries(item for i, group in enumerate(groups) if i not in selected for item in group)
+def summarize_omitted_turns(groups, selected, notices=frozenset()):
+    """``notices`` are the groups that Horizon wrote. They look like the user's, and the summary must not say so."""
+    return _entries({**item, "agent": "Horizon notice"} if i in notices and item.get("role") == "user" else item
+                    for i, group in enumerate(groups) if i not in selected for item in group)
 
 
 def render_summary(entries, fits):
@@ -273,7 +275,8 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         groups.append(group)
 
     message_cap = max(MAX_HISTORY_MESSAGES, MAX_HISTORY_MESSAGES * budget // MAX_CONTEXT_CHARS)
-    needs_summary = saved or size(system + preamble + body) > budget or len(body) > message_cap
+    too_long = size(system + preamble + body) > budget
+    needs_summary = saved or too_long or len(body) > message_cap
     summary_reserve = min(1_600, max(200, budget // 4)) if needs_summary else 0
     selection_budget = max(500, budget - summary_reserve)
     selected_indexes: set[int] = set()
@@ -292,7 +295,8 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
             groups[-1][0].get("role") == "user":
         # The notice the model is answering stays too, next to the request and never instead of it.
         notice = dict(groups[-1][0])
-        notice["content"] = _clip_system_content(notice, max(400, selection_budget // 4))
+        if too_long:
+            notice["content"] = _clip_system_content(notice, max(400, selection_budget // 4))
         groups[-1] = [notice]
         opening_group = [*opening_group, notice]
         selected_indexes.add(len(groups) - 1)
@@ -390,7 +394,8 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
             selected_indexes.add(index)
             current = candidate
         break
-    entries = saved + summarize_omitted_turns(groups, selected_indexes)
+    entries = saved + summarize_omitted_turns(groups, selected_indexes, {
+        i for i, group in enumerate(groups) if group[0].get("role") == "user" and i not in owner_groups})
     if entries:
         summary = render_summary(entries, lambda text: size(current + [
             {"role": "developer", "content": text}]) <= budget)
@@ -435,7 +440,7 @@ def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
         return _clip_message_content(message, serialized_budget)
 
     def shortened(cap):
-        result = {}
+        result, reading_on = {}, {}
         for key, item in value.items():
             keep = max(cap, 200) if key in RECEIPT_FIELDS else cap
             text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
@@ -443,7 +448,8 @@ def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
                 result[key] = item
             else:
                 result[key] = text[:keep] + "...[cut to fit]"
-        return json.dumps(result, ensure_ascii=False)
+                reading_on.update(_read_on(value, key, keep))
+        return json.dumps({**result, **reading_on}, ensure_ascii=False)
 
     low, high, best = 0, serialized_budget, None
     while low <= high:
@@ -453,7 +459,26 @@ def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
             best, low = candidate, cap + 1
         else:
             high = cap - 1
+    if best is None:
+        # Too tight for the text. How it ended is still worth having, and as JSON that can be read.
+        receipt = {key: item for key, item in value.items() if key in RECEIPT_FIELDS}
+        for names in (list(receipt), ["step_id", "status", "returncode"], ["step_id"]):
+            candidate = json.dumps({**{key: receipt[key] for key in names if key in receipt}, "cut": True}, ensure_ascii=False)
+            if _serialized_size([{**message, "content": candidate}]) - 2 <= serialized_budget:
+                return candidate
     return best if best is not None else _clip_message_content(message, serialized_budget)
+
+
+def _read_on(value: dict[str, Any], key: str, shown: int) -> dict[str, Any]:
+    """Where to read on once ``key`` was cut after ``shown`` characters. What the result said is no longer true."""
+    if key == "text" and "next_offset" in value and type(value.get("offset")) is int:
+        return {"next_offset": value["offset"] + shown}
+    if key == "preview" and value.get("artifact") and value.get("step_id"):
+        return {"note": f"This is only the first {shown} characters. Call read_artifact with this step_id and offset "
+                        f"{shown} for the rest"}
+    if key == "content" and "path" in value and (lines := value[key][:shown].count("\n")):
+        return {"note": f"The file continues: call read_file with start_line {value.get('start_line', 1) + lines} for more"}
+    return {}
 
 
 def _clip_system_content(message: dict[str, Any], serialized_budget: int) -> str:

@@ -327,7 +327,8 @@ def test_non_json_numbers_never_match_and_suites_reject_them(tmp_path):
 def _report(revision, passes, model="ollama:m", false_completions=0):
     """A minimal report: passes maps task name to (graded_pass, graded_attempts)."""
     provider, name = model.split(":", 1)
-    by_task = {task: {"attempts": attempts, "graded_attempts": attempts, "graded_pass": passed}
+    by_task = {task: {"attempts": attempts, "graded_attempts": attempts, "graded_pass": passed,
+                      "false_completions": false_completions if task == "a" else 0}
                for task, (passed, attempts) in passes.items()}
     return {"suite": "core", "horizon_revision": revision, "tasks": list(passes), "summary": [{
         "provider": provider, "model": name, "attempts": sum(item["attempts"] for item in by_task.values()),

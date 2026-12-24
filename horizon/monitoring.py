@@ -223,7 +223,8 @@ class AgentMonitor:
                             params={"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
                             headers={"Authorization": f"Bearer {access_token}"})
                         detail.raise_for_status()
-                    except httpx.HTTPError as exc:
+                        summary = self._gmail_summary(detail.json())
+                    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:  # Also an answer that is no message.
                         code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
                         if code == 404:
                             partial_failures += 1
@@ -233,7 +234,7 @@ class AgentMonitor:
                         # What was read so far is kept, so the next scan starts after it.
                         stopped = f"gmail scan stopped early ({f'HTTP {code}' if code else type(exc).__name__})"
                         break
-                    result.append((ident, self._gmail_summary(detail.json())))
+                    result.append((ident, summary))
                 error = (f"gmail scan partially failed (HTTP 404 for {partial_failures} vanished message(s))"
                          if partial_failures else None)
                 return result, stopped or error

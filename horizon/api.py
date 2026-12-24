@@ -89,6 +89,13 @@ def _turned_off(body: dict[str, Any]) -> tuple[str, ...]:
     return tuple(name for name in ("allow_writes", "allow_web") if body.get(name) is False)
 
 
+def _refuse_limits(body: dict[str, Any], where: str) -> None:
+    """A limit that would not be kept is refused, so that nobody relies on it."""
+    if given := [name for name in ("tools_allow", "skills_deny", "budgets") if body.get(name) is not None]:
+        raise HTTPException(422, f"{where} sets its own {', '.join(given)}, so this was not sent. Send it without that limit "
+                                 "or use a regular chat")
+
+
 async def _body(request: Request) -> dict[str, Any]:
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise HTTPException(415, "Content-Type must be application/json")
@@ -619,6 +626,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(503, "Runtime is unavailable")
         if leads and (thread := leads.thread_in(conversation_id)):
             # The owner writes to a thread directly: it goes to that thread's worker, whatever the page has selected.
+            _refuse_limits(body, "A thread")
             try:
                 return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True,
                                             without=_turned_off(body))}
@@ -630,6 +638,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leading = lead is not None
         if leading:
             mode = "chat"
+            _refuse_limits(body, "A lead chat")
             if _turned_off(body):
                 raise HTTPException(422, "A lead chat hands work to threads that can change files and read the web, so it "
                                          "cannot take a message with those turned off. Use a regular chat for that")

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import testcheck
 from .codexpatch import apply_changes, is_codex_patch, parse_patch, patch_paths
-from .tools import MAX_FILE_BYTES, Toolbox, _run_edit, trusted_executable
+from .tools import MAX_FILE_BYTES, MAX_REPLACED_BYTES, Toolbox, _run_edit, content_digest, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
@@ -338,6 +338,8 @@ def _readonly_workspace_masks(workspace, toolbox):
             path = Path(directory) / name
             try:
                 info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    continue  # A link shows only what is mounted, and its target has its own mask. Links cannot be mounted over.
                 resolved = path.resolve(strict=False)
             except (OSError, RuntimeError) as exc:
                 raise OSError(f"Could not inspect verification worktree entry {path}: {exc}") from exc
@@ -355,8 +357,6 @@ def _readonly_workspace_masks(workspace, toolbox):
                 and (resolved == item or resolved.is_relative_to(item))
                 for item in protected_paths
             )
-            if stat.S_ISLNK(info.st_mode):
-                continue  # A link shows only what is mounted, and its target has its own mask. Links cannot be mounted over.
             if private or protected:
                 if stat.S_ISDIR(info.st_mode):
                     masks.append(("directory", "/workspace/" + relative.as_posix()))
@@ -786,6 +786,7 @@ class CodingTools(Toolbox):
         self.verification_seconds = verification_seconds
         self.extra_fds: tuple[int, ...] = ()  # inherited by the sandboxed command (e.g. the grade nonce pipe)
         self.readonly_binds = tuple(readonly_binds)
+        self._written: dict[str, str | None] = {}  # The digest of each file as this run's last edit left it.
 
     def schemas(self):
         tools = super().schemas()
@@ -832,6 +833,7 @@ class CodingTools(Toolbox):
             result = self._write_whole(arguments["path"], arguments["content"])
         else:
             result = self._apply(arguments["patch"])
+        self._written.update(result.get("digests") or {})
         if not result.get("error"):
             broken = self._broken_python(result.get("paths") or [arguments["path"]])
             if broken:
@@ -978,6 +980,9 @@ class CodingTools(Toolbox):
                 file = Path(directory) / f"{number}.py"
                 file.write_bytes(content)
                 shutil.copymode(target, file)
+                # Python takes a compiled copy for current when size and second match, wherever its cache is kept.
+                second = int(target.stat().st_mtime) - 1 - (number + 1 if isinstance(number, int) else 0)
+                os.utime(file, (second, second))
                 try:
                     for command in commands:
                         left = deadline - clock()
@@ -1193,12 +1198,26 @@ class CodingTools(Toolbox):
                 return {"applied": True, "uncertain": True, "paths": applied,
                         "error": f"Patch writes may have landed, but post-write validation failed: {exc}"}
             raise
-        return {"applied": True, "paths": paths}
+        return {"applied": True, "paths": paths, "digests": {
+            path: None if outputs[path] is None else content_digest(outputs[path].encode("utf-8")) for path in paths}}
 
     def _keep_copy(self, path, updated):
-        """Git still has the files it tracks, so only the others need a copy."""
+        """Git still has a tracked file as it was last staged or committed. Anything else needs a copy."""
         name = path.relative_to(self.workspace).as_posix()
-        if git(self.workspace, "ls-files", "--", f":(literal){name}").strip():
+        try:
+            content = self._read_bytes(path, MAX_REPLACED_BYTES)
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            return super()._keep_copy(path, updated)  # Says what is wrong with the file.
+        # What this run wrote itself is no loss either: the steps of the run record it.
+        if self._written.get(name) == content_digest(content) and git(
+                self.workspace, "ls-files", "--", f":(literal){name}").strip():
+            return None
+        stored = {line.split()[1] for line in git(
+            self.workspace, "ls-files", "--stage", "--", f":(literal){name}").splitlines()}
+        stored.add(git(self.workspace, "rev-parse", "--verify", "--quiet", f"HEAD:{name}", allowed=(0, 1, 128)).strip())
+        if git(self.workspace, "hash-object", "--no-filters", "--stdin", text=content, binary=True).decode().strip() in stored:
             return None
         return super()._keep_copy(path, updated)
 

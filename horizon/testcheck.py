@@ -33,14 +33,26 @@ def tested_sources(root: Path, tests: Iterable[str]) -> list[str]:
     found: dict[str, bool] = {}
     for test in tests:
         for path, name, _ in _imported(root, test):
-            files = [path]
-            if PurePosixPath(path).name == "__init__.py":  # A package often only passes on what its modules define.
-                files += [inner for inner, _, passed in _imported(root, path)
-                          if name in (None, "*") or passed in (name, "*")]
-            for file in files:
+            for file in _defining(root, path, name, set()):
                 if not is_test(file):
                     found[file] = found.get(file, False) or PurePosixPath(file).stem in PurePosixPath(test).stem
-    return sorted(found, key=lambda path: not found[path])
+    # Those that only pass names on come last, because the caller looks at a few files only.
+    return sorted(found, key=lambda path: (not found[path], PurePosixPath(path).name == "__init__.py"))
+
+
+def _defining(root: Path, path: str, name: str | None, seen: set) -> Iterator[str]:
+    """This file, and when it is a package that only passes the name on, the modules it comes from."""
+    if (path, name) in seen:
+        return
+    seen.add((path, name))
+    yield path
+    if PurePosixPath(path).name != "__init__.py":
+        return
+    for inner, taken, passed in _imported(root, path):
+        if name in (None, "*") or passed == name:
+            yield from _defining(root, inner, taken, seen)
+        elif passed == "*":
+            yield from _defining(root, inner, name, seen)
 
 
 def _imported(root: Path, file: str) -> Iterator[tuple[str, str | None, str | None]]:
@@ -54,7 +66,7 @@ def _imported(root: Path, file: str) -> Iterator[tuple[str, str | None, str | No
     bases = [PurePosixPath("."), PurePosixPath("src"), folder]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            modules = [(bases, item.name, None, None) for item in node.names]
+            modules = [(bases, item.name, None, item.asname) for item in node.names]
         elif isinstance(node, ast.ImportFrom):
             # "from package import module" can name a file too.
             start = [folder.joinpath(*[".."] * (node.level - 1))] if node.level else bases

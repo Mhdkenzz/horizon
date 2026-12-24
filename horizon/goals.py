@@ -30,7 +30,7 @@ from .coding import EDIT_TOOLS
 from .common import first_json, switched_on
 from .errors import RunBusyError
 from .ledger import encode
-from .memory import is_near_duplicate
+from .memory import same_words
 from .providers import ProviderError, prepare_provider
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
@@ -619,12 +619,13 @@ class GoalDriver:
             self.goals.again(step, "stopped")
             self.goals.update(goal["id"], only=("active",), status="paused", note="You stopped the last step")
             return
+        if status != "completed" and (unsure := await asyncio.to_thread(self._unsure, run["id"])):
+            # Asked first: a crash in between then leaves a goal that waits, not a step that is about to run again.
+            self._ask(goal, "answer", f"A step was cut off while it ran {unsure}, so I do not know whether that took effect, "
+                                      "and doing it twice could do harm. Please look, then tell me whether it is done.")
+            return self.goals.again(step, "unfinished" if status == "incomplete" else status)
         if status not in ("completed", "incomplete"):
             self.goals.again(step, status)
-            if unsure := await asyncio.to_thread(self._unsure, run["id"]):
-                return self._ask(goal, "answer", f"A step was cut off while it ran {unsure}, so I do not know whether that took "
-                                                 "effect, and doing it twice could do harm. Please look, then tell me whether it "
-                                                 "is done.")
             if status == "interrupted":
                 return
             return self._setback(goal, run["error"] or "The run failed")
@@ -686,6 +687,11 @@ class GoalDriver:
 
     async def _done(self, goal, step, report: str) -> None:
         left = goal["options"].get("left", [])
+        verdict = None if goal["task_id"] or says_met(report) else re.search(r"NOT MET:\s*(.+)", report, re.I | re.S)
+        if verdict and not same_words(missing := _line(verdict[1], 600).strip(" *_`"), left):
+            # What is open is not one of the things left for the owner, so the goal is not met.
+            return self._ask(goal, "answer", f"The last check still found this open: {missing}\n\nI have no step left that "
+                                             "would change it. How should I go on?")
         reports = [{"step": item["text"][:300], "report": _sanitize_text(self._report(item["run_id"]))[-1_500:]}
                    for item in self.goals.steps(goal["id"]) if item["kind"] == "work" and item["status"] == "done"][-8:]
         try:
@@ -696,9 +702,6 @@ class GoalDriver:
             reply = {}
         result = _line(reply.get("report"), 2_000) or re.sub(
             r"[\s*_`]*(?:GOAL MET[\s*_`.]*|\n[\s*_`]*NOT MET:.*)$", "", report, flags=re.I).strip()
-        verdict = None if goal["task_id"] or says_met(report) else re.search(r"NOT MET:\s*(.+)", report, re.I | re.S)
-        if verdict and not is_near_duplicate(missing := _line(verdict[1], 600).strip(" *_`"), left):
-            result = f"{result}\n\nThe last check still found this open: {missing}"
         if left:
             result = f"{result}\n\nLeft for you: {' '.join(left)}"
         if self.goals.finish(goal["id"], step["id"], result):
