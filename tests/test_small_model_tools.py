@@ -9,6 +9,7 @@ from horizon.coding import ENV, CodingTools
 from horizon.providers import ProviderLimit
 from horizon.runtime_loop import _RepeatedCalls
 from horizon.runtime_tools import READ_FILE_CHARS, _file_page, _validate_arguments
+from horizon.tools import Toolbox
 from test_ade import bubblewrap, use  # noqa: F401  (fixture)
 from test_coverage import _verify_run
 
@@ -164,3 +165,13 @@ def test_a_model_that_keeps_running_on_is_stopped(tmp_path, repo, bubblewrap):  
     _, _, detail = _verify_run(tmp_path, repo, "a - b", script)
     assert detail["run"]["status"] == "incomplete" and "truncated" in detail["run"]["error"]
     assert len(turns) == 3
+
+
+def test_pages_count_lines_as_read_file_does(tmp_path):
+    """A form feed or a Unicode line separator also ends a line there."""
+    lines = [f"{number} " + "x" * 90 + ("\x0c" if number % 3 else "\n") for number in range(200)]
+    (tmp_path / "a.txt").write_text("".join(lines))
+    toolbox = Toolbox(tmp_path)
+    page = _file_page(toolbox._read_file("a.txt"))
+    following = int(page["note"].rsplit("start_line ", 1)[1].split()[0])
+    assert page["content"] + "".join(lines[following - 1:]) == "".join(lines)

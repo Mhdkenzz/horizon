@@ -423,3 +423,13 @@ def test_code_work_that_cannot_resume_is_reported_then(tmp_path):
     ledger.finish(run, "interrupted", error="Process restarted")
     resume_all(Runtime(store, Toolbox(tmp_path / "files"), ScriptedProvider(lambda *_: text())))
     assert "is not finished" in replies(store, chat_thread)[0]
+
+
+def test_stopping_code_work_before_its_resume_is_reported(tmp_path):
+    with serve(tmp_path, ScriptedProvider(lambda *_: text())) as client:
+        store, ledger = client.app.state.store, client.app.state.ledger
+        chat_thread, work = store.create_conversation()["id"], store.create_conversation()["id"]
+        run = ledger.start(work, "ollama", "test-model", "chat", "Do it", {"origin_conversation": chat_thread})["id"]
+        ledger.finish(run, "failed", error="Outage", resume_at=time.time() + 600)
+        assert client.post(f"/api/runs/{run}/cancel").json()["cancelled"]
+        assert "was stopped" in replies(store, chat_thread)[0]

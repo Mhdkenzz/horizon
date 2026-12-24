@@ -438,7 +438,8 @@ class GoalDriver:
             return self._hold(goal, USAGE_CHECK_SECONDS, note)
         if not steps:
             return await self._plan(goal)
-        if sum(step["status"] != "pending" for step in steps) >= goal["max_steps"]:
+        # A run that failed, for example in an outage, comes back as a new step and used none of the owner's.
+        if sum(step["status"] not in ("pending", "failed") for step in steps) >= goal["max_steps"]:
             return self._ask(goal, "steps", f"I have used all {goal['max_steps']} steps and the goal is not met yet. "
                                             f"Should I go on for up to {MAX_STEPS} more?")
         step = next((step for step in steps if step["status"] == "pending"), None) or self.goals.add_check(goal["id"])

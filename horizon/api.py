@@ -630,6 +630,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leading = bool(leads and leads.lead(conversation_id))
         if leading:
             mode = "chat"
+        news, started = leads.untold(conversation_id) if leading else [], False
         try:
             if getattr(runtime, "ledger", None):
                 if members:
@@ -716,6 +717,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                                        provider_id=provider_id, **request_options)
             if hasattr(result, "__await__"):
                 result = await result
+            started = True
         except RunBusyError:
             raise HTTPException(409, "A run is already active for this conversation") from None
         except ProviderError as exc:
@@ -726,6 +728,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise
         except Exception:
             raise HTTPException(503, "Could not start run") from None
+        finally:
+            if news and not started:  # No turn saw it, so the lead still has to hear it.
+                leads.mark_told(news, False)
         store.set_conversation_title_if_default(conversation_id, content.strip().splitlines()[0][:80])
         run = result.get("run") if isinstance(result, dict) and "run" in result else result
         if not isinstance(run, dict) or not run.get("id"):
@@ -783,6 +788,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 # Another worker may own this run; it picks the request up on its next lease renewal.
                 requested = runtime.ledger.request_cancel(run_id)
                 result = runtime.ledger.clear_resume(run_id)  # Stopped, but Horizon was going to continue it.
+                if result:
+                    runtime._report_back(run_id, "cancelled")
         except Exception:
             raise HTTPException(503, "Could not cancel run") from None
         return {"cancelled": bool(result), **({"requested": True} if requested else {})}

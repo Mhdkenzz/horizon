@@ -212,10 +212,16 @@ async def _launch(command: list[str], job: Job, line: Callable[[str], None], *, 
         async for raw in process.stdout:
             line(raw.decode("utf-8", "replace"))
 
+    async def finish(parts):
+        """Something it left running in the background can hold its output open for ever."""
+        await process.wait()
+        _, open_parts = await asyncio.wait(parts, timeout=STOP_SECONDS)
+        for part in open_parts:
+            part.cancel()
+
     try:
         async with asyncio.TaskGroup() as group:
-            for part in (feed(), drain(), read()):
-                group.create_task(part)
+            group.create_task(finish([group.create_task(part) for part in (feed(), drain(), read())]))
         return await process.wait(), "".join(errors)
     except ExceptionGroup:
         raise WorkerError("The program's output could not be read") from None

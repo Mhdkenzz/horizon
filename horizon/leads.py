@@ -78,6 +78,7 @@ POLL_SECONDS = 2.0
 USAGE_SECONDS = 60
 CONTINUE = ("Horizon restarted while you were working on this. Look at what is already there, then finish the task you were "
             "given. Do not start over.")
+TASK_AGAIN = "\n\nThe task you were given:\n"
 
 LEAD_GUIDANCE = (
     "This is a lead chat. You coordinate and never do the work here: threads do it, and you have only the tools to run "
@@ -279,8 +280,11 @@ class Leads:
         if goals is not None and (goal := goals.open_in(thread["conversation_id"])):
             goals.update(goal["id"], status="stopped", waiting_for=None, question=None, note=None)
         latest = self.store.latest_run(thread["conversation_id"])
-        if latest and latest["status"] == "running" and not self.runtime.cancel(latest["id"]):
-            self.runtime.ledger.request_cancel(latest["id"])
+        if latest and latest["status"] == "running":
+            if not self.runtime.cancel(latest["id"]):
+                self.runtime.ledger.request_cancel(latest["id"])
+        elif latest:
+            self.runtime.ledger.clear_resume(latest["id"])  # Or Horizon would go on with it after an outage.
         return self.thread(thread["id"])
 
     def _touched_by_web(self, lead_id: str) -> bool:
@@ -332,10 +336,18 @@ class Leads:
             board += f"\n{len(threads) - SHOWN_THREADS} older threads are not shown."
         if owner:
             self._write("UPDATE lead_chats SET turns=0,starts=0 WHERE conversation_id=?", (conversation_id,))
-        self._write("UPDATE lead_threads SET told=1 WHERE lead_id=? AND told=0", (conversation_id,))
+        self.mark_told([item["id"] for item in threads if not item["told"]])  # Not one that ended just now.
         return {"lead": True, "tools_allow": list(LEAD_TOOLS), "allow_web": False, "allow_writes": False,
                 "automatic": not owner, "budgets": dict(LEAD_BUDGETS),
                 "thread_context": f"{LEAD_GUIDANCE}\n\nThreads (data, newest news first):\n{board}"}
+
+    def untold(self, lead_id: str) -> list[str]:
+        """The threads with news that the lead has not seen."""
+        return [row["id"] for row in self._rows("SELECT id FROM lead_threads WHERE lead_id=? AND told=0", (lead_id,))]
+
+    def mark_told(self, thread_ids: list[str], told: bool = True) -> None:
+        for ident in thread_ids:
+            self._write("UPDATE lead_threads SET told=? WHERE id=?", (int(told), ident))
 
     def schemas(self, run_id: str) -> list[dict[str, Any]]:
         """The lead's tools, naming the workers and repositories there are."""
@@ -464,7 +476,7 @@ class Supervisor:
                 latest = self.store.latest_run(thread["conversation_id"])
                 if (latest and latest["status"] == "running" and latest["id"] in self.runtime.tasks
                         and not self._resumes_itself(thread)):
-                    self._again(thread)
+                    self._again(thread, latest)
         except Exception as exc:
             log.warning("Could not put threads away (%s)", type(exc).__name__)
 
@@ -544,8 +556,18 @@ class Supervisor:
         """Horizon's runs are continued by the runtime. The outside programs' runs are sent again from here."""
         return thread["worker"] == HORIZON and self.runtime.auto_resume is not None
 
-    def _again(self, thread) -> None:
-        self.leads._update(thread["id"], only=("working",), status="queued", message=CONTINUE, message_id=str(uuid.uuid4()),
+    def _continue(self, thread, run, reason: str = "Horizon restarted") -> str:
+        """What to send so that stopped work goes on. An outside program may have lost its session, or never have
+        named one, so it gets its task again. Horizon still has the conversation."""
+        message = CONTINUE.replace("Horizon restarted", reason)
+        if thread["worker"] == HORIZON:
+            return message
+        task = self.runtime.ledger.inputs(run["id"])["goal"]
+        return message + TASK_AGAIN + (task.split(TASK_AGAIN, 1)[1] if TASK_AGAIN in task else task)
+
+    def _again(self, thread, run) -> None:
+        self.leads._update(thread["id"], only=("working",), status="queued", message=self._continue(thread, run),
+                           message_id=str(uuid.uuid4()),
                            restarts=thread["restarts"] + 1, note="Goes on after a restart")
 
     def _settle(self, thread) -> None:
@@ -574,13 +596,11 @@ class Supervisor:
         if run["status"] == "cancelled":
             return self._end(thread, "stopped", "This thread was stopped before it finished.")
         if run["status"] == "interrupted" and thread["restarts"] < MAX_RESTARTS and not self._resumes_itself(thread):
-            return self._again(thread)
-        if thread["worker"] != HORIZON and self.leads.held_until(thread["worker"]):
-            # The allowance ran out, so the same message is sent again once it is back.
-            inputs = self.runtime.ledger.inputs(run["id"])
+            return self._again(thread, run)
+        if thread["worker"] != HORIZON and run["status"] == "failed" and "usage limit" in error:
+            # This run's own allowance ran out (not another thread's), so its work is sent again once that is back.
             self.leads._update(thread["id"], only=("working",), status="queued", message_id=str(uuid.uuid4()),
-                               message=CONTINUE.replace("Horizon restarted", "Your usage limit was reached")
-                               if thread["session"] else inputs["goal"])
+                               message=self._continue(thread, run, "Your usage limit was reached"))
             return
         self._end(thread, "failed", f"Not finished: {error or run['status']}" + (
             f"\n\n{report}" if report and self._reported(run["id"]) else ""))
@@ -616,8 +636,7 @@ class Supervisor:
             self.runtime.start(ident, UPDATE_PREFIX + content, model=choice.get("model"), provider_id=choice.get("provider"),
                                config=self.leads.lead_config(ident, owner=False))
         except RunBusyError:  # The owner wrote just now, and that turn may not have seen the news.
-            for item in news:
-                self.leads._write("UPDATE lead_threads SET told=0 WHERE id=?", (item["id"],))
+            self.leads.mark_told([item["id"] for item in news], False)
             return
         except (ValueError, RuntimeError) as exc:  # Archived, or its model is gone. The board still shows the news.
             log.warning("A lead chat could not take its turn: %s", _safe_error(exc))

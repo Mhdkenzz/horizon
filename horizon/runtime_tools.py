@@ -257,7 +257,7 @@ def _file_page(result):
         return result
     page = content[:content.rindex("\n", 0, READ_FILE_CHARS) + 1]
     first = result.get("start_line", 1)
-    following = first + page.count("\n")
+    following = first + len(page.splitlines())  # As read_file counts them.
     total = result.get("total_lines") or len(content.splitlines())
     return {**result, "content": page, "start_line": first, "total_lines": total, "artifact": True,
             "note": f"These are lines {first} to {following - 1} of {total}. The file continues: call read_file "

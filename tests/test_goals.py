@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from horizon import goals as goal_work
 from horizon.goals import Goals, first_object, says_met, suggested_goal
+from horizon.ledger import Ledger
 from horizon.providers import ProviderError
 from horizon.store import Store
 
@@ -475,11 +476,11 @@ def test_goal_tools_stay_out_of_other_runs(tmp_path):
 
 def test_goal_steps_are_not_read_as_the_owners_words(tmp_path):
     store = Store(tmp_path / "m.sqlite")
-    thread = store.create_conversation()["id"]
-    for message in ("I like tabs", "[Goal step] I like spaces", "[Goal check] I like spaces", "Now this"):
-        store.add_message(thread, "user", message)
-    run = store.create_run(thread, "m")
-    store.update_run(run["id"], "completed")
+    ledger, thread = Ledger(store), store.create_conversation()["id"]
+    for message, config in (("I like tabs", {}), ("[Goal step] I like spaces", {"goal_id": "g"}),
+                            ("[Goal check] I like spaces", {"goal_id": "g"}), ("Now this", {})):
+        run = ledger.start(thread, "ollama", "m", "chat", message, config)
+        ledger.finish(run["id"], "completed")
     history = store.recent_auto_memory_messages(thread, run["id"], user_limit=5, assistant_limit=5)
     assert [item["content"] for item in history] == ["I like tabs"]
 
@@ -530,3 +531,17 @@ def test_first_object(reply, found):
 
 def test_suggested_goal_keeps_plain_text():
     assert suggested_goal("Just this") == "Just this"
+
+
+def test_failed_tries_do_not_use_up_the_steps(tmp_path):
+    tries = []
+
+    def act(message, turn, messages):
+        tries.append(message)
+        if len(tries) < 3:
+            raise ProviderError("Provider returned HTTP 500")
+        return writes(message, turn, messages)
+    with serve(tmp_path, Worker({"steps": ["Write a.txt"]}, act)) as client:
+        goal = until(client, begin(client, max_steps=2), "done", "waiting")
+        assert goal["status"] == "done", goal["question"]
+        assert kinds(goal) == [("work", "failed"), ("work", "failed"), ("work", "done"), ("check", "done")]

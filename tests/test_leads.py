@@ -580,3 +580,126 @@ def test_helpers_answers_come_back_whole(tmp_path):
         lead = open_lead(client)
         tell(client, lead)
         assert ended(client, lead, "done")["report"] == "True"
+
+
+# Threads and leads that stop, fail or wait
+
+def test_a_stopped_thread_is_not_resumed_later(tmp_path, monkeypatch):
+    """An outage plans a resume. Stopping the thread before then has to call it off."""
+    from horizon import runtime_recovery
+    from horizon.providers import ProviderUnavailable
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setattr(runtime_recovery, "CHAT_RETRY_WAITS", ())
+
+    def work(message, turn, _):
+        if turn == 0:
+            return use("list_files")
+        raise ProviderUnavailable("Could not connect to provider")
+    with serve(tmp_path, Team(starter(), work)) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ledger = client.app.state.runtime.ledger
+        thread = ended(client, lead, "working")
+        latest = lambda: client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"][0]
+        eventually(lambda: latest()["status"] == "failed")
+        assert ledger.resume_planned(latest()["id"])
+        assert client.post(f"/api/threads/{thread['id']}/stop").status_code == 200
+        assert not ledger.resume_planned(latest()["id"])
+
+
+def test_a_lead_turn_that_an_outage_stops_is_resumed(tmp_path, monkeypatch):
+    """Nobody else would ask again: the owner did not send this message."""
+    from horizon import runtime_recovery
+    from horizon.providers import ProviderUnavailable
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setattr(runtime_recovery, "CHAT_RETRY_WAITS", ())
+
+    def lead(message, turn, messages):
+        if message.startswith(lead_work.UPDATE_PREFIX):
+            raise ProviderUnavailable("Could not connect to provider")
+        return starter()(message, turn, messages)
+    with serve(tmp_path, Team(lead)) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        run = eventually(lambda: next((item for item in client.get(f"/api/conversations/{ident}/runs").json()["runs"]
+                                       if item["status"] == "failed"), None))
+        assert client.app.state.runtime.ledger.resume_planned(run["id"])
+
+
+def test_news_survives_a_message_that_could_not_start(tmp_path):
+    with serve(tmp_path, Team(starter())) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        ended(client, ident, "done")
+        eventually(lambda: len(words(client, ident)) == 2)
+        leads = client.app.state.runtime.leads
+        # The lead is busy, so the supervisor cannot tell it either.
+        run = leads.runtime.ledger.start(ident, "ollama", "test-model", "chat", "Busy", {}, owner="other")
+        thread = threads(client, ident)[0]
+        leads.mark_told([thread["id"]], False)
+        assert client.post(f"/api/conversations/{ident}/runs", json={"content": "Hello?"}).status_code == 409
+        assert leads.untold(ident) == [thread["id"]]
+        leads.runtime.ledger.finish(run["id"], "completed")
+        eventually(lambda: not leads.untold(ident))
+
+
+def test_the_memory_does_not_read_the_leads_words_as_the_owners(tmp_path):
+    with serve(tmp_path, Team(starter())) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")["conversation_id"]
+        eventually(lambda: len(words(client, lead)) == 2)
+        store = client.app.state.runtime.store
+        for ident, expected in ((lead, ["Please get this done"]), (thread, [])):
+            tell(client, ident, "My own words")
+            history = store.recent_auto_memory_messages(ident, store.latest_run(ident)["id"], user_limit=5, assistant_limit=0)
+            assert [item["content"] for item in history] == expected
+
+
+def test_hermes_gets_its_task_again_after_a_restart(tmp_path, monkeypatch):
+    """Hermes names its session only when it ends, so a run that was cut off cannot be continued by session."""
+    calls = add_program(monkeypatch, tmp_path, "hermes", """
+log(argv=sys.argv[1:], prompt=open(sys.argv[-1]).read())
+if len(LOG.read_text().splitlines()) < 3: time.sleep(60)
+print("Hermes is done.")
+""")
+    with serve(tmp_path, Team(starter(worker="hermes"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        eventually(lambda: (tmp_path / "hermes.log").exists())
+    with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
+        eventually(lambda: len(calls()) == 2)
+    with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
+        ended(client, lead, "done")
+    for call in calls()[1:]:
+        assert "Horizon restarted" in call["prompt"] and call["prompt"].count("Do it") == 1
+
+
+def test_another_threads_usage_limit_does_not_restart_failed_work(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+while not (LOG.parent / "go").exists(): time.sleep(0.02)
+say(type="result", is_error=True, result="Not signed in")
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "working")
+        client.app.state.runtime.leads.hold_worker("claude-code", time.time() + 3600)
+        (tmp_path / "go").touch()
+        assert "Not signed in" in ended(client, lead, "failed")["report"]
+    assert len(calls()) == 1
+
+
+def test_a_program_that_leaves_something_running_still_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(workers, "STOP_SECONDS", 0.5)
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+import subprocess
+subprocess.Popen(["sleep", "15"], start_new_session=True)  # It keeps the output open.
+say(type="result", is_error=False, result="Done.")
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        began = time.monotonic()
+        assert ended(client, lead, "done")["report"] == "Done."
+        assert time.monotonic() - began < 10

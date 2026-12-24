@@ -209,8 +209,11 @@ class Recovery:
                 exc, (ProviderUnavailable, ProviderAllowance)):
             return None
         try:
-            if not any(step["status"] == "succeeded" for step in self.ledger.steps(run_id)):
-                return None  # Nothing was done yet, so nothing is lost by asking again.
+            # Nothing was done yet, so nothing is lost by asking again. Nobody would ask again for a lead chat or its
+            # thread that Horizon itself gave this turn.
+            if not config.get("automatic") and not any(
+                    step["status"] == "succeeded" for step in self.ledger.steps(run_id)):
+                return None
             attempt = self._auto_resumes(run_id)
             if attempt >= MAX_AUTO_RESUMES:
                 return None
@@ -243,6 +246,8 @@ class Recovery:
             return
         for item in await asyncio.to_thread(self.ledger.due_resumes, RESUME_WINDOW):
             run_id = item["run_id"]
+            if not self.ledger.resume_planned(run_id):
+                continue  # Stopped since the list was read.
             try:
                 attempt = self._auto_resumes(run_id) + 1
                 config = (self.ledger.inputs(run_id) or {}).get("config") or {}
