@@ -16,6 +16,7 @@ from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import EDIT_TOOLS, CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
 from .completion_review import findings_text
+from .leadtools import ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, budgets_for, encode
 from .profiles import KNOWN_TOOLS
 from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
@@ -358,6 +359,15 @@ class ConversationLoop:
         return self.room is not None and writable and not config.get("lead")
 
 
+    async def _room_news(self, run_id, conversation_id, agent, messages, *, can_write) -> bool:
+        """Put unread team chat messages in front of the model. Returns whether there were any."""
+        items = await asyncio.to_thread(self.room.news, conversation_id)
+        if items:
+            self.room.show(messages, items, can_write=can_write)
+            self._event(run_id, "team_news", {"agent": agent, "count": len(items)})
+        return bool(items)
+
+
     async def _agent_loop(self, run_id: str, conversation_id: str, provider: Provider,
                           messages: list[dict[str, Any]], agent: str | None,
                           writable: bool, max_calls: int, config, toolbox) -> str:
@@ -373,8 +383,20 @@ class ConversationLoop:
         if excluded := config.get("memory_overrides"):
             # A provider thread that was given these memories would go on using them, so this turn gets its own.
             instructions_hash += ":" + hashlib.sha256(encode(sorted(excluded)).encode()).hexdigest()
-        schemas = self._schemas_for_turn(run_id, toolbox, writable, config, profile)
-        definitions = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
+        in_room = self._reads_room(writable, config)
+
+        async def offered():
+            if in_room and not config.get("team_web"):
+                config["team_web"] = await asyncio.to_thread(self.room.read_web, conversation_id)
+            found = self._schemas_for_turn(run_id, toolbox, writable, config, profile)
+            names = {item["function"]["name"]: item["function"]["parameters"] for item in found}
+            return found, names, KNOWN_TOOLS - names.keys()  # The last are real tools this run may not use, so a call is refused.
+
+        schemas, definitions, denied = await offered()
+        # Apart from the instructions hashed above: who works on what changes all the time, and must not cost a chat
+        # its provider thread.
+        if in_room and (told := await asyncio.to_thread(self.room.briefing, conversation_id, can_write=TELL in definitions)):
+            messages.insert(1, {"role": "developer", "team": "briefing", "content": f"Team chat:\n{told}"})
         denied_skills = frozenset(config.get("skills_deny", ()))
         skill_responses: dict[str, set[str]] = {}
         first_reply = True
@@ -383,7 +405,6 @@ class ConversationLoop:
         nudges = 0
         rejected_only = 0
         turn_notice = None  # Said once, on the next turn, so it never describes an older reply as the last one.
-        denied = KNOWN_TOOLS - definitions.keys()  # Real tools this run may not use, so a call to one is refused.
         auto_checked = False
         gaps_checked = False  # Tests this run wrote are tried against small faults once, before any review.
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
@@ -400,10 +421,15 @@ class ConversationLoop:
         while True:
             await self._keep_time(run_id, config)
             # Not between a reply that was sent back and its second try, which belong together.
-            if held is None and self._reads_room(writable, config):
-                if news := await asyncio.to_thread(self.room.news, conversation_id):
-                    messages.append({"role": "developer", "content": news})
-                    self._event(run_id, "team_news", {"agent": agent})
+            if held is None and in_room and await self._room_news(run_id, conversation_id, agent, messages,
+                                                                  can_write=TELL in definitions):
+                # Someone wrote, so this run may answer now, and a message shaped by a web page can cost it web access.
+                schemas, definitions, denied = await offered()
+            elif in_room and TELL not in definitions and self._talks(run_id, conversation_id, writable, config, profile):
+                # The first other agent came while this one was working.
+                schemas, definitions, denied = await offered()
+                if told := await asyncio.to_thread(self.room.briefing, conversation_id, can_write=True):
+                    messages.append({"role": "developer", "team": "briefing", "content": f"Team chat:\n{told}"})
             turn_messages = list(messages)
             visible = (await asyncio.to_thread(self._visible_skills, run_id, denied_skills)
                        if "load_skill" in definitions else [])
@@ -638,11 +664,12 @@ class ConversationLoop:
                 used = self._tool_uses.get(run_id, 0)
                 member_used = self._member_tool_uses.get(member_key, 0)
                 spare = spare_calls > 0 and name in {"run_verification", "check_criterion"}
-                if spare:
+                talk = name in ROOM_TOOLS and name in definitions  # Talking to other agents is not limited.
+                if spare or talk:
                     max_calls += 1
 
                 def over_limit():
-                    return calls_used > max_calls or (not spare and (
+                    return calls_used > max_calls or (not spare and not talk and (
                         used >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
                         or member_used >= config["budgets"]["tool_calls"]))
 
@@ -655,7 +682,7 @@ class ConversationLoop:
                 else:
                     if spare:
                         spare_calls -= 1
-                    else:
+                    elif not talk:
                         self._tool_uses[run_id] = used + 1
                         self._member_tool_uses[member_key] = member_used + 1
                     args = _parse_tool_arguments(raw_arguments, 100_000 if name in EDIT_TOOLS else 16_000)
@@ -692,6 +719,8 @@ class ConversationLoop:
                         result = repeats.note(name, args, result, call_id)
                         if recovery:
                             result = recovery.note(name, result)
+                        if talk:
+                            schemas, definitions, denied = await offered()
                         if name == "load_skill" and not result.get("error"):
                             skill_responses[call_id] = ({args["skill_id"]} if "skill_id" in args else
                                                         {item["id"] for item in result["skills"]})
@@ -717,6 +746,9 @@ class ConversationLoop:
                                         persisted_tool.get("id") if isinstance(persisted_tool, dict) else None)
                 if policy.checklist and name not in repeats.READS:  # Reading changes nothing on the checklist.
                     await self._plan_event(run_id)
+            if all(call["function"]["name"] in ROOM_TOOLS and call["function"]["name"] in definitions for call in tool_calls):
+                self._turns[run_id] -= 1  # A turn that only talks costs none of the run's turns. Its time still counts.
+                self._member_turns[member_key] -= 1
             if dropped_calls:
                 turn_notice = (
                     f"Your last reply asked for more than {MAX_CALLS_PER_RESPONSE} tool calls, the most one reply may "

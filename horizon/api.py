@@ -28,7 +28,7 @@ from .common import switched_on
 from .embeddings import default_embedder
 from . import goals as goal_work
 from . import leads as lead_work
-from . import teamchat
+from . import teamchat, teamtalk
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
@@ -240,8 +240,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         runtime.leads = leads
     room = keeper = None
     if getattr(runtime, "ledger", None) and teamchat.enabled():
-        room = teamchat.TeamChat(store, runtime)
-        keeper = teamchat.Keeper(room)
+        room = teamtalk.TeamTalk(store, runtime)
+        keeper = teamchat.Keeper(room, teamtalk.Answers(room))
         runtime.room = room
 
     def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
