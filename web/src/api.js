@@ -103,6 +103,12 @@ export const api = {
     return listFrom(await request(`/suggestions?status=${encodeURIComponent(status)}`), "suggestions");
   },
   decideSuggestion(id, decision) { return request(`/suggestions/${encodeURIComponent(id)}/${encodeURIComponent(decision)}`, { method: "POST", body: "{}" }); },
+  startSuggestion(id) { return request(`/suggestions/${encodeURIComponent(id)}/start`, { method: "POST", body: "{}" }); },
+  async goals() { return listFrom(await request("/goals?all=true", { cache: "no-store" }), "goals"); },
+  async startGoal(payload) { return (await request("/goals", { method: "POST", body: JSON.stringify(payload) })).goal; },
+  changeGoal(id, action, payload = {}) {
+    return request(`/goals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });
+  },
   memoryDocument(name) { return request(`/memory/documents/${encodeURIComponent(name)}`); },
   saveMemoryDocument(name, content) { return request(`/memory/documents/${encodeURIComponent(name)}`, {
     method: "PUT", body: JSON.stringify({ content }),

@@ -637,6 +637,15 @@ html, body, #app { overflow-x: hidden; }
 .commitment-card .small-primary { margin-top: 8px; }
 .commitment-form { margin: 0; }
 .commitment-form input { border-radius: 7px; padding: 7px 9px; font-size: 11px; background: #141413; }
+.goal-card .goal-text { margin: 0; color: #d3cec5; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 96px; overflow-y: auto; }
+.goal-card .ws-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.goal-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.goal-step { display: grid; grid-template-columns: 14px 1fr; gap: 6px; color: #86827a; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.goal-step.is-running { color: #f0a06b; }
+.goal-step.is-done > span:first-child { color: #8fbd9a; }
+.goal-step.is-failed > span:first-child { color: #d98a7f; }
+.goal-question { margin: 0; padding: 8px 9px; border: 1px solid #473a24; border-radius: 7px; background: #231e16; color: #dcb069; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.goal-card .skill-actions { flex-wrap: wrap; }
 .run-history { margin: 0; gap: 5px; }
 .run-history-item { border-radius: 8px; border-color: #2e2c29; background: #141413; padding: 8px 10px; font-size: 11px; transition: background-color .15s, border-color .15s; }
 .run-history-item:hover { background: #1d1b19; border-color: #433b34; }

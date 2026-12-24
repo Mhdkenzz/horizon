@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { el, icon, segmented, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
+import { createGoalPanel } from "./goals.js";
 import { createTaskPanel } from "./tasks.js";
 import { createModelPicker, createProviderSettings } from "./models.js";
 import * as motion from "./motion.js";
@@ -8,8 +9,7 @@ motion.installSprings();
 
 const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
-const GOAL_SESSION_KEY = "horizon:goal-workflow";
-const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, runRefreshPending: new Set(), feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, lastTerminalRun: null, sharedSync: false, goalWorkflow: null, goalPostPending: false, slashOpen: false };
+const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, sharedSync: false, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
 const memoryNames = ["MEMORY.md", "USER.md"];
@@ -129,6 +129,12 @@ function setSidebarOpen(open) {
 function draftKey(id = state.currentId, view = state.view) { return id ? `thread:${id}` : `view:${view}`; }
 function rememberDraft() { state.drafts.set(draftKey(), ui.textarea.value); }
 function restoreDraft() { ui.textarea.value = state.drafts.get(draftKey()) ?? ""; autoSize(); }
+const goals = createGoalPanel({
+  changed: () => { if (state.contextTab === "tasks") renderContext(); },
+  notice: message => showNotice(message, "info"),
+  getConversationId: () => state.currentId,
+  openConversation: id => openConversation(id, true),
+});
 const tasks = createTaskPanel({
   changed: () => { if (state.contextTab === "tasks") renderContext(); },
   notice: message => showNotice(message),
@@ -146,18 +152,6 @@ setContextOpen(window.innerWidth > 760);
 setSidebarOpen(false);
 function showNotice(message, kind = "error") { ui.notice.className = `notice ${kind}`; ui.notice.textContent = message; ui.notice.hidden = !message; }
 function clearNotice() { ui.notice.hidden = true; ui.notice.textContent = ""; }
-function saveGoalWorkflow() {
-  try {
-    if (state.goalWorkflow) sessionStorage.setItem(GOAL_SESSION_KEY, JSON.stringify(state.goalWorkflow));
-    else sessionStorage.removeItem(GOAL_SESSION_KEY);
-  } catch { /* Goal continuation is best-effort if browser storage is unavailable. */ }
-}
-function stopGoalWorkflow(message) {
-  state.goalWorkflow = null;
-  state.goalPostPending = false;
-  saveGoalWorkflow();
-  showNotice(message, "info");
-}
 function currentProvider() { return state.config?.providers?.find(p => p.id === state.provider); }
 function restoreModel(choice = {}) {
   if (!state.config) {
@@ -355,9 +349,10 @@ async function loadAgents({ refresh = false } = {}) {
   finally { state.agentsLoading = false; state.agentsRefreshing = false; renderConversations(); if (state.view === "agents") renderMessages(); }
 }
 function setView(view, userInitiated = false) {
-  if (state.running || state.sending || state.busy || state.goalWorkflow) { showNotice(state.goalWorkflow ? "Wait for /goal to finish or stop its active run before switching views." : state.busy ? "Wait for the current action to finish before switching views." : "Stop the current run before switching views."); return; }
+  if (state.sending || state.busy) { showNotice("Wait for the current action to finish before switching views."); return; }
   const nextView = view === "agents" ? "agents" : "home";
   if (nextView === state.view) return;
+  leaveRun();
   rememberDraft();
   if (nextView !== state.view) state.navigationToken += 1;
   if (state.currentId) state.currentByView[state.view] = state.currentId;
@@ -713,7 +708,7 @@ function renderContext() {
   requestAnimationFrame(() => motion.moveInk(ui.tabInk, tabs[state.contextTab]));
   if (direction !== null) queueMicrotask(() => motion.swapIn(ui.contextBody, direction));
   ui.contextBody.replaceChildren();
-  if (state.contextTab === "tasks") tasks.render(ui.contextBody, state.running || state.busy);
+  if (state.contextTab === "tasks") { goals.render(ui.contextBody); tasks.render(ui.contextBody, state.running || state.busy); }
   else if (state.contextTab === "skills") renderSkills();
   else if (state.contextTab === "files") renderFiles();
   else renderMemories();
@@ -787,16 +782,21 @@ function renderSuggestions() {
     const label = suggestion.kind === "memory_md" ? "Add to MEMORY.md (came up in several chats)" : "Post-task check";
     const accept = el("button", { class: "text-action", type: "button" }, suggestion.kind === "memory_md" ? "Add to MEMORY.md" : "Got it");
     const dismiss = el("button", { class: "text-action", type: "button" }, "Dismiss");
-    const sync = () => { accept.disabled = dismiss.disabled = suggestionPending.has(suggestion.id); };
+    const start = suggestion.kind === "improvement" ? el("button", { class: "small-primary", type: "button" }, "Do it") : null;
+    const sync = () => { for (const control of [accept, dismiss, start]) if (control) control.disabled = suggestionPending.has(suggestion.id); };
     const decide = async decision => {
       if (suggestionPending.has(suggestion.id)) return;
       suggestionPending.add(suggestion.id); sync();
       try {
-        await api.decideSuggestion(suggestion.id, decision);
+        await (decision === "start" ? api.startSuggestion(suggestion.id) : api.decideSuggestion(suggestion.id, decision));
         memorySuggestions = memorySuggestions.filter(item => item.id !== suggestion.id);
         if (decision === "accept" && suggestion.kind === "memory_md") {
           memoryDocuments = await Promise.all(memoryNames.map(name => api.memoryDocument(name)));
           showNotice("Added to MEMORY.md. Start a new conversation to use it.");
+        }
+        if (decision === "start") {
+          void goals.sync().catch(() => {});
+          showNotice("Horizon is working on it. Follow it in the Tasks panel.", "info");
         }
       } catch (error) {
         showNotice(`Could not update suggestion: ${error.message}`);
@@ -807,9 +807,10 @@ function renderSuggestions() {
     };
     accept.addEventListener("click", () => void decide("accept"));
     dismiss.addEventListener("click", () => void decide("dismiss"));
+    start?.addEventListener("click", () => void decide("start"));
     card.append(el("p", { class: "memory-content" }, suggestion.text || ""),
       el("div", { class: "memory-meta" }, el("span", {}, label), suggestion.created_at ? el("time", {}, formatDate(suggestion.created_at)) : null),
-      el("div", { class: "memory-form-actions" }, accept, dismiss));
+      el("div", { class: "memory-form-actions" }, start, accept, dismiss));
     sync(); ui.contextBody.append(card);
   }
 }
@@ -1061,9 +1062,15 @@ async function changeSkillStatus(id, status) {
 function formatDate(value) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "" : date.toLocaleDateString(undefined, { month: "short", day: "numeric" }); }
 function formatDateTime(value) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "" : date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
 
+/** Stop following the open chat's run. The server keeps running it; opening the chat again picks it up. */
+function leaveRun() {
+  if (!state.running) return;
+  state.source?.close(); state.source = null;
+  state.running = false; state.runId = null; state.runConversationId = null;
+  state.runGeneration += 1;
+  state.sharedUpdated = null;
+}
 async function createConversation() {
-  if (state.goalWorkflow) { showNotice("Wait for /goal to finish or stop its active run before switching chats.", "info"); return; }
-  if (state.running) { showNotice("Stop the current run before switching to a new conversation."); return; }
   if (state.busy) return;
   const active = state.conversations.find(item => item.id === state.currentId);
   if (state.view === "home" && active && (active.title || active.name) === "New conversation"
@@ -1075,6 +1082,7 @@ async function createConversation() {
   rememberDraft();
   const agentNames = state.view === "agents" ? [...state.selectedAgents].filter(name => state.agents.some(agent => agent.name === name)) : [];
   if (state.view === "agents" && !agentNames.length) { showNotice("Select at least one saved agent profile before starting an agent chat.", "info"); return; }
+  leaveRun();
   const initialChoice = !agentNames.length && !state.currentId && currentProvider()?.configured && state.model
     ? { provider: state.provider, model: state.model } : {};
   const navigationToken = ++state.navigationToken;
@@ -1104,37 +1112,16 @@ async function createConversation() {
   finally { if (navigationToken === state.navigationToken) { state.busy = false; renderActivity(); } }
 }
 async function openConversation(id, publishSelection = false, preloadedData = null) {
-  if (state.goalWorkflow && id !== state.currentId && id !== state.goalWorkflow.conversationId) { showNotice("Wait for /goal to finish or stop its active run before switching chats.", "info"); return; }
   if (state.busy) return;
   if (state.sending) { showNotice("Wait for the current message to start before switching conversations."); return; }
-  if (state.running) { showNotice("Stop the current run before switching conversations."); return; }
+  leaveRun();
   rememberDraft();
   const navigationToken = ++state.navigationToken;
   const requestGeneration = state.runGeneration;
   state.completedRun = null;
   clearNotice(); state.busy = true; renderActivity();
   try {
-    const workflow = state.goalWorkflow?.conversationId === id ? state.goalWorkflow : null;
-    let pendingRecoveryAttempted = false;
-    if (workflow?.pendingRequestId && workflow.pendingPayload && !state.goalPostPending) {
-      state.goalPostPending = true;
-      pendingRecoveryAttempted = true;
-      try {
-        const pendingRun = await api.createRun(id, workflow.pendingPayload);
-        if (state.goalWorkflow !== workflow) return;
-        workflow.runId = pendingRun?.id ?? pendingRun?.run_id;
-        if (!workflow.runId) throw new Error("The server did not return a run ID.");
-        delete workflow.pendingRequestId;
-        delete workflow.pendingPayload;
-        saveGoalWorkflow();
-      } catch (error) {
-        handleGoalContinuationFailure(workflow, error);
-      } finally {
-        state.goalPostPending = false;
-      }
-    }
-    const data = pendingRecoveryAttempted || !preloadedData
-      ? await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE }) : preloadedData;
+    const data = preloadedData ?? await api.conversation(id, { messageLimit: MESSAGE_PAGE_SIZE });
     if (navigationToken !== state.navigationToken || requestGeneration !== state.runGeneration) return;
     state.currentId = id; state.currentAgents = []; state.sharedUpdated = state.conversations.find(c => c.id === id)?.updated_at ?? data.conversation.updated_at; state.messages = data.messages; state.messageNodeCache.clear(); state.loadedOlderPages = 0; state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = id; state.runEventCursor = 0; state.roomAgents = [];
     state.messageWindowStart = data.pagedMessages ? 0 : Math.max(0, data.messages.length - MESSAGE_PAGE_SIZE);
@@ -1167,12 +1154,6 @@ async function openConversation(id, publishSelection = false, preloadedData = nu
     if (publishSelection) setSidebarOpen(false);
     const runs = [...data.runs].sort((a, b) => new Date(b.created_at ?? b.started_at ?? 0) - new Date(a.created_at ?? a.started_at ?? 0));
     const latest = runs[0];
-    if (state.goalWorkflow?.conversationId === id) {
-      const ownsLatestRun = Boolean(state.goalWorkflow.runId && latest?.id === state.goalWorkflow.runId);
-      if (!ownsLatestRun && !state.goalPostPending && !state.goalWorkflow.pendingRequestId) {
-        stopGoalWorkflow("Goal workflow stopped because its active run could not be verified.");
-      }
-    }
     state.latestRun = latest?.id ?? null;
     tasks.load(state.latestRun);
     state.mode = members.length > 1 ? "room" : normalizeRunMode(latest?.mode ?? data.conversation?.mode);
@@ -1187,15 +1168,6 @@ async function openConversation(id, publishSelection = false, preloadedData = nu
       if (state.completedRun?.id) loadRunFeedback(completedRunId, () => navigationToken === state.navigationToken);
       state.activity = terminalActivity(latest, latestKind);
       renderActivity();
-      if (state.goalWorkflow?.conversationId === id) {
-        const terminalKind = { completed: "run_completed", complete: "run_completed", succeeded: "run_completed",
-          incomplete: "run_incomplete", failed: "run_failed", interrupted: "run_interrupted",
-          abandoned: "run_interrupted", cancelled: "run_cancelled", canceled: "run_cancelled" }[status];
-        setTimeout(() => {
-          if (state.goalWorkflow?.conversationId !== id || state.goalWorkflow.runId !== completedRunId || state.goalPostPending) return;
-          void settleGoalWorkflowForRun(id, completedRunId, terminalKind);
-        }, 0);
-      }
     }
   } catch (error) { showNotice(`Could not open conversation: ${error.message}`); }
   finally {
@@ -1357,37 +1329,25 @@ function handleRunEvent(event) {
       upsertActivityStep(`agent:${name}`, { title: `${name || "Agent"} finished`, detail: "Perspective added to the discussion", status: "done" });
       setRunActivity(null); break;
     }
-    case "run_completed": finishActiveActivitySteps("failed", "Final activity event was not received"); finishRoomAgents("Stopped · Agent completion event was not received"); setRunActivity(null); state.completedRun = { id: state.runId }; finishRun(true, event.kind); return;
-    case "run_failed": state.completedRun = null; finishActiveActivitySteps("failed", "Run failed before this step finished"); finishRoomAgents("Stopped · Run failed"); setRunActivity({ title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }); showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false, event.kind); return;
-    case "run_incomplete": state.completedRun = null; finishActiveActivitySteps("failed", "Run ended before this step finished"); finishRoomAgents("Stopped · Run incomplete"); setRunActivity({ title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }); finishRun(false, event.kind); return;
-    case "run_cancelled": state.completedRun = null; finishActiveActivitySteps("failed", "Run cancelled before this step finished"); finishRoomAgents("Stopped · Run cancelled"); setRunActivity({ title: "Run stopped", detail: "The run was cancelled.", status: "done" }); finishRun(false, event.kind); return;
+    case "run_completed": finishActiveActivitySteps("failed", "Final activity event was not received"); finishRoomAgents("Stopped · Agent completion event was not received"); setRunActivity(null); state.completedRun = { id: state.runId }; finishRun(true); return;
+    case "run_failed": state.completedRun = null; finishActiveActivitySteps("failed", "Run failed before this step finished"); finishRoomAgents("Stopped · Run failed"); setRunActivity({ title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }); showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false); return;
+    case "run_incomplete": state.completedRun = null; finishActiveActivitySteps("failed", "Run ended before this step finished"); finishRoomAgents("Stopped · Run incomplete"); setRunActivity({ title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }); finishRun(false); return;
+    case "run_cancelled": state.completedRun = null; finishActiveActivitySteps("failed", "Run cancelled before this step finished"); finishRoomAgents("Stopped · Run cancelled"); setRunActivity({ title: "Run stopped", detail: "The run was cancelled.", status: "done" }); finishRun(false); return;
     case "run_interrupted": {
       state.completedRun = null;
       const reason = d.error ?? d.message ?? "The run ended before it completed.";
       finishActiveActivitySteps("failed", "Run interrupted before this step finished");
       finishRoomAgents("Stopped · Run interrupted");
       setRunActivity({ title: "Run interrupted", detail: reason, status: "failed" });
-      showNotice(`Run interrupted: ${reason}`); finishRun(false, event.kind); return;
+      showNotice(`Run interrupted: ${reason}`); finishRun(false); return;
     }
     default: break;
   }
   renderActivity();
 }
-async function settleGoalWorkflowForRun(conversationId, runId, terminalKind) {
-  const workflow = state.goalWorkflow;
-  if (!workflow || workflow.conversationId !== conversationId || workflow.runId !== runId ||
-      workflow.pendingRequestId || state.goalPostPending) return;
-  if (terminalKind === "run_cancelled" || terminalKind === "run_interrupted" || workflow.iterations >= 24) {
-    const stopped = terminalKind !== "run_completed";
-    stopGoalWorkflow(stopped ? "Goal workflow stopped with the run." : "Goal stopped after 24 review cycles. Review the latest changes and start another goal if needed.");
-    return;
-  }
-  await continueGoalWorkflow(terminalKind);
-}
-async function finishRun(refresh = true, terminalKind = "run_completed") {
+async function finishRun(refresh = true) {
   const conversationId = state.runConversationId;
   const runId = state.runId;
-  state.lastTerminalRun = { runId, kind: terminalKind };
   const runGeneration = state.runGeneration;
   const navigationToken = state.navigationToken;
   state.running = false; renderActivity();
@@ -1396,7 +1356,6 @@ async function finishRun(refresh = true, terminalKind = "run_completed") {
   if (runId) tasks.load(runId, { force: true });
   state.skillsLoaded = false;
   if (refresh && conversationId) {
-    state.runRefreshPending.add(runId);
     try {
       const [data, conversations] = await Promise.all([
         syncPersistedConversation(conversationId),
@@ -1411,10 +1370,6 @@ async function finishRun(refresh = true, terminalKind = "run_completed") {
       if (latest?.id && latest.id !== runId) {
         state.latestRun = latest.id;
         state.completedRun = null;
-        if (state.goalWorkflow?.conversationId === conversationId && state.goalWorkflow.runId === runId &&
-            !state.goalPostPending && !state.goalWorkflow.pendingRequestId) {
-          stopGoalWorkflow("Goal workflow stopped because a newer run started in this conversation.");
-        }
         reconnectRun(latest, { messageCursor: data.historyEventCursor });
         return;
       }
@@ -1427,102 +1382,36 @@ async function finishRun(refresh = true, terminalKind = "run_completed") {
       }
     }
     catch { /* streamed content remains visible if refresh is temporarily unavailable */ }
-    finally { state.runRefreshPending.delete(runId); }
   }
-  await settleGoalWorkflowForRun(conversationId, runId, terminalKind);
 }
 
-function modelForGoal(workflow = null) {
-  return { provider: workflow?.provider ?? state.provider, model: workflow?.model ?? state.model };
-}
-
-async function continueGoalWorkflow(terminalKind) {
-  const workflow = state.goalWorkflow;
-  if (!workflow || state.goalPostPending || workflow.pendingRequestId ||
-      workflow.conversationId !== state.currentId || workflow.runId !== state.latestRun) return;
-  if (workflow.phase === "review") {
-    let result = null;
-    try { result = await api.run(workflow.runId); } catch { /* Do not infer the result from the shared transcript. */ }
-    const review = typeof result?.final_result?.content === "string" ? result.final_result.content
-      : "The reviewer did not return a readable report. Inspect the diff and test output, then fix anything uncertain.";
-    if (result?.run?.status === "completed" && result.final_result?.has_tool_calls === false
-        && review.trim() === "GOAL_REVIEW_CLEAR" && terminalKind === "run_completed") {
-      state.goalWorkflow = null;
-      saveGoalWorkflow();
-      state.activity = { title: "Goal complete", detail: "The reviewer found no remaining issues.", status: "done" };
-      renderActivity();
-      return;
-    }
-    workflow.lastReview = review;
-    workflow.phase = "implement";
-  } else {
-    workflow.phase = "review";
-  }
-  workflow.iterations += workflow.phase === "review" ? 0 : 1;
-  saveGoalWorkflow();
-  const role = workflow.phase;
-  const prompt = role === "review"
-    ? `Review the current workspace diff for the goal below. Inspect relevant code and test output. Do not edit files. Look for bugs, missing requirements, regressions, and tests that were stopped early. If and only if you find no actionable issue, return exactly GOAL_REVIEW_CLEAR. Otherwise list concrete findings and evidence, without fixing them.\n\nGoal: ${workflow.goal}`
-    : `Continue this goal in the same workspace. Run the relevant checks and inspect all reported failures, including output truncated by an earlier run. Fix issues, then run checks again.\n\nGoal: ${workflow.goal}\n\nIndependent review findings to address:\n${workflow.lastReview || "The previous run ended before it confirmed the checks passed."}`;
-  const choice = modelForGoal(workflow);
-  const payload = { content: prompt, mode: workflow.mode, task_id: workflow.taskId,
-    ...(workflow.agent ? {} : choice), expected_run_id: workflow.runId,
-    parent_id: workflow.runId };
-  if (workflow.agent) payload.agent = workflow.agent;
-  if (workflow.verification) payload.verification = workflow.verification;
-  if (role === "review") payload.allow_writes = false;
-  workflow.messageStart = state.messages.length;
-  workflow.pendingRequestId = crypto.randomUUID();
-  workflow.pendingPayload = { ...payload, request_id: workflow.pendingRequestId };
-  state.activity = { title: role === "review" ? "Independent review" : "Fixing review findings", detail: choice.model, status: "working" };
-  renderActivity();
-  state.goalPostPending = true;
-  saveGoalWorkflow();
+async function startGoal(text, rawText) {
+  const draft = draftKey();
+  state.busy = true; ui.textarea.value = ""; autoSize(); state.drafts.delete(draft); renderActivity();
+  let goal = null;
   try {
-    const run = await api.createRun(workflow.conversationId, workflow.pendingPayload);
-    const runId = run?.id ?? run?.run_id;
-    if (!runId) throw new Error("The server did not return a run ID.");
-    state.goalPostPending = false;
-    if (state.goalWorkflow !== workflow) return;
-    workflow.runId = runId;
-    delete workflow.pendingRequestId;
-    delete workflow.pendingPayload;
-    saveGoalWorkflow();
-    if (!state.running && state.lastTerminalRun?.runId === runId && !state.runRefreshPending.has(runId)) {
-      await settleGoalWorkflowForRun(workflow.conversationId, runId, state.lastTerminalRun.kind);
-    } else if (!state.lastTerminalRun || state.lastTerminalRun.runId !== runId) {
-      reconnectRun(run);
-    }
+    goal = await api.startGoal({ text, ...(state.currentId ? { conversation_id: state.currentId } : {}),
+      ...(currentProvider()?.configured && state.model ? { provider: state.provider, model: state.model } : {}) });
+    state.conversations = await api.conversations();
   } catch (error) {
-    handleGoalContinuationFailure(workflow, error);
-  }
-}
-function handleGoalContinuationFailure(workflow, error) {
-  state.goalPostPending = false;
-  const rejected = Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 &&
-    (error.status !== 409 || !/already active/i.test(error.message));
-  if (rejected) {
-    if (state.goalWorkflow === workflow) state.goalWorkflow = null;
-    delete workflow.pendingRequestId;
-    delete workflow.pendingPayload;
-    saveGoalWorkflow();
-    state.activity = { title: "Goal stopped", detail: error.message, status: "failed" };
-    showNotice(`Goal stopped: ${error.message}. You can start another message or goal.`);
-  } else {
-    saveGoalWorkflow();
-    state.activity = { title: "Goal continuation pending", detail: error.message, status: "working" };
-    showNotice(`Could not confirm the goal continuation: ${error.message}. Reopen this conversation to retry safely.`);
-  }
-  renderActivity();
+    if (!goal) {
+      state.drafts.set(draft, rawText);
+      if (draft === draftKey() && !ui.textarea.value.trim()) { ui.textarea.value = rawText; autoSize(); }
+      showNotice(`Could not start the goal: ${error.message}`);
+    }
+  } finally { state.busy = false; renderActivity(); }
+  if (!goal) return;
+  await openConversation(goal.conversation_id, true);
+  state.contextTab = "tasks"; renderContext();
+  await goals.sync().catch(() => {});
+  showNotice("Horizon is working on this goal and will ask when it needs you. You can close this page.", "info");
 }
 async function submitMessage(event) {
   event.preventDefault();
   const rawText = ui.textarea.value.trim(); if (!rawText || state.running || state.busy) return;
   const startsGoal = /^\/goal(?:\s|$)/i.test(rawText);
-  if (state.goalWorkflow && !startsGoal) { showNotice("Wait for /goal to finish or stop its active run before sending another message.", "info"); return; }
   const text = startsGoal ? rawText.replace(/^\/goal\s*/i, "").trim() : rawText;
   if (!text) { showNotice("Add the goal after /goal.", "info"); return; }
-  if (startsGoal && state.goalWorkflow) { showNotice("A goal workflow is already active in this chat.", "info"); return; }
   clearNotice();
   const activeConversation = state.conversations.find(item => item.id === state.currentId);
   const activeAgents = state.currentId === activeConversation?.id && state.currentAgents.length
@@ -1530,6 +1419,7 @@ async function submitMessage(event) {
     : state.currentId ? conversationAgents(activeConversation)
       : state.view === "agents" ? [...state.selectedAgents].filter(name => state.agents.some(agent => agent.name === name)) : [];
   if (startsGoal && activeAgents.length) { showNotice("/goal runs in regular chats. Open a Home conversation to start one.", "info"); return; }
+  if (startsGoal) { await startGoal(text, rawText); return; }
   if (activeAgents.length && (!state.agentsLoaded || activeAgents.some(name => !state.agents.some(agent => agent.name === name)))) {
     showNotice("A saved agent in this chat is unavailable. Recreate the profile before starting another run.", "info"); return;
   }
@@ -1578,22 +1468,13 @@ async function submitMessage(event) {
   try {
     const setup = activeAgents.length ? {} : await tasks.prepare(state.mode, state.latestRun);
     if (activeAgents.length === 1) setup.agent = activeAgents[0];
-    const selected = startsGoal ? modelForGoal() : { provider: state.provider, model: state.model };
-    const model = activeAgents.length || setup.agent ? {} : selected;
+    const model = activeAgents.length || setup.agent ? {} : { provider: state.provider, model: state.model };
     const runPayload = activeAgents.length ? { content: text, ...setup } : { content: text, ...model, mode: state.mode, ...setup };
-    if (startsGoal) runPayload.content = text;
     if (memoryOverrides.length) runPayload.memory_overrides = memoryOverrides;
     const run = await api.createRun(conversationId, runPayload);
     const runId = run?.id ?? run?.run_id;
     if (!runId) throw new Error("The server did not return a run ID.");
     tasks.clearMemoryOverrides(overrideDraftKey, memoryOverrides);
-    if (startsGoal) {
-      state.goalWorkflow = { conversationId, runId, goal: text, mode: runPayload.mode ?? state.mode,
-        provider: selected.provider, model: selected.model, agent: runPayload.agent ?? null,
-        taskId: runPayload.task_id ?? null, verification: runPayload.verification ?? null,
-        phase: "implement", iterations: 0, lastReview: "" };
-      saveGoalWorkflow();
-    }
     state.drafts.delete(draftKey());
     if (state.optimistic?.id === optimisticId) state.optimistic = null;
     reconnectRun(run);
@@ -1627,7 +1508,7 @@ function updateSlashMenu() {
   ui.slashMenu.hidden = !show;
   if (!show) return;
   const goal = el("button", { class: "slash-option", type: "button", role: "option" },
-    el("strong", {}, "/goal"), el("span", {}, "Keep working until an independent review finds no issues"));
+    el("strong", {}, "/goal"), el("span", {}, "Plan it, do it step by step and check the result, without waiting for you"));
   goal.addEventListener("click", () => {
     ui.textarea.value = "/goal ";
     state.slashOpen = false; ui.slashMenu.hidden = true; autoSize(); rememberDraft(); ui.textarea.focus();
@@ -1727,10 +1608,6 @@ async function refreshCurrentConversation(item) {
     const latest = data.runs[0];
     resetRunActivityFor(latest?.id ?? null, id);
     state.latestRun = latest?.id ?? null;
-    if (latest?.id && state.goalWorkflow?.conversationId === id &&
-        state.goalWorkflow.runId !== latest.id && !state.goalWorkflow.pendingRequestId && !state.goalPostPending) {
-      stopGoalWorkflow("Goal workflow stopped because a newer run started in this conversation.");
-    }
     const members = conversationAgents(data.conversation).length ? conversationAgents(data.conversation) : conversationAgents(item);
     state.currentAgents = members;
     state.mode = members.length > 1 ? "room" : normalizeRunMode(latest?.mode ?? data.conversation?.mode);
@@ -1784,15 +1661,9 @@ async function init() {
       if (startupNavigation === state.navigationToken) {
         state.conversations = startup.conversations;
         state.conversationRenderKey = "";
-        try {
-          const savedWorkflow = JSON.parse(sessionStorage.getItem(GOAL_SESSION_KEY) || "null");
-          if (savedWorkflow && startup.conversations.some(item => item.id === savedWorkflow.conversationId)) state.goalWorkflow = savedWorkflow;
-          else if (savedWorkflow) sessionStorage.removeItem(GOAL_SESSION_KEY);
-        } catch { /* Ignore an unavailable or invalid saved workflow. */ }
-        const selectedId = state.goalWorkflow?.conversationId ?? startup.selected?.conversation?.id;
+        const selectedId = startup.selected?.conversation?.id;
         if (selectedId) {
-          const preloaded = selectedId === startup.selected?.conversation?.id ? startup.selected : await api.conversation(selectedId, { messageLimit: MESSAGE_PAGE_SIZE });
-          await openConversation(selectedId, false, preloaded);
+          await openConversation(selectedId, false, startup.selected);
         }
         else { renderConversations(); renderMessages({ scrollToBottom: true }); }
       }
@@ -1855,5 +1726,7 @@ async function syncWorkspace(force = false) {
 }
 init();
 window.setInterval(() => syncWorkspace().catch(() => {}), 3000);
+void goals.sync().catch(() => {});
+window.setInterval(() => { if (!document.hidden) goals.sync().catch(() => {}); }, 3000);
 void syncSkillTests().catch(() => {});
 window.setInterval(() => syncSkillTests().catch(() => {}), 60000);

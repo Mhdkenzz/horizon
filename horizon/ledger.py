@@ -599,17 +599,20 @@ class Ledger:
     def baseline(self, run_id):
         """The workspace as it was before this work began: its ``digest`` and the checks already ``passing``.
 
-        A resumed run continues its parent's work, so it is judged from where that work began. A follow-up with a
-        new goal starts its own. None means nothing can be concluded: the run may not change files, or work was
+        A resumed run continues its parent's work, so it is judged from where that work began. The last check of a
+        goal (goals.py) is judged from where the goal began. A follow-up with a new goal starts its own. None means nothing can be concluded: the run may not change files, or work was
         done before a baseline was recorded."""
         inputs = self.inputs(run_id)
         if not inputs or not inputs["task_id"] or not _may_edit(inputs["config"]):
             return None
         chain = [run_id]
+        whole = inputs["config"].get("goal_id") if inputs["config"].get("goal_check") else None
         while inputs["parent_id"]:
             parent, run = self.inputs(inputs["parent_id"]), self.store.get_run(inputs["parent_id"])
-            if (not parent or not run or run["status"] == "completed" or parent["goal"] != inputs["goal"]
-                    or parent["task_id"] != inputs["task_id"]):
+            if not parent or not run or parent["task_id"] != inputs["task_id"]:
+                break
+            if (parent["config"].get("goal_id") != whole if whole
+                    else run["status"] == "completed" or parent["goal"] != inputs["goal"]):
                 break
             chain.append(inputs["parent_id"])
             inputs = parent

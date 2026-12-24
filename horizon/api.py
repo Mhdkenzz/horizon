@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from . import ade_api
 from .coding import Workspaces, git
 from .embeddings import default_embedder
+from . import goals as goal_work
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
@@ -207,6 +208,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
 
     background: set[asyncio.Task] = set()
     skill_tester = SkillTester(store, database) if runtime is not None else None
+    goals = goal_driver = None
+    if getattr(runtime, "ledger", None) and goal_work.enabled():
+        goals = goal_work.Goals(store)
+        goal_driver = goal_work.GoalDriver(goals, runtime, read_usage=getattr(codex, "usage", None))
+        runtime.goals = goals
 
     def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
         """Rewrite a draft skill with the run's model in the background; failures are logged, never raised."""
@@ -247,7 +253,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                       if runtime is not None and hasattr(runtime, "watch_leases") and getattr(runtime, "ledger", None)
                       else None)
         tester_task = asyncio.create_task(skill_tester.run()) if skill_tester and skill_tester.enabled() else None
+        goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
         yield
+        if goal_task:  # Before the runs are cancelled below, so their steps start again next time.
+            goal_task.cancel()
+            await asyncio.gather(goal_task, return_exceptions=True)
         if tester_task:
             tester_task.cancel()
             await asyncio.gather(tester_task, return_exceptions=True)
@@ -380,6 +390,20 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         except (AttributeError, ValueError) as exc:
             raise HTTPException(422, str(exc) if isinstance(exc, ValueError) else "Provider is unavailable") from None
         return {"provider": provider_id, "model": model.strip()}
+
+    async def choose_model(conversation_id, provider_id, model):
+        """The provider and model for new work: as asked, else the conversation's, else the workspace default."""
+        choices = [ledger.conversation_model(conversation_id) if conversation_id else {}, _preferred_model(store)]
+        if not provider_id:
+            provider_id = next((choice["provider"] for choice in choices if choice.get("provider")), None) \
+                or registry.get_profile()["id"]
+        if not model:
+            model = next((choice["model"] for choice in choices
+                          if choice.get("provider") == provider_id and choice.get("model")), None)
+        if not model:
+            model = ((await codex.describe())["model"] or codex.model) if provider_id == "codex" and codex is not None \
+                else registry.get_profile(provider_id)["model"]
+        return await validate_model({"provider": provider_id, "model": model})
 
     @app.put("/api/models/default")
     async def set_default_model(request: Request):
@@ -1018,26 +1042,34 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     @app.post("/api/suggestions/{suggestion_id}/{decision}")
     async def decide_suggestion(suggestion_id: str, decision: str, request: Request):
         """Accepting a MEMORY.md suggestion appends its line to MEMORY.md; accepting an improvement only
-        records that the owner saw it. Nothing is ever applied without this call."""
+        records that the owner saw it. "start" accepts an improvement and makes it a goal. Nothing is ever applied
+        without this call."""
         _write_guard(request)
-        if decision not in {"accept", "dismiss"}:
+        if decision not in {"accept", "dismiss"} and not (decision == "start" and goals):
             raise HTTPException(404, "Unknown decision")
         suggestion_id = _valid_id(suggestion_id)
+        choice = await choose_model(None, None, None) if decision == "start" else None
         async with owner_memory_lock:
             item = await asyncio.to_thread(store.suggestion, suggestion_id)
             if item is None:
                 raise HTTPException(404, "Suggestion not found")
             if item["status"] != "pending":
                 raise HTTPException(409, f"Suggestion is already {item['status']}")
+            if choice and item["kind"] != "improvement":
+                raise HTTPException(422, "Only an improvement can become a goal")
             try:
                 decided = await asyncio.to_thread(store.decide_suggestion, suggestion_id,
-                                                  "accepted" if decision == "accept" else "dismissed",
+                                                  "dismissed" if decision == "dismiss" else "accepted",
                                                   append_memory=append_owner_memory)
             except MemoryPromotionUnavailable:
                 raise HTTPException(409, "This suggestion is no longer current or is not eligible for MEMORY.md; dismiss it") from None
             if decided is None:
                 raise HTTPException(409, "Suggestion was decided meanwhile")
+        if not choice:
             return {"suggestion": decided}
+        goal = await asyncio.to_thread(goals.create, goal_work.suggested_goal(item["text"]), choice["provider"], choice["model"])
+        goal_driver.wake()
+        return {"suggestion": decided, "goal": goals.describe(goal)}
 
     @app.get("/api/files")
     async def list_files(path: str = "."):
@@ -1055,6 +1087,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
 
     ade_api.install(app, store, ledger, workspaces, runtime, _write_guard, _body, _valid_id,
                     monitor=monitor)
+    if goals:
+        goal_work.install(app, goals, goal_driver, runtime, workspaces, _write_guard, _body, _valid_id, choose_model)
     web_dir = SOURCE_WEB if (SOURCE_WEB / "index.html").is_file() else Path(sys.prefix) / "share" / "horizon" / "web"
     if web_dir.is_dir():
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
