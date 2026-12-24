@@ -185,7 +185,7 @@ def _():
 
 @case("Voice saved its greeting")
 def _():
-    path = f"/data/data/{PKG}/cache/greeting-pocket1.pcm"
+    path = f"/data/data/{PKG}/cache/greeting-pocket2.pcm"
     for _ in range(4):
         tap(wake_button())  # Turning the wake word on prepares the greeting.
         end = time.time() + 60
