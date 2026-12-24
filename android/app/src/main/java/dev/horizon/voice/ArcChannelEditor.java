@@ -10,7 +10,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
-import android.widget.HorizontalScrollView;
+import android.widget.GridLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -19,7 +19,7 @@ import android.widget.TextView;
 final class ArcChannelEditor extends Dialog {
     private final MainActivity app;
     private final ArcChannels.Channel channel;
-    private final LinearLayout icons;
+    private final GridLayout icons;
     private final TextView problem;
     private final Button save;
     private Button delete;
@@ -49,22 +49,20 @@ final class ArcChannelEditor extends Dialog {
             name.setText(channel.name);
             about.setText(channel.about);
         }
-        icons = new LinearLayout(app);
+        icons = new GridLayout(app);
+        icons.setColumnCount(6);
         for (String choice : ArcChannels.ICONS.keySet()) {
             Button pick = app.iconButton(choice, ArcChannels.ICONS.get(choice), app.ui.onSurface);
             pick.setOnClickListener(v -> {
                 icon = choice;
                 showIcon();
             });
-            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(app.dp(48), app.dp(48));
-            size.setMarginEnd(app.dp(6));
+            GridLayout.LayoutParams size = new GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED),
+                    GridLayout.spec(GridLayout.UNDEFINED, GridLayout.CENTER, 1f));
+            size.width = size.height = app.dp(48);
             icons.addView(pick, size);
         }
-        HorizontalScrollView strip = new HorizontalScrollView(app);
-        strip.setHorizontalScrollBarEnabled(false);
-        strip.setHorizontalFadingEdgeEnabled(true);
-        strip.addView(icons);
-        form.addView(strip);
+        form.addView(icons, new LinearLayout.LayoutParams(-1, -2));
         showIcon();
         problem = new TextView(app);
         problem.setTextColor(app.ui.error);
