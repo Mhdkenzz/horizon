@@ -4,14 +4,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.util.HashMap;
-import java.util.Locale;
-import java.util.Map;
-import java.util.regex.Matcher;
+import java.util.ArrayList;
+import java.util.List;
 
-import static dev.horizon.voice.ArcOrchestrator.DISPLAY_ID;
 import static dev.horizon.voice.ArcOrchestrator.Cause;
-import static dev.horizon.voice.ArcOrchestrator.NAMED_WINDOW;
 import static dev.horizon.voice.ArcOrchestrator.State;
 import static dev.horizon.voice.ArcOrchestrator.Update;
 
@@ -31,8 +27,7 @@ final class DesktopResult {
                 JSONArray placements = result.getJSONArray("placements");
                 if (placements.length() == 0 || placements.length() > 10) throw new IOException();
                 StringBuilder report = new StringBuilder();
-                Map<String, String> observedDisplays = new HashMap<>();
-                Map<String, String> observedModes = new HashMap<>();
+                List<DesktopPlacement> observed = new ArrayList<>();
                 boolean mismatch = false;
                 for (int i = 0; i < placements.length(); i++) {
                     JSONObject placement = placements.getJSONObject(i);
@@ -41,37 +36,17 @@ final class DesktopResult {
                     String actual = label(placement, "actual_display");
                     String targetMode = mode(placement, "target_mode");
                     String actualMode = mode(placement, "actual_mode");
-                    Matcher named = NAMED_WINDOW.matcher(app.toLowerCase(Locale.ROOT));
-                    if (named.find()) {
-                        observedDisplays.put(named.group(), actual.toLowerCase(Locale.ROOT));
-                        observedModes.put(named.group(), actualMode);
-                    }
+                    observed.add(new DesktopPlacement(app, actual, actualMode));
                     boolean match = target.equalsIgnoreCase(actual) && targetMode.equals(actualMode);
                     mismatch |= !match;
                     if (report.length() > 0) report.append("\n");
                     report.append(app).append(" is on ").append(actual).append(" (").append(actualMode).append(").");
                     if (!match) report.append(" Requested: ").append(target).append(" (").append(targetMode).append(").");
                 }
-                for (String clause : request.toLowerCase(Locale.ROOT).split(";")) {
-                    Matcher wantApp = NAMED_WINDOW.matcher(clause);
-                    Matcher wantDisplay = DISPLAY_ID.matcher(clause);
-                    String display = wantDisplay.find() ? wantDisplay.group() : "";
-                    boolean multipleDisplays = wantDisplay.find();
-                    while (wantApp.find()) {
-                        String app = wantApp.group();
-                        if (!observedDisplays.containsKey(app)) {
-                            return new Update(State.FAILED, remoteId, "Hermes didn't verify every requested window. Observed:\n" + report);
-                        }
-                        boolean notFullscreen = clause.matches(".*\\b(?:without|not|no|exit) fullscreen\\b.*");
-                        String wantedMode = clause.contains("windowed") ? "windowed"
-                                : clause.matches(".*\\bmaximi[sz]e(?:d)?\\b.*") ? "maximized"
-                                : clause.contains("fullscreen") && !notFullscreen ? "fullscreen" : "";
-                        if ((!display.isEmpty() && !multipleDisplays && !display.equals(observedDisplays.get(app)))
-                                || (!wantedMode.isEmpty() && !wantedMode.equals(observedModes.get(app)))
-                                || (notFullscreen && "fullscreen".equals(observedModes.get(app)))) {
-                            mismatch = true;
-                        }
-                    }
+                try { mismatch |= !DesktopPlacement.matches(request, observed); }
+                catch (IOException unmatched) {
+                    return Update.problem(State.FAILED, remoteId, ArcDelivery.UNMATCHED_LAYOUT_HEAD + report,
+                            Cause.INVALID_RESULT);
                 }
                 return new Update(mismatch ? State.FAILED : State.COMPLETED, remoteId,
                         (mismatch ? "Reported layout doesn't match the request:\n" : "Reported after rechecking:\n") + report);
@@ -146,15 +121,19 @@ final class DesktopResult {
         return result;
     }
 
-    private static String label(JSONObject obj, String key) throws Exception {
-        String value = obj.getString(key).trim();
-        if (value.length() > 80 || !value.matches("[\\p{L}\\p{N}][\\p{L}\\p{N} ._()#-]*")) throw new IOException();
+    private static String label(JSONObject obj, String key) throws IOException {
+        return DesktopResultLabel.checked(key, string(obj, key));
+    }
+
+    private static String mode(JSONObject obj, String key) throws IOException {
+        String value = string(obj, key);
+        if (!value.matches("windowed|maximized|fullscreen")) throw new IOException();
         return value;
     }
 
-    private static String mode(JSONObject obj, String key) throws Exception {
-        String value = obj.getString(key);
-        if (!value.matches("windowed|maximized|fullscreen")) throw new IOException();
-        return value;
+    private static String string(JSONObject obj, String key) throws IOException {
+        Object value = obj.opt(key);
+        if (!(value instanceof String)) throw new IOException();
+        return (String) value;
     }
 }

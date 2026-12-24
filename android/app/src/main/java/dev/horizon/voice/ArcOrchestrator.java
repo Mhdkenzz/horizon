@@ -39,6 +39,8 @@ final class ArcOrchestrator {
         ACCESS("Check the channel, bot membership and Slack app scopes."),
         AUTH("Reconnect Arc's Slack bot in Settings."),
         CONNECTION("Check the connection before trying again."),
+        RATE_LIMITED("Wait for Slack's rate limit to reset before trying again."),
+        SLACK_REJECTED("Check why Slack rejected the task before retrying."),
         UNCONFIRMED_DELIVERY("Check Slack for the original task before retrying."),
         UNREADABLE_THREAD("Check the original Slack thread and Arc's read permissions."),
         NO_ACK("Check whether the expected agent received the original Slack task before retrying."),
@@ -121,7 +123,7 @@ final class ArcOrchestrator {
 
     private static final String LEAD = "(?:(?:please|arc,?|(?:can|could|would) you)\\s+)*";
     private static final String VERB = "(?:move|restore|put|place|arrange|resize|maximi[sz]e|unmaximi[sz]e|fullscreen|exit)";
-    private static final Pattern WINDOW_ACTION = Pattern.compile("^" + LEAD
+    static final Pattern WINDOW_ACTION = Pattern.compile("^" + LEAD
             + "(?:(?:ask|tell) hermes to )?" + VERB + "\\b");
     private static final Pattern MAIL = Pattern.compile("\\b(?:gmail|outlook|inbox(?:es)?|mailbox(?:es)?|e-?mails?)\\b");
     private static final Pattern CALENDAR = Pattern.compile("\\b(?:google calendar|calendar|my (?:schedule|appointments|meetings)|do i have (?:any )?(?:meetings|appointments))\\b");
@@ -133,7 +135,7 @@ final class ArcOrchestrator {
     private static final Pattern USAGE_ALERT = Pattern.compile("^" + LEAD
             + "(?:tell|notify|alert|remind) me (?:when|if) (?:my )?codex usage "
             + "(?:hits?|reaches?|passes?|exceeds?|drops? to) \\d{1,3}\\s*(?:%|percent)(?:\\s+(?:used|left|remaining))?[.!?]*$");
-    private static final Pattern CLAUSE_BREAK = Pattern.compile(
+    static final Pattern CLAUSE_BREAK = Pattern.compile(
             "(?i)\\s+and\\s+(?:then\\s+)?(?=(?:please\\s+)?(?:check|read|review|triage|look|ask|tell|move|restore|find|show|search|what|open|launch|list)\\b)"
                     + "|[.!?]\\s+(?:and\\s+)?also(?:,\\s*|\\s+)|[;\\n]+");
     private static final Pattern DEPENDENT_LOOKUP = Pattern.compile(

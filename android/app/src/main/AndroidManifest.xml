@@ -40,7 +40,7 @@
         <service
             android:name=".WakeWordService"
             android:exported="false"
-            android:foregroundServiceType="microphone" />
+            android:foregroundServiceType="microphone|shortService" />
         <service
             android:name=".ArcTaskService"
             android:exported="false"

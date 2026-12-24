@@ -13,6 +13,9 @@ public final class ArcHarnessTest {
     public static void main(String[] args) {
         modelCanCombineResearchAndSpecs();
         researchQueriesDiscardPlannerAddedWords();
+        researchQueriesKeepAuthorizedPunctuation();
+        researchQueriesRejectCredentials();
+        researchQueriesNormalizeApostrophesForCityLookups();
         removedArcWebRouteIsRejected();
         answersWithoutToolsAndReusesSpecs();
         rejectsInventedToolsAndUnsafeForwarding();
@@ -59,6 +62,111 @@ public final class ArcHarnessTest {
                         && queries.get(0).contains("documentation") && !queries.get(0).contains("search")
                         && !queries.get(0).contains("homepage"),
                 "Only query words authorized by the current user turn may reach Boris");
+    }
+
+    private static void researchQueriesKeepAuthorizedPunctuation() {
+        checkQuery("node.js releases", "node.js releases", "node.js releases");
+        checkQuery("covid-19 cases", "covid-19 cases", "covid-19 cases");
+        checkQuery("1,000 yen", "1,000 yen", "1,000 yen");
+        checkQuery("Boeing 737-800", "Boeing 737-800", "boeing 737-800");
+        checkQuery("RTX-4090 specs", "RTX-4090 specs", "RTX-4090 specs");
+        checkQuery("state-of-the-art-technology 2026", "state-of-the-art-technology 2026", "state-of-the-art-technology 2026");
+        checkQuery("St. John's", "St. John's", "st John's");
+        checkQuery("look up python 3.12", "python 3", "python 3");
+        checkQuery("what's new in C++26", "C++ 26 new", "c 26 new");
+        checkQuery("AT&T's bonds", "at&t's bonds", "AT&T's bonds");
+        checkQuery("AT&T’s bonds", "at&t bonds", "AT&T's bonds");
+        checkQuery("AT&T bonds", "at&t's bonds", "AT&T bonds");
+        checkQuery("C++ vs C#", "C++ vs C#", "C++ vs C#");
+        checkQuery("C++", "C#", "c");
+        checkQuery("C#", "C++", "c");
+        checkQuery("About (3.12),\t(3.5%).", "about (3.12), (3.5%)?", "about 3.12 3.5%");
+        checkQuery("Compare node.js(v22)-LTS releases.", "node.js(v22)-LTS releases", "node.js(v22)-LTS releases");
+        check(queriesFor("When was Python 3.12 released?", "python 3.12 release date").equals(List.of("python 3.12")),
+                "Keep the version but don't send planner-added date wording");
+        check(queriesFor("Python 3.12 release date", "python 3.12 release date").equals(List.of("python 3.12 release date"))
+                && queriesFor("C++ popularity", "c++ popularity").equals(List.of("C++ popularity"))
+                && queriesFor("C++ and C# popularity", "C++ and C# popularity").equals(List.of("C++ and C# popularity"))
+                && queriesFor("AT&T bonds 3.5% APR", "at&t bonds 3.5% APR").equals(List.of("AT&T bonds 3.5% apr")),
+                "Keep original punctuated terms intact regardless of planner casing");
+        checkQuery("C and T, AT, 3 5, C+++ and Python", "C++ C# AT&T 3.5% Python", "c c at t 3 5 python");
+        checkQuery("Python 3.12; C++", "3 12 C C#", "3 12 c c");
+        check(queriesFor("C++ popularity and check my inbox", "C++ popularity").isEmpty()
+                && queriesFor("C++ popularity", "C++ popularity and my files").isEmpty()
+                && queriesFor("C++ and my&account", "C++ my&account").isEmpty()
+                && queriesFor("my other account", "my unrelated account").isEmpty()
+                && queriesFor("C++ popularity <@U12345678>", "C++ popularity <@U12345678>").isEmpty(),
+                "Private text and Slack markup remain blocked");
+        for (String invalid : List.of("node@js", "node:js", "node/js", "a".repeat(241))) {
+            check(queriesFor(invalid, invalid).isEmpty(), "Query limit must still reject " + invalid);
+        }
+        String atLimit = "a".repeat(240);
+        checkQuery(atLimit, atLimit, atLimit);
+
+        String request = "Look up " + queriesFor("C++ popularity", "C++ popularity").get(0);
+        ArcOrchestrator.Job research = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, request, true);
+        check(!SlackTaskSession.publicChannelAllows("selected", "selected", "", research)
+                && !SlackTaskSession.publicChannelAllows("selected", "selected", "other", research)
+                && SlackTaskSession.publicChannelAllows("selected", "selected", "selected", research),
+                "Punctuated research still needs expanded consent in the selected public channel");
+    }
+
+    private static void researchQueriesRejectCredentials() {
+        String google = "AI" + "za" + "FAKE0".repeat(7);
+        for (String token : List.of("sk" + "-" + "fake".repeat(4),
+                "xox" + "b-" + "fake".repeat(4), "ghp" + "_" + "FAKE01".repeat(6),
+                "github" + "_pat_" + "F".repeat(22) + "_" + "0".repeat(59),
+                "xapp" + "-1-A000FAKE0-1234567890123-" + "0".repeat(64), "gl" + "pat-" + "fake".repeat(5), google)) {
+            check(ArcRoutingLearning.sensitiveText("Sample (" + token + ")."), "Recognize the synthetic credential shape");
+            check(queriesFor("Find documentation for " + token, "documentation " + token).isEmpty(),
+                    "No approved query carrying a credential may reach Boris");
+        }
+        checkQuery("Find Python 3.12 docs alongside " + google, "Python 3.12 docs", "python 3.12 docs");
+
+        String shortMixed = "fake".repeat(2) + "0".repeat(3);
+        for (String safe : List.of(shortMixed, "whisper-large-v3-turbo", "covid-19", "RTX-4090", "737-800")) {
+            check(!ArcHarness.credentialLike(safe) && queriesFor(safe, safe).size() == 1, "Ordinary terms stay searchable: " + safe);
+        }
+        for (String token : List.of(shortMixed + "0", "0" + "fake".repeat(3), "test-" + shortMixed + "0")) {
+            check(ArcHarness.credentialLike("Look up " + token), "Saved lookups use the same credential check");
+            check(queriesFor("Find documentation for " + token, "documentation " + token).isEmpty(),
+                    "An unbroken run of 12 letters and digits containing both must block the lookup");
+        }
+        checkQuery("Find Python 3.12 docs alongside " + shortMixed + "0", "Python 3.12 docs", "python 3.12 docs");
+    }
+
+    private static void researchQueriesNormalizeApostrophesForCityLookups() {
+        String query = "population of St. John’s";
+        List<String> approved = queriesFor("Look up " + query, query);
+        check(approved.equals(List.of("population of st John's")), "Straighten apostrophes in the approved city query");
+        ArcOrchestrator.Job job = new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, "Look up " + approved.get(0), true);
+        check(SlackTaskSession.publicChannelAllows("selected", "selected", "", job), "The city query needs only limited consent");
+
+        SlackTaskSession.Reply wrongCity = new SlackTaskSession.Reply("U12345678", "100.01", "100.02", "St. John's Wood has 100,000 residents.");
+        for (String city : List.of("St. John's", "St. John’s", "St John's")) {
+            String answer = city + " has 100,000 residents.";
+            SlackTaskSession.Reply reply = new SlackTaskSession.Reply(wrongCity.user, wrongCity.thread, "100.03", answer);
+            Update result = new SlackTaskSession(() -> 0, ms -> { throw new AssertionError("Expected a final plain reply for " + city); })
+                    .waitForReply(reply.user, reply.thread, job.id, 1, () -> new SlackTaskSession.ReplyBatch(List.of(wrongCity, reply), true, 0),
+                            body -> Update.of(State.COMPLETED, body), update -> {}, () -> false, job);
+            check(result.state == State.COMPLETED && answer.equals(result.detail), "Only a plain population answer for the requested city completes the lookup");
+        }
+    }
+
+    private static void checkQuery(String prompt, String input, String expected) {
+        List<String> actual = queriesFor(prompt, input);
+        check(actual.equals(List.of(expected)), "For '" + input + "' in '" + prompt + "', expected '" + expected + "', got " + actual);
+    }
+
+    private static List<String> queriesFor(String prompt, String input) {
+        List<String> queries = new ArrayList<>();
+        ArcHarness.run(prompt, Set.of(ArcHarness.Tool.BORIS_LOOKUP), results -> results.isEmpty()
+                        ? ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", input)) : ArcHarness.Step.answer("Done."),
+                (tool, approved) -> {
+                    queries.add(approved);
+                    return Update.of(State.COMPLETED, "Public answer");
+                }, () -> false);
+        return queries;
     }
 
     private static void removedArcWebRouteIsRejected() {
