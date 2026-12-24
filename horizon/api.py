@@ -251,7 +251,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     async def lifespan(app: FastAPI):
         ledger.recover()
         if runtime is not None and hasattr(runtime, "resume_due") and auto_resume_enabled():
-            runtime.auto_resume = lambda run_id: resume_run(store, ledger, runtime, run_id)
+            runtime.auto_resume = lambda run_id: resume_run(store, ledger, runtime, run_id, planned=True)
         await prune_memory_history()
         try:
             app.state.reconcile_report = workspaces.reconcile()
@@ -630,6 +630,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leading = bool(leads and leads.lead(conversation_id))
         if leading:
             mode = "chat"
+        turn = None
         try:
             if getattr(runtime, "ledger", None):
                 if members:
@@ -652,7 +653,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 else:
                     config = ade_api.run_config({**body, "mode": mode}, store)
                 if leading:
-                    config = {**config, **leads.lead_config(conversation_id, owner=True)}
+                    turn = leads.lead_turn(conversation_id, owner=True)
+                    config = {**config, **turn.config}
                 task_id = _valid_id(body.get("task_id")) if mode == "coding" else None
                 coding_task = workspaces.task(task_id) if mode == "coding" else None
                 if mode == "coding" and coding_task is None:
@@ -705,6 +707,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                                        "expected_run_id": expected_run_id}
                 if parent_id:
                     request_options["parent_id"] = parent_id
+                if turn:
+                    request_options["within"] = turn.begin
                 result = runtime.start(conversation_id, content, model=selected_model, mode=mode,
                                        provider_id=selected_provider, config=config, task_id=task_id,
                                        **request_options, **search_options)
@@ -781,8 +785,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             requested = False
             if not result and getattr(runtime, "ledger", None):
                 # Another worker may own this run; it picks the request up on its next lease renewal.
-                requested = runtime.ledger.request_cancel(run_id)
-                result = runtime.ledger.clear_resume(run_id)  # Stopped, but Horizon was going to continue it.
+                # A run that had stopped already may still have been waiting for its automatic resume.
+                stopped = runtime.ledger.stop(run_id)
+                requested, result = stopped == "requested", stopped == "unplanned"
+                if result:
+                    runtime._report_back(run_id, "cancelled")
         except Exception:
             raise HTTPException(503, "Could not cancel run") from None
         return {"cancelled": bool(result), **({"requested": True} if requested else {})}

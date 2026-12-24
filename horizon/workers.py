@@ -47,6 +47,7 @@ _LIMIT = re.compile(r"usage limit|rate.?limit|(?:hit|reached) (?:your|the) .{0,3
 _SESSION = re.compile(r"^\s*session(?:_id)?:\s*(\S+)", re.I | re.M)
 MAX_LINE = 32 * 1024 * 1024  # One line of Claude Code's output holds a whole tool result.
 MAX_REPORT = 8_000
+EXIT_POLL_SECONDS = 0.1
 STOP_SECONDS = 5  # From a polite stop to a kill, so the program can save its session.
 VERIFICATION_SECONDS = 120
 LIMIT_WAIT = 3_600  # When a limit gives no reset time.
@@ -204,19 +205,36 @@ async def _launch(command: list[str], job: Job, line: Callable[[str], None], *, 
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    async def drain():
-        async for raw in process.stderr:
-            errors.append(raw.decode("utf-8", "replace"))
+    async def read(stream, take):
+        """Its lines, with the last one even when nothing ends it."""
+        rest = bytearray()
+        try:
+            while chunk := await stream.read(65_536):
+                start = len(rest)
+                rest += chunk
+                while (end := rest.find(b"\n", start)) >= 0:
+                    take(rest[:end + 1].decode("utf-8", "replace"))
+                    del rest[:end + 1]
+                    start = 0
+                if len(rest) > MAX_LINE:
+                    raise ValueError("A line is too long")
+        finally:
+            if 0 < len(rest) <= MAX_LINE:
+                take(rest.decode("utf-8", "replace"))
 
-    async def read():
-        async for raw in process.stdout:
-            line(raw.decode("utf-8", "replace"))
+    async def finish(parts):
+        """Something it left running in the background can hold its output open for ever."""
+        while process.returncode is None:  # Before Python 3.13, wait() also waits for the output to close.
+            await asyncio.sleep(EXIT_POLL_SECONDS)
+        _, open_parts = await asyncio.wait(parts, timeout=STOP_SECONDS)
+        for part in open_parts:
+            part.cancel()
 
     try:
         async with asyncio.TaskGroup() as group:
-            for part in (feed(), drain(), read()):
-                group.create_task(part)
-        return await process.wait(), "".join(errors)
+            group.create_task(finish([group.create_task(part) for part in (
+                feed(), read(process.stderr, errors.append), read(process.stdout, line))]))
+        return process.returncode, "".join(errors)
     except ExceptionGroup:
         raise WorkerError("The program's output could not be read") from None
     finally:  # Also after a normal end, so that nothing it started in the background stays behind.
@@ -291,6 +309,7 @@ class WorkerRuns:
         leads: Any
         _event: Any
         _finish: Any
+        _finish_cancelled: Any
         _choose_check: Any
         _publish_message: Any
         _require_task_owned: Any
@@ -329,7 +348,7 @@ class WorkerRuns:
             self._publish_message(run_id, conversation_id, worker.label, {"role": "assistant", "content": report})
             self._finish(run_id, "incomplete" if problem else "completed", error=problem)
         except asyncio.CancelledError:
-            self._finish(run_id, "cancelled")
+            self._finish_cancelled(run_id)
             raise
         except TimeoutError:
             self._finish(run_id, "incomplete", error=f"{worker.label} was stopped after {minutes} minutes, the most one run may take")

@@ -33,7 +33,7 @@ def test_leases_are_exclusive_renewable_and_released(tmp_path):
     with pytest.raises(RuntimeError, match="Another worker"):
         ledger.lease(run, "worker-b")
     assert ledger.renew("worker-a") == ({run}, set()) and ledger.renew("worker-b") == (set(), set())
-    assert ledger.request_cancel(run) and ledger.renew("worker-a") == ({run}, {run})
+    assert ledger.stop(run) == "requested" and ledger.renew("worker-a") == ({run}, {run})
     ledger.finish(run, "completed")
     with store._connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM run_leases").fetchone()[0] == 0

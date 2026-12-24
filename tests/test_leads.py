@@ -11,6 +11,10 @@ from horizon import goals as goal_work
 from horizon import leads as lead_work
 from horizon import workers
 from horizon.codex import CODEX_CONFIG
+from horizon.errors import RunBusyError
+from horizon.runtime import Runtime
+from horizon.store import Store
+from horizon.tools import Toolbox
 from horizon.workers import Job, claude_command, hermes_command
 
 from test_ade import PATCH, ScriptedProvider, application, finish, text, use
@@ -580,3 +584,220 @@ def test_helpers_answers_come_back_whole(tmp_path):
         lead = open_lead(client)
         tell(client, lead)
         assert ended(client, lead, "done")["report"] == "True"
+
+
+# Threads and leads that stop, fail or wait
+
+def test_a_stopped_thread_is_not_resumed_later(tmp_path, monkeypatch):
+    """An outage plans a resume. Stopping the thread before then has to call it off."""
+    from horizon import runtime_recovery
+    from horizon.providers import ProviderUnavailable
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setattr(runtime_recovery, "CHAT_RETRY_WAITS", ())
+
+    def work(message, turn, _):
+        if turn == 0:
+            return use("list_files")
+        raise ProviderUnavailable("Could not connect to provider")
+    with serve(tmp_path, Team(starter(), work)) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ledger = client.app.state.runtime.ledger
+        thread = ended(client, lead, "working")
+        latest = lambda: client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"][0]
+        eventually(lambda: latest()["status"] == "failed")
+        assert ledger.resume_planned(latest()["id"])
+        assert client.post(f"/api/threads/{thread['id']}/stop").status_code == 200
+        assert not ledger.resume_planned(latest()["id"])
+
+
+def test_a_lead_turn_that_an_outage_stops_is_resumed(tmp_path, monkeypatch):
+    """Nobody else would ask again: the owner did not send this message."""
+    from horizon import runtime_recovery
+    from horizon.providers import ProviderUnavailable
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setattr(runtime_recovery, "CHAT_RETRY_WAITS", ())
+
+    def lead(message, turn, messages):
+        if message.startswith(lead_work.UPDATE_PREFIX):
+            raise ProviderUnavailable("Could not connect to provider")
+        return starter()(message, turn, messages)
+    with serve(tmp_path, Team(lead)) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        run = eventually(lambda: next((item for item in client.get(f"/api/conversations/{ident}/runs").json()["runs"]
+                                       if item["status"] == "failed"), None))
+        assert client.app.state.runtime.ledger.resume_planned(run["id"])
+
+
+def test_news_survives_a_message_that_could_not_start(tmp_path):
+    with serve(tmp_path, Team(starter())) as client:
+        ident = open_lead(client)
+        tell(client, ident)
+        ended(client, ident, "done")
+        eventually(lambda: len(words(client, ident)) == 2)
+        leads = client.app.state.runtime.leads
+        # The lead is busy, so the supervisor cannot tell it either.
+        run = leads.runtime.ledger.start(ident, "ollama", "test-model", "chat", "Busy", {}, owner="other")
+        untold = lambda: leads._rows("SELECT id FROM lead_threads WHERE told=0")
+        leads._write("UPDATE lead_threads SET told=0")
+        assert client.post(f"/api/conversations/{ident}/runs", json={"content": "Hello?"}).status_code == 409
+        assert len(untold()) == 1
+        leads.runtime.ledger.finish(run["id"], "completed")
+        eventually(lambda: not untold())
+
+
+def test_the_memory_does_not_read_the_leads_words_as_the_owners(tmp_path):
+    with serve(tmp_path, Team(starter())) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")["conversation_id"]
+        eventually(lambda: len(words(client, lead)) == 2)
+        store = client.app.state.runtime.store
+        for ident, expected in ((lead, ["Please get this done"]), (thread, [])):
+            tell(client, ident, "My own words")
+            history = store.recent_auto_memory_messages(ident, store.latest_run(ident)["id"], user_limit=5, assistant_limit=0)
+            assert [item["content"] for item in history] == expected
+
+
+def test_hermes_gets_its_task_again_after_a_restart(tmp_path, monkeypatch):
+    """Hermes names its session only when it ends, so a run that was cut off cannot be continued by session."""
+    calls = add_program(monkeypatch, tmp_path, "hermes", """
+log(argv=sys.argv[1:], prompt=open(sys.argv[-1]).read())
+if len(LOG.read_text().splitlines()) < 3: time.sleep(60)
+print("Hermes is done.", end="")
+""")
+    with serve(tmp_path, Team(starter(worker="hermes"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        eventually(lambda: (tmp_path / "hermes.log").exists())
+    with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
+        eventually(lambda: len(calls()) == 2)
+    with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
+        ended(client, lead, "done")
+    for call in calls()[1:]:
+        assert "Horizon restarted" in call["prompt"] and call["prompt"].count("Do it") == 1
+
+
+def test_another_threads_usage_limit_does_not_restart_failed_work(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+while not (LOG.parent / "go").exists(): time.sleep(0.02)
+say(type="result", is_error=True, result="Not signed in")
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "working")
+        client.app.state.runtime.leads.hold_worker("claude-code", time.time() + 3600)
+        (tmp_path / "go").touch()
+        assert "Not signed in" in ended(client, lead, "failed")["report"]
+    assert len(calls()) == 1
+
+
+def test_a_program_that_leaves_something_running_still_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(workers, "STOP_SECONDS", 0.5)
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+import subprocess
+subprocess.Popen(["sleep", "15"], start_new_session=True)  # It keeps the output open.
+print(json.dumps({"type": "result", "is_error": False, "result": "Done."}), end="", flush=True)  # Nothing ends this line.
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        began = time.monotonic()
+        assert ended(client, lead, "done")["report"] == "Done."
+        assert time.monotonic() - began < 10
+
+
+# Two things at once
+
+def offline(tmp_path, worker="horizon", task="Do it"):
+    """A lead with one thread, and nothing that runs by itself."""
+    store = Store(tmp_path / "leads.sqlite")
+    runtime = Runtime(store, Toolbox(tmp_path / "files"), ScriptedProvider(lambda *_: text("ok")))
+    leads = runtime.leads = lead_work.Leads(store, runtime)
+    lead = store.create_conversation()["id"]
+    leads.switch(lead, True)
+    leads._available = lambda: list(lead_work.WORKERS)
+    return leads, lead_work.Supervisor(leads), lead, leads.create(lead, task, worker=worker, provider="ollama", model="test-model")
+
+
+def ran(leads, thread, status, error=None, **config):
+    """A run of a thread that has ended."""
+    run = leads.runtime.ledger.start(thread["conversation_id"], "ollama", "test-model", "chat", thread["message"] or "Do it", config)["id"]
+    leads._update(thread["id"], status="working", message=None, message_id=None)
+    leads.runtime.ledger.finish(run, status, error=error)
+    return run
+
+
+def test_a_thread_stopped_just_before_its_start_does_not_run(tmp_path):
+    leads, _, _, thread = offline(tmp_path)
+    leads.stop(thread)
+    with pytest.raises(RunBusyError):
+        leads.launch(thread, thread["message"], request_id=thread["message_id"])
+    assert leads.thread(thread["id"])["status"] == "stopped" and not leads.store.runs(thread["conversation_id"])
+
+
+def test_a_run_that_goes_on_meanwhile_is_not_settled(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path)
+    old = ran(leads, thread, "failed")
+    latest = leads.store.get_run(old)
+    leads.runtime.ledger.start(thread["conversation_id"], "ollama", "test-model", "chat", "Do it", {}, parent_id=old)
+    leads.store.latest_run = lambda *_, **__: latest  # Read just before it was resumed.
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["status"] == "working"
+
+
+def test_work_resumed_by_hand_is_not_sent_again(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path, "hermes")
+    run = ran(leads, thread, "interrupted")
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["status"] == "queued"
+    leads.runtime.ledger.start(thread["conversation_id"], "ollama", "test-model", "chat", "Do it", {}, parent_id=run,
+                               within=leads.taken_up(run))
+    now = leads.thread(thread["id"])
+    assert (now["status"], now["message"], now["message_id"]) == ("working", None, None)
+
+
+def test_a_task_that_quotes_the_retry_words_stays_whole(tmp_path):
+    task = "Explain this:" + lead_work.TASK_AGAIN + "Nothing"
+    leads, supervisor, _, thread = offline(tmp_path, "hermes", task)
+    ran(leads, thread, "interrupted")
+    supervisor._settle(leads.thread(thread["id"]))
+    again = leads.thread(thread["id"])
+    assert again["message"].endswith(lead_work.TASK_AGAIN + task)
+    ran(leads, again, "interrupted", thread_task=leads.task_of(again["retries"]))
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["message"] == again["message"]
+
+
+def test_only_news_that_a_turn_shows_counts_as_told(tmp_path):
+    leads, supervisor, lead, thread = offline(tmp_path)
+    for _ in range(lead_work.SHOWN_THREADS):
+        leads.create(lead, "Wait", worker="horizon", provider="ollama", model="test-model")
+    supervisor._end(thread, "done", "First report")
+    turn = leads.lead_turn(lead, owner=True)
+    assert "First report" in turn.config["thread_context"]
+    time.sleep(0.005)
+    leads._update(thread["id"], report="Second report", told=0)  # It reports again before the turn begins.
+    leads.store._transaction(lambda conn: turn.begin(conn, "run"))
+    assert leads.thread(thread["id"])["told"] == 0
+    turn = leads.lead_turn(lead, owner=True)
+    leads.store._transaction(lambda conn: turn.begin(conn, "run"))
+    assert leads.thread(thread["id"])["told"] == 1
+
+
+def test_news_waits_for_a_lead_turn_that_will_be_resumed(tmp_path):
+    leads, supervisor, lead, thread = offline(tmp_path)
+    ledger = leads.runtime.ledger
+    leads.runtime.auto_resume = leads.runtime.resume
+    ledger.finish(ledger.start(lead, "ollama", "test-model", "chat", "[Thread update] x", {})["id"], "interrupted")
+    supervisor._end(thread, "done", "Report")
+    supervisor._tell(leads.lead(lead))
+    assert len(leads.store.runs(lead)) == 1 and leads.thread(thread["id"])["told"] == 0
+
+
+def test_an_older_database_gets_the_new_column(tmp_path):
+    leads, _, _, thread = offline(tmp_path)
+    leads._write("ALTER TABLE lead_threads DROP COLUMN retries")
+    assert lead_work.Leads(leads.store, leads.runtime).thread(thread["id"])["retries"] is None
