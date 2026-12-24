@@ -67,6 +67,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_WAKE_PERMISSIONS = 43;
     private static final int REQUEST_TASK_NOTIFICATIONS = 44;
     public static final String EXTRA_WAKE_WORD_TRIGGERED = "wake_word_triggered";
+    static final String EXTRA_CHANNEL = "channel";
     public static final String EXTRA_WAKE_GREETING_SPOKEN = "wake_greeting_spoken";
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SharedPreferences prefs;
@@ -83,7 +84,11 @@ public final class MainActivity extends Activity {
     private boolean listening;
     private Object settingsBackCallback;
     private Object voiceBackCallback;
-    private Button settingsButton;
+    private Button menuButton;
+    private View menuDot;
+    private LinearLayout titlePill;
+    private ImageView titleIcon;
+    private ArcDrawer drawer;
     private Button voiceChatButton;
     private LinearLayout transcript;
     private LinearLayout page;
@@ -109,11 +114,15 @@ public final class MainActivity extends Activity {
     private Button stopButton;
     private List<ChatMemoryStore.Message> rendered = new ArrayList<>();
     private boolean historyShown;
+    // The channel whose messages are on screen, and unsent text left behind in the others.
+    private long channel;
+    private List<ArcChannels.Channel> channels = new ArrayList<>();
+    private final java.util.Map<Long, String> drafts = new java.util.HashMap<>();
     // Counts sent messages, so a transcript read before one was sent can't take it off the screen again.
     private volatile int sends;
     private boolean pillLeaving;
     private final Runnable stepNoticeOver = this::updateTaskUi;
-    private UiPalette ui;
+    UiPalette ui;
     private boolean settingsOpen;
     private boolean tabletLayout;
     private boolean scrollQueued;
@@ -182,6 +191,7 @@ public final class MainActivity extends Activity {
         styleSystemBars();
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         memory = new ChatMemoryStore(this);
+        channel = ArcChannels.currentId(this);
         try {
             secrets = new SecretStore(this);
         } catch (Exception error) {
@@ -191,6 +201,7 @@ public final class MainActivity extends Activity {
         // A restored or relaunched-from-Recents screen carries the old wake intent; nobody just said "Arc".
         if (saved == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
             handleWakeIntent(getIntent());
+            openChannelFrom(getIntent());
         }
     }
 
@@ -206,39 +217,65 @@ public final class MainActivity extends Activity {
                 ? dp(Math.min(getResources().getConfiguration().screenWidthDp, 840)) : -1;
         FrameLayout.LayoutParams pageParams = new FrameLayout.LayoutParams(
                 contentWidth, -1, Gravity.CENTER);
-        root.addView(page, pageParams);
+        FrameLayout chat = new FrameLayout(this);
+        chat.setBackgroundColor(ui.surface);
+        chat.addView(page, pageParams);
+        drawer = new ArcDrawer(this, chat);
+        root.addView(drawer, new FrameLayout.LayoutParams(drawer.width(), -1));
+        root.addView(chat, new FrameLayout.LayoutParams(-1, -1));
 
         FrameLayout header = new FrameLayout(this);
-        LinearLayout identity = new LinearLayout(this);
-        identity.setOrientation(LinearLayout.VERTICAL);
-        identity.setGravity(Gravity.CENTER_HORIZONTAL);
+        titlePill = new LinearLayout(this);
+        titlePill.setId(R.id.channel_title);
+        titlePill.setGravity(Gravity.CENTER_VERTICAL);
+        titlePill.setPadding(dp(6), 0, dp(18), 0);
+        titlePill.setBackground(outlined(ui.secondaryContainer, 26, ui.outline));
+        titlePill.setOnClickListener(v -> {
+            ArcChannels.Channel open = ArcChannels.byId(channels, channel);
+            if (settingsOpen || open == null) return;
+            if (open.id == ArcChannels.MAIN) drawer.setOpen(true);
+            else new ArcChannelEditor(this, open).show();
+        });
+        ArcMotion.press(titlePill);
         avatar = new ArcAvatarView(this);
         avatar.setId(R.id.arc_avatar);
-        int avatarDp = getResources().getConfiguration().screenHeightDp < 480 ? 42 : 76;
-        identity.addView(avatar, new LinearLayout.LayoutParams(dp(avatarDp), dp(avatarDp)));
+        titlePill.addView(avatar, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        titleIcon = new ImageView(this);
+        LinearLayout.LayoutParams iconSize = new LinearLayout.LayoutParams(dp(20), dp(20));
+        iconSize.setMarginStart(dp(4));
+        titlePill.addView(titleIcon, iconSize);
         titleView = new TextView(this);
-        titleView.setText("Arc");
         titleView.setTextSize(17);
         titleView.setTextColor(ui.onSurface);
         titleView.setTypeface(null, android.graphics.Typeface.BOLD);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         if (Build.VERSION.SDK_INT >= 28) titleView.setAccessibilityHeading(true);
-        titleView.setPadding(dp(16), dp(5), dp(16), dp(5));
-        titleView.setBackground(outlined(ui.surfaceContainer, 22, ui.outline));
-        identity.addView(titleView, new LinearLayout.LayoutParams(-2, -2));
-        header.addView(identity, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-        settingsButton = iconButton("Settings", R.drawable.ic_arc_menu, ui.onSurface);
-        settingsButton.setId(R.id.setup_toggle);
-        FrameLayout.LayoutParams menuSize = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.START);
-        menuSize.topMargin = dp(5);
-        header.addView(settingsButton, menuSize);
+        titleView.setPadding(dp(6), 0, 0, 0);
+        titlePill.addView(titleView, new LinearLayout.LayoutParams(-2, -2));
+        FrameLayout.LayoutParams pillSize = new FrameLayout.LayoutParams(-2, dp(52), Gravity.CENTER);
+        pillSize.setMarginStart(dp(60));
+        pillSize.setMarginEnd(dp(60));
+        header.addView(titlePill, pillSize);
+        menuButton = iconButton("Channels", R.drawable.ic_arc_menu, ui.onSurface);
+        menuButton.setId(R.id.menu_button);
+        menuButton.setBackground(outlined(ui.secondaryContainer, 26, ui.outline));
+        menuButton.setPadding(dp(14), dp(14), dp(14), dp(14));
+        header.addView(menuButton, new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL | Gravity.START));
+        menuDot = dot();
+        FrameLayout.LayoutParams dotSize = new FrameLayout.LayoutParams(dp(10), dp(10), Gravity.TOP | Gravity.START);
+        dotSize.setMarginStart(dp(40));
+        dotSize.topMargin = dp(5);
+        menuDot.setVisibility(View.GONE);
+        header.addView(menuDot, dotSize);
         voiceChatButton = iconButton("Start voice chat", R.drawable.ic_voice_chat, ui.primary);
         voiceChatButton.setId(R.id.voice_chat_button);
+        voiceChatButton.setBackground(outlined(ui.secondaryContainer, 26, ui.outline));
+        voiceChatButton.setPadding(dp(14), dp(14), dp(14), dp(14));
         voiceChatButton.setOnClickListener(v -> startVoiceChat());
-        FrameLayout.LayoutParams voiceSize = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
-        voiceSize.topMargin = dp(5);
-        header.addView(voiceChatButton, voiceSize);
-        header.setMinimumHeight(dp(58));
-        page.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        header.addView(voiceChatButton, new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL | Gravity.END));
+        page.addView(header, new LinearLayout.LayoutParams(-1, dp(58)));
+        showTitle();
 
         setupPanel = new ScrollView(this);
         setupPanel.setId(R.id.setup_panel);
@@ -329,20 +366,24 @@ public final class MainActivity extends Activity {
         setupPanel.addView(setupContent);
         LinearLayout.LayoutParams setupParams = new LinearLayout.LayoutParams(-1, 0, 1f);
         page.addView(setupPanel, setupParams);
-        settingsButton.setOnClickListener(v -> setSettingsOpen(!settingsOpen));
+        menuButton.setOnClickListener(v -> {
+            if (settingsOpen) setSettingsOpen(false);
+            else drawer.setOpen(true);
+        });
 
         conversationScroll = new ScrollView(this);
         conversationScroll.setFillViewport(true);
         conversationScroll.setClipToPadding(false);
         conversationScroll.setVerticalScrollBarEnabled(false);
+        // Older messages fade out under the header.
+        conversationScroll.setVerticalFadingEdgeEnabled(true);
+        conversationScroll.setFadingEdgeLength(dp(28));
         conversationScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         transcript = new LinearLayout(this);
         transcript.setOrientation(LinearLayout.VERTICAL);
         transcript.setGravity(Gravity.BOTTOM);
         transcript.setPadding(dp(2), dp(12), dp(2), dp(16));
         transcript.setClipToPadding(false);
-        emptyState = createEmptyState();
-        transcript.addView(emptyState, new LinearLayout.LayoutParams(-1, -1));
         conversationScroll.addView(transcript);
         conversationArea = new FrameLayout(this);
         conversationArea.addView(conversationScroll, new FrameLayout.LayoutParams(-1, -1));
@@ -442,6 +483,7 @@ public final class MainActivity extends Activity {
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 page.setPadding(dp(16) + bars.left, dp(8) + bars.top, dp(16) + bars.right,
                         dp(8) + Math.max(bars.bottom, ime.bottom));
+                drawer.setPadding(dp(12) + bars.left, dp(8) + bars.top, 0, dp(8) + bars.bottom);
                 voicePanel.setPadding(dp(24) + bars.left, dp(16) + bars.top, dp(24) + bars.right, dp(24) + bars.bottom);
                 if (atBottom) scrollToLatest(false);
                 return insets;
@@ -453,6 +495,8 @@ public final class MainActivity extends Activity {
                         dp(8) + insets.getSystemWindowInsetTop(),
                         dp(16) + insets.getSystemWindowInsetRight(),
                         dp(8) + insets.getSystemWindowInsetBottom());
+                drawer.setPadding(dp(12) + insets.getSystemWindowInsetLeft(), dp(8) + insets.getSystemWindowInsetTop(),
+                        0, dp(8) + insets.getSystemWindowInsetBottom());
                 voicePanel.setPadding(dp(24) + insets.getSystemWindowInsetLeft(), dp(16) + insets.getSystemWindowInsetTop(),
                         dp(24) + insets.getSystemWindowInsetRight(), dp(24) + insets.getSystemWindowInsetBottom());
                 return insets;
@@ -466,7 +510,8 @@ public final class MainActivity extends Activity {
 
     private void updateComposerAction(boolean animate) {
         boolean hasDraft = !questionField.getText().toString().trim().isEmpty();
-        boolean busy = ArcTaskService.isActive();
+        // Work in another channel doesn't take over this one's buttons.
+        boolean busy = ArcTaskService.channel() == channel;
         show(stopButton, busy, animate);
         show(sendButton, hasDraft, animate);
         show(micButton, !busy && !hasDraft, animate);
@@ -538,21 +583,29 @@ public final class MainActivity extends Activity {
         } else conversationScroll.scrollTo(0, bottom);
     }
 
+    /** Brings the conversation and the channel list up to date, and shows another channel if one was opened. */
     private void restoreLatestConversation() {
+        boolean watching = activityResumed;
         worker.execute(() -> {
             try {
                 int asOf = sends;
+                long open = ArcChannels.currentId(this);
+                if (watching) memory.markRead(open);
+                List<ArcChannels.Channel> all = memory.channels();
                 // Read before the database: a message that starts its turn in between is then in both, not in neither.
                 List<ChatMemoryStore.Message> waiting, saved;
                 synchronized (ArcTaskService.TRANSCRIPT) {
-                    waiting = ArcTaskService.pending();
-                    saved = new ArrayList<>(memory.getArcMessages());
+                    waiting = ArcTaskService.pending(open);
+                    saved = new ArrayList<>(memory.getArcMessages(open));
                 }
                 java.util.Set<String> started = new java.util.HashSet<>();
                 for (ChatMemoryStore.Message message : saved) started.add(message.getTurnId());
                 for (ChatMemoryStore.Message message : waiting) if (!started.contains(message.getTurnId())) saved.add(message);
                 runOnUiThread(() -> {
-                    if (isDestroyed() || asOf != sends) return;
+                    // If the channel changed meanwhile, another update is on its way.
+                    if (isDestroyed() || asOf != sends || open != ArcChannels.currentId(this)) return;
+                    channels = all;
+                    if (open != channel) leaveChannelFor(open);
                     boolean initial = !historyShown;
                     historyShown = true;
                     boolean follow = initial || !conversationScroll.canScrollVertically(1);
@@ -576,6 +629,10 @@ public final class MainActivity extends Activity {
                         boolean known = onScreen.remove(message.getRole() + message.getContent());
                         addMessageBubble(message, i == 0 ? null : saved.get(i - 1), !initial && follow && !known);
                     }
+                    if (saved.isEmpty() && emptyState == null) {
+                        emptyState = createEmptyState();
+                        transcript.addView(emptyState, 0, new LinearLayout.LayoutParams(-1, -1));
+                    }
                     rendered = saved;
                     for (int i = Math.max(0, start - 1); i < saved.size(); i++) shapeBubble(saved, i);
                     updateTaskUi();
@@ -587,8 +644,75 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void leaveChannelFor(long next) {
+        String draft = questionField.getText().toString();
+        if (draft.trim().isEmpty()) drafts.remove(channel);
+        else drafts.put(channel, draft);
+        channel = next;
+        String kept = drafts.remove(next);
+        questionField.setText(kept == null ? "" : kept);
+        questionField.setSelection(questionField.length());
+        ArcMotion.y(transcript).snap(0f);
+        transcript.removeViews(0, transcript.indexOfChild(tail));
+        emptyState = null;
+        rendered = new ArrayList<>();
+        historyShown = false;
+        ArcMotion.enterFrom(conversationArea, 0f, dp(10), 1f, ArcMotion.GENTLE, 0);
+    }
+
+    /** Opens a channel. The screen follows once it is saved as the open one. */
+    void openChannel(long id) { background(() -> ArcChannels.open(this, id), failure -> { if (failure != null) setStatus(failure); }); }
+
+    private void openChannelFrom(Intent intent) {
+        long id = intent == null ? 0 : intent.getLongExtra(EXTRA_CHANNEL, 0);
+        if (id == 0) return;
+        intent.removeExtra(EXTRA_CHANNEL);
+        setSettingsOpen(false);
+        closeDrawer();
+        openChannel(id);
+    }
+
+    void closeDrawer() { drawer.setOpen(false); }
+
+    boolean settingsOpen() { return settingsOpen; }
+
+    /** Does storage work off the main thread, then hands back what went wrong, or null. */
+    void background(Runnable work, java.util.function.Consumer<String> done) {
+        worker.execute(() -> {
+            String failure = null;
+            try { work.run(); }
+            catch (IllegalArgumentException refused) { failure = refused.getMessage(); }
+            catch (RuntimeException broken) { failure = "I couldn't save that. Try again."; }
+            String result = failure;
+            runOnUiThread(() -> { if (!isDestroyed()) done.accept(result); });
+        });
+    }
+
+    private void showTitle() {
+        ArcChannels.Channel open = ArcChannels.byId(channels, channel);
+        titleView.setText(settingsOpen ? "Settings" : open == null ? "Arc" : open.name);
+        boolean icon = !settingsOpen && open != null && open.id != ArcChannels.MAIN;
+        titleIcon.setVisibility(icon ? View.VISIBLE : View.GONE);
+        if (icon) {
+            titleIcon.setImageResource(ArcChannels.icon(open));
+            titleIcon.setColorFilter(ArcChannels.color(open));
+        }
+        titlePill.setPadding(dp(settingsOpen ? 10 : 6), 0, dp(18), 0);
+        boolean unread = false;
+        for (ArcChannels.Channel other : channels) unread |= other.unread && other.id != channel;
+        menuDot.setVisibility(unread && !settingsOpen ? View.VISIBLE : View.GONE);
+        menuButton.setContentDescription(settingsOpen ? "Back to chat" : unread ? "Channels. New reply" : "Channels");
+    }
+
+    private String channelName(long id) {
+        ArcChannels.Channel found = ArcChannels.byId(channels, id);
+        return found == null ? "another channel" : found.name;
+    }
+
     private void updateTaskUi() {
         boolean busy = ArcTaskService.isActive();
+        long working = ArcTaskService.channel();
+        boolean here = busy && working == channel;
         boolean reading = ArcTaskService.speaking() != null;
         boolean follow = !conversationScroll.canScrollVertically(1);
         if (!busy) {
@@ -602,12 +726,14 @@ public final class MainActivity extends Activity {
         wakeWordButton.setEnabled(!busy);
         stopButton.setContentDescription(reading ? "Stop reading aloud" : "Stop");
         updateComposerAction(true);
-        showProgress(busy && !reading && !listening);
+        showProgress(here && !reading && !listening);
         avatar.setState(listening ? ArcAvatarView.LISTENING
                 : reading ? ArcAvatarView.SPEAKING
-                : busy ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
+                : here ? ArcAvatarView.THINKING : ArcAvatarView.IDLE);
         SharedPreferences journal = ArcTaskService.journal(this);
-        setStatus(busy ? "" :
+        showTitle();
+        drawer.show(channels, channel, working, ArcTaskService.step());
+        setStatus(busy ? here || ArcTaskService.pending(channel).isEmpty() ? "" : "I'll get to this once I'm done in " + channelName(working) + "." :
                 journal.getBoolean("in_flight", false) ? interrupted(journal.getString(ArcTaskService.HANDED_OFF, ""))
                 : journal.getBoolean("service_failed", false) ? "Android wouldn't let me start that. Try again?" : "Ready");
         if (follow && !settingsOpen) scrollToLatest(false);
@@ -724,7 +850,7 @@ public final class MainActivity extends Activity {
         transcript.addView(tail, new LinearLayout.LayoutParams(-1, -2));
     }
 
-    private TextView section(String value) {
+    TextView section(String value) {
         TextView text = new TextView(this);
         text.setText(value);
         text.setTextColor(ui.onSurface);
@@ -745,19 +871,31 @@ public final class MainActivity extends Activity {
         return drawable(color, radiusDp);
     }
 
-    private GradientDrawable outlined(int color, int radiusDp, int border) {
+    GradientDrawable outlined(int color, int radiusDp, int border) {
         GradientDrawable shape = drawable(color, radiusDp);
         shape.setStroke(dp(1), border);
         return shape;
     }
 
-    private RippleDrawable rippleBackground(int color, int radiusDp) {
+    RippleDrawable rippleBackground(int color, int radiusDp) {
         GradientDrawable shape = roundedBackground(color, radiusDp);
         GradientDrawable mask = roundedBackground(Color.WHITE, radiusDp);
         return new RippleDrawable(ColorStateList.valueOf(ui.ripple), shape, mask);
     }
 
-    private void stylePrimaryButton(Button target) {
+    android.graphics.drawable.Drawable selectedRow() {
+        return new RippleDrawable(ColorStateList.valueOf(ui.ripple), outlined(ui.surfaceContainer, 24, ui.outline), null);
+    }
+
+    /** Marks something new. */
+    View dot() {
+        View dot = new View(this);
+        dot.setBackground(drawable(ui.primary, 6));
+        dot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return dot;
+    }
+
+    void stylePrimaryButton(Button target) {
         target.setMinHeight(dp(48));
         target.setTextColor(ui.onPrimary);
         target.setBackground(rippleBackground(ui.primary, 24));
@@ -778,14 +916,19 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void setSettingsOpen(boolean open) {
-        if (settingsOpen == open) return;
-        boolean follow = !conversationScroll.canScrollVertically(1);
+    void hideKeyboard() {
         View focus = getCurrentFocus();
         android.view.inputmethod.InputMethodManager keyboard =
                 getSystemService(android.view.inputmethod.InputMethodManager.class);
         if (keyboard != null && focus != null) keyboard.hideSoftInputFromWindow(focus.getWindowToken(), 0);
         page.requestFocus();
+    }
+
+    void setSettingsOpen(boolean open) {
+        if (settingsOpen == open) return;
+        boolean follow = !conversationScroll.canScrollVertically(1);
+        closeDrawer();
+        hideKeyboard();
         settingsOpen = open;
         setupPanel.setVisibility(open ? View.VISIBLE : View.GONE);
         conversationArea.setVisibility(open ? View.GONE : View.VISIBLE);
@@ -797,9 +940,7 @@ public final class MainActivity extends Activity {
         voiceChatButton.setVisibility(open ? View.GONE : View.VISIBLE);
         if (!open) ArcMotion.enterFrom(avatar, 0f, -dp(10), .6f, ArcMotion.BOUNCY, 0);
         ArcMotion.enterFrom(titleView, 0f, 0f, .9f, ArcMotion.BOUNCY, 0);
-        titleView.setText(open ? "Settings" : "Arc");
-        settingsButton.setContentDescription(open ? "Back to chat" : "Settings");
-        ArcMotion.spinSwap(settingsButton, open, () -> setButtonIcon(settingsButton,
+        ArcMotion.spinSwap(menuButton, open, () -> setButtonIcon(menuButton,
                 open ? R.drawable.ic_arc_back : R.drawable.ic_arc_menu, ui.onSurface));
         updateSettingsBack(open);
         updateTaskUi();
@@ -813,6 +954,10 @@ public final class MainActivity extends Activity {
         }
         if (settingsOpen) {
             setSettingsOpen(false);
+            return;
+        }
+        if (drawer.isOpen()) {
+            closeDrawer();
             return;
         }
         super.onBackPressed();
@@ -925,7 +1070,9 @@ public final class MainActivity extends Activity {
         content.setPadding(dp(28), dp(16), dp(28), dp(24));
 
         TextView greeting = new TextView(this);
-        greeting.setText("What’s on your mind?");
+        ArcChannels.Channel open = ArcChannels.byId(channels, channel);
+        boolean focused = open != null && open.id != ArcChannels.MAIN;
+        greeting.setText(focused ? open.name : "What’s on your mind?");
         greeting.setTextColor(ui.onSurface);
         greeting.setTextSize(28);
         greeting.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -934,7 +1081,7 @@ public final class MainActivity extends Activity {
         content.addView(greeting, greetingParams);
 
         TextView hint = new TextView(this);
-        hint.setText("Type or speak to Arc.");
+        hint.setText(!focused ? "Type or speak to Arc." : open.about.isEmpty() ? "Nothing here yet. Type or speak to Arc." : open.about);
         hint.setTextColor(ui.onSurfaceVariant);
         hint.setTextSize(15);
         hint.setGravity(Gravity.CENTER);
@@ -949,7 +1096,10 @@ public final class MainActivity extends Activity {
     /** @param previous the message before this one, or null */
     private void addMessageBubble(ChatMemoryStore.Message message, ChatMemoryStore.Message previous, boolean animate) {
         String content = message.getContent();
-        if (emptyState != null && emptyState.getParent() == transcript) transcript.removeView(emptyState);
+        if (emptyState != null) {
+            transcript.removeView(emptyState);
+            emptyState = null;
+        }
         boolean fromUser = "user".equals(message.getRole());
         boolean grouped = previous != null && previous.getRole().equals(message.getRole());
         LinearLayout row = new LinearLayout(this);
@@ -1066,7 +1216,7 @@ public final class MainActivity extends Activity {
         return styled;
     }
 
-    private EditText field(String hint, boolean password) {
+    EditText field(String hint, boolean password) {
         EditText input = new EditText(this);
         input.setSingleLine(!hint.contains("channel ID") && !hint.contains("member ID"));
         input.setHint(hint);
@@ -1087,7 +1237,7 @@ public final class MainActivity extends Activity {
         return input;
     }
 
-    private Button button(String label) {
+    Button button(String label) {
         Button button = new Button(this);
         button.setText(label);
         button.setTransformationMethod(null);
@@ -1100,7 +1250,7 @@ public final class MainActivity extends Activity {
         return button;
     }
 
-    private Button iconButton(String label, int icon, int color) {
+    Button iconButton(String label, int icon, int color) {
         Button button = button("");
         button.setContentDescription(label);
         button.setMinWidth(dp(48));
@@ -1117,7 +1267,7 @@ public final class MainActivity extends Activity {
         button.setCompoundDrawables(drawable, null, null, null);
     }
 
-    private int dp(int value) { return (int) (value * getResources().getDisplayMetrics().density); }
+    int dp(int value) { return (int) (value * getResources().getDisplayMetrics().density); }
 
     private void saveSettings(boolean expandedHandoffs) {
         try {
@@ -1172,6 +1322,7 @@ public final class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleWakeIntent(intent);
+        openChannelFrom(intent);
     }
 
     // The pre-33 overload requires our signature permission on both receivers.
@@ -1414,7 +1565,12 @@ public final class MainActivity extends Activity {
     }
 
     private void startSpeechInput() {
-        if (ArcTaskService.isActive()) return;
+        if (ArcTaskService.isActive()) {
+            if (ArcTaskService.channel() != channel) {
+                setStatus("I'm still working in " + channelName(ArcTaskService.channel()) + ". You can type here meanwhile.");
+            }
+            return;
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             releaseSpeechAudioRoute();
             if (voiceChat) endVoiceChat(false);
@@ -1748,7 +1904,7 @@ public final class MainActivity extends Activity {
                 ? ui.primary : ui.onSurfaceVariant);
     }
 
-    private static final class UiPalette {
+    static final class UiPalette {
         final int primary = 0xffff886f;
         final int coralTop = 0xffa73d2e;
         final int coralBottom = 0xffc04f40;

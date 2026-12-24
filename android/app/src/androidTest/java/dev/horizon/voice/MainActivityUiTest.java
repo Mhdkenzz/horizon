@@ -5,8 +5,10 @@ import android.os.SystemClock;
 import android.test.InstrumentationTestCase;
 import android.text.InputType;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.TextView;
 
 public final class MainActivityUiTest extends InstrumentationTestCase {
     private MainActivity activity;
@@ -37,7 +39,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
     }
 
     public void testSetupPanelCanBeOpenedAndClosed() throws Exception {
-        Button toggle = activity.findViewById(R.id.setup_toggle);
+        View toggle = activity.findViewById(R.id.setup_toggle);
         View panel = activity.findViewById(R.id.setup_panel);
         View composer = activity.findViewById(R.id.composer);
         assertEquals(View.GONE, panel.getVisibility());
@@ -136,7 +138,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         getInstrumentation().runOnMainSync(() -> {
             accepted[0] = ArcTaskService.submit(activity, first);
             accepted[1] = ArcTaskService.submit(activity, second);
-            waiting[0] = ArcTaskService.pending().size();
+            waiting[0] = ArcTaskService.pending(ArcChannels.MAIN).size();
         });
         assertTrue(accepted[0]);
         assertTrue(accepted[1]);
@@ -144,7 +146,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         try (ChatMemoryStore memory = new ChatMemoryStore(activity)) {
             long until = SystemClock.elapsedRealtime() + 30_000;
             while (SystemClock.elapsedRealtime() < until) {
-                java.util.List<ChatMemoryStore.Message> messages = memory.getArcMessages();
+                java.util.List<ChatMemoryStore.Message> messages = memory.getArcMessages(ArcChannels.MAIN);
                 int size = messages.size();
                 if (size >= 4 && second.equals(messages.get(size - 2).getContent())
                         && "assistant".equals(messages.get(size - 1).getRole())) {
@@ -157,8 +159,78 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         fail("The second message was not answered after the first");
     }
 
+    public void testAMessageIsAnsweredInTheChannelItWasSentIn() throws Exception {
+        String name = "Test channel " + SystemClock.elapsedRealtimeNanos();
+        ArcChannels.Channel channel = ArcChannels.create(activity, name, "", "");
+        try {
+            ArcChannels.open(activity, channel.id);
+            TextView title = titleText();
+            waitFor("the channel's name in the header", () -> name.contentEquals(title.getText()));
+            // Answered on the device, so no credentials or network.
+            String request = "Check my email " + SystemClock.elapsedRealtimeNanos();
+            boolean[] accepted = new boolean[1];
+            getInstrumentation().runOnMainSync(() -> accepted[0] = ArcTaskService.submit(activity, request));
+            assertTrue(accepted[0]);
+            ArcChannels.open(activity, ArcChannels.MAIN);
+            waitFor("the main channel", () -> "Everything".contentEquals(title.getText()));
+            waitFor("the reply", () -> !ArcTaskService.isActive());
+            waitFor("the unread mark", () -> ArcChannels.find(activity, name).unread);
+            waitFor("the mark on the menu button", () -> "Channels. New reply".contentEquals(
+                    activity.findViewById(R.id.menu_button).getContentDescription()));
+            try (ChatMemoryStore memory = new ChatMemoryStore(activity)) {
+                assertEquals(request, memory.getArcMessages(channel.id).get(0).getContent());
+                for (ChatMemoryStore.Message message : memory.getArcMessages(ArcChannels.MAIN)) assertFalse(request.equals(message.getContent()));
+            }
+            ArcChannels.open(activity, channel.id);
+            waitFor("it to be read", () -> !ArcChannels.find(activity, name).unread);
+        } finally {
+            waitFor("Arc to finish", () -> !ArcTaskService.isActive());
+            ArcChannels.delete(activity, channel.id);
+        }
+    }
+
+    public void testDraftsStayInTheirChannel() throws Exception {
+        String name = "Test drafts " + SystemClock.elapsedRealtimeNanos();
+        ArcChannels.Channel channel = ArcChannels.create(activity, name, "", "");
+        EditText draft = activity.findViewById(R.id.message_input);
+        TextView title = titleText();
+        try {
+            getInstrumentation().runOnMainSync(() -> draft.setText("half a thought"));
+            ArcChannels.open(activity, channel.id);
+            waitFor("the new channel", () -> name.contentEquals(title.getText()));
+            assertEquals("", draft.getText().toString());
+            ArcChannels.open(activity, ArcChannels.MAIN);
+            waitFor("the main channel", () -> "Everything".contentEquals(title.getText()));
+            assertEquals("half a thought", draft.getText().toString());
+        } finally {
+            getInstrumentation().runOnMainSync(() -> draft.setText(""));
+            ArcChannels.delete(activity, channel.id);
+        }
+    }
+
+    public void testDrawerOpensOverTheChatAndCloses() throws Exception {
+        View drawer = activity.findViewById(R.id.channel_drawer);
+        assertEquals(View.GONE, drawer.getVisibility());
+        getInstrumentation().runOnMainSync(activity.findViewById(R.id.menu_button)::performClick);
+        assertEquals(View.VISIBLE, drawer.getVisibility());
+        waitFor("the channel list", () -> activity.findViewById(R.id.new_channel) != null);
+        getInstrumentation().runOnMainSync(activity::closeDrawer);
+        waitFor("the drawer to close", () -> drawer.getVisibility() == View.GONE);
+    }
+
+    private TextView titleText() { return (TextView) ((ViewGroup) activity.findViewById(R.id.channel_title)).getChildAt(2); }
+
+    private void waitFor(String what, java.util.concurrent.Callable<Boolean> condition) throws Exception {
+        for (long until = SystemClock.elapsedRealtime() + 15_000; SystemClock.elapsedRealtime() < until; SystemClock.sleep(50)) {
+            java.util.concurrent.FutureTask<Boolean> check = new java.util.concurrent.FutureTask<>(condition);
+            getInstrumentation().runOnMainSync(check);
+            if (check.get()) return;
+        }
+        fail("Waited too long for " + what);
+    }
+
     public void testSettingsOnlyOfferSlackForAgentHandoffs() throws Exception {
-        Button toggle = activity.findViewById(R.id.setup_toggle);
+        View toggle = activity.findViewById(R.id.setup_toggle);
         getInstrumentation().runOnMainSync(toggle::performClick);
         int oldTokenId = activity.getResources().getIdentifier("hermes_api_token", "id", activity.getPackageName());
         assertTrue("No direct Hermes gateway settings", oldTokenId == 0 || activity.findViewById(oldTokenId) == null);
@@ -180,7 +252,7 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
             long until = SystemClock.elapsedRealtime() + 6000;
             while (SystemClock.elapsedRealtime() < until) {
                 String turnId = null;
-                for (ChatMemoryStore.Message message : memory.getArcMessages()) {
+                for (ChatMemoryStore.Message message : memory.getArcMessages(ArcChannels.MAIN)) {
                     if (request.equals(message.getContent())) turnId = message.getTurnId();
                     if (message.getTurnId().equals(turnId) && "assistant".equals(message.getRole())) {
                         assertTrue(message.getContent().contains("Nothing was sent"));
