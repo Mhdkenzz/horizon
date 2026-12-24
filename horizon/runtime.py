@@ -12,6 +12,7 @@ from uuid import uuid4
 from .builtin import BUILTIN_SKILL_IDS
 from .codex import RUN_ID, THREAD_SCOPE
 from .handoff import CodeHandoff
+from .helpers import Helpers
 from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools, worktree_digest
 from .ledger import Ledger, RunInactive, budgets_for
@@ -31,9 +32,10 @@ from .runtime_verification import TaskVerification
 from .session_context import past_chat_scope
 from .store import Store
 from .tools import Toolbox
+from .workers import LABELS as WORKER_LABELS, ExternalWorker, WorkerRuns
 
 
-class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, AfterRun, CodeHandoff):
+class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, AfterRun, CodeHandoff, Helpers, WorkerRuns):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
 
     def __init__(self, store: Store, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
@@ -69,6 +71,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self._heartbeat: asyncio.Task | None = None
         self._chars_per_token: dict[str, float] = {}
         self.goals: Any = None  # Saved goals, when the server drives them (goals.py).
+        self.leads: Any = None  # Lead chats and their threads, when the server runs them (leads.py).
 
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
@@ -85,6 +88,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             raise RunBusyError("A run is already active for this conversation")
         selected = self._resolve_provider(provider_id, model)
         config = dict(config or {})
+        if isinstance(selected, ExternalWorker) and (self.leads is None or "worker_seconds" not in config):
+            raise ValueError(f"{selected.label} works only in the threads of a lead chat")
         if "allow_web" in config:  # runtime entry: only an explicit True enables web (0, "false", ... are off)
             config["allow_web"] = _normalize_allow_web(config["allow_web"])
         if "allow_writes" in config:  # runtime entry: only an explicit True enables writes (0, "false", ... are off)
@@ -143,7 +148,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         if grant:
             self._past_chat_search_authorized[run_id] = grant
         self._active_conversations[conversation_id] = run_id
-        task = asyncio.create_task(self._run(run_id, conversation_id, content, mode, selected, config, task_id))
+        task = asyncio.create_task(
+            self._run_external(run_id, conversation_id, content, selected, config, task_id) if isinstance(selected, ExternalWorker)
+            else self._run(run_id, conversation_id, content, mode, selected, config, task_id))
         self.tasks[run_id] = task
         if self._heartbeat is None or self._heartbeat.done():
             self._heartbeat = asyncio.create_task(self._renew_leases())
@@ -259,7 +266,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         return True
 
 
-    def _resolve_provider(self, provider_id: str | None, model: str | None) -> Provider:
+    def _resolve_provider(self, provider_id: str | None, model: str | None) -> Any:
+        if provider_id in WORKER_LABELS:
+            return ExternalWorker(provider_id, model or "default")
         if isinstance(self.provider, ProviderRegistry):
             return self.provider.resolve(provider_id, model)
         if provider_id and provider_id != self.provider.provider_id:
@@ -328,7 +337,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 # publish and finishing the run, so the run ends on the same decision the reply was published under.
             self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
                                                        _safe_episode_text(result, 1_000)))
-            if not config.get("goal_id"):  # A goal's step is not the owner's words, and the goal reviews it itself.
+            # A goal's step, a thread's task and a lead's news are not the owner's words, and whoever sent them reviews the result.
+            if not config.get("goal_id") and not config.get("automatic"):
                 self._schedule_after_run(run_id, conversation_id, provider, content, result,
                                          task.get("repository_id") if task else None, "completed")
         except asyncio.CancelledError:
@@ -338,7 +348,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
             self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
-            if not config.get("goal_id"):
+            if not config.get("goal_id") and not config.get("automatic"):
                 self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
         except Exception as exc:
             self._finish(run_id, "failed", error=_safe_error(exc))

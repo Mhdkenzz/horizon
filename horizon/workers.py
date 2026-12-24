@@ -1,0 +1,361 @@
+"""Run a thread with Claude Code or Hermes, the command line agents the owner has signed in to on this computer.
+
+Such a run is an ordinary Horizon run with a program in place of Horizon's own loop, so it keeps its lease, its
+events and its Stop button. The program uses the owner's own sign-in and allowance and never gets Horizon's
+environment, where provider keys live.
+
+- Claude Code edits only its working folder. It gets a shell only when its sandbox can run (bubblewrap and socat);
+  the sandbox has no network and cannot write outside the folder.
+- Hermes has no sandbox that Horizon can rely on: it may do its work in a background service of its own. It gets the
+  file tools, and a shell only with HORIZON_HERMES_TERMINAL=1.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import signal
+import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+
+from .coding import CodingTools, git
+from .runtime_support import _safe_error, _sanitize_text
+from .runtime_tools import _confirmed_pass
+from .tools import trusted_executable
+
+if TYPE_CHECKING:
+    from .ledger import Ledger
+    from .store import Store
+
+CLAUDE, HERMES = "claude-code", "hermes"
+LABELS = {CLAUDE: "Claude Code", HERMES: "Hermes"}
+_PROGRAMS = {CLAUDE: ("claude", "HORIZON_CLAUDE_BIN"), HERMES: ("hermes", "HORIZON_HERMES_BIN")}
+_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+                "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "CLAUDE_CONFIG_DIR",
+                "HERMES_HOME")
+_PRIVATE = ("~/.ssh", "~/.gnupg", "~/.aws", "~/.config/gh", "~/.netrc", "~/.hermes", "~/.codex", "~/.claude")
+_LIMIT = re.compile(r"usage limit|rate.?limit|(?:hit|reached) (?:your|the) .{0,30}limit|limit reached|quota", re.I)
+_SESSION = re.compile(r"^\s*session(?:_id)?:\s*(\S+)", re.I | re.M)
+MAX_LINE = 32 * 1024 * 1024  # One line of Claude Code's output holds a whole tool result.
+MAX_REPORT = 8_000
+STOP_SECONDS = 5  # From a polite stop to a kill, so the program can save its session.
+VERIFICATION_SECONDS = 120
+LIMIT_WAIT = 3_600  # When a limit gives no reset time.
+
+GUIDANCE = (
+    "You are one worker thread in Horizon. A lead agent gave you the task below, and the user is away. Do the whole task "
+    "now, decide details yourself and do not ask for permission. Work only in the current folder. {folder} If you cannot go "
+    "on without something only the user knows, end with that one question. Finish with a short report: what you did, where "
+    "the result is, and what is still open. Never claim something you did not check.")
+REPOSITORY = ("It is a separate copy of a Git repository. Leave your changes in the files: do not commit, switch branches or "
+              "push. Horizon runs the tests afterwards and the user accepts the changes.")
+SUBAGENTS = " Use subagents for the parts that can be done side by side."
+
+
+class WorkerError(RuntimeError):
+    """The program could not do the work."""
+
+
+class WorkerLimit(WorkerError):
+    """The owner's allowance for this program is used up until ``until``."""
+
+    def __init__(self, message: str, until: float | None = None):
+        super().__init__(message)
+        self.until = until or time.time() + LIMIT_WAIT
+
+
+@dataclass(frozen=True)
+class ExternalWorker:
+    """Stands where a run's model provider stands."""
+
+    provider_id: str
+    model: str = "default"
+    profile: Any = None
+
+    @property
+    def label(self) -> str:
+        return LABELS[self.provider_id]
+
+
+@dataclass
+class Job:
+    """What one program run needs to know."""
+
+    prompt: str
+    folder: Path
+    repository: Path | None = None  # The repository that ``folder`` is a worktree of.
+    session: str | None = None
+    subagents: bool = False
+    private: tuple[str, ...] = ()  # Files the program must not read.
+    activity: Callable[[str, str], None] = lambda tool, detail: None
+    started: Callable[[str], None] = lambda session: None
+    usage: dict[str, Any] = field(default_factory=dict)
+
+
+def program(worker: str) -> str | None:
+    """The worker's program. A service often lacks the user's own folders in its PATH, so they are tried too."""
+    name, variable = _PROGRAMS[worker]
+    if chosen := os.environ.get(variable):
+        return chosen if os.path.isabs(chosen) and os.access(chosen, os.X_OK) else None
+    home = Path.home()
+    places = os.pathsep.join([os.environ.get("PATH", os.defpath), str(home / ".local/bin"), str(home / "bin"),
+                              str(home / ".claude/local"), str(home / ".npm-global/bin"), "/usr/local/bin"])
+    return shutil.which(name, path=places)
+
+
+def shell_available(worker: str) -> bool:
+    if worker == HERMES:
+        return os.environ.get("HORIZON_HERMES_TERMINAL", "").strip().lower() in {"1", "true", "yes", "on"}
+    return bool(trusted_executable("bwrap") and trusted_executable("socat"))
+
+
+def describe(worker: str) -> dict[str, Any]:
+    return {"id": worker, "label": LABELS[worker], "available": program(worker) is not None,
+            "shell": shell_available(worker)}
+
+
+def _environment(path: str) -> dict[str, str]:
+    kept = {name: os.environ[name] for name in _ENVIRONMENT if name in os.environ}
+    return {"LANG": "C.UTF-8", **kept,
+            "PATH": os.pathsep.join(dict.fromkeys([os.path.dirname(path), *os.environ.get("PATH", os.defpath).split(os.pathsep)]))}
+
+
+def _guidance(job: Job) -> str:
+    return (GUIDANCE.format(folder=REPOSITORY if job.repository else "It is this thread's own folder; put results there.")
+            + (SUBAGENTS if job.subagents else ""))
+
+
+def claude_command(path: str, job: Job) -> list[str]:
+    shell = shell_available(CLAUDE)
+    web = ["WebSearch", "WebFetch"] if job.repository is None else []  # Never beside a repository's code.
+    tools = ["Read", "Edit", "Write", "Glob", "Grep", *(["Bash"] if shell else []), *(["Agent"] if job.subagents else []), *web]
+    # --restricted ignores the user's settings files and keeps the file tools in the working folder.
+    # Nobody can answer a prompt, so whatever would ask is refused.
+    command = [path, "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config", "--no-chrome",
+               "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--tools", ",".join(tools),
+               "--append-system-prompt", _guidance(job)]
+    if web:
+        command += ["--allowedTools", ",".join(web)]
+    if shell:
+        command += ["--settings", json.dumps({"sandbox": {
+            "enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+            "filesystem": {"denyRead": [*_PRIVATE, *job.private],
+                           "denyWrite": [str(job.repository / ".git")] if job.repository else []}}})]
+    if model := os.environ.get("HORIZON_CLAUDE_MODEL"):
+        command += ["--model", model]
+    if job.session:
+        command += ["--resume", job.session]
+    return command
+
+
+def hermes_command(path: str, job: Job, prompt_file: str) -> list[str]:
+    tools = ["file", *(["terminal"] if shell_available(HERMES) else []), *(["delegation"] if job.subagents else [])]
+    command = [path, "chat", "-Q", "--oneshot", "--source", "tool", "--in", str(job.folder), "-t", ",".join(tools)]
+    provider, _, model = os.environ.get("HORIZON_HERMES_MODEL", "").partition(":")
+    if model:
+        command += ["--provider", provider, "-m", model]
+    if job.session:
+        command += ["--resume", job.session]
+    return [*command, "--query-file", prompt_file]
+
+
+async def _stop(process) -> None:
+    for signum, wait in ((signal.SIGTERM, STOP_SECONDS), (signal.SIGKILL, STOP_SECONDS)):
+        try:
+            os.killpg(process.pid, signum)
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(process.wait(), wait)
+            if signum is signal.SIGKILL:
+                return
+        except TimeoutError:
+            pass
+
+
+async def _launch(command: list[str], job: Job, line: Callable[[str], None], *, stdin: bytes = b"") -> tuple[int, str]:
+    """Run a program in its own process group. Gives its exit status and the end of its error output."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command, cwd=job.folder, env=_environment(command[0]), start_new_session=True, limit=MAX_LINE,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    except OSError as exc:
+        raise WorkerError(f"The program could not start: {exc.strerror or exc}") from None
+    errors: deque[str] = deque(maxlen=60)
+
+    async def feed():
+        try:
+            process.stdin.write(stdin)
+            await process.stdin.drain()
+            process.stdin.close()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    async def drain():
+        async for raw in process.stderr:
+            errors.append(raw.decode("utf-8", "replace"))
+
+    async def read():
+        async for raw in process.stdout:
+            line(raw.decode("utf-8", "replace"))
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            for part in (feed(), drain(), read()):
+                group.create_task(part)
+        return await process.wait(), "".join(errors)
+    except ExceptionGroup:
+        raise WorkerError("The program's output could not be read") from None
+    finally:  # Also after a normal end, so that nothing it started in the background stays behind.
+        await asyncio.shield(_stop(process))
+
+
+async def run_claude(path: str, job: Job) -> str:
+    result: dict[str, Any] = {}
+    blocked: dict[str, Any] = {}
+
+    def line(raw: str) -> None:
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(item, dict):
+            return
+        kind = item.get("type")
+        if kind == "system" and item.get("subtype") == "init" and isinstance(item.get("session_id"), str):
+            job.started(item["session_id"])
+        elif kind == "rate_limit_event" and isinstance(info := item.get("rate_limit_info"), dict):
+            job.usage.update({key: info[key] for key in ("status", "resetsAt", "rateLimitType", "utilization") if key in info})
+            if info.get("status") == "rejected":
+                blocked.update(info)
+        elif kind == "assistant" and isinstance(message := item.get("message"), dict):
+            for part in message.get("content") if isinstance(message.get("content"), list) else []:
+                if isinstance(part, dict) and part.get("type") == "tool_use":
+                    given = part.get("input") if isinstance(part.get("input"), dict) else {}
+                    detail = next((str(given[key]) for key in ("description", "file_path", "pattern", "command", "query", "url")
+                                   if given.get(key)), "")
+                    job.activity(str(part.get("name") or "tool"), detail)
+        elif kind == "result":
+            result.update(item)
+
+    code, errors = await _launch(claude_command(path, job), job, line, stdin=job.prompt.encode())
+    text = str(result.get("result") or "").strip()
+    if result and not result.get("is_error") and text:
+        return text
+    reason = text or "; ".join(map(str, result.get("errors") or ())) or errors.strip()[-600:] or f"it ended with status {code}"
+    if blocked or _LIMIT.search(reason):
+        resets = blocked.get("resetsAt")
+        raise WorkerLimit(f"Claude Code's usage limit is reached: {reason[:300]}",
+                          float(resets) if isinstance(resets, (int, float)) and resets > time.time() else None)
+    raise WorkerError(f"Claude Code could not finish: {reason[:600]}")
+
+
+async def run_hermes(path: str, job: Job) -> str:
+    output: list[str] = []
+    with tempfile.NamedTemporaryFile("w", prefix="horizon-task-", suffix=".txt", encoding="utf-8") as prompt:
+        prompt.write(f"{_guidance(job)}\n\n{job.prompt}")
+        prompt.flush()
+        code, errors = await _launch(hermes_command(path, job, prompt.name), job, output.append)
+    # Older versions print the session on standard output.
+    if found := _SESSION.findall(errors) or _SESSION.findall("".join(output[-3:])):
+        job.started(found[-1])
+    text = _SESSION.sub("", "".join(output)).strip()
+    if code == 0 and text:
+        return text
+    reason = (errors.strip() or text or f"it ended with status {code}")[-600:]
+    if _LIMIT.search(reason):
+        raise WorkerLimit(f"Hermes reached a usage limit: {reason[-300:]}")
+    raise WorkerError(f"Hermes could not finish: {reason}")
+
+
+class WorkerRuns:
+    """Runtime component; shares run state through the lifecycle facade."""
+
+    if TYPE_CHECKING:
+        store: Store
+        ledger: Ledger
+        leads: Any
+        _event: Any
+        _finish: Any
+        _choose_check: Any
+        _publish_message: Any
+        _require_task_owned: Any
+        _private_roots: Any
+        _active_conversations: dict[str, str]
+
+    async def _run_external(self, run_id: str, conversation_id: str, content: str, worker: ExternalWorker,
+                            config: dict[str, Any], task_id: str | None) -> None:
+        """One run of Claude Code or Hermes, from its first message to its saved report."""
+        minutes = max(1, round(config["worker_seconds"] / 60))
+        try:
+            async with asyncio.timeout(config["worker_seconds"]):
+                path = program(worker.provider_id)
+                if path is None:
+                    raise WorkerError(f"{worker.label} is not installed on this computer")
+                task = await asyncio.to_thread(self._require_task_owned, task_id) if task_id else None
+                folder = Path(task["path"] if task else config["worker_folder"])
+                if not task:
+                    folder.mkdir(parents=True, exist_ok=True)
+                job = Job(prompt=content, folder=folder, repository=Path(task["repository"]) if task else None,
+                          session=config.get("worker_session"), subagents=config.get("subagents") is True,
+                          private=tuple(f"{root}/{Path(self.store.path).name}" for root in self._private_roots()),
+                          activity=lambda tool, detail: self._event(run_id, "worker_activity", {
+                              "tool": tool[:80], "detail": _sanitize_text(detail)[:200]}),
+                          started=lambda session: self.leads.note_session(conversation_id, session))
+                try:
+                    report = await (run_claude if worker.provider_id == CLAUDE else run_hermes)(path, job)
+                finally:
+                    if job.usage:
+                        self.leads.note_usage(worker.provider_id, job.usage)
+            report = _sanitize_text(report)[:MAX_REPORT]
+            problem = None
+            if task:
+                note, problem = await self._check_external(run_id, task, config)
+                report += f"\n\n{note}" if note else ""
+            self._publish_message(run_id, conversation_id, worker.label, {"role": "assistant", "content": report})
+            self._finish(run_id, "incomplete" if problem else "completed", error=problem)
+        except asyncio.CancelledError:
+            self._finish(run_id, "cancelled")
+            raise
+        except TimeoutError:
+            self._finish(run_id, "incomplete", error=f"{worker.label} was stopped after {minutes} minutes, the most one run may take")
+        except WorkerLimit as exc:
+            self.leads.hold_worker(worker.provider_id, exc.until)
+            self._finish(run_id, "failed", error=_safe_error(exc))
+        except Exception as exc:
+            self._finish(run_id, "failed", error=_safe_error(exc))
+        finally:
+            if self._active_conversations.get(conversation_id) == run_id:
+                self._active_conversations.pop(conversation_id, None)
+
+    async def _check_external(self, run_id, task, config) -> tuple[str, str | None]:
+        """Run the repository's tests on what the worker changed. Gives a line for the report and what is wrong."""
+        def changes():
+            head = git(task["path"], "rev-parse", "--verify", "HEAD").strip()
+            if head != task["base"]:  # It committed anyway: keep the changes, undo only the commit.
+                git(task["path"], "reset", "--soft", task["base"])
+            return self.workspaces.changes(task)  # type: ignore[attr-defined]
+
+        if not await asyncio.to_thread(changes):
+            return "", None
+        config = await self._choose_check(run_id, task, config)
+        command = config.get("verification")
+        if not command:
+            return "Horizon found no test command it can run here, so these changes are not tested.", None
+        result = await CodingTools(task["path"], command, VERIFICATION_SECONDS, private_roots=self._private_roots(),
+                                   workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
+            "run_verification", {"criteria": []})
+        name = " ".join(command)
+        if _confirmed_pass(result):
+            return f"Horizon ran `{name}`: it passes.", None
+        output = result.get("error") or result.get("stdout_tail") or result.get("stdout") or result.get("stderr") or ""
+        return (f"Horizon ran `{name}`: it fails.\n\n{_sanitize_text(str(output))[-1_500:]}",
+                f"The check `{name}` does not pass")

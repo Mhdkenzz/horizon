@@ -109,6 +109,12 @@ export const api = {
   changeGoal(id, action, payload = {}) {
     return request(`/goals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });
   },
+  leads() { return request("/leads", { cache: "no-store" }); },
+  setLead(id, enabled) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled }) }); },
+  startThread(id, payload) { return request(`/conversations/${encodeURIComponent(id)}/threads`, { method: "POST", body: JSON.stringify(payload) }); },
+  changeThread(id, action, payload = {}) {
+    return request(`/threads/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });
+  },
   memoryDocument(name) { return request(`/memory/documents/${encodeURIComponent(name)}`); },
   saveMemoryDocument(name, content) { return request(`/memory/documents/${encodeURIComponent(name)}`, {
     method: "PUT", body: JSON.stringify({ content }),
