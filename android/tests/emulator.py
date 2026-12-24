@@ -217,6 +217,20 @@ for tool in ("iptables", "ip6tables"):
     sh(f"{tool} -I OUTPUT -p udp --dport 443 -j DROP")
 
 
+@case("Requests can hang")
+def _():
+    # The checks below need a model request that waits. Without name lookup or the block above it fails at once.
+    assert "--dport 443 -j DROP" in sh("iptables -S OUTPUT"), "HTTPS isn't blocked"
+    for attempt in range(12):
+        reply = sh("ping -c 1 -W 2 openrouter.ai 2>&1")
+        if reply.startswith("PING "):
+            return f"name found on try {attempt + 1}"
+        if attempt == 3:
+            sh("svc wifi disable; sleep 2; svc wifi enable")
+        time.sleep(5)
+    raise AssertionError("no name lookup: " + reply.strip()[:200])
+
+
 @case("Cancel in the app")
 def _():
     send("First slow question")
