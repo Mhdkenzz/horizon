@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from horizon import goals as goal_work
 from horizon import leads as lead_work
 from horizon import workers
+from horizon.codex import CODEX_CONFIG
 from horizon.workers import Job, claude_command, hermes_command
 
 from test_ade import PATCH, ScriptedProvider, application, finish, text, use
@@ -548,3 +549,8 @@ def test_commands_keep_the_programs_in_their_folder(tmp_path, monkeypatch):
     assert "--settings" not in command and "Bash" not in command[command.index("--tools") + 1]
     command = hermes_command("/bin/hermes", Job(prompt="x", folder=tmp_path, subagents=True), "p")
     assert command[command.index("-t") + 1] == "file,delegation"
+
+
+def test_codex_starts_no_subagents_of_its_own():
+    """A model's catalog entry can turn them on whatever the feature flags say; only this setting is final."""
+    assert "agents.enabled=false" in CODEX_CONFIG
