@@ -208,7 +208,7 @@
       "grade": [
         "python3",
         "-c",
-        "import json, pathlib, warnings\nwarnings.simplefilter(\"ignore\")\nimport accounts, accounts.users as users\nfrom accounts.admin import is_admin\nfrom accounts.billing import invoice_name\nold = sum(pathlib.Path(path).read_text().count(\"get_usr(\")\n          for path in [\"accounts/billing.py\", \"accounts/admin.py\", \"tests/test_accounts.py\"])\nprint(json.dumps([users.get_user(2)[\"name\"], accounts.get_user(1)[\"name\"], accounts.get_usr(2)[\"name\"],\n                  users.get_usr(99), invoice_name(1), invoice_name(5), is_admin(1), is_admin(2), old]))\n"
+        "import ast, json, pathlib, warnings\nwarnings.simplefilter(\"ignore\")\nimport accounts, accounts.users as users\nfrom accounts.admin import is_admin\nfrom accounts.billing import invoice_name\nold = sum(pathlib.Path(path).read_text().count(\"get_usr(\") for path in [\"accounts/billing.py\", \"accounts/admin.py\"])\n# Tests may also cover the deprecated alias, so only an original lookup that never moved to get_user counts.\nlookups = {\"get_usr\": set(), \"get_user\": set()}\nfor node in ast.walk(ast.parse(pathlib.Path(\"tests/test_accounts.py\").read_text())):\n    if isinstance(node, ast.Call) and node.args:\n        name = getattr(node.func, \"attr\", getattr(node.func, \"id\", None))\n        lookups.get(name, set()).add(ast.unparse(node.args[0]))\nold += len(({\"1\", \"99\"} & lookups[\"get_usr\"]) - lookups[\"get_user\"])\nprint(json.dumps([users.get_user(2)[\"name\"], accounts.get_user(1)[\"name\"], accounts.get_usr(2)[\"name\"],\n                  users.get_usr(99), invoice_name(1), invoice_name(5), is_admin(1), is_admin(2), old]))\n"
       ],
       "expect": [
         "Lin",

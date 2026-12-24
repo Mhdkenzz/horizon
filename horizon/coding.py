@@ -1,8 +1,10 @@
 """Git workspaces and user-selected verification commands for coding runs."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
+import difflib
 import fcntl
 import hashlib
 import json
@@ -14,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import warnings
 from pathlib import Path
 
 from . import testcheck
@@ -789,6 +792,36 @@ async def _run_edit(function, *args):
         raise
 
 
+SYNTAX_CHECK_BYTES = 200_000
+
+
+def _excerpt_problem(path, content, excerpt, count):
+    """Say why an excerpt cannot be replaced, and show the text the model probably meant."""
+    if count:
+        lines, start = [], content.find(excerpt)
+        while start >= 0 and len(lines) < 8:
+            lines.append(str(content.count("\n", 0, start) + 1))
+            start = content.find(excerpt, start + 1)
+        return (f"This excerpt occurs {count} times in {path}, starting at lines {', '.join(lines)}. "
+                "Supply a longer exact excerpt that occurs once")
+    message = f"This excerpt is not in {path}. Supply an exact excerpt that occurs once"
+    rows, wanted = content.split("\n")[:5000], [row.strip() for row in excerpt.strip("\n").split("\n")]
+    stripped = [row.strip() for row in rows]
+    found = next((index for index in range(len(rows) - len(wanted) + 1)
+                  if stripped[index:index + len(wanted)] == wanted), None)
+    if found is None:
+        anchor = next((row for row in wanted if row), "")
+        close = difflib.get_close_matches(anchor[:300], [row[:300] for row in stripped if row], 1, 0.6)
+        if not close:
+            return message
+        found = max(0, next(index for index, row in enumerate(stripped) if row[:300] == close[0]) - wanted.index(anchor))
+        reason = "The closest text"
+    else:
+        reason = "Only the spacing differs. The text"
+    shown = "\n".join(rows[found:found + min(len(wanted), 20)])[:1200]
+    return f"{message}. {reason} in the file, from line {found + 1}, is:\n{shown}"
+
+
 class CodingTools(Toolbox):
     def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
                  private_roots=(), readonly_binds=(), workspace_guard=None):
@@ -806,6 +839,8 @@ class CodingTools(Toolbox):
         tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
         tools.append(schema("replace_text", "Replace one exact, unique text excerpt in an existing file",
                             {key: {"type": "string"} for key in ("path", "before", "after")}, ["path", "before", "after"]))
+        tools.append(schema("write_file", "Create a file, or replace a whole file with new content",
+                            {key: {"type": "string"} for key in ("path", "content")}, ["path", "content"]))
         tools.append(schema("apply_patch", "Edit, add or delete files in this task workspace with a unified git diff "
                             "or a '*** Begin Patch' patch",
                             {"patch": {"type": "string"}}, ["patch"]))
@@ -828,10 +863,8 @@ class CodingTools(Toolbox):
             # themselves, right before they touch a file.
             if self.workspace_guard and name == "run_verification":
                 await asyncio.to_thread(self.workspace_guard)
-            if name in {"replace_text", "apply_patch"}:
-                edit = (self._replace, arguments["path"], arguments["before"], arguments["after"]
-                        ) if name == "replace_text" else (self._apply, arguments["patch"])
-                return await _run_edit(*edit)
+            if name in {"replace_text", "apply_patch", "write_file"}:
+                return await _run_edit(self._edit, name, arguments)
             command = arguments.get("_argv") or self.verification if name == "run_verification" else None
             if name == "run_verification" and command:
                 return await self._sandboxed(command, self.verification_seconds)
@@ -843,6 +876,54 @@ class CodingTools(Toolbox):
                 "error": "Tool is disabled in the coding workspace"}
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}
+
+    def _edit(self, name, arguments):
+        if name == "replace_text":
+            result = self._replace(arguments["path"], arguments["before"], arguments["after"])
+        elif name == "write_file":
+            result = self._write_whole(arguments["path"], arguments["content"])
+        else:
+            result = self._apply(arguments["patch"])
+        if not result.get("error"):
+            broken = self._broken_python(result.get("paths") or [arguments["path"]])
+            if broken:
+                result = {**result, "syntax_error": broken}
+        return result
+
+    def _broken_python(self, paths):
+        """Where an edited Python file no longer parses, so the model can fix it before running the check."""
+        for path in paths:
+            if not str(path).endswith(".py"):
+                continue
+            try:
+                source = self._read_bytes(self._path(path), SYNTAX_CHECK_BYTES).decode("utf-8-sig")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    ast.parse(source)
+            except SyntaxError as exc:
+                line = exc.lineno or 0
+                lines = source.splitlines()
+                shown = "\n".join(f"{number}: {lines[number - 1][:200]}"
+                                  for number in range(max(1, line - 2), min(len(lines), line + 1) + 1))
+                return f"The edit was saved, but {path} no longer parses: {exc.msg} at line {line}.\n{shown}"
+            except (OSError, ValueError, RecursionError, MemoryError):
+                continue  # Deleted, too large or not text: nothing useful to report.
+        return None
+
+    def _write_whole(self, path, content):
+        if self.workspace_guard:
+            self.workspace_guard()
+        target = self._path(path, allow_missing=True)
+        if target != self.workspace / path or (target.exists() and not target.is_file()):
+            raise ValueError("Edit path must point to a regular file")
+        if git(self.workspace, "check-ignore", "--", path, allowed=(0, 1)).strip():
+            raise ValueError("Cannot write to an ignored path")
+        self._check_chain(path)
+        try:
+            expected = self._read_snapshot(target)
+        except FileNotFoundError:
+            expected = (None, None)
+        return self._write_file(path, content, expected=expected, create_mode=0o644)
 
     async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None):
         """Run an approved check in the sandbox. ``overlay`` (file, workspace path) shows that file in place of the
@@ -1050,8 +1131,8 @@ class CodingTools(Toolbox):
 
         normalized, offsets = normalize(content)
         match, _ = normalize(before)
-        if normalized.count(match) != 1:
-            raise ValueError("Read the file again and supply an exact excerpt that occurs once")
+        if (count := normalized.count(match)) != 1:
+            raise ValueError(_excerpt_problem(path, normalized, match, count))
         start = normalized.index(match)
         raw_start, raw_end = offsets[start], offsets[start + len(match)]
         ending = next((content[index:index + 2] if content.startswith("\r\n", index) else content[index]

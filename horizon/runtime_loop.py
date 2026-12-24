@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 from typing import Any
 from uuid import uuid4
@@ -31,6 +32,7 @@ MAX_ASSISTANT_CHARS = 8_000
 
 
 MAX_CALLS_PER_RESPONSE = 16
+MAX_CUT_REPLIES = 2  # Times a coding run may go on after a reply hit the output limit.
 MAX_REJECTED_ONLY_TURNS = 2  # Turns given to a reply whose only calls were refused, to explain them.
 
 
@@ -43,6 +45,49 @@ AGENT_ROLES = (
 
 # Tools that do the user's work rather than report on the run itself.
 ACTING_TOOLS = MUTATING_TOOLS | {"list_files", "read_file", "search_code", *WEB_TOOLS}
+
+
+class _RepeatedCalls:
+    """Tells a model when it repeats a call that cannot give anything new.
+
+    A small model can loop over the same two reads until its budget is gone. A repeat counts only while no edit
+    has landed since and the result is the same. The result is left out from the third time on, and only while
+    the model can still see an earlier copy."""
+
+    READS = frozenset({"list_files", "read_file", "search_code", "read_artifact"})
+    EDITS = frozenset({"replace_text", "write_file", "apply_patch"})
+
+    def __init__(self):
+        self.visible: set[Any] = set()  # Tool results in the prompt the model is answering.
+        self._seen: dict[str, dict[str, Any]] = {}
+
+    def note(self, name, args, result, call_id):
+        if not isinstance(result, dict):
+            return result
+        failed = bool(result.get("error"))
+        if name in MUTATING_TOOLS and not (name in self.EDITS and failed and not result.get("uncertain")):
+            self._seen.clear()  # The files may have changed, so any call can now give something new.
+            return result
+        if name not in self.READS and name not in self.EDITS:
+            return result
+        key = name + json.dumps(args, sort_keys=True, default=str)
+        facts = json.dumps({field: value for field, value in result.items() if field != "step_id"},
+                           sort_keys=True, default=str)
+        old = self._seen.get(key)
+        if old is None or old["facts"] != facts:
+            self._seen[key] = {"facts": facts, "count": 1, "call_id": call_id}
+            return result
+        old["count"] += 1
+        if failed:
+            advice = "This exact call already failed the same way. Read the error and send a different call"
+        else:
+            advice = ("You already made this exact call and nothing has changed since, so the result is the same. "
+                      "Do not make it again. Take the next step: edit a file, run the check, or answer")
+        note = {"repeated": old["count"], "advice": advice}
+        if old["count"] > 2 and not failed and old["call_id"] in self.visible:
+            return {**note, **({"step_id": result["step_id"]} if "step_id" in result else {})}
+        old["call_id"] = call_id
+        return {**note, **result}
 
 
 class IncompleteRun(Exception):
@@ -88,6 +133,12 @@ def _check_groups(ledger, run_id, unverified):
         if command:
             groups.setdefault(encode(command), []).append(item["id"])
     return list(groups.values())
+
+
+# Only the opening words count: later on, "incomplete" may describe what the model found and fixed.
+_SAID_INCOMPLETE = re.compile(
+    r"[\s*_#]*(?:(?:the|this) (?:work|task|run|change) is )?(?:still )?(?:incomplete|not (?:yet )?(?:complete|done|finished))"
+    r"[\s*_]*[:.;,][\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
 
 
 def _review_reason(findings):
@@ -141,6 +192,14 @@ class ConversationLoop:
     @staticmethod
     def _seconds_left(config):
         return config["_deadline"] - asyncio.get_running_loop().time()
+
+
+    def _respect_incomplete_reply(self, run_id, conversation_id, agent, message):
+        # An explicit stop with work remaining must not become a successful run just because the checks pass.
+        said = _SAID_INCOMPLETE.match(message["content"])
+        if said:
+            self._publish_message(run_id, conversation_id, agent, message)
+            raise IncompleteRun(said.group(1).strip()[:300] or "The model reported that the task is incomplete")
 
 
     def _learn_token_ratio(self, run_id, messages, response):
@@ -303,7 +362,10 @@ class ConversationLoop:
         auto_checked = False
         gaps_checked = False  # Tests this run wrote are tried against small faults once, before any review.
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
+        repeats = _RepeatedCalls()
+        cut_replies = 0
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
+        confirm_shared = coding_run and policy.verification and getattr(profile, "confirm_shared_checks", False)
         findings: list[dict[str, str]] = []  # What the last review reported and no later one has cleared.
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         may_decide = not policy.verification and self._may_decide(run_id, writable, config, definitions)
@@ -331,15 +393,22 @@ class ConversationLoop:
                                for item in page["skills"]]})
                 first_reply = False
             context = await self._context(run_id, turn_messages, config, provider, schemas)
+            repeats.visible = {item.get("tool_call_id") for item in context if item.get("role") == "tool"}
             sent_back = held is not None and messages[-1].get("content") == DECIDE_NUDGE
             try:
                 async with asyncio.timeout(self._seconds_left(config) - 5 if sent_back else None):
                     response = await self._complete(run_id, provider, context, schemas or None, config, "act",
                                                     agent, instructions_hash)
-            except (ProviderError, TimeoutError):
-                if not sent_back:
+            except (ProviderError, TimeoutError) as exc:
+                if sent_back:
+                    response = None
+                elif isinstance(exc, ProviderLimit) and coding_run and cut_replies < MAX_CUT_REPLIES:
+                    # Only the start of a tool call, or hidden reasoning, fit in the reply.
+                    cut_replies += 1
+                    messages.append(self._cut_reply_notice(run_id, agent, cut_replies))
+                    continue
+                else:
                     raise
-                response = None
             if sent_back and not (isinstance(response, dict) and (response.get("content") or response.get("tool_calls"))):
                 # The run had an answer before it was sent back, so a failed second try must not lose it.
                 self._settle_reply(run_id, conversation_id, agent, held, None)
@@ -406,6 +475,13 @@ class ConversationLoop:
             if tool_calls or truncated or refused:
                 # A plain reply is held until verification settles whether the run may complete.
                 self._publish_message(run_id, conversation_id, agent, recorded)
+            if coding_run and response.get("finish_reason") in {"length", "max_tokens"} and not refused and (
+                    cut_replies < MAX_CUT_REPLIES):
+                # Nothing in a cut reply ran. Its start is enough context, and all of it would crowd the window.
+                cut_replies += 1
+                messages.extend(({"role": "assistant", "content": response_content[:300] + " [cut off]"},
+                                 self._cut_reply_notice(run_id, agent, cut_replies)))
+                continue
             messages.append(assistant_message)
             if truncated or refused:
                 raise IncompleteRun("Provider refused the request" if refused else "Provider response was truncated")
@@ -431,15 +507,22 @@ class ConversationLoop:
                     self._event(run_id, "owner_question", {"agent": agent, "question": _sanitize_text(question)})
             if not tool_calls:
                 reason, unverified = await self._criteria_gap(run_id, policy)
+                if confirm_shared and (nudges or not unverified):
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if unverified:
                     # Give the model a second chance before the run is failed for unverified criteria.
                     if not auto_checked and isinstance(toolbox, CodingTools):
                         auto_checked = True
-                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
+                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config,
+                                                          confirm_shared_checks=confirm_shared)
                         reason, unverified = await self._criteria_gap(run_id, policy)
                     else:
                         note = ""
                     limit = getattr(getattr(provider, "profile", None), "stop_nudges", 2)
+                    confirming = confirm_shared and CONFIRM_WITH in note
+                    if confirming and ("check_criterion" not in definitions
+                                       or not self._model_turn_available(run_id, member_key, config)):
+                        limit = 0
                     # Only criteria with an approved command can be nudged toward a call; the rest need an approved check.
                     checkable = [item for item in unverified if self.ledger.criterion_command(run_id, item)]
                     if checkable and nudges < limit and "run_verification" in definitions:
@@ -455,8 +538,9 @@ class ConversationLoop:
                         if CONFIRM_WITH in note and len(groups) == 1 and "check_criterion" in definitions:
                             # The check just passed on these files, so only the model's own confirmation is missing.
                             spare_calls = len(checkable) + 1
-                            steps = (". Do not finish yet. Call check_criterion for each with that step_id. "
-                                     "Call run_verification again only if you edit a file first")
+                            steps = (". Call check_criterion for each with that step_id if you have evidence for it. "
+                                     if confirming else ". Do not finish yet. Call check_criterion for each with that step_id. ")
+                            steps += "Call run_verification again only if you edit a file first"
                         nudge = {"role": "user", "content": (
                             (note + " " if note else "") +
                             "You stopped, but these acceptance criteria are not verified yet: " + listing + steps +
@@ -470,6 +554,8 @@ class ConversationLoop:
                         unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
                                                for item in unverified if item not in checkable)
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
+                if confirm_shared:  # Said before any nudge, and no nudge was left to send.
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if reason is None and not gaps_checked and "check_tests" in definitions and isinstance(toolbox, CodingTools):
                     gaps_checked = True
                     gaps = await self._test_gaps(run_id, conversation_id, agent, toolbox, config)
@@ -494,7 +580,8 @@ class ConversationLoop:
                             "complete final answer.")})
                         continue
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),
-                                   unproven=await self._unproven(run_id, unverified) if reason
+                                   unproven=await self._unproven(run_id, unverified,
+                                                                 confirm_shared_checks=confirm_shared) if reason
                                    else _review_reason(findings))
                 return assistant_message["content"]
             for call in tool_calls:
@@ -522,7 +609,7 @@ class ConversationLoop:
                     else:
                         self._tool_uses[run_id] = used + 1
                         self._member_tool_uses[member_key] = member_used + 1
-                    args = _parse_tool_arguments(raw_arguments, 100_000 if name == "apply_patch" else 16_000)
+                    args = _parse_tool_arguments(raw_arguments, 100_000 if name in {"apply_patch", "replace_text", "write_file"} else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
@@ -553,10 +640,11 @@ class ConversationLoop:
                         })
                         result = await self._tool(run_id, name, args, conversation_id, agent, toolbox, schemas,
                                                   denied_skills=denied_skills)
+                        result = repeats.note(name, args, result, call_id)
                         if name == "load_skill" and not result.get("error"):
                             skill_responses[call_id] = ({args["skill_id"]} if "skill_id" in args else
                                                         {item["id"] for item in result["skills"]})
-                output = _truncate_result(result)
+                output = _truncate_result(result, name)
                 tool_message = {"role": "tool", "tool_call_id": call_id,
                                 "content": json.dumps(output, ensure_ascii=False)}
                 if isinstance(name, str) and name:
@@ -625,20 +713,37 @@ class ConversationLoop:
                 if limit_refused:
                     self._settle_reply(run_id, conversation_id, agent, final_message, "Tool call budget exhausted",
                                        partial=True)
+                if confirm_shared:
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, final_message)
                 # Using exactly the last allowed call is not a failure: the final answer stands only when every
                 # acceptance criterion is verified; unmet criteria make the run incomplete and the answer is not kept.
                 reason, unverified = await self._criteria_gap(run_id, policy)
                 if unverified and not auto_checked and isinstance(toolbox, CodingTools):
                     auto_checked = True
-                    await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
+                    await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config,
+                                               confirm_shared_checks=confirm_shared)
                     reason, unverified = await self._criteria_gap(run_id, policy)
                 if reason is None and reviews < review_limit:
                     found = await self._review_work(run_id, provider, config, agent, findings, final_message["content"])
                     findings = findings if found is None else found
                 self._settle_reply(run_id, conversation_id, agent, final_message, reason or _review_reason(findings),
-                                   unproven=await self._unproven(run_id, unverified) if reason
+                                   unproven=await self._unproven(run_id, unverified,
+                                                                 confirm_shared_checks=confirm_shared) if reason
                                    else _review_reason(findings))
                 return final_message["content"]
+
+
+    def _cut_reply_notice(self, run_id, agent, attempt):
+        self._event(run_id, "cut_reply", {"agent": agent, "attempt": attempt})
+        return {"role": "user", "content": (
+            "Your last reply was too long and was cut off, so nothing in it was done. Do not write it again. "
+            "Make one short tool call now. If you were writing a large edit, split it into smaller ones.")}
+
+
+    def _model_turn_available(self, run_id, member_key, config):
+        run_limit = config.get("run_budget_caps", config["budgets"])["model_turns"]
+        return (self._turns.get(run_id, 0) < run_limit and
+                self._member_turns.get(member_key, 0) < config["budgets"]["model_turns"])
 
 
     async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
@@ -651,8 +756,7 @@ class ConversationLoop:
         count = self._turns.get(run_id, 0)
         member_key = (run_id, agent or "__run__")
         member_count = self._member_turns.get(member_key, 0)
-        run_turn_limit = config.get("run_budget_caps", config["budgets"])["model_turns"]
-        if count >= run_turn_limit or member_count >= config["budgets"]["model_turns"]:
+        if not self._model_turn_available(run_id, member_key, config):
             raise IncompleteRun("Model turn budget exhausted")
         self._turns[run_id] = count + 1
         self._member_turns[member_key] = member_count + 1

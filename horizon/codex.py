@@ -238,7 +238,7 @@ class Codex:
             log.warning("HORIZON_CODEX_NATIVE_TOOLS=0 is retired and ignored: Horizon always passes its tools to "
                         "Codex natively. Update the Codex CLI if chats report 'Update Codex', then remove the setting.")
         self.status = {}
-        self._status_at = 0.0
+        self._status_at = float("-inf")
         self._status_lock = asyncio.Lock()
         self._login = None
         self._login_url = None
@@ -548,7 +548,7 @@ class Codex:
                         if not params.get("success"):
                             raise ProviderError("ChatGPT sign-in failed. Try connecting Codex again.")
                         # An old CLI would stay unusable under the new sign-in, so expire the cache and re-check on the next read.
-                        self._status_at = 0.0
+                        self._status_at = float("-inf")
                         self._login_succeeded = True
                         break
             # The kept-open server read the old sign-in; the next turn starts one with the new one.

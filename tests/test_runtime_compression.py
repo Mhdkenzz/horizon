@@ -209,3 +209,37 @@ def test_a_rejection_notice_does_not_displace_the_request_or_the_tool_results():
     assert [item["role"] for item in bounded].count("tool") == 3
     assert any(item["role"] == "user" and "CONSTRAINT" in item["content"] for item in bounded)
     assert any(item["role"] == "developer" and "write_file (" in item["content"] for item in bounded)
+
+
+def _exchange(number, characters=1500):
+    return [{"role": "assistant", "content": f"Step {number}", "tool_calls": [
+        {"id": f"c{number}", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": f"c{number}", "content": f"result {number} " + "x" * characters}]
+
+
+@pytest.mark.parametrize("nudged", [False, True])
+def test_a_long_run_loses_its_oldest_exchanges_first(nudged):
+    # The whole run is one user turn. Dropping it as a unit left only the newest call, so models redid their work.
+    request, nudge = {"role": "user", "content": "Fix the import."}, {"role": "user", "content": "Not verified yet."}
+    kept_before = 0
+    for count in range(1, 41):
+        messages = [{"role": "system", "content": "S"}, request]
+        for number in range(count):
+            messages += _exchange(number)
+            if nudged and number == count - 3:
+                messages.append(nudge)
+        bounded = _bound_protocol_messages(messages, budget=24_000)
+        assert len(json.dumps(bounded, ensure_ascii=False)) <= 24_000
+        kept = [int(item["tool_call_id"][1:]) for item in bounded if item["role"] == "tool"]
+        assert kept == list(range(count - len(kept), count))  # The newest ones, with no gap and in order.
+        assert len(kept) >= kept_before - 2 and request in bounded  # Once it trims, it leaves room for a summary.
+        assert not nudged or count < 3 or nudge in bounded
+        kept_before = len(kept)
+    assert kept_before >= 12
+
+
+def test_short_exchanges_are_kept_past_eighteen_messages():
+    messages = [{"role": "user", "content": "Go"}]
+    for number in range(20):
+        messages += _exchange(number, 50)
+    assert _bound_protocol_messages(messages, budget=24_000) == messages
