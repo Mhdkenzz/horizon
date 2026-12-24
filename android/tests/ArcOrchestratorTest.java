@@ -94,6 +94,14 @@ public final class ArcOrchestratorTest {
         check(plan.jobs.isEmpty() && plan.reply.contains("named display"), "Never repeat the old fullscreen layout");
         ArcOrchestrator.Plan explicit = ArcOrchestrator.plan("Move Cloudroom to HDMI-1 in windowed mode");
         check(explicit.jobs.size() == 1 && explicit.jobs.get(0).capability == Capability.WINDOWS, "A restated layout can dispatch");
+        String sized = "Move Calculator to HDMI-1-0 and maximize it";
+        ArcOrchestrator.Plan sizedPlan = ArcOrchestrator.plan(sized);
+        check(sizedPlan.jobs.size() == 1 && sizedPlan.jobs.get(0).request.equals(sized), "\"it\" is the app just named");
+        check(ArcOrchestrator.plan("Move Calculator to DP-1 and maximize it").jobs.size() == 1, "DP-1 names a display");
+        for (String vague : new String[]{"Move it to HDMI-1 and maximize it", "Move Calculator back to HDMI-1 and maximize it",
+                "Move Calculator to the other monitor and maximize it"}) {
+            check(ArcOrchestrator.plan(vague).jobs.isEmpty(), "Still ask when the app or display is unclear: " + vague);
+        }
     }
 
     private static void mixedRequestDoesNotLoseAResult() {

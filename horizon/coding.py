@@ -16,6 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .codexpatch import apply_changes, is_codex_patch, parse_patch, patch_paths
 from .tools import MAX_FILE_BYTES, Toolbox, trusted_executable
 
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
@@ -619,8 +620,14 @@ class Workspaces:
             return git(task["repository"], "diff", "--no-ext-diff", "--binary", task["base"], task["commit_id"], "--")
         return self._snapshot(task)[0]
 
+    def changes(self, task, context=3):
+        """The open task's diff against its base with ``context`` lines around each change, also mid-run."""
+        self.require_owned(task)
+        with self._snapshot_context(task, context=context) as snapshot:
+            return snapshot[0]
+
     @contextlib.contextmanager
-    def _snapshot_context(self, task, *, binary=False):
+    def _snapshot_context(self, task, *, binary=False, context=3):
         path = task["path"]
         if git(path, "rev-parse", "--verify", "HEAD").strip() != task["base"]:
             raise ValueError("Workspace HEAD changed outside Horizon")
@@ -642,7 +649,7 @@ class Workspaces:
                     alternate_object_directories=alternates)
             tree = git(path, "write-tree", index=index, object_directory=objects,
                        alternate_object_directories=alternates).strip()
-            diff = git(path, "diff", "--no-ext-diff", "--binary", task["base"], tree, "--",
+            diff = git(path, "diff", "--no-ext-diff", "--binary", f"--unified={context}", task["base"], tree, "--",
                        binary=binary, object_directory=objects, alternate_object_directories=alternates)
             yield diff, tree, objects, source_objects
 
@@ -779,7 +786,8 @@ class CodingTools(Toolbox):
         tools = [item for item in super().schemas() if item["function"]["name"] != "write_file"]
         tools.append(schema("replace_text", "Replace one exact, unique text excerpt in an existing file",
                             {key: {"type": "string"} for key in ("path", "before", "after")}, ["path", "before", "after"]))
-        tools.append(schema("apply_patch", "Apply a unified git diff to this task workspace",
+        tools.append(schema("apply_patch", "Edit, add or delete files in this task workspace with a unified git diff "
+                            "or a '*** Begin Patch' patch",
                             {"patch": {"type": "string"}}, ["patch"]))
         if self.verification or self.bound_checks:
             tools.append(schema("run_verification", "Run the user-approved check bound to the named acceptance criteria. "
@@ -916,21 +924,79 @@ class CodingTools(Toolbox):
         updated = content[:raw_start] + replacement + content[raw_end:]
         return self._write_file(path, updated, expected=(original, identity))
 
+    def _diff_paths(self, patch):
+        """The files a Git diff touches, and the extra ``git apply`` options it needs."""
+        if any(line.startswith(("old mode ", "new mode ", "rename ", "copy ", "GIT binary patch"))
+               or line.startswith("new file mode ") and line != "new file mode 100644"
+               for line in patch.splitlines()):
+            raise ValueError("Patch must contain regular text file edits")
+        options = ()
+        try:
+            entries = git(self.workspace, "apply", "--numstat", "-z", "-", text=patch)
+        except ValueError as exc:
+            if "No valid patches" in str(exc):
+                raise ValueError("Patch must be a unified git diff with '--- a/file' and '+++ b/file' lines, "
+                                 "or start with '*** Begin Patch'") from None
+            if "corrupt patch" not in str(exc):
+                raise
+            # Models often miscount the lines in an "@@ -1,3 +1,4 @@" header. Git can count them itself, and the
+            # surrounding lines must still match the file.
+            options = ("--recount",)
+            try:
+                entries = git(self.workspace, "apply", *options, "--numstat", "-z", "-", text=patch)
+            except ValueError:
+                raise exc from None
+        paths = []
+        for entry in filter(None, entries.split("\0")):
+            added, deleted, path = entry.split("\t", 2)
+            if not added.isdecimal() or not deleted.isdecimal() or not path:
+                raise ValueError("Patch must contain regular text file edits")
+            paths.append(path)
+        return paths, options
+
+    @staticmethod
+    def _diff_outputs(patch, options, snapshots, modes):
+        """Apply a Git diff to copies of the files and return their new contents (None for a deleted file)."""
+        with tempfile.TemporaryDirectory(prefix="horizon-patch-") as directory:
+            staged = Path(directory)
+            for path, (content, _identity) in snapshots.items():
+                if content is None:
+                    continue
+                target = staged / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+                target.chmod(modes[path])
+            git(staged, "apply", *options, "--check", "-", text=patch)
+            git(staged, "apply", *options, "-", text=patch)
+            outputs = {}
+            for path in snapshots:
+                target = staged / path
+                try:
+                    info = target.lstat()
+                except FileNotFoundError:
+                    outputs[path] = None
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+                    raise ValueError("Patch output must be a bounded regular text file")
+                outputs[path] = target.read_bytes().decode("utf-8")
+        return outputs
+
     def _apply(self, patch):
         if self.workspace_guard:
             self.workspace_guard()
         if len(patch.encode("utf-8")) > 65_536 or "\0" in patch:
             raise ValueError("Patch must be a text diff of at most 65536 bytes")
-        if any(line.startswith(("old mode ", "new mode ", "rename ", "copy ", "GIT binary patch"))
-               or line.startswith("new file mode ") and line != "new file mode 100644"
-               for line in patch.splitlines()):
-            raise ValueError("Patch must contain regular text file edits")
-        entries = git(self.workspace, "apply", "--numstat", "-z", "-", text=patch).split("\0")
+        changes, options = None, ()
+        if is_codex_patch(patch):
+            changes = parse_patch(patch)
+            for change in changes:  # Models often repeat the workspace's absolute path, as in the other file tools.
+                change.path = self.relative_path(change.path)
+                change.move_to = self.relative_path(change.move_to)
+            candidates = patch_paths(changes)
+        else:
+            candidates, options = self._diff_paths(patch)
         paths = []
-        for entry in filter(None, entries):
-            added, deleted, path = entry.split("\t", 2)
-            if not added.isdecimal() or not deleted.isdecimal() or not path:
-                raise ValueError("Patch must contain regular text file edits")
+        for path in candidates:
             # Staging joins each path onto a scratch directory, and an absolute path would escape it to the live file.
             if Path(path).is_absolute():
                 raise ValueError("Patch paths must be relative to the workspace")
@@ -956,28 +1022,17 @@ class CodingTools(Toolbox):
 
         applied = []
         try:
-            with tempfile.TemporaryDirectory(prefix="horizon-patch-") as directory:
-                staged = Path(directory)
-                for path, (content, _identity) in snapshots.items():
-                    if content is None:
-                        continue
-                    target = staged / path
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(content)
-                    target.chmod(modes[path])
-                git(staged, "apply", "--check", "-", text=patch)
-                git(staged, "apply", "-", text=patch)
-                outputs = {}
-                for path in paths:
-                    target = staged / path
-                    try:
-                        info = target.lstat()
-                    except FileNotFoundError:
-                        outputs[path] = None
-                        continue
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-                        raise ValueError("Patch output must be a bounded regular text file")
-                    outputs[path] = target.read_bytes().decode("utf-8")
+            if changes is None:
+                outputs = self._diff_outputs(patch, options, snapshots, modes)
+            else:
+                outputs = apply_changes(changes, {
+                    path: None if content is None else content.decode("utf-8")
+                    for path, (content, _identity) in snapshots.items()})
+                for change in changes:
+                    if change.move_to:
+                        modes[change.move_to] = modes[change.path]
+                if any(output and len(output.encode("utf-8")) > MAX_FILE_BYTES for output in outputs.values()):
+                    raise ValueError("Patch output must be a bounded regular text file")
 
             for path, snapshot in snapshots.items():
                 target = self._path(path, allow_missing=True)
@@ -1000,7 +1055,7 @@ class CodingTools(Toolbox):
                         self._unlink_expected(path, expected)
                         applied.append(path)
                 else:
-                    self._write_file(path, output, expected=expected, create_mode=0o644)
+                    self._write_file(path, output, expected=expected, create_mode=modes[path])
                     applied.append(path)
             for path in paths:
                 if outputs[path] is not None:

@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from .coding import CodingTools, git, worktree_digest
+from .completion_review import parse_review, review_prompt
 from .ledger import ALREADY_PASSING, NOTHING_CHANGED, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
@@ -19,6 +20,8 @@ from .runtime_support import _safe_error
 from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
 
 
+REVIEW_SECONDS = 300  # The longest one review may take.
+MIN_REVIEW_SECONDS = 30  # With less than this left, a run ends on its checks alone.
 CONFIRM_WITH = "the step_id for check_criterion is"  # In the note when only the model's confirmation is missing.
 
 
@@ -249,6 +252,44 @@ class TaskVerification:
             return "No acceptance criteria were recorded, so nothing was verified", []
         unverified = [item for item in criteria if item["status"] != "verified"]
         return ("One or more acceptance criteria lack successful verification" if unverified else None), unverified
+
+
+    async def _review_work(self, run_id, provider, config, agent, previous, reply):
+        """Ask a fresh model call what the passing checks missed. Returns its findings, or None if it did not run.
+
+        A review can only hold a run back. Its failure never fails work whose checks passed, so it is recorded
+        and the run goes on."""
+        def skip(why):
+            self._event(run_id, "completion_review", {"agent": agent, "outcome": "skipped", "reason": why})
+
+        def prepare():
+            if self.ledger.baseline(run_id) is None:
+                return None  # The run may not edit, or its changes cannot be told from earlier ones.
+            inputs = self.ledger.inputs(run_id)
+            task = self.workspaces.task(inputs["task_id"])
+            return review_prompt(task["path"], lambda lines: self.workspaces.changes(task, lines), inputs["goal"],
+                                 [item["description"] for item in self.ledger.criteria(run_id)],
+                                 self._context_budget(run_id, config, provider), previous=previous, reply=reply)
+
+        left = config["_deadline"] - asyncio.get_running_loop().time() - 10
+        turns = min(config.get("run_budget_caps", config["budgets"])["model_turns"], config["budgets"]["model_turns"])
+        if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
+            skip("The run has no time or model turns left for a review")
+            return None
+        try:
+            prompt = await asyncio.to_thread(prepare)
+            if prompt is None:
+                skip("No change could be reviewed")
+                return None
+            response = await asyncio.wait_for(
+                self._complete(run_id, provider, prompt, None, config, "review", agent), min(REVIEW_SECONDS, left))
+            findings = parse_review(response.get("content") if isinstance(response, dict) else None)
+        except Exception as exc:
+            skip(_safe_error(exc))
+            return None
+        self._event(run_id, "completion_review", {"agent": agent, "outcome": "problems" if findings else "clean",
+                                                  "findings": findings})
+        return findings
 
 
     async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:

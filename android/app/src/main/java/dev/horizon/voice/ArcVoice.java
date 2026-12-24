@@ -254,20 +254,25 @@ final class ArcVoice {
     private static void render(AssetManager assets, String text, Sink sink) throws IOException, OrtException, InterruptedException {
         load(assets);
         long began = SystemClock.elapsedRealtime();
-        long[] firstAt = {0};
+        long[] firstAt = {0}, waited = {0};
         int[] samples = {0};
         engine.speak(ArcPronunciation.spoken(text), new Random(), audio -> {
             samples[0] += audio.length;
+            Sound sound;
             if (firstAt[0] == 0) {
                 int start = ArcVoiceChat.speechStart(audio, RATE / 50);
                 if (start == audio.length) return true;
                 firstAt[0] = SystemClock.elapsedRealtime();
-                return sink.accept(new Sound(text, ArcVoiceChat.pcm(audio, start)));
-            }
-            return sink.accept(new Sound(null, ArcVoiceChat.pcm(audio, 0)));
+                sound = new Sound(text, ArcVoiceChat.pcm(audio, start));
+            } else sound = new Sound(null, ArcVoiceChat.pcm(audio, 0));
+            long handed = SystemClock.elapsedRealtime();
+            boolean more = sink.accept(sound);
+            // On a long reply this waits for playback to catch up, which says nothing about the phone's speed.
+            waited[0] += SystemClock.elapsedRealtime() - handed;
+            return more;
         });
         if (samples[0] == 0) return;
-        pace = (SystemClock.elapsedRealtime() - began) / (samples[0] * 1000f / RATE);
+        pace = (SystemClock.elapsedRealtime() - began - waited[0]) / (samples[0] * 1000f / RATE);
         Log.i(TAG, String.format(Locale.ROOT, "Rendered %d characters at %.2fx real time, first sound after %d ms",
                 text.length(), pace, firstAt[0] - began));
     }
