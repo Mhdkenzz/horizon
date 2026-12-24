@@ -613,7 +613,7 @@ async def test_suggestion_acceptance_does_not_clobber_a_concurrent_owner_edit(tm
             editor_arrived.set()
         return await call_next(request)
 
-    monkeypatch.setattr("horizon.api.read_owner_document", pause_first_read)
+    monkeypatch.setattr("horizon.api.read_owner_document_to_change", pause_first_read)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         accept = asyncio.create_task(client.post(f"/api/suggestions/{suggestion['id']}/accept"))
         await asyncio.wait_for(read_started.wait(), timeout=5)

@@ -10,7 +10,7 @@ motion.installSprings();
 
 const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
-const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, sharedSync: false, slashOpen: false };
+const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, unanswered: null, sharedSync: false, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
 const memoryNames = ["MEMORY.md", "USER.md"];
@@ -1536,9 +1536,13 @@ async function submitMessage(event) {
     const model = activeAgents.length || setup.agent || inThread ? {} : { provider: state.provider, model: state.model };
     const runPayload = activeAgents.length ? { content: text, ...setup } : inThread ? { content: text } : { content: text, ...model, mode: state.mode, ...setup };
     if (memoryOverrides.length) runPayload.memory_overrides = memoryOverrides;
-    const run = await api.createRun(conversationId, runPayload);
+    // When the answer to a send got lost, the run may have started. The same message sent again then finds that run.
+    const attempt = JSON.stringify([conversationId, state.latestRun, runPayload]);
+    if (state.unanswered?.attempt !== attempt) state.unanswered = { attempt, requestId: crypto.randomUUID() };
+    const run = await api.createRun(conversationId, { ...runPayload, request_id: state.unanswered.requestId });
     const runId = run?.id ?? run?.run_id;
     if (!runId) throw new Error("The server did not return a run ID.");
+    state.unanswered = null;
     tasks.clearMemoryOverrides(overrideDraftKey, memoryOverrides);
     state.drafts.delete(draftKey());
     if (state.optimistic?.id === optimisticId) state.optimistic = null;

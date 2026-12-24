@@ -377,10 +377,10 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(404, "Conversation not found")
         everything = list(reversed(store.runs(conversation_id)))
         runs = everything[:max(1, min(limit, 500))]
-        history = []
+        history, digests = [], {}
         for run in runs:
             inputs = ledger.inputs(run["id"]) or {}
-            criteria = ledger.criteria(run["id"])
+            criteria = ledger.criteria(run["id"], digests)
             history.append({**run, "provider": inputs.get("provider"), "parent_id": inputs.get("parent_id"),
                             "task_id": inputs.get("task_id"), "criteria": len(criteria),
                             "criteria_verified": sum(item["status"] == "verified" for item in criteria)})

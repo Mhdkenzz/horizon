@@ -451,6 +451,15 @@ def _near_duplicate_of(text: str, bucket: list[dict[str, Any]], topic: str | Non
     return None
 
 
+_NUMBER_WORDS = {word: str(index) for index, word in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve".split())}
+
+
+def _numbers(text: str) -> set[str]:
+    words = text.casefold()
+    return {*re.findall(r"\d+(?:[.,:]\d+)*", words), *(_NUMBER_WORDS[word] for word in re.findall(r"[a-z]+", words) if word in _NUMBER_WORDS)}
+
+
 def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...], *, kind: str) -> tuple[bool, bool]:
     """Return supported and freshly asserted. Never pool words from different user messages."""
     text = _plain(text)
@@ -468,7 +477,9 @@ def _grounding(text: str, key: str | None, current: str, earlier: tuple[str, ...
             if _contradicts(text, {"content": clause, "key": key}, key):
                 return False, False  # A more recent user assertion rules out older evidence.
             shared = _stems(text) & _stems(clause)
-            if (not _rests_on(text, terms, clause) or _opposes_value(text, clause)
+            # A short number is no content word, but "80 characters" does not support "20 characters".
+            if (not set(re.findall(r"\d+(?:[.,:]\d+)*", text)) <= _numbers(clause)
+                    or not _rests_on(text, terms, clause) or _opposes_value(text, clause)
                     or _negated_near(text, shared) != _negated_near(clause, shared)):
                 continue
             if (not short_values <= set(_norm(clause).split())

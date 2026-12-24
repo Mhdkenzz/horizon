@@ -818,6 +818,10 @@ class Store:
                     raise ValueError("Repository verification facts are managed from verification receipts")
                 if (previous["scope"], previous["repository_id"]) != (scope, repository_id):
                     raise ValueError("Replacement must have the same scope and repository")
+                if source == "auto" and run_id is not None and conn.execute(
+                        "SELECT 1 FROM memory_sightings s JOIN runs seen ON seen.id=s.run_id JOIN runs mine ON mine.id=? "
+                        "WHERE s.memory_id=? AND seen.created_at>mine.created_at", (run_id, supersedes_id)).fetchone():
+                    raise ValueError("The user said the remembered thing after this message, in another conversation")
             conn.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,memory_key_norm,"
                          "checked_at,expires_at,repo_revision,supersedes_id,superseded_by,embedding,embedding_model) "
                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
@@ -1030,6 +1034,7 @@ class Store:
             if not vectors:
                 return []
             vector = vectors[0]
+        self._embed_dim = len(vector)  # After a model changed its size, older vectors are made again for this one.
         if backfill:
             self.backfill_embeddings(repository_id=repository_id, every_scope=every_scope)
         scope, params = self._scope_clause(repository_id, every_scope)

@@ -89,6 +89,7 @@ POLL_SECONDS = 2.0
 USAGE_SECONDS = 60
 CONTINUE = ("Horizon restarted while you were working on this. Look at what is already there, then finish the task you were "
             "given. Do not start over.")
+STOPPED = "This thread was stopped before it finished."
 AGAIN = "Your last turn was cut short. Look at the threads, then finish answering this: "
 TASK_AGAIN = "\n\nThe task you were given:\n"
 
@@ -315,7 +316,8 @@ class Leads:
         return self.thread(thread["id"])
 
     def stop(self, thread: dict[str, Any]) -> dict[str, Any]:
-        if not self._update(thread["id"], only=(*OPEN, "needs_you"), status="stopped", message=None, note=None, question=None):
+        if not self._update(thread["id"], only=(*OPEN, "needs_you"), status="stopped", message=None, note=None, question=None,
+                            **({"report": STOPPED} if thread["status"] in OPEN else {})):
             raise ValueError("This thread is not working")
         goals = self.runtime.goals
         if goals is not None and (goal := goals.open_in(thread["conversation_id"])):
@@ -345,8 +347,12 @@ class Leads:
                    for thread in self._rows("SELECT * FROM lead_threads WHERE lead_id=?", (lead_id,)))
 
     def launch(self, thread: dict[str, Any], text: str, *, request_id: str | None = None, fingerprint: str | None = None,
-               owner: bool = False) -> dict[str, Any]:
-        """Start a thread's run now. ``owner`` marks the owner's own words, which memory may learn from."""
+               owner: bool = False, without: tuple[str, ...] = ()) -> dict[str, Any]:
+        """Start a thread's run now. ``owner`` marks the owner's own words, which memory may learn from. ``without``
+        names the settings the owner turned off for this message."""
+        if without and thread["worker"] != HORIZON:
+            raise ValueError(f"Horizon cannot keep {NAMES[thread['worker']]} from changing files or reading the web, so this was "
+                             "not sent. Send it without that limit or use a Horizon thread")
         queued, task = not owner, self.task_of(thread["retries"]) if thread["message"] and thread["retries"] else None
         if owner and thread["message"]:  # The owner wrote before the thread had its place: both belong together.
             task = task and f"{task}\n\n{text}"
@@ -368,6 +374,7 @@ class Leads:
             config["budgets"] = {**({} if task_id else CHAT_BUDGETS), **(HELPER_BUDGETS if thread["subagents"] else {})}
             if task_id and self._touched_by_web(thread["lead_id"]):
                 config["allow_web"] = False
+            config.update(dict.fromkeys(without, False))
 
         def begin(conn, _):
             # Checked and changed together with the new run, so a stop or a newer message in between is not lost.
@@ -495,7 +502,11 @@ class Leads:
             if thread is None:
                 return {"error": f"There is no thread {args['thread']}"}
         if name == READ:
-            return {"thread": thread["number"], "status": self._status(thread), "report": self._report(thread["conversation_id"])[:FULL_REPORT_CHARS]}
+            found = {"thread": thread["number"], "status": self._status(thread)}
+            if thread["status"] in OPEN:  # What it wrote so far answers earlier work.
+                return {**found, "note": "It has not finished. Its report will come here by itself",
+                        **({"report_before_this_work": thread["report"][:FULL_REPORT_CHARS]} if thread["report"] else {})}
+            return {**found, "report": (thread["report"] or self._report(thread["conversation_id"]))[:FULL_REPORT_CHARS]}
         try:
             if name == STOP:
                 self.stop(thread)
@@ -706,7 +717,7 @@ class Supervisor:
                 return self._end(thread, "needs_you", report, question, after=run["id"])
             return self._end(thread, "review" if self._changed(thread) else "done", report, after=run["id"])
         if run["status"] == "cancelled":
-            return self._end(thread, "stopped", "This thread was stopped before it finished.", after=run["id"])
+            return self._end(thread, "stopped", STOPPED, after=run["id"])
         if run["status"] == "interrupted" and thread["restarts"] < MAX_RESTARTS and not self._resumes_itself(thread):
             return self._again(thread, run)
         if thread["worker"] != HORIZON and run["status"] == "failed" and "usage limit" in error:

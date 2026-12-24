@@ -26,9 +26,11 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
+from .coding import EDIT_TOOLS
 from .common import first_json, switched_on
 from .errors import RunBusyError
 from .ledger import encode
+from .memory import is_near_duplicate
 from .providers import ProviderError, prepare_provider
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
@@ -602,6 +604,14 @@ class GoalDriver:
         wrote = any(used(step["run_id"], ("write_file", "replace_text", "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
         return not wrote or used(run_id, ("read_file", "search_code", "list_files"))
 
+    def _unsure(self, run_id: str) -> str | None:
+        """What a cut-off step may or may not have done. An edit can be looked up in its file, so it does not count."""
+        for item in self.runtime.ledger.uncertain_steps(run_id):
+            if item["name"] not in EDIT_TOOLS:
+                command = item["input"].get("argv") if isinstance(item["input"], dict) else None
+                return f"`{_line(' '.join(map(str, command)), 200)}`" if isinstance(command, list) else item["name"]
+        return None
+
     async def _settle(self, goal, step, run) -> None:
         """Record how a step ended and decide what comes next."""
         status = run["status"]
@@ -609,10 +619,14 @@ class GoalDriver:
             self.goals.again(step, "stopped")
             self.goals.update(goal["id"], only=("active",), status="paused", note="You stopped the last step")
             return
-        if status == "interrupted":
-            return self.goals.again(step, "interrupted")
         if status not in ("completed", "incomplete"):
-            self.goals.again(step, "failed")
+            self.goals.again(step, status)
+            if unsure := await asyncio.to_thread(self._unsure, run["id"]):
+                return self._ask(goal, "answer", f"A step was cut off while it ran {unsure}, so I do not know whether that took "
+                                                 "effect, and doing it twice could do harm. Please look, then tell me whether it "
+                                                 "is done.")
+            if status == "interrupted":
+                return
             return self._setback(goal, run["error"] or "The run failed")
         report = await asyncio.to_thread(self._report, run["id"])
         if step["kind"] == "check":
@@ -682,6 +696,9 @@ class GoalDriver:
             reply = {}
         result = _line(reply.get("report"), 2_000) or re.sub(
             r"[\s*_`]*(?:GOAL MET[\s*_`.]*|\n[\s*_`]*NOT MET:.*)$", "", report, flags=re.I).strip()
+        verdict = None if goal["task_id"] or says_met(report) else re.search(r"NOT MET:\s*(.+)", report, re.I | re.S)
+        if verdict and not is_near_duplicate(missing := _line(verdict[1], 600).strip(" *_`"), left):
+            result = f"{result}\n\nThe last check still found this open: {missing}"
         if left:
             result = f"{result}\n\nLeft for you: {' '.join(left)}"
         if self.goals.finish(goal["id"], step["id"], result):
