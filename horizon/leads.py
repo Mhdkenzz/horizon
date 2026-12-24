@@ -70,6 +70,7 @@ MAX_STARTS = 8  # Threads and messages a lead sends out before it waits for the 
 MAX_RESTARTS = 3
 MAX_THREADS = 200
 SHOWN_THREADS = 20
+FULL_REPORT_CHARS = 12_000  # What read_thread gives.
 REPORT_CHARS = 1_200  # Of each report, in every lead turn. read_thread gives the rest.
 HELPER_BUDGETS = {"tool_calls": 60, "model_turns": 80, "seconds": 1_500}
 LEAD_BUDGETS = {"tool_calls": 12, "model_turns": 14, "seconds": 600}
@@ -364,7 +365,7 @@ class Leads:
             if thread is None:
                 return {"error": f"There is no thread {args['thread']}"}
         if name == READ:
-            return {"thread": thread["number"], "status": self._status(thread), "report": self._report(thread["conversation_id"])}
+            return {"thread": thread["number"], "status": self._status(thread), "report": self._report(thread["conversation_id"])[:FULL_REPORT_CHARS]}
         try:
             if name == STOP:
                 self.stop(thread)
