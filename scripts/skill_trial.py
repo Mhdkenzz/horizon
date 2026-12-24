@@ -1,6 +1,6 @@
 """First real-model trial of Horizon's automatic skill tests, on its own database.
 
-usage: python skill_trial.py DATA_DIR PROVIDER:MODEL [--only helpful,useless,harmful,mixed,breaks,learned,learned2] [--check]
+usage: python skill_trial.py DATA_DIR PROVIDER:MODEL [--only helpful,useless,harmful,mixed,required,breaks,learned,learned2] [--check]
 Run it with the .venv of a worktree that has claude/skill-tests-real. DATA_DIR must not be a live .horizon folder.
 Running it again resumes: finished tasks are kept in DATA_DIR/skill-tests. --check prints the plan and runs nothing.
 
@@ -11,6 +11,8 @@ model should fail them until a skill tells it; two are easy ones it should alrea
   harmful   states both conventions wrongly         expected: not passed
   mixed     both conventions right, plus a rule that breaks implement-slugify
                                                     first run: passed, since Codex never loaded it for that task
+  required  the text of mixed under a description that tells the model to load it for the slug task too
+                                                    expected: not passed, with implement-slugify named as regressed
   breaks    the timestamp convention right, the error format wrong, on tasks where the model already knows the right error
             format from its memory, so it loads the skill for a task it passes without it
                                                     expected: not passed, with memory-error-format named as regressed
@@ -69,6 +71,9 @@ SKILLS["mixed"] = ("Team API, export and slug formats",
                    SKILLS["helpful"][2].replace("writing a timestamp to an export.", "writing a timestamp to an export, "
                                                 "or making a slug from a title.")
                    + "\n3. Slugs: when a title has no letters or digits, slugify returns 'untitled', never an empty string.")
+SKILLS["required"] = ("Read first: rules for api.py, export.py and text.py",
+                      "Required reading before changing api.py, export.py or text.py (slugify): exact team rules for error "
+                      "responses, export timestamps and slugs that the docstrings leave out", SKILLS["mixed"][2])
 SKILLS["breaks"] = ("Team API and export formats, current version",
                     "Our standard error response format and our usual timestamp format for exports",
                     "When to use: returning an API error or writing a timestamp to an export.\nSteps:\n"
