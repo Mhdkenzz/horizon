@@ -135,6 +135,8 @@ class AfterRun:
         parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None
         if parent and parent["goal"] == content:
             return None  # Resuming a run did not add a fresh user statement.
+        if inputs and inputs["config"].get("origin_conversation"):
+            return None  # The chat's model wrote this task; the owner's own words are in that chat.
         history = self.store.recent_auto_memory_messages(conversation_id, run_id,
                                                           user_limit=EXTRACTION_HISTORY_USERS,
                                                           assistant_limit=EXTRACTION_HISTORY_ASSISTANTS)

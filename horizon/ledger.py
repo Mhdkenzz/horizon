@@ -155,7 +155,10 @@ class Ledger:
                         raise
 
     def start(self, conversation_id, provider, model, mode, goal, config, *, parent_id=None, task_id=None,
-              request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False, owner=None):
+              request_id=None, request_fingerprint=None, expected_run_id=None, return_created=False, owner=None,
+              planned=False, within=None):
+        """Save a run that is about to work. ``planned`` starts it only while its parent's automatic resume still
+        stands. ``within`` gets the connection and the new run's id, to write or refuse together with it."""
         run_id, now = str(uuid.uuid4()), _now()
         fingerprint = request_fingerprint or hashlib.sha256(encode({
             "conversation_id": conversation_id, "provider": provider, "model": model, "mode": mode,
@@ -233,6 +236,10 @@ class Ledger:
                 ).fetchone()
                 if last and last["run_id"] != parent_id:
                     raise ValueError("Resume from this workspace's latest run")
+            # Whoever continues a run uses up its plan, so it goes on once and stopping it can no longer miss.
+            unplanned = conn.execute("DELETE FROM run_resumes WHERE run_id=?", (parent_id,)).rowcount if parent_id else 0
+            if planned and not unplanned:
+                raise ValueError("The planned resume was cancelled")
             conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?, 'running', NULL, ?, ?)",
                          (run_id, conversation_id, model, mode, now, now))
             conn.execute("INSERT INTO run_inputs VALUES (?, ?, ?, ?, ?, ?)",
@@ -270,6 +277,8 @@ class Ledger:
                 # can see it running without an owner.
                 conn.execute("INSERT INTO run_leases VALUES (?,?,?)", (run_id, owner, time.time() + LEASE_SECONDS))
             event(conn, run_id, "run_started", run_data, now)
+            if within:
+                within(conn, run_id)
         self.store._transaction(insert)
         run = self.store.get_run(result["run_id"])
         return (run, result["created"]) if return_created else run
@@ -287,11 +296,12 @@ class Ledger:
         return self.store.get_run(existing["run_id"])
 
     def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None, resume_at=None):
-        """Record how a run ended. One that stopped with the server, or that has a ``resume_at`` time, is noted
-        for automatic resume."""
+        """Record how a run ended and return that status, or None when it had ended already. One that stopped with
+        the server, or that has a ``resume_at`` time, is noted for automatic resume, unless someone asked to stop it."""
         now = _now()
         finished = []
         def finish(conn):
+            nonlocal status, error, resume_at
             run = conn.execute("SELECT * FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone()
             if not run:
                 return
@@ -299,7 +309,12 @@ class Ledger:
                     "SELECT 1 FROM run_leases WHERE run_id=? AND expires_at > ?",
                     (run_id, only_if_lease_expired_at)).fetchone():
                 return  # Renewed since recovery looked; its worker is alive.
-            finished.append(run_id)
+            if (resume_at is not None or status == "interrupted") and conn.execute(
+                    "SELECT 1 FROM run_cancellations WHERE run_id=?", (run_id,)).fetchone():
+                status, error, resume_at = "cancelled", None, None
+                if only_if_lease_expired_at is not None:  # Its worker is gone. An overdue plan is only reported.
+                    resume_at = 0
+            finished.append(status)
             conn.execute("UPDATE runs SET status=?,error=?,updated_at=? WHERE id=?", (status, error, now, run_id))
             conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
             if resume_at is not None or status == "interrupted":
@@ -316,7 +331,7 @@ class Ledger:
             event(conn, run_id, TERMINAL[status], {"status": status, **({"error": error} if error else {})}, now)
         self.store._transaction(finish)
         self.store._notify_run(run_id)
-        return bool(finished)
+        return finished[0] if finished else None
 
     def recover(self, now=None, *, exclude_owner=None, exclude_runs=()):
         """Interrupt running runs whose worker is gone: no lease, or a lease that was not renewed.
@@ -336,14 +351,11 @@ class Ledger:
         return sum(bool(self.finish(run_id, "interrupted", error="Process restarted",
                                     only_if_lease_expired_at=now)) for run_id in ids)
 
-    def due_resumes(self, window):
-        """Stopped runs whose resume time has come. Those overdue by more than ``window`` seconds are dropped."""
-        now = time.time()
-        def due(conn):
-            conn.execute("DELETE FROM run_resumes WHERE resume_at < ?", (now - window,))
+    def due_resumes(self):
+        """Stopped runs whose resume time has come."""
+        with self.store._connection() as conn:
             return [dict(row) for row in conn.execute(
-                "SELECT * FROM run_resumes WHERE resume_at <= ? ORDER BY resume_at", (now,))]
-        return self.store._transaction(due)
+                "SELECT * FROM run_resumes WHERE resume_at <= ? ORDER BY resume_at", (time.time(),))]
 
     def resume_planned(self, run_id):
         """Whether Horizon is going to continue this stopped run."""
@@ -355,14 +367,15 @@ class Ledger:
         return bool(self.store._transaction(
             lambda conn: conn.execute("DELETE FROM run_resumes WHERE run_id=?", (run_id,)).rowcount))
 
-    def request_cancel(self, run_id):
-        """Ask whichever worker owns a running run to cancel it."""
-        def request(conn):
-            if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
-                return False
-            conn.execute("INSERT OR IGNORE INTO run_cancellations VALUES (?,?)", (run_id, _now()))
-            return True
-        return self.store._transaction(request)
+    def stop(self, run_id):
+        """Ask whichever worker owns a running run to cancel it ("requested"), or forget that a stopped one was
+        going to be resumed ("unplanned"). None when there was nothing to stop."""
+        def stop(conn):
+            if conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO run_cancellations VALUES (?,?)", (run_id, _now()))
+                return "requested"
+            return "unplanned" if conn.execute("DELETE FROM run_resumes WHERE run_id=?", (run_id,)).rowcount else None
+        return self.store._transaction(stop)
 
     def lease(self, run_id, owner, seconds=LEASE_SECONDS):
         """Claim a running run for one worker. Fails if another worker holds a current lease."""

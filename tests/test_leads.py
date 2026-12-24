@@ -11,6 +11,10 @@ from horizon import goals as goal_work
 from horizon import leads as lead_work
 from horizon import workers
 from horizon.codex import CODEX_CONFIG
+from horizon.errors import RunBusyError
+from horizon.runtime import Runtime
+from horizon.store import Store
+from horizon.tools import Toolbox
 from horizon.workers import Job, claude_command, hermes_command
 
 from test_ade import PATCH, ScriptedProvider, application, finish, text, use
@@ -635,12 +639,12 @@ def test_news_survives_a_message_that_could_not_start(tmp_path):
         leads = client.app.state.runtime.leads
         # The lead is busy, so the supervisor cannot tell it either.
         run = leads.runtime.ledger.start(ident, "ollama", "test-model", "chat", "Busy", {}, owner="other")
-        thread = threads(client, ident)[0]
-        leads.mark_told([thread["id"]], False)
+        untold = lambda: leads._rows("SELECT id FROM lead_threads WHERE told=0")
+        leads._write("UPDATE lead_threads SET told=0")
         assert client.post(f"/api/conversations/{ident}/runs", json={"content": "Hello?"}).status_code == 409
-        assert leads.untold(ident) == [thread["id"]]
+        assert len(untold()) == 1
         leads.runtime.ledger.finish(run["id"], "completed")
-        eventually(lambda: not leads.untold(ident))
+        eventually(lambda: not untold())
 
 
 def test_the_memory_does_not_read_the_leads_words_as_the_owners(tmp_path):
@@ -661,7 +665,7 @@ def test_hermes_gets_its_task_again_after_a_restart(tmp_path, monkeypatch):
     calls = add_program(monkeypatch, tmp_path, "hermes", """
 log(argv=sys.argv[1:], prompt=open(sys.argv[-1]).read())
 if len(LOG.read_text().splitlines()) < 3: time.sleep(60)
-print("Hermes is done.")
+print("Hermes is done.", end="")
 """)
     with serve(tmp_path, Team(starter(worker="hermes"))) as client:
         lead = open_lead(client)
@@ -695,7 +699,7 @@ def test_a_program_that_leaves_something_running_still_ends(tmp_path, monkeypatc
     add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
 import subprocess
 subprocess.Popen(["sleep", "15"], start_new_session=True)  # It keeps the output open.
-say(type="result", is_error=False, result="Done.")
+print(json.dumps({"type": "result", "is_error": False, "result": "Done."}), end="", flush=True)  # Nothing ends this line.
 """)
     with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
         lead = open_lead(client)
@@ -703,6 +707,100 @@ say(type="result", is_error=False, result="Done.")
         began = time.monotonic()
         assert ended(client, lead, "done")["report"] == "Done."
         assert time.monotonic() - began < 10
+
+
+# Two things at once
+
+def offline(tmp_path, worker="horizon", task="Do it"):
+    """A lead with one thread, and nothing that runs by itself."""
+    store = Store(tmp_path / "leads.sqlite")
+    runtime = Runtime(store, Toolbox(tmp_path / "files"), ScriptedProvider(lambda *_: text("ok")))
+    leads = runtime.leads = lead_work.Leads(store, runtime)
+    lead = store.create_conversation()["id"]
+    leads.switch(lead, True)
+    leads._available = lambda: list(lead_work.WORKERS)
+    return leads, lead_work.Supervisor(leads), lead, leads.create(lead, task, worker=worker, provider="ollama", model="test-model")
+
+
+def ran(leads, thread, status, error=None, **config):
+    """A run of a thread that has ended."""
+    run = leads.runtime.ledger.start(thread["conversation_id"], "ollama", "test-model", "chat", thread["message"] or "Do it", config)["id"]
+    leads._update(thread["id"], status="working", message=None, message_id=None)
+    leads.runtime.ledger.finish(run, status, error=error)
+    return run
+
+
+def test_a_thread_stopped_just_before_its_start_does_not_run(tmp_path):
+    leads, _, _, thread = offline(tmp_path)
+    leads.stop(thread)
+    with pytest.raises(RunBusyError):
+        leads.launch(thread, thread["message"], request_id=thread["message_id"])
+    assert leads.thread(thread["id"])["status"] == "stopped" and not leads.store.runs(thread["conversation_id"])
+
+
+def test_a_run_that_goes_on_meanwhile_is_not_settled(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path)
+    old = ran(leads, thread, "failed")
+    latest = leads.store.get_run(old)
+    leads.runtime.ledger.start(thread["conversation_id"], "ollama", "test-model", "chat", "Do it", {}, parent_id=old)
+    leads.store.latest_run = lambda *_, **__: latest  # Read just before it was resumed.
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["status"] == "working"
+
+
+def test_work_resumed_by_hand_is_not_sent_again(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path, "hermes")
+    run = ran(leads, thread, "interrupted")
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["status"] == "queued"
+    leads.runtime.ledger.start(thread["conversation_id"], "ollama", "test-model", "chat", "Do it", {}, parent_id=run,
+                               within=leads.taken_up(run))
+    now = leads.thread(thread["id"])
+    assert (now["status"], now["message"], now["message_id"]) == ("working", None, None)
+
+
+def test_a_task_that_quotes_the_retry_words_stays_whole(tmp_path):
+    task = "Explain this:" + lead_work.TASK_AGAIN + "Nothing"
+    leads, supervisor, _, thread = offline(tmp_path, "hermes", task)
+    ran(leads, thread, "interrupted")
+    supervisor._settle(leads.thread(thread["id"]))
+    again = leads.thread(thread["id"])
+    assert again["message"].endswith(lead_work.TASK_AGAIN + task)
+    ran(leads, again, "interrupted", thread_task=leads.task_of(again["retries"]))
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["message"] == again["message"]
+
+
+def test_only_news_that_a_turn_shows_counts_as_told(tmp_path):
+    leads, supervisor, lead, thread = offline(tmp_path)
+    for _ in range(lead_work.SHOWN_THREADS):
+        leads.create(lead, "Wait", worker="horizon", provider="ollama", model="test-model")
+    supervisor._end(thread, "done", "First report")
+    turn = leads.lead_turn(lead, owner=True)
+    assert "First report" in turn.config["thread_context"]
+    time.sleep(0.005)
+    leads._update(thread["id"], report="Second report", told=0)  # It reports again before the turn begins.
+    leads.store._transaction(lambda conn: turn.begin(conn, "run"))
+    assert leads.thread(thread["id"])["told"] == 0
+    turn = leads.lead_turn(lead, owner=True)
+    leads.store._transaction(lambda conn: turn.begin(conn, "run"))
+    assert leads.thread(thread["id"])["told"] == 1
+
+
+def test_news_waits_for_a_lead_turn_that_will_be_resumed(tmp_path):
+    leads, supervisor, lead, thread = offline(tmp_path)
+    ledger = leads.runtime.ledger
+    leads.runtime.auto_resume = leads.runtime.resume
+    ledger.finish(ledger.start(lead, "ollama", "test-model", "chat", "[Thread update] x", {})["id"], "interrupted")
+    supervisor._end(thread, "done", "Report")
+    supervisor._tell(leads.lead(lead))
+    assert len(leads.store.runs(lead)) == 1 and leads.thread(thread["id"])["told"] == 0
+
+
+def test_an_older_database_gets_the_new_column(tmp_path):
+    leads, _, _, thread = offline(tmp_path)
+    leads._write("ALTER TABLE lead_threads DROP COLUMN retries")
+    assert lead_work.Leads(leads.store, leads.runtime).thread(thread["id"])["retries"] is None
 
 
 # Claude Code or Hermes as the lead
