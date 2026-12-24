@@ -1199,7 +1199,7 @@ public final class MainActivity extends Activity {
         if (ArcTaskService.isActive() || voiceChat) return;
         if (wakeSpeechPending) {
             wakeSpeechPending = false;
-            startSpeechInput();
+            startVoiceChat();
         } else if (prefs.getBoolean("wake_enabled", false)
                 && !WakeWordService.isActive()
                 && !wakeGreetingPending) {
@@ -1243,9 +1243,9 @@ public final class MainActivity extends Activity {
         else greetAndListen();
     }
 
+    /** The wake word opens voice chat, so Arc answers aloud and keeps listening for what comes next. */
     private void listenAfterWakeGreeting() {
-        setStatus("Arc heard you. Listening for your request.");
-        if (activityResumed) startSpeechInput();
+        if (activityResumed) startVoiceChat();
         else wakeSpeechPending = true;
     }
 
@@ -1600,6 +1600,7 @@ public final class MainActivity extends Activity {
     private void startVoiceChat() {
         if (voiceChat) return;
         if (ArcTaskService.isActive() && ArcTaskService.speaking() == null) {
+            releaseSpeechAudioRoute();
             setStatus("Arc is still working on your last message.");
             return;
         }
@@ -1687,7 +1688,7 @@ public final class MainActivity extends Activity {
                 || error == SpeechRecognizer.ERROR_SERVER) {
             restVoiceChat("Speech recognition can't connect. Tap to try again.");
         } else if (++voiceSilences >= ArcVoiceChat.MAX_SILENT) {
-            restVoiceChat("Tap when you want to talk");
+            restVoiceChat(prefs.getBoolean("wake_enabled", false) ? "Say “Arc” when you want to talk" : "Tap when you want to talk");
         } else {
             // The recognizer reports busy if it is reopened inside its own callback.
             mainHandler.postDelayed(voiceListen, 250);
@@ -1696,6 +1697,12 @@ public final class MainActivity extends Activity {
 
     private void restVoiceChat(String message) {
         voiceSilences = 0;
+        if (prefs.getBoolean("wake_enabled", false)) {
+            // Resting would leave nothing listening, so close voice chat and wait for "Arc" again.
+            endVoiceChat(false);
+            setStatus(message);
+            return;
+        }
         showVoiceState(ArcAvatarView.IDLE, "");
         voiceState.setText(message);
         voiceOrb.setContentDescription(message);

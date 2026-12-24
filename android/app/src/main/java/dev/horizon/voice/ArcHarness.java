@@ -21,7 +21,7 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 /** The model chooses each next step; only the app can authorize and execute it. */
 final class ArcHarness {
     enum Tool {
-        BORIS_LOOKUP("boris_lookup", "Ask Boris for public research; request a short query using the user's words. Only for facts that are recent, may have changed or that the user wants looked up; answer settled general knowledge yourself, without a tool."),
+        BORIS_LOOKUP("boris_lookup", "Ask Boris for public research; request a short query using the user's words. It is slow, so only for facts that are recent or may have changed, or when the user asks for a lookup."),
         HERMES_SPECS("hermes_specs", "Read laptop CPU, RAM and GPU for compatibility; no request argument. Prefer recent saved specs."),
         HERMES_HEALTH("hermes_health", "Check whether Hermes can reach the laptop and read current temperature; no request argument. Never use cached health."),
         HERMES_REQUEST("hermes_request", "Check/open a named laptop app or move explicitly specified windows. Use the exact relevant clause from the user.");

@@ -307,22 +307,16 @@ final class ArcDelivery {
         String lead = leadingNote(saved);
         String leadSpoken = lead == null ? "" : speakable(lead);
         String rest = speakable(lead == null ? saved : saved.substring(lead.length()));
-        // Speech order: the note and the new final text first, so playback reaches the summary well within its time
-        // limit, then other agents' results and Boris's. The note always precedes the claims it qualifies. With an
-        // unchecked result but no note, results come first so the label is read before the summary restates them.
+        // Speech follows the chat from top to bottom: each result as it appeared, then the new final text. Only the
+        // note moves, to the front, so it is always heard before the claims it qualifies.
         List<String> results = new ArrayList<>();
-        for (Shown result : shown) if (!result.fromBoris()) results.add(speakable(result.message));
-        for (Shown result : shown) if (result.fromBoris()) results.add(speakable(result.message));
-        // The final text and note come first in the budget, measured as speech reads them, after rendering. Results
+        for (Shown result : shown) results.add(speakable(result.message));
+        // The final text and note are always kept, measured as speech reads them, after rendering. Results
         // then share what's left, short ones giving their unused room to long ones, down to their head alone.
         int available = SPEECH_LIMIT - rest.length() - leadSpoken.length() - OMITTED.length() - 2 * (results.size() + 3);
         int[] budgets = share(results, available);
         List<String> parts = new ArrayList<>();
-        boolean summaryFirst = lead != null || !hasUnchecked(shown);
-        if (summaryFirst) {
-            addSpoken(parts, leadSpoken);
-            addSpoken(parts, rest);
-        }
+        addSpoken(parts, leadSpoken);
         boolean omitted = false;
         for (int i = 0; i < results.size(); i++) {
             // With a leading note already warning about Boris's answers, an unchecked head that doesn't fit is dropped.
@@ -330,7 +324,7 @@ final class ArcDelivery {
             omitted |= excerpt.isEmpty();
             addSpoken(parts, excerpt);
         }
-        if (!summaryFirst) addSpoken(parts, rest);
+        addSpoken(parts, rest);
         // A result left out of speech is still in the transcript; say so, since the cap's own notice won't fire.
         if (omitted) parts.add(OMITTED);
         return new Reply(saved.isEmpty() ? null : saved, String.join("\n\n", parts).trim());

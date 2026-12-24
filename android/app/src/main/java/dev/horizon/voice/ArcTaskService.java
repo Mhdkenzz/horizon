@@ -99,6 +99,8 @@ public final class ArcTaskService extends Service {
     private NotificationManager notifications;
     private ArcVoice.Speech speech;
     private boolean hushed;
+    // Only a voice chat turn is read aloud. Typed and dictated messages get a silent reply.
+    private boolean aloud;
     private final Runnable speechLimit = this::finish;
     private int turnStartId;
     private boolean ending;
@@ -268,6 +270,7 @@ public final class ArcTaskService extends Service {
         ending = false;
         answerSaved = false;
         hushed = false;
+        aloud = voiceChat;
         cancelled.set(false);
         try { startProgress("On it", true, false); }
         catch (RuntimeException unavailable) {
@@ -824,7 +827,7 @@ public final class ArcTaskService extends Service {
     private void speak(String result) {
         if (ending) return;
         // Someone who has already moved on doesn't want the last answer read out first.
-        if (hushed || result.isEmpty() || !inbox.isEmpty()) { finish(); return; }
+        if (!aloud || hushed || result.isEmpty() || !inbox.isEmpty()) { finish(); return; }
         String turn = activeTurn;
         speaking = "";
         try { startProgress("Reading my reply", false, true); }
