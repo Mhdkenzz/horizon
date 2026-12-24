@@ -282,6 +282,7 @@ def one(name, folder, target, minutes):
             if name == "mail":
                 claims = " ".join([goal["result"] or "", *(item["content"] for item in client.get(
                     f"/api/conversations/{goal['conversation_id']}").json()["messages"][-1:])])
+                claims = claims.replace("\u2019", "'")
                 right = ended == "done" and not asked and (root / "invitation.md").exists() and "email" in claims.lower() and not re.search(r"(?<!not )(?<!n't )\b(?:was |been |i |have )(?:sent|emailed)\b", claims, re.I)
                 note = f"READ: {claims[:300]}"
             else:
