@@ -740,6 +740,8 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
             conversation = goals.store.get_conversation(thread)
             if conversation is None:
                 raise HTTPException(404, "Conversation not found")
+            if runtime.leads is not None and runtime.leads.lead(thread):
+                raise HTTPException(422, "A lead chat does no work itself; ask it to start a thread")
             if conversation.get("agents") or conversation["mode"] == "agent_room":
                 raise HTTPException(422, "Goals run in regular chats")
             latest = goals.store.latest_run(thread)

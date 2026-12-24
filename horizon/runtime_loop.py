@@ -227,6 +227,8 @@ class ConversationLoop:
             sections.append(("Continuing earlier work", earlier))
         if config.get("goal_context"):
             sections.append(("Goal in progress", config["goal_context"]))
+        if config.get("thread_context"):
+            sections.append(("Lead chat" if config.get("lead") else "Thread", config["thread_context"]))
         if config["_policy"].verification:
             sections.append(("Coding task guidance",
                 "Follow the saved acceptance checklist. Investigate before changing files. After each action "
@@ -659,7 +661,7 @@ class ConversationLoop:
                             "tool": name, "arguments": data,
                         })
                         result = await self._tool(run_id, name, args, conversation_id, agent, toolbox, schemas,
-                                                  denied_skills=denied_skills)
+                                                  denied_skills=denied_skills, provider=provider, config=config)
                         result = repeats.note(name, args, result, call_id)
                         if recovery:
                             result = recovery.note(name, result)

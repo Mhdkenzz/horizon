@@ -53,6 +53,17 @@ Give Horizon a goal and it works until the goal is met: it plans the steps, does
 - A goal started from a chat that has read web pages or other outside content waits for your confirmation.
 - One goal moves at a time. A goal on Codex holds while a usage window is at 75% or cannot be read (`HORIZON_GOAL_MAX_USAGE` changes the percentage). `HORIZON_GOALS=0` turns goals off.
 
+### Lead chats
+
+Press **Lead chat** at the top of a regular chat and it stops doing work itself. It only coordinates: it starts threads, follows them and tells you where things stand. Each thread is its own conversation with its own history, and only its report comes back, so the lead chat stays short. Press the button again to make it a normal chat.
+
+- A thread's worker is **Horizon**, **Claude Code** or **Hermes**. The last two run the programs installed and signed in on this computer. You or the lead can allow a thread to use subagents. Horizon's own subagents (`ask_helpers`) only read.
+- **Workspace → Tasks** shows the threads, those that need you first. Answer a question there, stop a thread, or open it and write to its worker directly. You can also start a thread yourself.
+- A thread in a registered repository works in its own worktree. Horizon runs the repository's tests on what Claude Code or Hermes changed, and you accept or discard the changes; a lead chat cannot. Threads without a repository work in `threads/` in the workspace.
+- Limits: 3 threads work at once (`HORIZON_THREADS`), 2 of them on the same outside program (`HORIZON_WORKER_THREADS`), 20 runs per program in 24 hours (`HORIZON_WORKER_RUNS_PER_DAY`) and 30 minutes per run (`HORIZON_WORKER_MINUTES`). A program that reports a usage limit waits until it resets. Codex and Hermes threads also hold at `HORIZON_GOAL_MAX_USAGE`. A lead gets 10 turns by itself and hands out 8 pieces of work, then waits for you to write.
+- Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only; `HORIZON_HERMES_TERMINAL=1` gives it a terminal with your full access.
+- `HORIZON_LEADS=0` turns lead chats off.
+
 ### Automatic skill tests
 
 Marking a run as succeeded drafts a skill. When Horizon has been idle for 10 minutes it tests each new draft: the eval tasks run without and with the skill, on your default model. A skill that helps waits under **Workspace → Skills → Ready for your approval** with its results. It becomes active only when you approve it (or run `horizon skill activate ID`). [docs/EVALS.md](docs/EVALS.md#testing-skills) explains the rule.

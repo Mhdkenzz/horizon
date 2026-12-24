@@ -92,7 +92,8 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task"}
+MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task",
+                  "start_thread", "message_thread"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
@@ -342,6 +343,11 @@ class Ledger:
             return [dict(row) for row in conn.execute(
                 "SELECT * FROM run_resumes WHERE resume_at <= ? ORDER BY resume_at", (now,))]
         return self.store._transaction(due)
+
+    def resume_planned(self, run_id):
+        """Whether Horizon is going to continue this stopped run."""
+        with self.store._connection() as conn:
+            return conn.execute("SELECT 1 FROM run_resumes WHERE run_id=?", (run_id,)).fetchone() is not None
 
     def clear_resume(self, run_id):
         """Forget a planned resume. Returns whether there was one."""

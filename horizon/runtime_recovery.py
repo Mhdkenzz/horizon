@@ -246,8 +246,8 @@ class Recovery:
             try:
                 attempt = self._auto_resumes(run_id) + 1
                 config = (self.ledger.inputs(run_id) or {}).get("config") or {}
-                if config.get("goal_id"):
-                    continue  # The goal decides what follows its own runs.
+                if config.get("goal_id") or config.get("worker_seconds"):
+                    continue  # The goal, or the lead chat's supervisor, decides what follows its own runs.
                 if attempt > MAX_AUTO_RESUMES:
                     raise ValueError(f"Horizon already continued this {MAX_AUTO_RESUMES} times in a row")
                 run = self.auto_resume(run_id)

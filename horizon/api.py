@@ -26,6 +26,7 @@ from .ade_api import resume_run
 from .coding import Workspaces, git
 from .embeddings import default_embedder
 from . import goals as goal_work
+from . import leads as lead_work
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
@@ -215,6 +216,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goals = goal_work.Goals(store)
         goal_driver = goal_work.GoalDriver(goals, runtime, read_usage=getattr(codex, "usage", None))
         runtime.goals = goals
+    leads = supervisor = None
+    if getattr(runtime, "ledger", None) and lead_work.enabled():
+        leads = lead_work.Leads(store, runtime)
+        supervisor = lead_work.Supervisor(leads, read_usage=getattr(codex, "usage", None))
+        runtime.leads = leads
 
     def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
         """Rewrite a draft skill with the run's model in the background; failures are logged, never raised."""
@@ -258,10 +264,14 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                       else None)
         tester_task = asyncio.create_task(skill_tester.run()) if skill_tester and skill_tester.enabled() else None
         goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
+        lead_task = asyncio.create_task(supervisor.run()) if supervisor else None
         yield
         if goal_task:  # Before the runs are cancelled below, so their steps start again next time.
             goal_task.cancel()
             await asyncio.gather(goal_task, return_exceptions=True)
+        if lead_task:
+            lead_task.cancel()
+            await asyncio.gather(lead_task, return_exceptions=True)
         if tester_task:
             tester_task.cancel()
             await asyncio.gather(tester_task, return_exceptions=True)
@@ -609,6 +619,17 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(422, "Invalid model")
         if runtime is None:
             raise HTTPException(503, "Runtime is unavailable")
+        if leads and (thread := leads.thread_in(conversation_id)):
+            # The owner writes to a thread directly: it goes to that thread's worker, whatever the page has selected.
+            try:
+                return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True)}
+            except RunBusyError:
+                raise HTTPException(409, "A run is already active for this conversation") from None
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from None
+        leading = bool(leads and leads.lead(conversation_id))
+        if leading:
+            mode = "chat"
         try:
             if getattr(runtime, "ledger", None):
                 if members:
@@ -630,6 +651,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                         config["allow_writes"] = False
                 else:
                     config = ade_api.run_config({**body, "mode": mode}, store)
+                if leading:
+                    config = {**config, **leads.lead_config(conversation_id, owner=True)}
                 task_id = _valid_id(body.get("task_id")) if mode == "coding" else None
                 coding_task = workspaces.task(task_id) if mode == "coding" else None
                 if mode == "coding" and coding_task is None:
@@ -1094,6 +1117,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     monitor=monitor)
     if goals:
         goal_work.install(app, goals, goal_driver, runtime, workspaces, _write_guard, _body, _valid_id, choose_model)
+    if leads:
+        lead_work.install(app, leads, _write_guard, _body, _valid_id, choose_model)
     web_dir = SOURCE_WEB if (SOURCE_WEB / "index.html").is_file() else Path(sys.prefix) / "share" / "horizon" / "web"
     if web_dir.is_dir():
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")

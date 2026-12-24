@@ -2,7 +2,7 @@ import { api } from "./api.js";
 import { el, segmented } from "./components.js";
 
 const TONES = { verified: "ok", completed: "ok", succeeded: "ok", accepted: "ok", open: "warn", running: "live", working: "live",
-  active: "live", waiting: "warn", done: "ok",
+  active: "live", waiting: "warn", done: "ok", needs_you: "warn", review: "warn",
   failed: "bad", interrupted: "bad", cancelled: "bad", incomplete: "warn", discarded: "bad" };
 /** A small status pill; tone follows the status word. */
 export function pill(text, status = text) {
