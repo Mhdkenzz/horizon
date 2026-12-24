@@ -103,6 +103,7 @@ public final class MainActivity extends Activity {
     private EditText slackTokenField;
     private android.widget.CheckBox slackOptIn;
     private android.widget.CheckBox slackPublicOptIn;
+    private android.widget.CheckBox slackExpandedOptIn;
     private EditText questionField;
     private ScrollView setupPanel;
     private ScrollView conversationScroll;
@@ -156,6 +157,7 @@ public final class MainActivity extends Activity {
         @Override public void onReceive(Context context, Intent intent) {
             updateTaskUi();
             restoreLatestConversation();
+            showWhatArcOpened();
             continueVoiceChat();
             if (!ArcTaskService.isActive()) resumeWakeWordIfEnabled();
         }
@@ -324,7 +326,7 @@ public final class MainActivity extends Activity {
         slackPublicOptIn.setButtonTintList(slackOptIn.getButtonTintList());
         ArcMotion.press(slackPublicOptIn);
         setupContent.addView(slackPublicOptIn);
-        android.widget.CheckBox slackExpandedOptIn = new android.widget.CheckBox(this);
+        slackExpandedOptIn = new android.widget.CheckBox(this);
         slackExpandedOptIn.setText("Allow all supported agent tasks here, including read-only email and calendar questions. Channel members can see requests and replies.");
         slackExpandedOptIn.setId(R.id.slack_expanded_handoffs);
         slackExpandedOptIn.setMinHeight(dp(48));
@@ -364,6 +366,7 @@ public final class MainActivity extends Activity {
         updateWakeWordButton();
 
         setupPanel.addView(setupContent);
+        refreshSettingsFields();
         LinearLayout.LayoutParams setupParams = new LinearLayout.LayoutParams(-1, 0, 1f);
         page.addView(setupPanel, setupParams);
         menuButton.setOnClickListener(v -> {
@@ -930,6 +933,7 @@ public final class MainActivity extends Activity {
         closeDrawer();
         hideKeyboard();
         settingsOpen = open;
+        if (open) refreshSettingsFields();
         setupPanel.setVisibility(open ? View.VISIBLE : View.GONE);
         conversationArea.setVisibility(open ? View.GONE : View.VISIBLE);
         chatFooter.setTranslationY(0);
@@ -1346,6 +1350,7 @@ public final class MainActivity extends Activity {
         updateTaskUi();
         restoreLatestConversation();
         updateWakeWordButton();
+        showWhatArcOpened();
         continueVoiceChat();
         if (ArcTaskService.isActive() || voiceChat) return;
         if (wakeSpeechPending) {
@@ -1471,6 +1476,50 @@ public final class MainActivity extends Activity {
         }
         if (!activityResumed && !WakeWordService.isActive()) return;
         startWakeWordService(false);
+    }
+
+    /** Does on screen what the user told Arc to do in the app, once Arc has answered. */
+    private void showWhatArcOpened() {
+        updateWakeWordButton();
+        if (!activityResumed || ArcTaskService.isActive()) return;
+        for (ArcAppActions.Screen screen : ArcAppActions.takeScreens()) {
+            switch (screen) {
+                case WAKE_PERMISSIONS:
+                    endVoiceChat(false);
+                    if (!prefs.getBoolean("wake_enabled", false)) toggleWakeWord();
+                    break;
+                case END_VOICE: endVoiceChat(false); break;
+                case SETTINGS:
+                    endVoiceChat(false);
+                    setSettingsOpen(true);
+                    break;
+                case DICTATE: if (!voiceChat) startSpeechInput(); break;
+                case VOICE: startVoiceChat(); break;
+            }
+        }
+    }
+
+    /** Shows settings changed since the fields were filled in, so saving the page can't bring the old ones back. */
+    private void refreshSettingsFields() {
+        refresh(modelField, prefs.getString("model", ArcTaskService.DEFAULT_MODEL));
+        String channel = prefs.getString("slack_channel", "");
+        refresh(slackChannelField, channel);
+        refresh(slackHermesField, prefs.getString("slack_hermes_member", ""));
+        refresh(slackBorisField, prefs.getString("slack_boris_member", ""));
+        refresh(slackOptIn, prefs.getBoolean("slack_delegation_enabled", false));
+        refresh(slackPublicOptIn, !channel.isEmpty() && channel.equals(prefs.getString("slack_public_channel", "")));
+        refresh(slackExpandedOptIn, !channel.isEmpty() && channel.equals(prefs.getString("slack_expanded_channel", "")));
+    }
+
+    // The tag is the saved value last shown, so what the user typed but hasn't saved stays.
+    private static void refresh(EditText field, String saved) {
+        if (field.getTag() != null && !saved.equals(field.getTag())) field.setText(saved);
+        field.setTag(saved);
+    }
+
+    private static void refresh(android.widget.CheckBox box, boolean saved) {
+        if (box.getTag() != null && !box.getTag().equals(saved)) box.setChecked(saved);
+        box.setTag(saved);
     }
 
     private void updateWakeWordButton() {

@@ -101,7 +101,7 @@ final class OpenRouterClient {
                 + "\n\nCurrent user request:\n" + prompt));
         JSONArray tools = new JSONArray();
         for (ArcHarness.Tool tool : available) {
-            boolean withRequest = tool == ArcHarness.Tool.BORIS_LOOKUP || tool == ArcHarness.Tool.HERMES_REQUEST;
+            boolean withRequest = tool.takesRequest();
             JSONObject properties = new JSONObject();
             if (withRequest) properties.put("request", new JSONObject().put("type", "string"));
             JSONObject parameters = new JSONObject().put("type", "object").put("properties", properties)
@@ -160,7 +160,7 @@ final class OpenRouterClient {
                         String sent = function.isNull("arguments") ? "" : function.getString("arguments").trim();
                         JSONObject args = new JSONObject(sent.isEmpty() ? "{}" : sent);
                         ArcHarness.Tool tool = ArcHarness.Tool.named(name);
-                        boolean withRequest = tool == ArcHarness.Tool.BORIS_LOOKUP || tool == ArcHarness.Tool.HERMES_REQUEST;
+                        boolean withRequest = tool != null && tool.takesRequest();
                         if (withRequest) {
                             if (args.length() != 1 || !(args.opt("request") instanceof String)) throw new IOException("Invalid tool arguments");
                             input = args.getString("request");
