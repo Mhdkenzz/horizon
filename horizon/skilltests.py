@@ -249,7 +249,7 @@ async def run_tests(store: Any, skills=(), *, target=None, suite=None, when_idle
                 report(f"{ident}: not tested: {exc}")
                 failed = 1
                 continue
-            report(f"{result['skill']['title']}: {result['decision']}: {result['reason']}")
+            report(f"{result['skill']['title']}: {result['decision']}: {result['reason'].removeprefix('inconclusive: ')}")
             if result["decision"] == "passed":
                 report(f"  Waiting for your approval: horizon skill activate {result['skill']['id']}")
     return failed

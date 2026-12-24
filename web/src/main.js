@@ -898,6 +898,10 @@ function skillTestResult(skill) {
   if (!["passed", "activated"].includes(gate.decision) || !gate.comparison?.raw_after) return null;
   const { raw_before: before, raw_after: after, fixed = [], median_seconds_before: slow, median_seconds_after: fast } = gate.comparison;
   const details = [`${gate.with_skill_summary?.candidate_exposed ?? 0} attempts used it`];
+  // Rules in the skill for other tasks were never tried, so say where it was used before it is approved.
+  const tasks = Object.entries(gate.with_skill_summary?.by_task ?? {});
+  const used = tasks.filter(([, row]) => row.candidate_exposed).map(([name]) => name);
+  if (used.length < tasks.length) details.push(`used only on ${used.join(", ")}`);
   if (typeof gate.luck === "number") details.push(`${gate.luck < .01 ? "under 1" : Math.round(gate.luck * 100)}% chance this is luck`);
   if (slow && fast) details.push(`${Math.round(slow)}s → ${Math.round(fast)}s per task`);
   return { passed: gate.decision === "passed", text: `Tested${on}: passes ${before[0]} → ${after[0]} of ${after[1]} attempts.`,

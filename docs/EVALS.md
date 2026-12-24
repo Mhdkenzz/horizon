@@ -60,7 +60,7 @@ The JSON report also has `by_task` and `by_tag` for every model, and per attempt
 - The chance that a useless skill would do this well is at most 5% (an exact test, stratified by task).
 - No task loses 2 or more passes. A task that loses one is listed on the result but does not block.
 
-Passing never activates a skill. It waits as a draft until the owner approves it.
+Passing never activates a skill. It waits as a draft until the owner approves it. The result names the tasks the model used the skill on. A rule for some other kind of task was not tried, so read it before approving.
 
 | Result | Meaning | What happens next |
 |---|---|---|

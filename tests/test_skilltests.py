@@ -478,3 +478,20 @@ def test_picking_another_default_model_ends_the_wait_for_codex(monkeypatch, stor
     ident = draft(store)
     assert asyncio.run(skilltests.run_tests(store, [ident], suite=str(path), when_idle=True, report=said.append)) == 0
     assert not picks and "default model changed" in said[-1] and store.get_skill(ident)["gate"] is None
+
+
+def test_a_pass_says_where_the_skill_was_used(monkeypatch, store):
+    fake_evaluate(monkeypatch, {"a": 0, "b": 1}, {"a": 1, "b": 1})
+    working = skillgate.evaluate
+
+    async def partly_used(suite, targets, **options):
+        data = await working(suite, targets, **options)
+        if options.get("extra_skills") and "b" in data["summary"][0]["by_task"]:
+            data["summary"][0]["by_task"]["b"]["candidate_exposed"] = 0
+        return data
+
+    monkeypatch.setattr(skillgate, "evaluate", partly_used)
+    result = gate(store, draft(store), "ab")
+    assert result["decision"] == "passed" and result["reason"].endswith("the model used it only on a")
+    monkeypatch.setattr(skillgate, "evaluate", working)
+    assert "used it only" not in gate(store, draft(store, "Other"), "ab")["reason"]
