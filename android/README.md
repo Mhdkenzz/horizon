@@ -18,6 +18,16 @@ Arc speaks with [Pocket TTS](https://github.com/kyutai-labs/pocket-tts), a neura
 
 The build downloads the voice models once (127 MB, checked against pinned SHA-256 hashes) into `.gradle/voice/` and packages them, which makes the APK about 216 MB. Two of them are then rebuilt from the recipes in `voice/`, which make each step return only what is new. The audio is the same, and in a cloud test it took less than half the time. The model and the voice recording are CC-BY-4.0; `app/src/main/assets/voice/README.txt` has the credits. `ArcPronunciation` writes numbers, prices and dates as words first, because the model garbles some of them.
 
+## Running the app by asking
+
+Tell Arc to do what you would otherwise tap, by text or in voice chat: **“create a channel called Fitness”**, **“start a call”**, **“turn on the wake word and go to gym”**, **“open settings”**, **“switch your model to …”**, **“turn off Slack handoffs”**, **“copy your last reply”**. **“App commands”** lists what it can do. Plain requests like these are understood on the phone, without the model, so they also work offline. A message that says it another way goes to the model, which can propose one command at a time; you can also type a command yourself, such as `/wake on` or `/channel create Fitness | leg day`. `ArcAppControl` holds the full list.
+
+- Only your own message can cause an action. A command from the model runs only if one of your messages in that turn names the thing, the change and every name used. Nothing in a reply, a lookup, an agent's answer or an earlier turn counts.
+- Arc asks first before it deletes a channel or widens what it may post in Slack. Only a yes in your next message in that channel, within ten minutes, goes ahead.
+- Saved keys have no command. Arc won't read out, send or change them, and opens Settings instead. A settings summary says only whether each key is saved.
+- Screens open and voice chat starts once Arc has answered, and only if you're still in the app or return within a minute.
+- **“Stop”** ends what Arc is working on.
+
 ## Connections
 
 - **OpenRouter:** Set an API key and model in **Settings**. Slack handoffs need a tool-calling model; without configured tools Arc does not request tool calling. OpenRouter plans Arc's steps and can assess Boris's returned research, but Arc does not send web searches or fetch requests through OpenRouter. Planner calls have a 110-second deadline and a 1 MiB response limit. Grading calls have a 13-second deadline.
@@ -62,8 +72,8 @@ Use JDK 17+ and SDK Platform 36. From `android/`:
 ```sh
 ./gradlew assembleDebug assembleDebugAndroidTest lintDebug
 out=$(mktemp -d)
-javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement,ArcVoiceChat,ArcPronunciation,ArcInbox}.java \
-  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest,ArcVoiceChatTest,ArcPronunciationTest,ArcInboxTest}.java
+javac -d "$out" app/src/main/java/dev/horizon/voice/{ArcOrchestrator,ArcDelegationSkills,SlackTaskSession,ArcReplyFormat,ArcHarness,ArcRoutingLearning,ArcDelivery,DesktopResultLabel,DesktopPlacement,ArcVoiceChat,ArcPronunciation,ArcInbox,ArcAppControl}.java \
+  tests/{ArcOrchestratorTest,SlackTaskSessionTest,ArcReplyFormatTest,ArcHarnessTest,ArcRoutingLearningTest,ArcDeliveryTest,DesktopResultLabelTest,DesktopPlacementTest,ArcVoiceChatTest,ArcPronunciationTest,ArcInboxTest,ArcAppControlTest}.java
 java -cp "$out" dev.horizon.voice.ArcOrchestratorTest
 java -cp "$out" dev.horizon.voice.SlackTaskSessionTest
 java -cp "$out" dev.horizon.voice.ArcReplyFormatTest
@@ -75,6 +85,7 @@ java -cp "$out" dev.horizon.voice.DesktopPlacementTest
 java -cp "$out" dev.horizon.voice.ArcVoiceChatTest
 java -cp "$out" dev.horizon.voice.ArcPronunciationTest
 java -cp "$out" dev.horizon.voice.ArcInboxTest
+java -cp "$out" dev.horizon.voice.ArcAppControlTest
 ```
 
 The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.

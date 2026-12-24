@@ -24,10 +24,16 @@ final class ArcHarness {
         BORIS_LOOKUP("boris_lookup", "Ask Boris for public research; request a short query using the user's words. It is slow, so only for facts that are recent or may have changed, or when the user asks for a lookup."),
         HERMES_SPECS("hermes_specs", "Read laptop CPU, RAM and GPU for compatibility; no request argument. Prefer recent saved specs."),
         HERMES_HEALTH("hermes_health", "Check whether Hermes can reach the laptop and read current temperature; no request argument. Never use cached health."),
-        HERMES_REQUEST("hermes_request", "Check/open a named laptop app or move explicitly specified windows. Use the exact relevant clause from the user.");
+        HERMES_REQUEST("hermes_request", "Check/open a named laptop app or move explicitly specified windows. Use the exact relevant clause from the user."),
+        ARC_APP("arc_app", ArcAppControl.TOOL);
 
         final String id, description;
         Tool(String id, String description) { this.id = id; this.description = description; }
+        boolean takesRequest() { return this != HERMES_SPECS && this != HERMES_HEALTH; }
+        /** Puts the name of whoever did the work on an outcome. What Arc did in its own app needs none. */
+        String outcome(String detail) {
+            return this == ARC_APP ? detail : ArcOrchestrator.outcome(this == BORIS_LOOKUP ? "Boris" : "Hermes", detail);
+        }
         static Tool named(String id) {
             for (Tool tool : values()) if (tool.id.equals(id)) return tool;
             return null;
@@ -200,6 +206,9 @@ final class ArcHarness {
                     if (authorized.capability == proposed.capability && authorized.request.equals(proposed.request)) return input;
                 }
                 return null;
+            case ARC_APP:
+                ArcAppControl.Action action = ArcAppControl.command(input);
+                return action != null && ArcAppControl.authorized(action, messages) ? action.text() : null;
             case BORIS_LOOKUP:
                 // Strip planner-added wording rather than rejecting a user-authorized lookup. Never
                 // forward arbitrary model/agent text: every term sent must still come from this turn.
@@ -276,8 +285,8 @@ final class ArcHarness {
         StringBuilder answer = new StringBuilder(message);
         for (Result result : results) if (result.tool != null && result.update.cause != Cause.TOOL_POLICY) {
             answer.append("\n\n").append(result.update.state == State.COMPLETED
-                    ? (result.tool == Tool.BORIS_LOOKUP ? "Boris: " : "Hermes: ") + result.update.detail
-                    : ArcOrchestrator.outcome(result.tool == Tool.BORIS_LOOKUP ? "Boris" : "Hermes", result.update.detail));
+                    ? (result.tool == Tool.ARC_APP ? "" : result.tool == Tool.BORIS_LOOKUP ? "Boris: " : "Hermes: ") + result.update.detail
+                    : result.tool.outcome(result.update.detail));
         }
         return answer.toString();
     }
