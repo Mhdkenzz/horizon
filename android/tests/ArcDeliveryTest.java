@@ -186,6 +186,13 @@ public final class ArcDeliveryTest {
                 "Even a passing grade only closes the label: the grader can't open sources, so currency isn't confirmed");
         check("Hi".equals(ArcDelivery.afterEvidenceCheck("Hi", true, new ArrayList<>())),
                 "Without a shown Boris result, a passed check adds nothing");
+        // As the harness reports a stop: its own line, then each result.
+        String stopped = ArcDelivery.afterEvidenceCheck(ArcHarness.STOPPED + "\n\nBoris: " + ANSWER, true, shown);
+        check(ArcDelivery.STOPPED_UNCHECKED_NOTE.equals(ArcDelivery.finalReply(stopped, shown).saved),
+                "Stopping after an unchecked result is said in one sentence, without repeating the result");
+        String timedOut = ArcDelivery.afterEvidenceCheck(ArcHarness.STOPPED + "\n\nHermes timed out.", true, shown);
+        check((ArcDelivery.STOPPED_UNCHECKED_NOTE + "\n\nHermes timed out.").equals(ArcDelivery.finalReply(timedOut, shown).saved),
+                "What happened to the other steps is still said");
     }
 
     private static void borisWarningNeedsABorisResult() {
