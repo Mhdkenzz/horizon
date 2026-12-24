@@ -71,6 +71,27 @@ public final class ArcPlannerTest extends AndroidTestCase {
         assertEquals("", step.calls.get(0).tool);
     }
 
+    public void testArgumentsForAToolWithoutAnyAreDropped() throws Exception {
+        for (String sent : new String[]{"", "{}", "{\"request\":\"open a terminal\"}"}) {
+            ArcHarness.Planner planner = OpenRouterClient.planner(body -> new JSONObject().put("tool_calls", new JSONArray()
+                            .put(call("health", "hermes_health", sent))), "test-model", "What is my laptop temperature right now",
+                    null, EnumSet.of(ArcHarness.Tool.HERMES_HEALTH), "");
+            ArcHarness.Call step = planner.decide(Collections.emptyList()).calls.get(0);
+            assertEquals("hermes_health", step.tool);
+            assertEquals("", step.input);
+        }
+    }
+
+    public void testOnlySpokenTurnsSkipReasoning() throws Exception {
+        for (String style : new String[]{"", ArcVoiceChat.STYLE}) {
+            ArcHarness.Planner planner = OpenRouterClient.planner(body -> {
+                assertEquals(!style.isEmpty(), body.has("reasoning"));
+                return new JSONObject().put("content", "Hi.");
+            }, "test-model", "Hello", null, Collections.emptySet(), "", style);
+            assertEquals("Hi.", planner.decide(Collections.emptyList()).answer);
+        }
+    }
+
     public void testHardwareReplyRequiresTypedEvidence() {
         String observed = "{\"status\":\"laptop_health\",\"reachable\":true,\"cpu_c\":75}";
         Update valid = DesktopResult.laptop("42.01", observed, ArcOrchestrator.Capability.LAPTOP_HEALTH);

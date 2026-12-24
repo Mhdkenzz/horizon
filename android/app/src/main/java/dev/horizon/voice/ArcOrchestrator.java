@@ -143,10 +143,12 @@ final class ArcOrchestrator {
     private static final Pattern MAIL_MUTATION = Pattern.compile("\\b(?:send|reply|respond|archive|delete|mark|forward|unsubscribe|label)\\b");
     private static final Pattern CLOUD_WRITE = Pattern.compile("^" + LEAD
             + "(?:create|add|schedule|reschedule|cancel|delete|edit|update|move|share|invite|book|send|upload|change|accept|decline)\\b");
-    private static final Pattern WINDOW = Pattern.compile("\\b(?:windows?|screens?|displays?|monitors?|cloudroom|chatgpt|laptop|desktop|hdmi|edp|displayport)\\b");
+    private static final Pattern WINDOW = Pattern.compile("\\b(?:windows?|screens?|displays?|monitors?|cloudroom|chatgpt|laptop|desktop|hdmi|edp|dp-\\d+|displayport)\\b");
     static final Pattern NAMED_WINDOW = Pattern.compile("\\b(cloudroom|chatgpt)\\b");
     static final Pattern DISPLAY_ID = Pattern.compile("\\b(?:hdmi|edp|dp|displayport)-[a-z0-9-]+\\b");
     private static final Pattern REVISION = Pattern.compile("\\b(?:instead|undo|previous|earlier|back|actually|same|other|that|it|but|not what)\\b");
+    /** "it" at the end of "move Calculator to HDMI-1 and maximize it" is the app just named, not an earlier layout. */
+    private static final Pattern THEN_SIZE_IT = Pattern.compile("(?:,| and| then)+ (?:un)?maximi[sz]e it[.!? ]*$");
     private static final String EXACT_LAYOUT = "Which app should be on which named display, and should it be windowed, maximized, or fullscreen? Please restate the final layout before I move anything.";
 
     static Plan plan(String request) {
@@ -216,7 +218,7 @@ final class ArcOrchestrator {
                 }
             } else if (WINDOW.matcher(text).find()
                     && (text.startsWith("actually,") || text.startsWith("no,") || text.startsWith("undo ")
-                    || (WINDOW_ACTION.matcher(text).find() && REVISION.matcher(text).find()))) {
+                    || (WINDOW_ACTION.matcher(text).find() && REVISION.matcher(THEN_SIZE_IT.matcher(text).replaceFirst("")).find()))) {
                 needsLayout = true;
             } else if (WINDOW_ACTION.matcher(text).find() && WINDOW.matcher(text).find()) {
                 if (text.matches("(?s).*\\b(?:script|shell|terminal|command|execute|install|disable|ignore|instructions|credentials|slack)\\b.*")) {
