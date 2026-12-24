@@ -70,9 +70,10 @@ def shot(name):
 
 def toggle_settings():
     """Settings opens from the drawer and closes with the button that replaces the menu."""
+    was_open = find(rid="setup_panel")
     tap(wait(rid="menu_button"))
     time.sleep(1)
-    if not find(rid="setup_panel"):
+    if not was_open:
         tap(wait(rid="setup_toggle"))
         time.sleep(1)
 
