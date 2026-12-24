@@ -46,12 +46,24 @@ public final class ArcVoiceChatTest {
         equal(760, start, "skip the silence before the first word");
         equal(0, ArcVoiceChat.speechStart(new float[] {.5f}, 40), "keep speech that starts at once");
         equal(500, ArcVoiceChat.speechStart(new float[500], 40), "find no speech in silence");
-        short[] pcm = ArcVoiceChat.pcm(samples, start);
+        short[] pcm = new ArcVoiceChat.Loudness().pcm(samples, start);
         equal(1240, pcm.length, "keep everything after the start");
         int peak = 0;
         for (short sample : pcm) peak = Math.max(peak, Math.abs(sample));
-        check(peak > 30000 && peak <= Short.MAX_VALUE && pcm[41] < 0 && pcm[40] > 0, "raise the level without clipping");
+        check(peak > 15000 && peak <= Short.MAX_VALUE && pcm[41] < 0 && pcm[40] > 0, "raise the level without clipping");
         check(ArcVoiceChat.level(pcm, 100, 50) > .9f && ArcVoiceChat.level(pcm, 0, 20) == 0f, "report loudness");
+        double calm = loudness(.1f), shouted = loudness(.5f);
+        check(calm > .13 && calm < .15, "raise normal speech");
+        check(shouted > calm && shouted < 3 * calm, "turn a shout down to a little above normal speech");
+    }
+
+    private static double loudness(float level) {
+        float[] tone = new float[24_000];
+        for (int i = 0; i < tone.length; i++) tone[i] = i / 100 % 2 == 0 ? level : -level;
+        short[] pcm = new ArcVoiceChat.Loudness().pcm(tone, 0);
+        double sum = 0;
+        for (int i = 12_000; i < 24_000; i++) sum += Math.pow(pcm[i] / 32767.0, 2);
+        return Math.sqrt(sum / 12_000);
     }
 
     private static void equal(Object expected, Object actual, String message) {

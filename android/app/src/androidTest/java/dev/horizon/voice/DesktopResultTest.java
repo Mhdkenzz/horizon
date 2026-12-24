@@ -31,7 +31,7 @@ public final class DesktopResultTest extends AndroidTestCase {
         ArcOrchestrator.Update result = DesktopResult.observed(TASK_ID, evidence, "Move VS Code to HDMI-1");
         assertEquals(State.FAILED, result.state);
         assertEquals(Cause.INVALID_RESULT, result.cause);
-        assertEquals("Hermes reported this layout, but Arc couldn't match it to your request. Check the laptop:\n"
+        assertEquals(ArcDelivery.UNMATCHED_LAYOUT_HEAD
                 + "Visual Studio Code is on HDMI-1 (windowed).", result.detail);
     }
 

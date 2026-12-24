@@ -115,10 +115,13 @@ public final class SlackTaskSessionTest {
                 && !SlackTaskSession.publicChannelAllows("current", "", "current",
                         new ArcOrchestrator.Job(ArcOrchestrator.Capability.CLOUD_LOOKUP, "Look up my password", true)),
                 "Expanded handoffs do not send private account data or credentials");
+        ArcOrchestrator.Job account = ArcHarness.accountPlan("anything new in my inbox?").jobs.get(0);
+        check(SlackTaskSession.publicChannelAllows("current", "current", "current", account)
+                && !SlackTaskSession.publicChannelAllows("current", "current", "", account), "Email questions need the expanded opt-in");
         check(SlackTaskSession.sent(status, ROOT).detail.equals(
                 "I messaged Hermes in Slack to check whether Calculator is open. I’m waiting for a reply."),
                 "Say what was sent without claiming the agent accepted");
-        check("Hermes replied: Calculator is open.".equals(ArcOrchestrator.report(status,
+        check("Hermes says: Calculator is open.".equals(ArcOrchestrator.report(status,
                 new Update(State.COMPLETED, ROOT, "Calculator is open."))), "Deliver the reply separately");
         check(ArcOrchestrator.plan("Ask Boris to look up the population of Chicago").jobs.get(0).publicLookup,
                 "An explicit public web request can go to Boris");

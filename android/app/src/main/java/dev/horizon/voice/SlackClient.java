@@ -21,7 +21,7 @@ import static dev.horizon.voice.SlackTaskSession.RateLimit;
 /** Direct Slack Web API client using Arc's validated bot token. */
 final class SlackClient {
     private static final String WORKSPACE_ID = "T0CPR8C9RED";
-    private static final String ARC_BOT_ID = "B0CPJSQH3MH";
+    static final String ARC_BOT_ID = "B0CPJSQH3MH";
     private final SharedPreferences prefs;
     private final SecretStore secrets;
 

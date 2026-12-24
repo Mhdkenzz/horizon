@@ -13,6 +13,10 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
 
     @Override protected void setUp() throws Exception {
         super.setUp();
+        // A request left over from the test before would take this one's messages.
+        for (long until = SystemClock.elapsedRealtime() + 30_000; ArcTaskService.isActive(); SystemClock.sleep(50)) {
+            assertTrue("The last request never ended", SystemClock.elapsedRealtime() < until);
+        }
         Intent intent = new Intent(getInstrumentation().getTargetContext(), MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         activity = (MainActivity) getInstrumentation().startActivitySync(intent);
@@ -86,6 +90,71 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertFalse(activity.findViewById(R.id.voice_chat_panel).isShown());
         getInstrumentation().runOnMainSync(activity.findViewById(R.id.setup_toggle)::performClick);
         assertFalse(start.isShown());
+    }
+
+    public void testWakeWordOpensVoiceChat() {
+        android.content.SharedPreferences settings = activity.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE);
+        settings.edit().putBoolean("wake_enabled", true).putString("wake_token", "test").commit();
+        try {
+            getInstrumentation().runOnMainSync(() -> {
+                activity.onNewIntent(new Intent().putExtra(MainActivity.EXTRA_WAKE_WORD_TRIGGERED, "test")
+                        .putExtra(MainActivity.EXTRA_WAKE_GREETING_SPOKEN, true));
+                assertTrue(activity.findViewById(R.id.voice_chat_panel).isShown());
+            });
+        } finally {
+            settings.edit().putBoolean("wake_enabled", false).commit();
+        }
+        getInstrumentation().runOnMainSync(() -> {
+            View end = activity.findViewById(R.id.voice_chat_end);
+            if (end.isShown()) end.performClick();
+        });
+        assertFalse(activity.findViewById(R.id.voice_chat_panel).isShown());
+    }
+
+    public void testOnlyVoiceChatRepliesAreReadAloud() {
+        assertFalse("A typed message must get a silent reply", readsAloud(false));
+        assertTrue("Voice chat must answer aloud", readsAloud(true));
+    }
+
+    private boolean readsAloud(boolean voiceChat) {
+        boolean[] seen = {false, false};
+        getInstrumentation().runOnMainSync(() -> seen[0] = ArcTaskService.submit(activity, "hello", voiceChat));
+        assertTrue(seen[0]);
+        for (long until = SystemClock.elapsedRealtime() + 60_000; ArcTaskService.isActive(); SystemClock.sleep(5)) {
+            assertTrue("The reply never ended", SystemClock.elapsedRealtime() < until);
+            getInstrumentation().runOnMainSync(() -> seen[1] |= ArcTaskService.speaking() != null);
+        }
+        return seen[1];
+    }
+
+    public void testMessagesSentWhileBusyAreAllAnswered() {
+        // Answered on the device, so no credentials or network.
+        String first = "show arc failures", second = "Check my email " + SystemClock.elapsedRealtimeNanos();
+        // Checked off the main thread, where a failed assertion would crash Arc.
+        boolean[] accepted = new boolean[2];
+        int[] waiting = new int[1];
+        getInstrumentation().runOnMainSync(() -> {
+            accepted[0] = ArcTaskService.submit(activity, first);
+            accepted[1] = ArcTaskService.submit(activity, second);
+            waiting[0] = ArcTaskService.pending().size();
+        });
+        assertTrue(accepted[0]);
+        assertTrue(accepted[1]);
+        assertEquals(2, waiting[0]);
+        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) {
+            long until = SystemClock.elapsedRealtime() + 30_000;
+            while (SystemClock.elapsedRealtime() < until) {
+                java.util.List<ChatMemoryStore.Message> messages = memory.getArcMessages();
+                int size = messages.size();
+                if (size >= 4 && second.equals(messages.get(size - 2).getContent())
+                        && "assistant".equals(messages.get(size - 1).getRole())) {
+                    assertEquals(first, messages.get(size - 4).getContent());
+                    return;
+                }
+                SystemClock.sleep(50);
+            }
+        }
+        fail("The second message was not answered after the first");
     }
 
     public void testSettingsOnlyOfferSlackForAgentHandoffs() throws Exception {

@@ -17,12 +17,24 @@ final class ArcOrchestrator {
         WINDOWS("Hermes"), DESKTOP_APP("Hermes · App"), DESKTOP_STATUS("Hermes · Computer"),
         DESKTOP_OTHER("Hermes · Computer"), LAPTOP_SPECS("Hermes · Specs"), LAPTOP_HEALTH("Hermes · Health"),
         HERMES_REPAIR("Hermes · Repair"), GMAIL("Boris · Gmail"), OUTLOOK("Boris · Outlook"),
-        CALENDAR("Boris · Calendar"), CLOUD_LOOKUP("Boris · Lookup");
+        CALENDAR("Boris · Calendar"), CLOUD_LOOKUP("Boris · Lookup"),
+        ACCOUNT_LOOKUP("Boris · Email and calendar");
         final String agent;
         Capability(String agent) { this.agent = agent; }
         boolean desktop() {
             return this == WINDOWS || this == DESKTOP_APP || this == DESKTOP_STATUS || this == DESKTOP_OTHER
                     || this == LAPTOP_SPECS || this == LAPTOP_HEALTH || this == HERMES_REPAIR;
+        }
+        /** What the chat says while this is going on. */
+        String doing() {
+            switch (this) {
+                case WINDOWS: return "Hermes is moving your windows";
+                case DESKTOP_APP: return "Hermes is opening that";
+                case LAPTOP_SPECS: case LAPTOP_HEALTH: case DESKTOP_STATUS: return "Hermes is checking your laptop";
+                case HERMES_REPAIR: return "Hermes is looking into it";
+                case ACCOUNT_LOOKUP: return "Boris is checking that";
+                default: return desktop() ? "Hermes is on it" : "Boris is looking that up";
+            }
         }
     }
 
@@ -154,7 +166,7 @@ final class ArcOrchestrator {
     static Plan plan(String request) {
         String normalized = request.trim().replace('’', '\'').toLowerCase(Locale.ROOT);
         if (normalized.matches("(?:hey|hi|hello)(?:[, ]+arc)?(?:[, ]+(?:what's up|how are you))?[.!? ]*")) {
-            return new Plan(Collections.emptyList(), "Hey! I'm here. What can I help with?", false);
+            return new Plan(Collections.emptyList(), "Hey! What's up?", false);
         }
         if (USAGE_ALERT.matcher(normalized).matches()) {
             return new Plan(Collections.emptyList(), "I can't monitor Codex usage or send an alert yet.", true);
@@ -270,8 +282,14 @@ final class ArcOrchestrator {
     }
 
     static String report(Job job, Update result) {
-        if (result.state == State.COMPLETED) return (job.capability.desktop() ? "Hermes" : "Boris") + " replied: " + result.detail;
-        return job.capability.agent + ": " + result.detail;
+        if (result.state == State.COMPLETED) return (job.capability.desktop() ? "Hermes" : "Boris") + " says: " + result.detail;
+        return outcome(job.capability.desktop() ? "Hermes" : "Boris", result.detail);
+    }
+
+    /** Says who an outcome is about, by name, unless it already does. */
+    static String outcome(String agent, String detail) {
+        String named = detail.replaceFirst("^The agent\\b", agent);
+        return named.contains(agent) ? named : agent + ": " + detail;
     }
 
     static Update mailboxBlocked(Job job) {

@@ -21,8 +21,10 @@ public final class ArcHarnessTest {
         rejectsInventedToolsAndUnsafeForwarding();
         doesNotActOnQuotedOrNegatedRequests();
         replansAfterFailureWithoutRepeating();
+        accountQuestionsAreReadOnly();
         failureLogAndConsent();
         cancellationBlocksRemainingCalls();
+        correctionStopsTheNextCall();
         executorFailureIsNotSuccess();
         System.out.println("Arc harness tests passed");
     }
@@ -187,6 +189,8 @@ public final class ArcHarnessTest {
                 history -> ArcHarness.Step.answer("Based on the saved specs, yes."),
                 (tool, input) -> { throw new AssertionError("No delegation needed"); }, () -> false);
         check(answer.contains("saved specs"), "Arc can answer without delegation");
+        check(ArcHarness.liveLaptopRequest("ask Hermes if my laptop is ok") && ArcHarness.liveLaptopRequest("is my laptop doing okay")
+                && !ArcHarness.liveLaptopRequest("which laptop is ok for games"), "Asking whether the laptop is ok is a health check");
         check(ArcHarness.liveLaptopRequest("Is my laptop running right now? Is it overheating?")
                 && !ArcHarness.liveLaptopRequest("Can my laptop run a model?"), "Separate live observations from stable specs");
     }
@@ -202,6 +206,20 @@ public final class ArcHarnessTest {
         }, (tool, input) -> { throw new AssertionError("Unsafe call reached executor"); }, () -> false);
         check(answer.equals("Nothing was sent.") && ArcHarness.privateRequest("Hey what's up, anything important in my mails?"),
                 "Mail stays local and model-invented calls cannot run");
+    }
+
+    private static void accountQuestionsAreReadOnly() {
+        for (String ask : new String[]{"anything important in my mails?", "What's on my calendar tomorrow?", "do I have meetings today", "did anyone reply to my email about the flat",
+                "Can you check my inbox", "what emails do I need to answer", "ask Boris to check my Gmail"}) {
+            ArcOrchestrator.Plan plan = ArcHarness.accountPlan(ask);
+            check(ArcHarness.privateRequest(ask) && plan.jobs.size() == 1 && plan.jobs.get(0).request.equals(ask)
+                    && plan.jobs.get(0).capability == ArcOrchestrator.Capability.ACCOUNT_LOOKUP, "Boris checks: " + ask);
+        }
+        for (String ask : new String[]{"send an email to Sam", "check my inbox and delete the spam", "Can you reply to my last email", "ask Boris to cancel my appointments",
+                "I want you to archive my mail", "add lunch to my calendar", "what's the password in my email", "check my email and my files", "read my Notion",
+                "check my mail on the laptop", "any email from sam@example.com"}) {
+            check(ArcHarness.accountPlan(ask).jobs.isEmpty() && ArcHarness.accountPlan(ask).reply.endsWith("Nothing was sent."), "refused: " + ask);
+        }
     }
 
     private static void failureLogAndConsent() {
@@ -265,7 +283,34 @@ public final class ArcHarnessTest {
                     return Update.of(State.CANCELLED, "Stopped by Boris.");
                 }, cancel::get);
         check(calls.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP)), "Queued calls must not dispatch after cancellation");
-        check(reply.startsWith("Arc stopped.") && reply.contains("Stopped by Boris"), "Report the real stop outcome");
+        check(reply.startsWith("Okay, I stopped.") && reply.contains("Stopped by Boris"), "Report the real stop outcome");
+    }
+
+    private static void correctionStopsTheNextCall() {
+        List<ArcHarness.Tool> calls = new ArrayList<>();
+        List<String> waiting = new ArrayList<>(), heard = new ArrayList<>();
+        ArcHarness.Planner planner = new ArcHarness.Planner() {
+            @Override public ArcHarness.Step decide(List<ArcHarness.Result> results) {
+                if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", "the best 1B model"),
+                        new ArcHarness.Call("2", "hermes_specs", ""));
+                check(results.size() == 2 && results.get(1).call.id.equals("2") && results.get(1).update.state == State.CANCELLED,
+                        "The model learns the second call wasn't sent");
+                return ArcHarness.Step.answer("Okay, I left the laptop alone.");
+            }
+            @Override public void heard(List<String> messages) { heard.addAll(messages); }
+        };
+        String reply = ArcHarness.run(List.of("What's the best 1B model and can I make one on my laptop?"),
+                EnumSet.allOf(ArcHarness.Tool.class), planner, (tool, input) -> {
+                    calls.add(tool);
+                    waiting.add("don't check the laptop");
+                    return Update.of(State.COMPLETED, "Found one.");
+                }, () -> false, result -> { }, () -> {
+                    List<String> taken = new ArrayList<>(waiting);
+                    waiting.clear();
+                    return taken;
+                });
+        check(calls.equals(List.of(ArcHarness.Tool.BORIS_LOOKUP)), "A correction during one call stops the next");
+        check(heard.equals(List.of("don't check the laptop")) && reply.startsWith("Okay, I left"), "and the model decides again");
     }
 
     private static void executorFailureIsNotSuccess() {

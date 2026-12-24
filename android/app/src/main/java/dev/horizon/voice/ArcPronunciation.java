@@ -28,8 +28,9 @@ final class ArcPronunciation {
 
     private ArcPronunciation() { }
 
+    /** Spells numbers and symbols out. Exclamation marks go, because the voice shouts them. */
     static String spoken(String text) {
-        return numbers(text).replaceAll("\\bPR\\b", "P R").replaceAll(" +", " ").replaceAll(" (?=[.,!?;:])", "").replaceAll(",(?=[.,!?;:])|^[ ,]+", "").trim();
+        return numbers(text.replaceAll("[!?]*\\?[!?]*", "?").replaceAll("!+(?=[\\s\"'”’)\\]]|$)", ".")).replaceAll("\\bPR\\b", "P R").replaceAll(" +", " ").replaceAll(" (?=[.,!?;:])", "").replaceAll(",(?=[.,!?;:])|^[ ,]+", "").trim();
     }
 
     private static String numbers(String text) {

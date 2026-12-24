@@ -17,7 +17,8 @@ public final class ArcPronunciationTest {
                 {"PR 39 is open.", "P R thirty nine is open."},
                 {"Agent 007 & Qwen 4B", "Agent zero zero seven and Qwen four B"},
                 {"See \"python.org\" (Wi-Fi) — now.", "See python dot org, Wi Fi, now."},
-                {"Hermes’s café, though... it’s OK!", "Hermes’s café, though... it’s OK!"},
+                {"Hermes’s café, though... it’s OK!", "Hermes’s café, though... it’s OK."},
+                {"Sure! \"Great!\" Really?! Yes!!", "Sure. Great. Really? Yes."},
         };
         for (String[] pair : numbers) equal(pair[1], ArcPronunciation.spoken(pair[0]));
         System.out.println("Arc pronunciation tests passed");

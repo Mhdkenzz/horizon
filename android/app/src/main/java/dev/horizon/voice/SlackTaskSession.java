@@ -250,7 +250,7 @@ final class SlackTaskSession {
     }
 
     private static Update cancelled(String root) {
-        return new Update(State.CANCELLED, root, "Arc stopped waiting. The agent may still be working in Slack.");
+        return new Update(State.CANCELLED, root, "The agent may still be working on it in Slack.");
     }
 
     static Update unreadable(String root) {
@@ -304,6 +304,8 @@ final class SlackTaskSession {
                     return !ArcHarness.privateRequest(job.request);
                 case CLOUD_LOOKUP:
                     return job.publicLookup && !ArcHarness.privateRequest(job.request);
+                case ACCOUNT_LOOKUP:
+                    return true;  // Read-only, and already checked for credentials.
                 default: return false;
             }
         }
@@ -323,6 +325,7 @@ final class SlackTaskSession {
                 String app = ArcDelegationSkills.statusApp(job.request);
                 task = app == null ? " to check what’s open on your laptop" : " to check whether " + app + " is open";
                 break;
+            case ACCOUNT_LOOKUP: task = " to check your email or calendar"; break;
             default: task = " to look up that public information";
         }
         return new Update(State.SENT, root, "I messaged " + agent + " in Slack" + task + ". I’m waiting for a reply.");

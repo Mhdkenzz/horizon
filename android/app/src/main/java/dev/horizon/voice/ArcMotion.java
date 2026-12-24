@@ -18,6 +18,8 @@ final class ArcMotion {
     static final Spec SNAPPY = new Spec(1400f, .78f);
     static final Spec GENTLE = new Spec(320f, .92f);
     static final Spec BOUNCY = new Spec(520f, .52f);
+    /** A sent message: quick, with just enough overshoot to land softly over a long travel. */
+    static final Spec SEND = new Spec(480f, .74f);
 
     private ArcMotion() { }
 

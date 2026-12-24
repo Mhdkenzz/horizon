@@ -40,6 +40,9 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
     static final String LOCAL_ROUTE = "arc-local";
     // Role for model-history-only rows: recalled as Arc's reply, never shown in the transcript.
     static final String RECALL_ROLE = "recall";
+    // An agent result whose content the final reply took over: kept, but no longer shown.
+    static final String REPLACED_ROLE = "replaced";
+    private static final String ON_SCREEN = "role NOT IN ('" + RECALL_ROLE + "', '" + REPLACED_ROLE + "')";
     private static final int MAX_SEARCH_TERMS = 10;
 
     private static final Pattern WORD_PATTERN = Pattern.compile("[\\p{L}\\p{N}]{2,}");
@@ -90,7 +93,13 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         // Version 1 is the first durable-memory schema. Keep history when future migrations are added.
     }
 
-    public synchronized Turn beginTurn(String prompt, String route, long nowMillis) {
+    public Turn beginTurn(String prompt, String route, long nowMillis) {
+        return beginTurn(Collections.singletonList(prompt), route, nowMillis, UUID.randomUUID().toString());
+    }
+
+    /** Starts a turn that answers one or more messages sent in a row; each keeps its own place in the transcript. */
+    synchronized Turn beginTurn(List<String> messages, String route, long nowMillis, String turnId) {
+        String prompt = messages.get(0) == null ? null : String.join("\n", messages);
         if (prompt == null || prompt.trim().isEmpty()) throw new IllegalArgumentException("Prompt is empty");
         String safeRoute = route == null || route.trim().isEmpty() ? "openrouter" : route.trim();
         SQLiteDatabase db = getWritableDatabase();
@@ -126,14 +135,29 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
             }
             if (sessionId < 0L) sessionId = insertSession(db, safeRoute, nowMillis, previousSessionId);
 
-            String turnId = UUID.randomUUID().toString();
-            insertMessage(db, sessionId, turnId, "user", safeRoute, prompt, nowMillis);
+            for (String message : messages) insertMessage(db, sessionId, turnId, "user", safeRoute, message, nowMillis);
             ContentValues update = new ContentValues();
             update.put("last_activity", nowMillis);
             update.put("char_count", charCount + prompt.length());
             db.update("sessions", update, "_id=?", new String[]{Long.toString(sessionId)});
             db.setTransactionSuccessful();
             return new Turn(sessionId, previousSessionId, turnId, safeRoute, newSession);
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    /** Adds messages the user sent while this turn was being worked on, which its reply will also answer. */
+    synchronized void addMessages(Turn turn, List<String> messages, long nowMillis) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (String message : messages) {
+                insertMessage(db, turn.sessionId, turn.turnId, "user", turn.route, message, nowMillis);
+                db.execSQL("UPDATE sessions SET last_activity=?, char_count=char_count+? WHERE _id=?",
+                        new Object[]{nowMillis, message.length(), turn.sessionId});
+            }
+            db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
@@ -222,7 +246,7 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
     private List<Message> loadRecentMessages(SQLiteDatabase db, long sessionId, String excludedTurnId,
                                              String route, int maxChars) {
         if (maxChars <= 0) return Collections.emptyList();
-        String sql = "SELECT turn_id, role, content, route FROM messages WHERE session_id=? AND route=?";
+        String sql = "SELECT turn_id, role, content, route, created_at FROM messages WHERE session_id=? AND route=?";
         List<String> args = new ArrayList<>();
         args.add(Long.toString(sessionId));
         args.add(route);
@@ -240,13 +264,13 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         // The latest turn is always shown in full: its final reply leaves out results already shown earlier in the
         // turn, so none of them may fall outside the transcript window. The budget applies only to older turns.
         String latestTurn = null;
-        Cursor latest = db.rawQuery("SELECT turn_id FROM messages WHERE role<>'" + RECALL_ROLE + "' ORDER BY _id DESC LIMIT 1", null);
+        Cursor latest = db.rawQuery("SELECT turn_id FROM messages WHERE " + ON_SCREEN + " ORDER BY _id DESC LIMIT 1", null);
         try {
             if (latest.moveToFirst()) latestTurn = latest.getString(0);
         } finally {
             latest.close();
         }
-        return readMessages(db, "SELECT turn_id, role, content, route FROM messages WHERE role<>'" + RECALL_ROLE + "' "
+        return readMessages(db, "SELECT turn_id, role, content, route, created_at FROM messages WHERE " + ON_SCREEN + " "
                 + "ORDER BY _id DESC LIMIT 80", null, MAX_RECENT_UI_CHARS, latestTurn);
     }
 
@@ -268,6 +292,24 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         }
     }
 
+    /**
+     * Saves a final reply that already says what the agents' results did, so the conversation shows one answer instead
+     * of the same answer twice. The results stay in the database but leave the transcript. Both happen or neither.
+     */
+    synchronized void completeTurnReplacingResults(Turn turn, String visible, String recall, long nowMillis) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            ContentValues hidden = new ContentValues();
+            hidden.put("role", REPLACED_ROLE);
+            db.update("messages", hidden, "turn_id=? AND route=?", new String[]{turn.turnId, LOCAL_ROUTE});
+            completeTurn(turn, visible, recall, nowMillis);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     private List<Message> readMessages(SQLiteDatabase db, String sql, String[] args, int maxChars) {
         return readMessages(db, sql, args, maxChars, null);
     }
@@ -281,14 +323,14 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
                 String content = cursor.getString(2);
                 if (content == null) content = "";
                 if (exemptTurn != null && exemptTurn.equals(cursor.getString(0))) {
-                    descending.add(new Message(cursor.getString(1), content, cursor.getString(3), cursor.getString(0)));
+                    descending.add(new Message(cursor.getString(1), content, cursor.getString(3), cursor.getString(0), cursor.getLong(4)));
                     continue;
                 }
                 if (remaining <= 0) break;
                 String clipped = tail(content, remaining);
                 // A labelled agent result that can't keep its label is omitted, and nothing older fits either.
                 if (clipped.isEmpty() && !content.isEmpty()) break;
-                descending.add(new Message(cursor.getString(1), clipped, cursor.getString(3), cursor.getString(0)));
+                descending.add(new Message(cursor.getString(1), clipped, cursor.getString(3), cursor.getString(0), cursor.getLong(4)));
                 remaining -= clipped.length();
             }
         } finally {
@@ -500,6 +542,7 @@ public final class ChatMemoryStore extends SQLiteOpenHelper {
         public String getRole() { return role; }
         public String getContent() { return content; }
         public String getTurnId() { return turnId; }
+        long getCreatedAt() { return createdAt; }
     }
 
     public static final class Turn {
