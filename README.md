@@ -27,6 +27,15 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 - `browser_search` and `browser_open` use a local headless Chromium browser. They only access public HTTP(S) addresses and treat page content as untrusted reference material. Search results come from Brave Search; normal website rate limits still apply.
 - Keep this single-user development server on loopback. Public/cloud hosting needs authentication, per-user storage, and sandboxed workers first.
 
+### Deciding instead of asking
+
+Horizon does what you ask with the tools it has and says what it chose. It asks first only when an action cannot be undone, reaches outside the workspace, or needs something only you know.
+
+- A writable chat whose reply only asks for a go-ahead or a detail, such as "Would you like me to…?", is sent back once to do the work. If it still asks, you get the question, and the run records an `owner_question` event. This costs one extra model call. Read-only runs, rooms and saved-agent groups are never sent back.
+- A chat starts with the same limits as a coding run: 24 tool calls, 30 model turns and 6 minutes (15 minutes and a larger context with Codex). Set `--budgets` or a model profile to change them.
+- Before a chat overwrites a workspace file, Horizon copies the old one to `replaced-files/` beside the database and gives the path in the tool result. Copies are removed after 30 days. A file over 50 MB is not overwritten. `run_command`, which is off by default, keeps no copies.
+- A coding run without a check [picks one](#coding-tasks).
+
 ### Conversation guidance and skills
 
 Horizon freezes `SOUL.md`, `MEMORY.md` and `USER.md` from the owner state directory (beside the database), and active skill metadata when a conversation first runs. It freezes `AGENTS.md` separately on first use of each selected project worktree, or the chat workspace when no project is selected. These snapshots survive a restart. A project's instructions cannot grant new tools. Start a new conversation to pick up changes to frozen guidance or newly approved skills.
@@ -172,6 +181,8 @@ horizon code accept TASK_ID --digest REVIEW_DIGEST
 ```
 
 A coding workspace starts from the source repository's committed `HEAD`. Horizon edits the isolated worktree, shows the exact diff, and links observed tool steps to the acceptance checklist. Run verification requires Linux with Bubblewrap and working user namespaces. The approved command receives a restricted environment, a read-only worktree, and no network access. Commands needing dependencies outside the system mounts or writing into the checkout need a different setup.
+
+Without `--verify` or per-criterion checks, a run reuses the check from earlier runs on the same task. Otherwise it tries standard commands that fit the repository (`pytest`, `unittest`, `npm test`, `go test`, `make test`) in the same sandbox and uses the first that really runs tests. The run detail shows the command. If none works, for example because the tests need packages the sandbox lacks, the run still ends incomplete and says that a check is needed. Read-only runs pick none.
 
 For Python files, a coding run can also call `check_tests`. It makes small faults in a source file, one at a time and only in the sandbox, runs the approved check on each, and lists the faults no test noticed. It never counts as verification. When a run changed only tests, Horizon calls it once by itself before the final review, on the files those tests import, and sends the missed faults back to the model.
 

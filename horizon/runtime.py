@@ -297,6 +297,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._run_commitments[run_id] = self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True)
                 if task:
+                    config = await self._choose_check(run_id, task, config)
                     digest = await asyncio.to_thread(worktree_digest, task["path"])
                     facts = []
                     if config.get("verification"):

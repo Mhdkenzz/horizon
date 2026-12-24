@@ -106,7 +106,8 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     elif provider == "codex":
         # Reasoning models think before answering, and have large windows.
         return ModelProfile("codex", timeout=600,
-                            budgets={"coding": {"context_tokens": 64000, "seconds": 900}})
+                            budgets={"chat": {"context_tokens": 32000, "seconds": 900},
+                                     "coding": {"context_tokens": 64000, "seconds": 900}})
     else:
         return ModelProfile("default")
     size = model_billions(model)
