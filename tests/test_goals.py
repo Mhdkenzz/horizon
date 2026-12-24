@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon import goals as goal_work
-from horizon.goals import Goals, first_object, suggested_goal
+from horizon.goals import Goals, first_object, says_met, suggested_goal
 from horizon.providers import ProviderError
 from horizon.store import Store
 
@@ -33,8 +33,9 @@ def said(messages):
 class Worker(ScriptedProvider):
     """Scripts the plan, the reviews and the runs apart. A run's reply is chosen by its message and turn."""
 
-    def __init__(self, plan, act, reviews=(), check="All there.\nGOAL MET"):
+    def __init__(self, plan, act, reviews=(), check="All there.\nGOAL MET", report=""):
         super().__init__(None)
+        self.report = report
         self.plan, self.act, self.reviews, self.check = plan, act, list(reviews), check
         self.briefs, self.runs, self.tools = [], [], {}
 
@@ -48,6 +49,9 @@ class Worker(ScriptedProvider):
             self.briefs.append(("review", brief))
             return self._say(self.reviews.pop(0) if self.reviews else
                              {"step_done": True, "learned": "ok", "next": brief["planned_next"]})
+        if system.startswith("An assistant just met"):
+            self.briefs.append(("report", json.loads(messages[1]["content"])))
+            return self._say(self.report)
         message = said(messages)
         self.tools[message] = {item["function"]["name"] for item in tools or []}
         start = max(index for index, item in enumerate(messages) if item["role"] == "user")
@@ -114,6 +118,24 @@ def test_steps_get_no_web_commands_or_goal_tools_and_the_check_only_reads(tmp_pa
     assert "write_file" in step and "read_file" in check
     assert not (step | check) & {"web_search", "web_fetch", "browser_open", "run_command", "start_goal"}
     assert "write_file" not in check
+
+
+@pytest.mark.parametrize("reply,met", [
+    ("All there.\nGOAL MET", True), ("The menu has eight items. GOAL MET", True), ("Fine.\n\n**GOAL MET**.", True),
+    ("Prices are in. **GOAL MET**", True), ("NOT MET: b.txt is missing", False), ("GOAL MET\nNOT MET: no", False),
+    ("I cannot say GOAL MET", False), ("NOT MET: the page. GOAL MET", False), ("", False)])
+def test_the_verdict_may_follow_the_last_sentence(reply, met):
+    assert says_met(reply) is met
+
+
+def test_the_owner_gets_a_report_of_the_work(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"]}, writes, report={"report": "a.txt is ready. Its phone number is made up."})
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client), "done")
+        thread = client.get(f"/api/conversations/{goal['conversation_id']}").json()
+    assert goal["result"] == "a.txt is ready. Its phone number is made up."
+    assert thread["messages"][-1]["content"] == "The goal is met. " + goal["result"]
+    assert provider.briefs[-1][1]["work"] == [{"step": "Write a.txt", "report": "Wrote a.txt."}]
 
 
 def test_a_goal_step_cannot_start_a_coding_task(tmp_path):
