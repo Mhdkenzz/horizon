@@ -44,9 +44,12 @@ final class ArcDelivery {
     // the most Arc ever says in favour of one.
     static final String NOT_CHECKED_NOTE =
             "Heads up, I haven't double-checked what Boris found.";
+    // The same note once the user has pressed Stop, so the reply opens with that.
+    static final String STOPPED_UNCHECKED_NOTE =
+            "Okay, I stopped, so I haven't double-checked what Boris found.";
     // Wording saved by earlier versions, which stored results and notes still start with.
     private static final String OLD_UNCHECKED_HEAD = "Boris replied (not yet source-checked):";
-    private static final String[] NOTES = {UNVERIFIED_NOTE, NOT_CHECKED_NOTE,
+    private static final String[] NOTES = {UNVERIFIED_NOTE, NOT_CHECKED_NOTE, STOPPED_UNCHECKED_NOTE,
             "Note: I couldn't confirm Boris's answer from the sources it cited, so treat this current claim as unverified.",
             "Note: Arc can't independently confirm Boris's answer, so treat time-sensitive claims from it as unverified."};
     // Heads Arc itself puts before an agent result. Clipping keeps them, so a stored result never loses its source
@@ -169,6 +172,10 @@ final class ArcDelivery {
         // rest of the answer, such as advice unrelated to Boris's claim, is kept.
         String note = !supported ? UNVERIFIED_NOTE : hasUnchecked(shown) ? NOT_CHECKED_NOTE : null;
         if (note == null) return answer;
+        if (note.equals(NOT_CHECKED_NOTE) && (text + "\n\n").startsWith(ArcHarness.STOPPED + "\n\n")) {
+            note = STOPPED_UNCHECKED_NOTE;
+            text = text.substring(ArcHarness.STOPPED.length()).trim();
+        }
         return text.isEmpty() ? note : note + "\n\n" + text;
     }
 
@@ -444,7 +451,8 @@ final class ArcDelivery {
             boolean afterLeadIn = leadIn.matcher(previous.substring(line) + "\n").matches();
             // A lead-in line ("Boris said:") is removed with the repeat it introduces, so it never attributes what follows.
             // Arc's own note is not planner prose: the paragraph after it opens the planner's reply.
-            boolean opening = previous.trim().isEmpty() || previous.equals(UNVERIFIED_NOTE) || previous.equals(NOT_CHECKED_NOTE);
+            boolean opening = previous.trim().isEmpty() || previous.equals(UNVERIFIED_NOTE) || previous.equals(NOT_CHECKED_NOTE)
+                    || previous.equals(STOPPED_UNCHECKED_NOTE);
             // An unlabelled repeat further down may be quoted by the prose around it ("Here is what he said.", then a
             // correction), so only one opening the reply, or following an exact lead-in, is removed.
             boolean unlabelled = before.isEmpty() && headOf(block) == null;

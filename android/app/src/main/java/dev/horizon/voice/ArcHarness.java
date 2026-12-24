@@ -266,8 +266,10 @@ final class ArcHarness {
         return time + "|" + tool + "|" + update.state.name() + "|" + update.cause.name() + "|" + elapsedMs;
     }
 
+    static final String STOPPED = "Okay, I stopped.";
+
     private static String cancelled(List<Result> results) {
-        return withResults(results, "Okay, I stopped.");
+        return withResults(results, STOPPED);
     }
 
     private static String withResults(List<Result> results, String message) {
