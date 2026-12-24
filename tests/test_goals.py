@@ -138,6 +138,52 @@ def test_the_owner_gets_a_report_of_the_work(tmp_path):
     assert provider.briefs[-1][1]["work"] == [{"step": "Write a.txt", "report": "Wrote a.txt."}]
 
 
+def test_the_owner_is_told_what_is_left_to_do(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"], "left": ["Email a.txt to Sam."]}, writes, [
+        {"step_done": True, "next": ["Check the whole goal."]}], report={"report": "a.txt is ready."})
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client, "Write a.txt and email it to Sam"), "done")
+        thread = client.get(f"/api/conversations/{goal['conversation_id']}").json()
+    assert kinds(goal) == [("work", "done"), ("check", "done")]
+    assert goal["result"] == "a.txt is ready.\n\nLeft for you: Email a.txt to Sam."
+    assert thread["messages"][-1]["content"].startswith("I did everything I can for this goal. a.txt is ready.")
+
+
+def test_what_a_step_left_open_reaches_the_last_check(tmp_path, repo, bubblewrap):  # noqa: F811
+    provider = Worker({"steps": ["Fix add in calc.py"]}, lambda *_: text("Fixed, but I ran nothing."), [
+        {"step_done": True, "learned": "add is fixed", "next": []}], check=None)
+    with serve(tmp_path, provider) as client:
+        repository = client.post("/api/repositories", json={"path": str(repo)}).json()["repository"]
+        goal = begin(client, "Fix add", repository_id=repository["id"], verification=ADD, criteria=["add works"])
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not (steps := client.get(f"/api/goals/{goal['id']}").json()["goal"]["steps"]) \
+                or not steps[0]["learned"]:
+            time.sleep(0.02)
+        client.post(f"/api/goals/{goal['id']}/stop")
+    assert steps[0]["learned"].startswith("add is fixed Still open when the step ended: ")
+
+
+def test_a_check_that_only_misses_the_owners_part_ends_the_goal(tmp_path):
+    provider = Worker({"steps": ["Write a.txt"], "left": ["Email a.txt to Sam."]}, writes, [
+        {"step_done": True, "next": []}, {"step_done": False, "next": []}], check="a.txt is right.\nNOT MET: Email a.txt to Sam.")
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client, "Write a.txt and email it to Sam"), "done")
+    assert kinds(goal) == [("work", "done"), ("check", "done")]
+    assert goal["result"] == "a.txt is right.\n\nLeft for you: Email a.txt to Sam."
+
+
+@pytest.mark.parametrize("plan,answer", [
+    ({"ask": "CSV or JSON?"}, "Use your own judgment."), ({"access": ["web"]}, "Not allowed. Use your own judgment.")])
+def test_going_on_without_an_answer_is_recorded(tmp_path, plan, answer):
+    provider = Worker(plan, writes)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client, "Write a.txt"), "waiting")
+        provider.plan = {"steps": ["Write a.txt"]}
+        client.post(f"/api/goals/{goal['id']}/resume").raise_for_status()
+        goal = until(client, goal, "done")
+    assert goal["answers"][0]["answer"].startswith(answer) and goal["access"] == []
+
+
 def test_a_goal_step_cannot_start_a_coding_task(tmp_path):
     repo = tmp_path / "source"
     repo.mkdir()
@@ -326,6 +372,14 @@ def test_goal_goes_on_after_a_restart(tmp_path):
     with serve(tmp_path, Worker(None, writes)) as client:
         goal = until(client, goal, "done")
         assert kinds(goal) == [("work", "interrupted"), ("work", "done"), ("check", "done")]
+
+
+def test_a_late_claim_does_not_keep_the_lease_after_shutdown(tmp_path):
+    goals = Goals(Store(tmp_path / "g.sqlite"))
+    driver = goal_work.GoalDriver(goals, None)
+    assert driver._claim()
+    driver._let_go()
+    assert not driver._claim() and goals.claim("next server")
 
 
 def test_only_one_server_drives_goals(tmp_path):
