@@ -70,7 +70,11 @@ final class ArcHarness {
 
     static final int MAX_CALLS = 4;
     private static final int MAX_ADDITIONS = 6;
-    private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:e-?mails?|mails|mailbox(?:es)?|gmail|outlook|inbox(?:es)?|calendar|google (?:drive|docs|sheets)|onedrive|sharepoint|dropbox|notion|dms?|credentials?|passwords?|passcodes?|access tokens?|api keys?|ssh keys?|social security)\\b|\\bmy (?:mail|schedule|meetings|appointments|messages|account|files|documents)\\b");
+    private static final Pattern PRIVATE = Pattern.compile("(?i)\\b(?:e-?mails?|mails|mailbox(?:es)?|gmail|outlook|inbox(?:es)?|calendar|google (?:drive|docs|sheets)|onedrive|sharepoint|dropbox|notion|dms?|credentials?|passwords?|passcodes?|access tokens?|api keys?|ssh keys?|social security)\\b|\\bmy (?:mail|schedule|meetings|appointments|messages|account|files|documents)\\b|\\bdo i have (?:any |a )?(?:meetings?|appointments?)\\b");
+    private static final Pattern ACCOUNT = Pattern.compile("(?i)\\b(?:e-?mails?|mails|mailbox(?:es)?|gmail|outlook|inbox(?:es)?|calendar)\\b|\\bmy (?:mail|schedule|meetings|appointments)\\b|\\bdo i have (?:any |a )?(?:meetings?|appointments?)\\b");
+    // Verbs that ask for a change. Later in a sentence they usually describe a message ("did anyone reply").
+    private static final Pattern ACCOUNT_CHANGE = Pattern.compile("(?i)(?:^|[.!?;:,]|\\b(?:and|then|also|please|arc|boris to|you|you to|me to)\\b)\\s*(?:(?:please|also|then|just)\\s+)*"
+            + "(?:send|reply|respond|answer|draft|write|compose|forward|archive|delete|remove|trash|clear|empty|mark|move|label|star|flag|unsubscribe|create|add|put|book|schedule|reschedule|cancel|invite|accept|decline|rsvp|change|update|edit|rename|share|set up)\\b");
     private static final Pattern QUERY = Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{N} .,+()'’?!&#%-]{0,239}");
     // Hyphens end a run, so public model names such as whisper-large-v3-turbo stay searchable.
     private static final Pattern CREDENTIAL_LIKE = Pattern.compile(
@@ -86,6 +90,24 @@ final class ArcHarness {
 
     // Messages sent in a row are joined by line breaks, which must not split "my appointments".
     static boolean privateRequest(String prompt) { return PRIVATE.matcher(QUERY_SPACE.matcher(prompt).replaceAll(" ")).find(); }
+
+    /** What a request about email or a calendar gets: a read-only job for Boris, or the reason there is none. */
+    static ArcOrchestrator.Plan accountPlan(String prompt) {
+        String request = QUERY_SPACE.matcher(prompt).replaceAll(" ").trim();
+        String refusal = null;
+        if (!ACCOUNT.matcher(request).find() || privateRequest(ACCOUNT.matcher(request).replaceAll(" "))) {
+            refusal = "I can only check email and calendars, not other private accounts. Nothing was sent.";
+        } else if (ACCOUNT_CHANGE.matcher(request).find()) {
+            refusal = "I can check your email and calendar, but not send or change anything. Nothing was sent.";
+        } else if (LAPTOP.matcher(request).find()) {
+            refusal = "Ask me about the laptop and your email separately, so I don't skip part of it. Nothing was sent.";
+        } else if (request.length() > 500 || credentialLike(request)) {
+            refusal = "That has an email address, password or code in it, or it's too long. Ask again without it. Nothing was sent.";
+        }
+        return refusal != null ? new ArcOrchestrator.Plan(Collections.emptyList(), refusal, true) : new ArcOrchestrator.Plan(
+                Collections.singletonList(new ArcOrchestrator.Job(ArcOrchestrator.Capability.ACCOUNT_LOOKUP, request)), null, true);
+    }
+
     static boolean liveLaptopRequest(String prompt) { return LAPTOP.matcher(prompt).find() && LIVE_STATUS.matcher(prompt).find(); }
     static boolean approvesRepair(String prompt) { return REPAIR_YES.matcher(prompt.trim()).matches(); }
 

@@ -78,7 +78,7 @@ final class ArcDelivery {
             this.message = message;
         }
 
-        boolean fromBoris() { return job.capability == Capability.CLOUD_LOOKUP; }
+        boolean fromBoris() { return !job.capability.desktop(); }
     }
 
     /** What Arc saves and what it reads aloud. A null {@code saved} means there is nothing new to save. */

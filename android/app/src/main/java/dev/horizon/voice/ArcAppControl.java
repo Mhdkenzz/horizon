@@ -322,7 +322,7 @@ final class ArcAppControl {
         switch (action.kind) {
             case CHANNEL_DELETE: return "Delete " + channel + " and everything in it? I can't bring it back.";
             case SHARE_LIMITED_ON: return "Let me post limited tasks in your Slack channel? Everyone in the workspace could read them.";
-            case SHARE_ALL_ON: return "Let me post every kind of agent task in your Slack channel? Everyone in it can read the requests and replies.";
+            case SHARE_ALL_ON: return "Let me post every kind of agent task in your Slack channel, including questions about your email and calendar? Everyone in it can read the requests and replies.";
             default: throw new IllegalArgumentException("No question for " + action.kind);
         }
     }
