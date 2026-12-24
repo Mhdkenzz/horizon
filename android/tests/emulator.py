@@ -368,7 +368,7 @@ def _():
     assert not find(rid="channel_drawer"), "the drawer stayed open"
     assert "Garden" in [n["text"] for n in nodes()], "the new channel isn't open"
     shot("empty-channel")
-    send("Check my email")
+    send("Send an email to Sam")
     wait(text="Nothing was sent")
     shot("channel")
     tap(wait(rid="menu_button"))
