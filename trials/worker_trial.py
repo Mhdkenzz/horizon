@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="worker-trial-") as base:
         client.post("/api/repositories", json={"path": str(repo)}).raise_for_status()
         lead = client.post("/api/conversations", json={}).json()["conversation"]["id"]
         client.put(f"/api/conversations/{lead}/lead", json={"enabled": True}).raise_for_status()
-        client.put(f"/api/conversations/{lead}/model", json={"provider": "codex", "model": "gpt-6-luna"}).raise_for_status()
+        client.put(f"/api/conversations/{lead}/model", json={"provider": "codex", "model": "gpt-6-luna"})  # Not there: the lead uses the default.
         for worker in args.workers.split(","):
             began = time.monotonic()
             response = client.post(f"/api/conversations/{lead}/threads", json={
