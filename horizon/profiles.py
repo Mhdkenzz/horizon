@@ -23,7 +23,8 @@ SMALL_MODEL_GUIDANCE = (
     "need a separate run_verification call per check. A passing run_verification of a criterion's own check "
     "verifies that criterion by itself; call check_criterion with the step_id from the latest successful "
     "result only for criteria it does not report as verified, and verify again after any edit. "
-    "Finish with a one-line summary and no tool call.")
+    "Finish with a one-line summary and no tool call. If you stop with work or verification still missing, "
+    "start the summary with 'Incomplete:' and say what is missing.")
 
 # The few coding tools a small model needs; every extra schema costs it context and turns. There is no
 # apply_patch: small models rarely write a valid diff, and resend the same broken one.
@@ -43,7 +44,7 @@ KNOWN_TOOLS = frozenset({
     "remember_memory", "web_search", "web_fetch", "browser_search", "browser_open", "search_past_chats"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
-          "instructions", "stop_nudges", "reviews", "review_seconds",
+          "instructions", "stop_nudges", "reviews", "review_seconds", "confirm_shared_checks",
           "idle_timeout", "keep_alive", "tools_allow"}
 MODES = {"chat", "coding"}
 
@@ -65,6 +66,7 @@ class ModelProfile:
     review_seconds: int = 300  # The longest one review may take.
     tools_allow: tuple[str, ...] | None = None  # None keeps every tool permitted by the run.
     first_token_timeout: int | None = None  # LM Studio: cold load and wait for the first generated delta.
+    confirm_shared_checks: bool = False  # Don't auto-sign off several requirements from one fallback check.
 
     def budgets_for(self, mode: str) -> dict[str, int]:
         return dict(self.budgets.get("coding" if mode == "coding" else "chat", {}))
@@ -76,6 +78,7 @@ class ModelProfile:
                 "output_tokens": self.output_tokens, "temperature": self.temperature,
                 "text_tool_calls": self.text_tool_calls, "budgets": self.budgets,
                 "instructions": bool(self.instructions), "stop_nudges": self.stop_nudges, "reviews": self.reviews,
+                "confirm_shared_checks": self.confirm_shared_checks,
                 "review_seconds": self.review_seconds,
                 "tools_allow": list(self.tools_allow) if self.tools_allow is not None else None}
 
@@ -110,6 +113,7 @@ def _builtin(provider: str, model: str) -> ModelProfile:
     if size is not None and size <= SMALL_MODEL_BILLIONS:
         return replace(profile, name=f"{provider}-small", temperature=0.2, instructions=SMALL_MODEL_GUIDANCE,
                        reviews=0,  # A small model's review is slow and mostly wrong, so it would undo good work.
+                       confirm_shared_checks=True,
                        tools_allow=SMALL_MODEL_TOOLS)
     return profile
 
@@ -142,8 +146,9 @@ def _validate(entry: Any, number: int) -> dict[str, Any]:
         raise ValueError(f"{where}: idle_timeout must not be longer than timeout")
     if "first_token_timeout" in entry and "timeout" in entry and entry["first_token_timeout"] > entry["timeout"]:
         raise ValueError(f"{where}: first_token_timeout must not be longer than timeout")
-    if "text_tool_calls" in entry and type(entry["text_tool_calls"]) is not bool:
-        raise ValueError(f"{where}: text_tool_calls must be true or false")
+    for key in ("text_tool_calls", "confirm_shared_checks"):
+        if key in entry and type(entry[key]) is not bool:
+            raise ValueError(f"{where}: {key} must be true or false")
     if "stop_nudges" in entry and (type(entry["stop_nudges"]) is not int or entry["stop_nudges"] < 0):
         raise ValueError(f"{where}: stop_nudges must be a non-negative integer")
     if "reviews" in entry and (type(entry["reviews"]) is not int or not 0 <= entry["reviews"] <= 5):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 from typing import Any
 from uuid import uuid4
@@ -129,6 +130,12 @@ def _check_groups(ledger, run_id, unverified):
     return list(groups.values())
 
 
+# Only the opening words count: later on, "incomplete" may describe what the model found and fixed.
+_SAID_INCOMPLETE = re.compile(
+    r"[\s*_#]*(?:(?:the|this) (?:work|task|run|change) is )?(?:still )?(?:incomplete|not (?:yet )?(?:complete|done|finished))"
+    r"[\s*_]*[:.;,][\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
+
+
 def _review_reason(findings):
     """Why unsettled review findings keep a run from completing, or None when there are none."""
     if not findings:
@@ -162,6 +169,14 @@ class ConversationLoop:
             self._publish_message(run_id, conversation_id, agent, {"role": "assistant", "content": content})
             raise IncompleteRun(reason)
         self._publish_message(run_id, conversation_id, agent, message)
+
+
+    def _respect_incomplete_reply(self, run_id, conversation_id, agent, message):
+        # An explicit stop with work remaining must not become a successful run just because the checks pass.
+        said = _SAID_INCOMPLETE.match(message["content"])
+        if said:
+            self._publish_message(run_id, conversation_id, agent, message)
+            raise IncompleteRun(said.group(1).strip()[:300] or "The model reported that the task is incomplete")
 
 
     def _learn_token_ratio(self, run_id, messages, response):
@@ -327,6 +342,7 @@ class ConversationLoop:
         repeats = _RepeatedCalls()
         cut_replies = 0
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
+        confirm_shared = coding_run and policy.verification and getattr(profile, "confirm_shared_checks", False)
         findings: list[dict[str, str]] = []  # What the last review reported and no later one has cleared.
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
         while True:
@@ -445,15 +461,22 @@ class ConversationLoop:
                 continue
             if not tool_calls:
                 reason, unverified = await self._criteria_gap(run_id, policy)
+                if confirm_shared and (nudges or not unverified):
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if unverified:
                     # Give the model a second chance before the run is failed for unverified criteria.
                     if not auto_checked and isinstance(toolbox, CodingTools):
                         auto_checked = True
-                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
+                        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config,
+                                                          confirm_shared_checks=confirm_shared)
                         reason, unverified = await self._criteria_gap(run_id, policy)
                     else:
                         note = ""
                     limit = getattr(getattr(provider, "profile", None), "stop_nudges", 2)
+                    confirming = confirm_shared and CONFIRM_WITH in note
+                    if confirming and ("check_criterion" not in definitions
+                                       or not self._model_turn_available(run_id, member_key, config)):
+                        limit = 0
                     # Only criteria with an approved command can be nudged toward a call; the rest need an approved check.
                     checkable = [item for item in unverified if self.ledger.criterion_command(run_id, item)]
                     if checkable and nudges < limit and "run_verification" in definitions:
@@ -469,8 +492,9 @@ class ConversationLoop:
                         if CONFIRM_WITH in note and len(groups) == 1 and "check_criterion" in definitions:
                             # The check just passed on these files, so only the model's own confirmation is missing.
                             spare_calls = len(checkable) + 1
-                            steps = (". Do not finish yet. Call check_criterion for each with that step_id. "
-                                     "Call run_verification again only if you edit a file first")
+                            steps = (". Call check_criterion for each with that step_id if you have evidence for it. "
+                                     if confirming else ". Do not finish yet. Call check_criterion for each with that step_id. ")
+                            steps += "Call run_verification again only if you edit a file first"
                         nudge = {"role": "user", "content": (
                             (note + " " if note else "") +
                             "You stopped, but these acceptance criteria are not verified yet: " + listing + steps +
@@ -484,6 +508,8 @@ class ConversationLoop:
                         unapproved = "; ".join(f"{item['id']}: {item['description'][:160]}"
                                                for item in unverified if item not in checkable)
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
+                if confirm_shared:  # Said before any nudge, and no nudge was left to send.
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
                 if reason is None and not gaps_checked and "check_tests" in definitions and isinstance(toolbox, CodingTools):
                     gaps_checked = True
                     gaps = await self._test_gaps(run_id, conversation_id, agent, toolbox, config)
@@ -508,7 +534,8 @@ class ConversationLoop:
                             "complete final answer.")})
                         continue
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),
-                                   unproven=await self._unproven(run_id, unverified) if reason
+                                   unproven=await self._unproven(run_id, unverified,
+                                                                 confirm_shared_checks=confirm_shared) if reason
                                    else _review_reason(findings))
                 return assistant_message["content"]
             for call in tool_calls:
@@ -640,18 +667,22 @@ class ConversationLoop:
                 if limit_refused:
                     self._settle_reply(run_id, conversation_id, agent, final_message, "Tool call budget exhausted",
                                        partial=True)
+                if confirm_shared:
+                    self._respect_incomplete_reply(run_id, conversation_id, agent, final_message)
                 # Using exactly the last allowed call is not a failure: the final answer stands only when every
                 # acceptance criterion is verified; unmet criteria make the run incomplete and the answer is not kept.
                 reason, unverified = await self._criteria_gap(run_id, policy)
                 if unverified and not auto_checked and isinstance(toolbox, CodingTools):
                     auto_checked = True
-                    await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config)
+                    await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, config,
+                                               confirm_shared_checks=confirm_shared)
                     reason, unverified = await self._criteria_gap(run_id, policy)
                 if reason is None and reviews < review_limit:
                     found = await self._review_work(run_id, provider, config, agent, findings, final_message["content"])
                     findings = findings if found is None else found
                 self._settle_reply(run_id, conversation_id, agent, final_message, reason or _review_reason(findings),
-                                   unproven=await self._unproven(run_id, unverified) if reason
+                                   unproven=await self._unproven(run_id, unverified,
+                                                                 confirm_shared_checks=confirm_shared) if reason
                                    else _review_reason(findings))
                 return final_message["content"]
 
@@ -661,6 +692,12 @@ class ConversationLoop:
         return {"role": "user", "content": (
             "Your last reply was too long and was cut off, so nothing in it was done. Do not write it again. "
             "Make one short tool call now. If you were writing a large edit, split it into smaller ones.")}
+
+
+    def _model_turn_available(self, run_id, member_key, config):
+        run_limit = config.get("run_budget_caps", config["budgets"])["model_turns"]
+        return (self._turns.get(run_id, 0) < run_limit and
+                self._member_turns.get(member_key, 0) < config["budgets"]["model_turns"])
 
 
     async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
@@ -673,8 +710,7 @@ class ConversationLoop:
         count = self._turns.get(run_id, 0)
         member_key = (run_id, agent or "__run__")
         member_count = self._member_turns.get(member_key, 0)
-        run_turn_limit = config.get("run_budget_caps", config["budgets"])["model_turns"]
-        if count >= run_turn_limit or member_count >= config["budgets"]["model_turns"]:
+        if not self._model_turn_available(run_id, member_key, config):
             raise IncompleteRun("Model turn budget exhausted")
         self._turns[run_id] = count + 1
         self._member_turns[member_key] = member_count + 1
