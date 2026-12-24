@@ -16,7 +16,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .providers import MAX_CONTENT_CHARS, MAX_RESPONSE_BYTES, ProviderError, _normalize_openai_call, _usage
+from .providers import (MAX_CONTENT_CHARS, MAX_RESPONSE_BYTES, ProviderAllowance, ProviderError, ProviderUnavailable,
+                        _normalize_openai_call, _usage)
 
 DEFAULT_MODEL = "default"
 STATUS_TTL = 30
@@ -77,12 +78,12 @@ def _rpc_error(error):
             term in message for term in ("unknown field", "unsupported", "not supported", "does not support")):
         return ProviderError(CODEX_UPGRADE_DETAIL)
     if any(term in message for term in ("usage limit", "rate limit", "429", "quota")):
-        return ProviderError("Codex usage limit reached. Check your allowance in Providers.")
+        return ProviderAllowance("Codex usage limit reached. Check your allowance in Providers.")
     if any(term in message for term in ("unauthorized", "401", "refresh token", "sign in", "log in")):
         return ProviderError("Codex needs a valid ChatGPT sign-in. Reconnect in Providers.")
     if "model" in message and any(term in message for term in ("unsupported", "not supported", "not available", "access")):
         return ProviderError(MODEL_UNAVAILABLE_DETAIL)
-    return ProviderError("Codex could not complete the request. Check your Codex connection in Providers.")
+    return ProviderUnavailable("Codex could not complete the request. Check your Codex connection in Providers.", retries=3)
 
 
 class AppServer:
@@ -100,16 +101,16 @@ class AppServer:
 
     async def send(self, data):
         if self.closed:
-            raise ProviderError("Codex app server disconnected")
+            raise ProviderUnavailable("Codex app server disconnected")
         try:
             async with self._write:
                 self.process.stdin.write(json.dumps(data, ensure_ascii=False).encode() + b"\n")
                 await self.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, RuntimeError):
-            raise ProviderError("Codex app server disconnected") from None
+            raise ProviderUnavailable("Codex app server disconnected") from None
 
     async def _read(self):
-        error = ProviderError("Codex app server disconnected")
+        error = ProviderUnavailable("Codex app server disconnected")
         try:
             while True:
                 try:
@@ -120,7 +121,7 @@ class AppServer:
                     if not isinstance(message, dict):
                         raise ValueError
                 except (ValueError, UnicodeError):
-                    error = ProviderError("Codex returned an invalid or oversized protocol message")
+                    error = ProviderUnavailable("Codex returned an invalid or oversized protocol message", retries=1)
                     break
                 await self._dispatch(message)
         finally:
@@ -172,7 +173,7 @@ class AppServer:
     def subscribe(self, thread_id):
         queue = self._threads[thread_id] = asyncio.Queue()
         if self.closed:
-            queue.put_nowait(ProviderError("Codex app server disconnected"))
+            queue.put_nowait(ProviderUnavailable("Codex app server disconnected"))
         return queue
 
     def unsubscribe(self, thread_id):
@@ -281,7 +282,7 @@ class Codex:
             )
         except OSError:
             workdir.cleanup()
-            raise ProviderError("Could not start the Codex app server") from None
+            raise ProviderUnavailable("Could not start the Codex app server") from None
         server = AppServer(process)
         try:
             await server.request("initialize", {
@@ -314,7 +315,7 @@ class Codex:
                 await self._discard_server()
             if self._server is not None and self._suspect_server is self._server:
                 if any(session.busy and session.server is self._server for session in self._sessions):
-                    raise ProviderError("Codex app server is still serving an active turn; retry shortly")
+                    raise ProviderUnavailable("Codex app server is still serving an active turn; retry shortly")
                 if await self._health_check(self._server):
                     self._suspect_server = None
                 else:
@@ -595,7 +596,7 @@ class Codex:
         except TimeoutError:
             if server is not None:
                 await self._retire_unhealthy_after_timeout(server)
-            raise ProviderError("Codex request timed out") from None
+            raise ProviderUnavailable("Codex request timed out", retries=1) from None
         except ProviderError as exc:
             if "ChatGPT" in str(exc):
                 async with self._server_lock:
@@ -802,7 +803,7 @@ class Codex:
                 if turn["status"] != "completed":
                     raise _rpc_error(turn.get("error"))
                 if not answer.strip():
-                    raise ProviderError("Codex returned an empty assistant response")
+                    raise ProviderUnavailable("Codex returned an empty assistant response", retries=2)
                 session.anchor = ("text", answer[:MAX_CONTENT_CHARS])
                 # The JSON fallback decodes the whole reply (already bounded by the transport) and clips after.
                 return {"role": "assistant", "content": answer[:MAX_CONTENT_CHARS] if clip else answer,
@@ -1042,7 +1043,7 @@ def _take_usage(session, prompt):
 
 def _reply(answer, usage):
     if not answer.strip():
-        raise ProviderError("Codex returned an empty assistant response")
+        raise ProviderUnavailable("Codex returned an empty assistant response", retries=2)
     return {"role": "assistant", "content": answer[:MAX_CONTENT_CHARS], "tool_calls": [],
             "finish_reason": "stop", "usage": usage, "refused": False}
 

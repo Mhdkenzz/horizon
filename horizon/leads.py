@@ -462,7 +462,8 @@ class Supervisor:
         try:
             for thread in self.leads._rows("SELECT * FROM lead_threads WHERE status='working'"):
                 latest = self.store.latest_run(thread["conversation_id"])
-                if latest and latest["status"] == "running" and latest["id"] in self.runtime.tasks:
+                if (latest and latest["status"] == "running" and latest["id"] in self.runtime.tasks
+                        and not self._resumes_itself(thread)):
                     self._again(thread)
         except Exception as exc:
             log.warning("Could not put threads away (%s)", type(exc).__name__)
@@ -539,6 +540,10 @@ class Supervisor:
         self.leads._update(thread["id"], only=OPEN, status=status, report=report, question=question, message=None,
                            note=None, told=0)
 
+    def _resumes_itself(self, thread) -> bool:
+        """Horizon's runs are continued by the runtime. The outside programs' runs are sent again from here."""
+        return thread["worker"] == HORIZON and self.runtime.auto_resume is not None
+
     def _again(self, thread) -> None:
         self.leads._update(thread["id"], only=("working",), status="queued", message=CONTINUE, message_id=str(uuid.uuid4()),
                            restarts=thread["restarts"] + 1, note="Goes on after a restart")
@@ -556,6 +561,8 @@ class Supervisor:
             elif goal["status"] == "paused":
                 self._end(thread, "stopped", "The work was paused.")
             return
+        if self._resumes_itself(thread) and self.runtime.ledger.resume_planned(run["id"]):
+            return  # It goes on after a restart, an outage or a usage limit.
         report, error = self.leads._report(thread["conversation_id"]), run["error"] or ""
         if run["status"] == "completed":
             asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
@@ -566,7 +573,7 @@ class Supervisor:
             return self._end(thread, "review" if self._changed(thread) else "done", report)
         if run["status"] == "cancelled":
             return self._end(thread, "stopped", "This thread was stopped before it finished.")
-        if run["status"] == "interrupted" and thread["restarts"] < MAX_RESTARTS:
+        if run["status"] == "interrupted" and thread["restarts"] < MAX_RESTARTS and not self._resumes_itself(thread):
             return self._again(thread)
         if thread["worker"] != HORIZON and self.leads.held_until(thread["worker"]):
             # The allowance ran out, so the same message is sent again once it is back.

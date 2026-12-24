@@ -84,6 +84,10 @@ CREATE TABLE IF NOT EXISTS run_leases (
 CREATE TABLE IF NOT EXISTS run_cancellations (
     run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, requested_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_resumes (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    resume_at REAL NOT NULL, reason TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
@@ -281,7 +285,9 @@ class Ledger:
             raise ValueError("Run request ID was already used for a different request")
         return self.store.get_run(existing["run_id"])
 
-    def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None):
+    def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None, resume_at=None):
+        """Record how a run ended. One that stopped with the server, or that has a ``resume_at`` time, is noted
+        for automatic resume."""
         now = _now()
         finished = []
         def finish(conn):
@@ -295,6 +301,9 @@ class Ledger:
             finished.append(run_id)
             conn.execute("UPDATE runs SET status=?,error=?,updated_at=? WHERE id=?", (status, error, now, run_id))
             conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
+            if resume_at is not None or status == "interrupted":
+                conn.execute("INSERT OR REPLACE INTO run_resumes VALUES (?,?,?)",
+                             (run_id, time.time() if resume_at is None else resume_at, error or status))
             conn.execute("UPDATE run_steps SET status='unknown',finished_at=? WHERE run_id=? AND status='running'",
                          (now, run_id))
             if episode is not None and status == "completed":
@@ -325,6 +334,25 @@ class Ledger:
         ids = [run_id for run_id in ids if run_id not in set(exclude_runs)]
         return sum(bool(self.finish(run_id, "interrupted", error="Process restarted",
                                     only_if_lease_expired_at=now)) for run_id in ids)
+
+    def due_resumes(self, window):
+        """Stopped runs whose resume time has come. Those overdue by more than ``window`` seconds are dropped."""
+        now = time.time()
+        def due(conn):
+            conn.execute("DELETE FROM run_resumes WHERE resume_at < ?", (now - window,))
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM run_resumes WHERE resume_at <= ? ORDER BY resume_at", (now,))]
+        return self.store._transaction(due)
+
+    def resume_planned(self, run_id):
+        """Whether Horizon is going to continue this stopped run."""
+        with self.store._connection() as conn:
+            return conn.execute("SELECT 1 FROM run_resumes WHERE run_id=?", (run_id,)).fetchone() is not None
+
+    def clear_resume(self, run_id):
+        """Forget a planned resume. Returns whether there was one."""
+        return bool(self.store._transaction(
+            lambda conn: conn.execute("DELETE FROM run_resumes WHERE run_id=?", (run_id,)).rowcount))
 
     def request_cancel(self, run_id):
         """Ask whichever worker owns a running run to cancel it."""

@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ade_api
+from .ade_api import resume_run
 from .coding import Workspaces, git
 from .embeddings import default_embedder
 from . import goals as goal_work
@@ -30,6 +31,7 @@ from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
 from .errors import RunBusyError
+from .runtime_recovery import auto_resume_enabled
 from .skilltests import SkillTester
 from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, write_owner_document
 from .store import MemoryPromotionUnavailable, Store, skill_test_passed
@@ -248,6 +250,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         ledger.recover()
+        if runtime is not None and hasattr(runtime, "resume_due") and auto_resume_enabled():
+            runtime.auto_resume = lambda run_id: resume_run(store, ledger, runtime, run_id)
         await prune_memory_history()
         try:
             app.state.reconcile_report = workspaces.reconcile()
@@ -778,6 +782,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             if not result and getattr(runtime, "ledger", None):
                 # Another worker may own this run; it picks the request up on its next lease renewal.
                 requested = runtime.ledger.request_cancel(run_id)
+                result = runtime.ledger.clear_resume(run_id)  # Stopped, but Horizon was going to continue it.
         except Exception:
             raise HTTPException(503, "Could not cancel run") from None
         return {"cancelled": bool(result), **({"requested": True} if requested else {})}

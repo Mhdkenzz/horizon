@@ -268,7 +268,11 @@ def test_stopping_a_thread_cancels_its_run(tmp_path):
         assert client.post(f"/api/threads/{thread['id']}/stop").status_code == 409
 
 
-def test_threads_go_on_after_a_restart(tmp_path):
+@pytest.mark.parametrize("resumes", ["0", "1"])
+def test_threads_go_on_after_a_restart(tmp_path, monkeypatch, resumes):
+    """Once, whoever does it: the runtime's own resume when it is on, else the lead's supervisor."""
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", resumes)
+    monkeypatch.setattr("horizon.ledger.LEASE_SECONDS", 1.5)
     class Stuck(Team):
         async def complete(self, messages, tools=None):
             import asyncio
@@ -281,7 +285,36 @@ def test_threads_go_on_after_a_restart(tmp_path):
         ended(client, lead, "working")
     with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
         thread = ended(client, lead, "done")
-        assert words(client, thread["conversation_id"], "user") == ["Long work", lead_work.CONTINUE]
+        time.sleep(0.5)
+        assert words(client, thread["conversation_id"], "user") == ["Long work"] + ([] if resumes == "1" else [lead_work.CONTINUE])
+        assert len(client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"]) == 2
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_an_outside_program_is_sent_on_once_after_a_restart(tmp_path, monkeypatch, crash):
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setattr("horizon.ledger.LEASE_SECONDS", 1.5)
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
+if len(LOG.read_text().splitlines()) == 1: time.sleep(60)
+say(type="result", is_error=False, result="Done.")
+""")
+    with serve(tmp_path, Team(starter(worker="claude-code"))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "working")
+        eventually(lambda: (tmp_path / "claude.log").exists())
+        run = client.get(f"/api/conversations/{thread['conversation_id']}/runs").json()["runs"][0]["id"]
+        eventually(lambda: client.app.state.runtime.leads.thread(thread["id"])["session"])
+    if crash:  # As a killed server leaves it: still running, with no one to let it go.
+        store = client.app.state.runtime.store
+        store._transaction(lambda conn: (
+            conn.execute("UPDATE runs SET status='running' WHERE id=?", (run,)),
+            conn.execute("UPDATE lead_threads SET status='working',message=NULL,restarts=0 WHERE id=?", (thread["id"],))))
+    with serve(tmp_path, Team(lambda *_: text("ok"))) as client:
+        assert ended(client, lead, "done")["report"] == "Done."
+        time.sleep(0.5)
+    first, second = calls()
+    assert second["argv"][second["argv"].index("--resume") + 1] == "session-1"
 
 
 def test_a_thread_can_take_its_task_up_as_a_goal(tmp_path):
