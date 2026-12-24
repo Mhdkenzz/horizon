@@ -88,12 +88,12 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory"}
+MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
 }
-DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+DEFAULT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 360, "context_chars": 24000,
                    "verification_seconds": 60}
 CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
@@ -576,6 +576,20 @@ class Ledger:
             conn.executemany("INSERT INTO criteria(id,run_id,description,check_command) VALUES (?,?,?,?)", rows)
         self.store._transaction(write)
 
+    def set_check(self, run_id, config):
+        """Save the check a run settled on by itself, so its criteria, evidence and resumes all use the same one."""
+        self.store._transaction(lambda conn: conn.execute(
+            "UPDATE run_inputs SET config=? WHERE run_id=?", (encode(config), run_id)))
+
+    def task_check(self, run_id, task_id):
+        """The check and sandbox of the newest earlier run on this coding task that had a check, or None."""
+        with self.store._connection() as conn:
+            rows = conn.execute("SELECT config FROM run_inputs WHERE task_id=? AND run_id<>? ORDER BY rowid DESC",
+                                (task_id, run_id)).fetchall()
+        return next(({"verification": config["verification"],
+                      **({"sandbox": config["sandbox"]} if config.get("sandbox") else {})}
+                     for config in (json.loads(row["config"]) for row in rows) if config.get("verification")), None)
+
     def criterion_command(self, run_id, criterion):
         """The approved command that can prove a criterion: its own check, else the run's shared one."""
         if criterion.get("check"):
@@ -688,10 +702,15 @@ class Ledger:
                     return {"error": "Workspace changed since verification; run it again"}
                 pending.update(path=task["path"], digest=receipt["worktree_digest"],
                                previous=(criterion["status"], criterion["evidence"], criterion["note"]))
-            if coding and any(criterion_id in json.loads(row["input"]).get("criteria", []) for row in conn.execute(
-                    "SELECT input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification'",
-                    (run_id, step["seq"]))):
-                return {"error": "Use the most recent verification for this criterion"}
+            newer = [row for row in conn.execute(
+                "SELECT id,status,input FROM run_steps WHERE run_id=? AND rowid>? AND name='run_verification' "
+                "ORDER BY rowid", (run_id, step["seq"])) if criterion_id in json.loads(row["input"]).get("criteria", [])
+                     ] if coding else []
+            if newer:
+                # Named, because a small model otherwise resends the same step until it gives up.
+                return {"error": "Use the most recent verification for this criterion" + (
+                    f": step_id {newer[-1]['id']}" if newer[-1]["status"] == "succeeded"
+                    else ". It did not pass, so fix the problem and run it again")}
             if conn.execute("SELECT 1 FROM run_steps WHERE run_id=? AND rowid>? AND status='succeeded' "
                             "AND name IN ('apply_patch','replace_text','write_file')", (run_id, step["seq"])).fetchone():
                 return {"error": "Workspace changed after this verification; run it again"}

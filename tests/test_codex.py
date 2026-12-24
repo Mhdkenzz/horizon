@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -152,8 +153,11 @@ async def test_codex_status_never_names_a_model_the_account_cannot_use(codex_reg
     assert (status["connection"], status["model"], status["configured"]) == (connection, model, bool(model))
 
 
-async def test_codex_login_does_not_clear_a_cached_upgrade_warning(codex_registry, monkeypatch):
+@pytest.mark.parametrize("uptime", [None, 5])
+async def test_codex_login_does_not_clear_a_cached_upgrade_warning(codex_registry, monkeypatch, uptime):
     codex = codex_registry.codex
+    if uptime is not None:  # The clock counts from boot, so an expired status must not look fresh just after one.
+        monkeypatch.setattr("horizon.codex.time", SimpleNamespace(monotonic=lambda: uptime))
     codex._save_status(codex._profile(upgrade_required=True))
     rechecks = []
     original = codex._dynamic_tools_supported

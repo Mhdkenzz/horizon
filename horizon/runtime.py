@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .builtin import BUILTIN_SKILL_IDS
 from .codex import RUN_ID, THREAD_SCOPE
+from .handoff import CodeHandoff
 from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools, worktree_digest
 from .ledger import Ledger, RunInactive, budgets_for
@@ -32,7 +33,7 @@ from .store import Store
 from .tools import Toolbox
 
 
-class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, AfterRun):
+class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, AfterRun, CodeHandoff):
     """Lifecycle facade for background turns, leases, persistence and recovery."""
 
     def __init__(self, store: Store, toolbox: Any, provider: Provider | ProviderRegistry, *, workspaces=None,
@@ -297,6 +298,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._run_commitments[run_id] = self.ledger.commitments(
                     conversation_id, task_id=task_id, open_only=True, applicable=True)
                 if task:
+                    config = await self._choose_check(run_id, task, config)
                     digest = await asyncio.to_thread(worktree_digest, task["path"])
                     facts = []
                     if config.get("verification"):
@@ -348,8 +350,10 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None):
-        self.ledger.finish(run_id, status, error=error, episode=episode)
+        finished = self.ledger.finish(run_id, status, error=error, episode=episode)
         self._terminal_runs.add(run_id)
+        if finished:
+            self._report_back(run_id, status, error)
 
 
     def record_outcome(self, run_id: str, outcome: str) -> dict[str, Any] | None:

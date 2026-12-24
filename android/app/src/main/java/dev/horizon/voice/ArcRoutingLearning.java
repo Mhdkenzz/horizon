@@ -29,7 +29,10 @@ final class ArcRoutingLearning {
             + "|\\bwhat time (?:is|it is|does|do|did|will|are)\\b";
     private static final Pattern LIVE_LOOKUP = Pattern.compile(
             "(?i)\\b(?:now|right now|currently|at the moment|as of|tonight|tomorrow|yesterday|this (?:morning|afternoon|evening|week|weekend)|next (?:week|weekend))\\b|" + CLOCK);
-    private static final Pattern SENSITIVE = Pattern.compile("(?i)\\b(?:sk-(?:or-v1-)?[a-z0-9_-]{12,}|xox[a-z]-[a-z0-9-]{10,}|[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,})\\b");
+    private static final Pattern SENSITIVE = Pattern.compile("(?i)\\b(?:sk-(?:or-v1-)?[a-z0-9_-]{12,}|xox[a-z]-[a-z0-9-]{10,}"
+            + "|ghp_[a-z0-9]{36}|github_pat_[a-z0-9]{22}_[a-z0-9]{59}|xapp-\\d+-[a-z0-9]+-\\d+-[a-z0-9]+"
+            + "|[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,})\\b|\\bAIza[a-z0-9_-]{35}(?![a-z0-9_-])"
+            + "|\\bglpat-[a-z0-9_-]{16,}(?![a-z0-9_-])");
     private enum Topic { TECHNICAL, CURRENT, GENERAL }
 
     interface Judge { String grade(List<ArcHarness.Result> answers) throws Exception; }

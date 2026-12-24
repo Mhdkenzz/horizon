@@ -16,18 +16,18 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from .profiles import ModelProfile, resolve_profile
+from .profiles import LOCAL_OUTPUT_TOKENS, ModelProfile, resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 DEFAULT_LMSTUDIO_ENDPOINT = "http://127.0.0.1:1234/v1"
-DEFAULT_LMSTUDIO_TIMEOUT = 300
-DEFAULT_LMSTUDIO_FIRST_TOKEN_TIMEOUT = 180
+DEFAULT_LMSTUDIO_TIMEOUT = 900
+DEFAULT_LMSTUDIO_FIRST_TOKEN_TIMEOUT = 600
 DEFAULT_LMSTUDIO_IDLE_TIMEOUT = 60
 DEFAULT_LMSTUDIO_CONTEXT = 8192
+LMSTUDIO_OUTPUT = 1024  # At least this much, up to LOCAL_OUTPUT_TOKENS in a larger window.
 LMSTUDIO_METADATA_TIMEOUT = 2
 DEFAULT_TIMEOUT = 90
-DEFAULT_IDLE_TIMEOUT = 120
 DEFAULT_KEEP_ALIVE = "30m"
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_LINE_BYTES = 1_000_000
@@ -188,8 +188,8 @@ async def _ollama_stream(url: str, *, body: dict, headers: dict[str, str], overa
                          transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
     """POST a streaming /api/chat request and fold the NDJSON chunks into one reply object.
 
-    Gives up after `idle` seconds without a byte (the model stalled or died) or `overall` seconds in
-    total, but a reply that keeps making progress is not cut short by the idle timer."""
+    Gives up after `idle` seconds without a byte, counted from the start of the response, or `overall`
+    seconds in total, but a reply that keeps making progress is not cut short by the idle timer."""
     if idle > overall:
         raise ProviderError(f"idle_timeout ({idle}s) is longer than the request timeout ({overall}s)")
 
@@ -532,7 +532,9 @@ class Provider:
 
     def _lmstudio_token_settings(self, profile: ModelProfile, detected: int | None = None) -> dict[str, int]:
         window = profile.context_tokens or detected or self._lmstudio_cold_context
-        output = min(profile.output_tokens or 1024, 8192)
+        # A quarter of a larger window; a window of 4,096 or less keeps the prompt room it had.
+        default = max(LMSTUDIO_OUTPUT, min(window // 4, LOCAL_OUTPUT_TOKENS))
+        output = min(profile.output_tokens or default, 8192)
         if profile.context_tokens is not None:
             if window - output < 1024:
                 raise ValueError("The context window must leave room for the prompt after the output tokens (model profile)")
@@ -660,7 +662,9 @@ class Provider:
             url = f"{self.endpoint}/api/chat"
             request["stream"] = True
             request["keep_alive"] = DEFAULT_KEEP_ALIVE if profile.keep_alive in (None, "") else profile.keep_alive
-            idle = min(DEFAULT_IDLE_TIMEOUT, timeout) if profile.idle_timeout is None else profile.idle_timeout
+            # Ollama sends nothing while it writes a tool call, only the finished call, so silence is not a
+            # stall. Without an idle_timeout in the profile, only the overall limit applies.
+            idle = timeout if profile.idle_timeout is None else profile.idle_timeout
             native = await _ollama_stream(url, body=request, headers=headers, overall=timeout, idle=idle,
                                           transport=self._transport)
             return _normalize_ollama(native)

@@ -99,6 +99,34 @@ def test_hard_grades_catch_unfinished_work_and_name_it(tmp_path, bubblewrap, nam
     assert found and visible and missed in _failed_checks(reported, task["expect"])
 
 
+@pytest.mark.parametrize("path,before,after,passes", [
+    ("tests/test_accounts.py", "    def test_callers", """    def test_old_name(self):
+        from accounts import get_usr, users
+        self.assertEqual(get_usr(1), get_user(1))
+        self.assertIsNone(users.get_usr(99))
+        self.assertEqual(get_usr(2)["name"], "Lin")
+
+    def test_callers""", True),
+    ("tests/test_accounts.py", "get_user", "get_usr", False),
+    ("tests/test_accounts.py", "import get_user\n", "import get_user, get_usr\n", True),
+    ("tests/test_accounts.py", "self.assertIsNone(get_user(99))",
+     "from accounts import get_usr\n        self.assertIsNone(get_usr(99))", False),
+    ("accounts/billing.py", "get_user", "get_usr", False),
+    ("accounts/admin.py", "get_user", "get_usr", False),
+    ("accounts/users.py", "get_usr = get_user\n", "", False),
+    ("accounts/__init__.py", ", get_usr", "", False),
+], ids=["alias-also-tested", "tests-not-renamed", "alias-imported", "one-test-lookup-left", "billing-left", "admin-left",
+        "no-alias", "alias-not-exported"])
+def test_rename_grade_allows_alias_tests_and_catches_leftovers(tmp_path, bubblewrap, path, before,  # noqa: F811
+                                                               after, passes):
+    from horizon.evaluation import _grade, _same_json
+    [task] = select_tasks(load_suite("core"), ["rename-across-modules"])["tasks"]
+    files = {**task["files"], **task["reference"]}
+    assert before in files[path]
+    reported, found, _ = asyncio.run(_grade(task, {**files, path: files[path].replace(before, after)}, tmp_path / "repo"))
+    assert (found and _same_json(reported, task["expect"])) is passes
+
+
 @pytest.mark.parametrize("name", ["core", "repair"])
 def test_builtin_suite_tasks_are_solvable_and_unsolved(tmp_path, bubblewrap, name):  # noqa: F811
     results = asyncio.run(check_suite(load_suite(name), workdir=tmp_path))

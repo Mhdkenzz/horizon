@@ -11,18 +11,22 @@ import subprocess
 from typing import Any
 from uuid import uuid4
 
-from .coding import CodingTools, git, worktree_digest
-from .completion_review import parse_review, review_prompt
-from .ledger import ALREADY_PASSING, NOTHING_CHANGED, encode
+from .autonomy import candidate_checks, usable_check
+from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
+from .completion_review import _split_diff, parse_review, review_prompt
+from .ledger import ALREADY_PASSING, NOTHING_CHANGED, _may_edit, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
 from .runtime_tools import _confirmed_pass, _no_failure_flags, _truncate_result
+from .testcheck import is_test, tested_sources
 
 
-REVIEW_SECONDS = 300  # The longest one review may take.
 MIN_REVIEW_SECONDS = 30  # With less than this left, a run ends on its checks alone.
+MAX_GAP_FILES = 2  # Tested files tried for gaps, those named like the tests first.
+MIN_GAP_SECONDS, MIN_GAP_CALLS = 90, 6  # What must be left to close the gaps, or they are not looked for.
 CONFIRM_WITH = "the step_id for check_criterion is"  # In the note when only the model's confirmation is missing.
+SHARED_PASS = "The shared check passed, but its exit status alone does not verify multiple requirements"
 
 
 def _fit_criteria_prompt(goal, budget):
@@ -158,6 +162,40 @@ class TaskVerification:
         return facts
 
 
+    async def _choose_check(self, run_id, task, config):
+        """Settle on a check for a coding run that was given none, so it can finish without asking for one.
+
+        An earlier run on the same task supplies its check. Otherwise a standard test command that fits the
+        repository is tried in the sandbox, and the first one that really runs tests is used."""
+        given = config.get("verification") or any(isinstance(item, dict) and item.get("check")
+                                                  for item in [*(config.get("criteria") or []),
+                                                               *self.ledger.criteria(run_id)])
+        if given or not _may_edit(config):
+            return config
+        chosen, source = await asyncio.to_thread(self.ledger.task_check, run_id, task["id"]), "earlier_run"
+        if chosen and config.get("sandbox"):
+            chosen["sandbox"] = config["sandbox"]
+        if not chosen:
+            source = "repository"
+            for command in await asyncio.to_thread(candidate_checks, task["path"]):
+                result = await CodingTools(task["path"], command, config["budgets"]["verification_seconds"],
+                                           sandbox=config.get("sandbox"), private_roots=self._private_roots(),
+                                           workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
+                    "run_verification", {"criteria": []})
+                if usable_check(command, result, task["path"]):
+                    chosen = {"verification": command}
+                    break
+                if isinstance(result, dict) and result.get("timed_out"):
+                    break  # The other commands would run the same slow tests.
+        if not chosen:
+            return config
+        config = {**config, **chosen}
+        await asyncio.to_thread(self.ledger.set_check, run_id,
+                                {key: value for key, value in config.items() if not key.startswith("_")})
+        self._event(run_id, "check_selected", {"command": chosen["verification"], "source": source})
+        return config
+
+
     async def _auto_repository_check(self, run_id, task, config):
         argv = config["verification"]
         command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
@@ -225,7 +263,7 @@ class TaskVerification:
         self._event(run_id, "workspace_baseline", {"digest": digest, "passing": list(passing.values())})
 
 
-    async def _unproven(self, run_id, unverified):
+    async def _unproven(self, run_id, unverified, *, confirm_shared_checks=False):
         """Why passing checks still leave these criteria open, or None when a check is failing, stale or missing."""
         def read():
             baseline = self.ledger.baseline(run_id)
@@ -242,6 +280,12 @@ class TaskVerification:
                 return NOTHING_CHANGED
             if all(self.ledger.criterion_command(run_id, item) in baseline["passing"] for item in unverified):
                 return ALREADY_PASSING
+            if confirm_shared_checks:
+                # Requirements the model has confirmed count too: the last open one is no better proven by the pass.
+                commands = [self.ledger.criterion_command(run_id, item) for item in self.ledger.criteria(run_id)]
+                if any(not item.get("check") and latest[item["id"]]["input"].get("harness")
+                       and commands.count(self.ledger.criterion_command(run_id, item)) > 1 for item in unverified):
+                    return SHARED_PASS
             return None
         try:
             return await asyncio.to_thread(read)
@@ -285,13 +329,14 @@ class TaskVerification:
         if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
             skip("The run has no time or model turns left for a review")
             return None
+        longest = getattr(getattr(provider, "profile", None), "review_seconds", 300)
         try:
             prompt = await asyncio.to_thread(prepare)
             if prompt is None:
                 skip("No change could be reviewed")
                 return None
             response = await asyncio.wait_for(
-                self._complete(run_id, provider, prompt, None, config, "review", agent), min(REVIEW_SECONDS, left))
+                self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
             findings = parse_review(response.get("content") if isinstance(response, dict) else None)
         except Exception as exc:
             skip(_safe_error(exc))
@@ -301,7 +346,52 @@ class TaskVerification:
         return findings
 
 
-    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config) -> str:
+    async def _test_gaps(self, run_id, conversation_id, agent, toolbox, config) -> str | None:
+        """When the whole change is tests, what to tell their author about faults in the tested files they miss.
+
+        Models rarely call check_tests by themselves. Like a review, it never fails work whose checks passed."""
+        def prepare():
+            if self.ledger.baseline(run_id) is None:
+                return []  # The run may not edit, or its changes cannot be told from earlier ones.
+            task = self.workspaces.task(self.ledger.inputs(run_id)["task_id"])
+            changed = list(_split_diff(self.workspaces.changes(task)))
+            if not changed or not all(is_test(name) for name in changed):
+                return []
+            return tested_sources(toolbox.workspace, [name for name in changed if name.endswith(".py")])[:MAX_GAP_FILES]
+
+        budgets = config.get("run_budget_caps", config["budgets"])
+        try:
+            sources = await asyncio.to_thread(prepare)
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return None
+        missed = []
+        for path in sources:
+            left = config["_deadline"] - asyncio.get_running_loop().time()
+            if (left < FAULT_SECONDS + MIN_GAP_SECONDS
+                    or self._turns.get(run_id, 0) + MIN_GAP_CALLS > min(budgets["model_turns"], config["budgets"]["model_turns"])
+                    or self._tool_uses.get(run_id, 0) + MIN_GAP_CALLS > min(budgets["tool_calls"], config["budgets"]["tool_calls"])):
+                break  # Finding gaps helps only while there is room to close them.
+            activity_id, call_id = f"tool-{uuid4().hex}", f"harness-{uuid4().hex}"
+            self._event(run_id, "tool_started", {"activity_id": activity_id, "agent": agent, "tool_call_id": call_id,
+                                                 "tool": "check_tests", "arguments": {"path": path}, "harness": True})
+            result = await self._tool(run_id, "check_tests", {"path": path}, conversation_id, agent, toolbox, harness=True)
+            self._tool_result_event(run_id, agent, activity_id, call_id, "check_tests", result, _truncate_result(result),
+                                    "failed" if result.get("error") else "done")
+            if result.get("missed"):
+                more = result.get("missed_not_shown", 0)
+                missed.append(f"{path}:\n" + "\n".join(result["missed"]) + (f"\n({more} more not shown)" if more else ""))
+        if not missed:
+            return None
+        return ("The checks pass, but your tests miss things. Each line below is one small fault that Horizon put into a "
+                "copy of the tested file, as it was => with the fault. No test failed for any of them.\n"
+                + "\n\n".join(missed) + "\n\n" + CLOSE_GAPS + " Keep the tests you have, also those of ordinary "
+                "public use such as operators and len(). The exception is a test that reads private or undocumented "
+                "attributes or exact wording: make it use the public behaviour instead. "
+                "Then run the verification again and give your complete final answer.")
+
+
+    async def _verify_on_stop(self, run_id, conversation_id, agent, toolbox, unverified, config, *,
+                              confirm_shared_checks=False) -> str:
         """Run the approved check once for the unverified criteria and record it through the ledger.
 
         Criteria are only marked verified by ledger.check from a real, passing run_verification receipt."""
@@ -340,7 +430,7 @@ class TaskVerification:
         refusals = {}
         # A person tied a criterion's own check to it, and the passing run has already recorded those.
         shared = [item for item in group if not item.get("check")]
-        doubt = await self._unproven(run_id, shared)
+        doubt = await self._unproven(run_id, shared, confirm_shared_checks=confirm_shared_checks)
         for item in group:
             if doubt and item in shared:
                 refusals[item["id"]] = doubt
@@ -359,7 +449,14 @@ class TaskVerification:
             return f"{head} for {', '.join(verified)}."
         if all(refusals.get(criterion) == NOTHING_CHANGED for criterion in refused):
             return f"{head}. {NOTHING_CHANGED}. Do the work first. If the task needs no change, say why."
-        if doubt == ALREADY_PASSING and set(refused) == {item["id"] for item in shared}:
+        if doubt in (ALREADY_PASSING, SHARED_PASS) and set(refused) == {item["id"] for item in shared}:
+            if confirm_shared_checks:
+                reason = doubt if doubt == SHARED_PASS else f"{head}. {doubt}"
+                return (f"{reason}. Compare the files with the full request and any referenced requirements, "
+                        "not just the checklist. Identify what the check actually exercises and what the files show "
+                        "for anything it misses. Fix any gaps first. If the work is done, "
+                        f"{CONFIRM_WITH} {result['step_id']}, and each note must cite that criterion's evidence. "
+                        "If you cannot finish or verify a requirement, reply 'Incomplete:' and say which one and why.")
             return (f"{head}. {ALREADY_PASSING}. Compare your changes with every requirement and finish anything "
                     f"missing. If nothing is missing, {CONFIRM_WITH} {result['step_id']}, and each "
                     "note must say which change meets that criterion.")
