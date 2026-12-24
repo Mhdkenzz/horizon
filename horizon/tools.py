@@ -864,7 +864,9 @@ class Toolbox:
                 "timed_out": timed_out,
                 # The end of long output, where final results and summaries usually are.
                 **({"stdout_tail": tails.get(proc.stdout, b"").decode("utf-8", "replace")}
-                   if out_size > MAX_OUTPUT_BYTES else {})}
+                   if out_size > MAX_OUTPUT_BYTES else {}),
+                **({"stderr_tail": tails.get(proc.stderr, b"").decode("utf-8", "replace")}
+                   if err_size > MAX_OUTPUT_BYTES else {})}
 
     @staticmethod
     def _terminate_group(proc: asyncio.subprocess.Process) -> None:
