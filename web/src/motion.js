@@ -3,7 +3,6 @@
 // at startup, and shared by CSS transitions (through custom properties) and the Web Animations API.
 
 export const SPRINGS = {
-  snappy: { stiffness: 1400, damping: .78 },
   gentle: { stiffness: 320, damping: .92 },
   bouncy: { stiffness: 520, damping: .52 },
   wobbly: { stiffness: 260, damping: .38 },
@@ -14,7 +13,6 @@ export function reducedMotion() { return Boolean(reducedQuery?.matches); }
 
 const supportsLinear = typeof CSS !== "undefined" && CSS.supports?.("transition-timing-function", "linear(0, 1)");
 const FALLBACK = {
-  snappy: "cubic-bezier(.2, .9, .25, 1.05)",
   gentle: "cubic-bezier(.22, 1, .36, 1)",
   bouncy: "cubic-bezier(.34, 1.56, .64, 1)",
   wobbly: "cubic-bezier(.34, 1.8, .5, 1)",

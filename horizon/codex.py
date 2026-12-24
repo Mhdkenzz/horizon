@@ -217,7 +217,6 @@ class _Session:
     system: str
     turn_id: str | None = None
     pending: list = field(default_factory=list)
-    call_ids: list = field(default_factory=list)
     anchor: tuple | None = None
     user_key: str = ""
     context: str = ""

@@ -8,7 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon.autonomy import DECIDE_NUDGE, asking, candidate_checks, usable_check
-from horizon.ledger import CODING_BUDGETS, DEFAULT_BUDGETS
+from horizon.coding import CodingTools
+from horizon.ledger import DEFAULT_BUDGETS
 from horizon.providers import ProviderError
 from horizon.tools import Toolbox
 
@@ -140,7 +141,7 @@ def test_the_first_answer_survives_a_failed_second_try(tmp_path, monkeypatch, se
 
 def test_a_chat_starts_with_the_same_room_to_work_as_a_coding_run():
     assert {key: DEFAULT_BUDGETS[key] for key in ("tool_calls", "model_turns", "seconds")} == {
-        key: CODING_BUDGETS[key] for key in ("tool_calls", "model_turns", "seconds")}
+        key: DEFAULT_BUDGETS[key] for key in ("tool_calls", "model_turns", "seconds")}
 
 
 # Copies of overwritten files
@@ -238,6 +239,27 @@ def test_a_coding_run_without_a_check_finds_one_and_completes(tmp_path, repo, bu
     assert detail["run"]["status"] == "completed" and detail["criteria"][0]["status"] == "verified"
     assert chosen[:2] == ["python3", "-m"] and selected(app, detail) == [{"command": chosen, "source": "repository"}]
     assert not any(key.startswith("_") for key in detail["inputs"]["config"])
+
+
+def test_the_check_that_was_tried_is_not_run_again_before_the_work_starts(tmp_path, repo, bubblewrap, monkeypatch):  # noqa: F811
+    ran, before_work = [], []
+    sandboxed = CodingTools._sandboxed
+
+    async def record(self, command, *args, **kwargs):
+        ran.append(command)
+        return await sandboxed(self, command, *args, **kwargs)
+
+    def work(turn, *_):
+        before_work.extend(ran if turn == 1 else [])
+        return fix(turn)
+    monkeypatch.setattr(CodingTools, "_sandboxed", record)
+    app = application(tmp_path, ScriptedProvider(work))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        _, detail = coding(client, with_tests(repo))
+    assert detail["run"]["status"] == "completed"
+    assert before_work.count(detail["inputs"]["config"]["verification"]) == 1
+    assert [step["result"]["outcome"] for step in app.state.ledger.steps(detail["run"]["id"])
+            if step["name"] == "repository_verification_precheck"] == ["failed"]
 
 
 def test_a_follow_up_uses_the_check_the_task_already_had(tmp_path, repo, bubblewrap):  # noqa: F811

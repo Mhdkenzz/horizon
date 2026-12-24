@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .providers import ProviderError
-from .redaction import sanitize_json_value as _sanitize_json_value, sanitize_text as _sanitize_text
+from .redaction import sanitize_json_value as _sanitize_json_value, sanitize_text as _sanitize_text  # noqa: F401
 
 
 def _safe_error(exc: Exception) -> str:

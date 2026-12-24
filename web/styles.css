@@ -8,13 +8,11 @@
   --line-soft: #222220;
   --text: #eeece7;
   --muted: #9b9991;
-  --subtle: #696861;
   --orange: #e58a52;
   --orange-soft: rgba(229, 138, 82, .13);
   --green: #79a984;
   --red: #d17d72;
   /* Spring curves; motion.js replaces these with linear() curves sampled from Arc's springs. */
-  --spring-snappy: cubic-bezier(.2, .9, .25, 1.05); --spring-snappy-ms: 200ms;
   --spring-gentle: cubic-bezier(.22, 1, .36, 1); --spring-gentle-ms: 380ms;
   --spring-bouncy: cubic-bezier(.34, 1.56, .64, 1); --spring-bouncy-ms: 420ms;
   --spring-wobbly: cubic-bezier(.34, 1.8, .5, 1); --spring-wobbly-ms: 700ms;
@@ -362,7 +360,7 @@ kbd { font-family: inherit; color: #77746d; font-size: 10px; border: 1px solid #
 .episode-card p { margin: 7px 0 0; }
 .skills-empty { padding: 0 5px; }
 .text-action { border: 0; background: transparent; color: #a29e96; font-size: 9px; display: flex; align-items: center; gap: 4px; padding: 2px; cursor: pointer; }
-.text-action:hover { color: #e8e3da; }.text-action.danger-action:hover { color: #da897c; }
+.text-action:hover { color: #e8e3da; }
 
 @media (min-width: 1500px) { .context-panel { width: 320px; flex-basis: 320px; } }
 @media (max-width: 1120px) {

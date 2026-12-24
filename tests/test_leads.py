@@ -718,7 +718,7 @@ def offline(tmp_path, worker="horizon", task="Do it"):
     leads = runtime.leads = lead_work.Leads(store, runtime)
     lead = store.create_conversation()["id"]
     leads.switch(lead, True)
-    leads._available = lambda: list(lead_work.WORKERS)
+    leads._available = lambda: [lead_work.HORIZON, lead_work.CLAUDE, lead_work.HERMES]
     return leads, lead_work.Supervisor(leads), lead, leads.create(lead, task, worker=worker, provider="ollama", model="test-model")
 
 

@@ -1,6 +1,6 @@
 import threading
 
-from horizon.memory import store_auto_memories, supported_by
+from horizon.memory import store_auto_memories
 from horizon.store import Store
 
 
@@ -28,12 +28,9 @@ def test_d1_late_verification_cannot_undo_persisted_invalidation(tmp_path):
 
 def test_d3_auto_memory_rejects_contradictions_and_marks_reversed_comparisons_ambiguous(tmp_path, caplog):
     claim = "Prefers tabs over spaces"
-    assert not supported_by(claim, "I do not use tabs for indentation")
-    assert not supported_by(claim, "I prefer spaces over tabs")
-
     store = Store(tmp_path / "memory.sqlite3")
-    assert store_auto_memories(store, [{"text": claim, "kind": "preference", "scope": "user"}],
-                               user_text="I never use tabs for indentation") == []
+    for said in ("I never use tabs for indentation", "I do not use tabs for indentation", "I prefer spaces over tabs"):
+        assert store_auto_memories(store, [{"text": claim, "kind": "preference", "scope": "user"}], user_text=said) == []
     store.add_memory("Prefers spaces over tabs", scope="user", source="auto", kind="preference", key="editor")
     assert store_auto_memories(store, [{"text": claim, "kind": "preference", "scope": "user"}]) == []
     assert "ambiguous automatic-memory correction" in caplog.text

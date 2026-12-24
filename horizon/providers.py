@@ -749,10 +749,6 @@ class Provider:
                   if item["used_percent"] >= 99 and type(item.get("resets_at")) in (int, float)]
         return max(resets) if resets else None
 
-    # Convenient aliases for callers that prefer explicit operation names.
-    async def list_models(self) -> list[str]:
-        return await self.discover_models()
-
 
 async def prepare_provider(provider: Provider) -> None:
     """Run the provider preflight without requiring scripted providers to implement it."""
@@ -949,6 +945,3 @@ class ProviderRegistry:
 
     async def discover_models(self, provider_id: str | None = None) -> list[str]:
         return await self.resolve(provider_id).discover_models()
-
-    async def list_models(self, provider_id: str | None = None) -> list[str]:
-        return await self.discover_models(provider_id)

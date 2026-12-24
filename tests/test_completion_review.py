@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon.coding import git
-from horizon.completion_review import MAX_REVIEW_CHARS, parse_review, review_prompt
+from horizon.completion_review import MAX_REVIEW_CHARS, _split_diff, parse_review, review_prompt
 from horizon.profiles import resolve_profile
 
 from test_ade import PATCH, ScriptedProvider, application, finish, start, text, use
@@ -194,3 +194,19 @@ def test_parse_review_reads_fenced_json_and_refuses_anything_else():
     for bad in ("", None, "fine", "[]", '{"ok": true}', '{"problems": "none"}', '{"problems": [1'):
         with pytest.raises(ValueError):
             parse_review(bad)
+
+
+def test_every_changed_file_is_found_whatever_its_name(tmp_path):
+    run = lambda *args: git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.com", *args)
+    run("init", "-q")
+    (tmp_path / "gone.py").write_text("old\n")
+    run("add", ".")
+    run("commit", "-qm", "base")
+    (tmp_path / "gone.py").unlink()
+    for name in ("two words.py", "tab\there.py", "caf\u00e9.py"):
+        (tmp_path / name).write_text("++ b/other.py\n")
+    (tmp_path / "empty\t.py").write_text("")
+    (tmp_path / "plain.bin").write_bytes(b"\0\1")
+    run("add", ".")
+    assert set(_split_diff(run("diff", "--cached", "--binary", "HEAD"))) == {
+        "gone.py", "two words.py", "tab\there.py", "caf\u00e9.py", "empty\t.py", "plain.bin"}
