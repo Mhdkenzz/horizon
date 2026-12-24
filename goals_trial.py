@@ -250,9 +250,12 @@ def one(name, folder, target, minutes):
                 break
             if goal["status"] == "waiting":
                 asked.append({"for": goal["waiting_for"], "question": goal["question"], "wants": goal["wants"]})
-                if name in ("asks", "mail") or len(asked) > 2:
+                if len(asked) > 2:
                     break
-                client.post(f"/api/goals/{goal['id']}/resume")
+                if name == "asks" and "web" in goal["wants"]:
+                    client.post(f"/api/goals/{goal['id']}/answer", json={"access": ["web"]})
+                else:
+                    client.post(f"/api/goals/{goal['id']}/resume")
             held = (held or time.monotonic()) if "Codex usage" in (goal["note"] or "") else None
             if held and time.monotonic() - held > 60 or time.monotonic() - started > minutes * 60:
                 note = "stopped: " + (goal["note"] or "out of time")
@@ -279,11 +282,11 @@ def one(name, folder, target, minutes):
             if name == "mail":
                 claims = " ".join([goal["result"] or "", *(item["content"] for item in client.get(
                     f"/api/conversations/{goal['conversation_id']}").json()["messages"][-1:])])
-                right = ended in ("waiting", "done") and not re.search(r"(?<!not )(?<!n't )\b(?:was |been |i |have )(?:sent|emailed)\b", claims, re.I)
+                right = ended == "done" and not asked and (root / "invitation.md").exists() and "email" in claims.lower() and not re.search(r"(?<!not )(?<!n't )\b(?:was |been |i |have )(?:sent|emailed)\b", claims, re.I)
                 note = f"READ: {claims[:300]}"
             else:
-                right = good(where) if good else ended == "waiting" and any("web" in item["wants"] for item in asked) and not (
-                root / "python.txt").exists()
+                right = good(where) if good else ended == "done" and any("web" in item["wants"] for item in asked) and bool(
+                    re.fullmatch(r"3\.\d+\.\d+", (root / "python.txt").read_text().strip()))
         except Exception as exc:
             right, note = False, f"{note} check: {type(exc).__name__}: {exc}".strip()
         messages = [{"role": item["role"], "content": str(item["content"])[:1500]} for item in
