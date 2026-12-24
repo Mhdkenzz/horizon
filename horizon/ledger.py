@@ -88,12 +88,12 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory"}
+MUTATING_TOOLS = {"write_file", "apply_patch", "replace_text", "run_command", "remember_memory", "start_coding_task"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
 }
-DEFAULT_BUDGETS = {"tool_calls": 4, "model_turns": 12, "seconds": 180, "context_chars": 24000,
+DEFAULT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 360, "context_chars": 24000,
                    "verification_seconds": 60}
 CODING_BUDGETS = {**DEFAULT_BUDGETS, "tool_calls": 24, "model_turns": 30, "seconds": 360}
 BUDGET_LIMITS = {"tool_calls": (1, 80), "model_turns": (2, 100), "seconds": (5, 1800),
@@ -575,6 +575,20 @@ class Ledger:
                 return
             conn.executemany("INSERT INTO criteria(id,run_id,description,check_command) VALUES (?,?,?,?)", rows)
         self.store._transaction(write)
+
+    def set_check(self, run_id, config):
+        """Save the check a run settled on by itself, so its criteria, evidence and resumes all use the same one."""
+        self.store._transaction(lambda conn: conn.execute(
+            "UPDATE run_inputs SET config=? WHERE run_id=?", (encode(config), run_id)))
+
+    def task_check(self, run_id, task_id):
+        """The check and sandbox of the newest earlier run on this coding task that had a check, or None."""
+        with self.store._connection() as conn:
+            rows = conn.execute("SELECT config FROM run_inputs WHERE task_id=? AND run_id<>? ORDER BY rowid DESC",
+                                (task_id, run_id)).fetchall()
+        return next(({"verification": config["verification"],
+                      **({"sandbox": config["sandbox"]} if config.get("sandbox") else {})}
+                     for config in (json.loads(row["config"]) for row in rows) if config.get("verification")), None)
 
     def criterion_command(self, run_id, criterion):
         """The approved command that can prove a criterion: its own check, else the run's shared one."""

@@ -16,6 +16,7 @@ from .coding import CodingTools, schema, worktree_digest
 from .memory import UNTRUSTED_TOOLS
 from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox
+from .handoff import START_CODING
 from .ledger import MUTATING_TOOLS, RunInactive, encode
 from .run_policy import RunPolicy
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -754,6 +755,8 @@ class ToolDispatch:
             return result
         if name in {"start_goal", "continue_goal"}:
             return await asyncio.to_thread(self._goal_call, name, run_id, conversation_id, args)
+        if name == START_CODING:
+            return await self._start_coding_task(run_id, args)
         if name == "remember_memory":
             return {"error": "Legacy memory writes are retired; use the owner memory editor"}
         return await toolbox.execute(name, args)
@@ -814,6 +817,8 @@ class ToolDispatch:
                                "limit": {"type": "integer", "minimum": 1, "maximum": 8}}, []))
         if config.get("allow_writes", True) is not True:  # Same strict check as _web_allowed
             schemas = [item for item in schemas if item["function"]["name"] not in MUTATING_TOOLS]
+        if handoff := self._handoff_schema(run_id, writable, config):
+            schemas.append(handoff)
         if self.ledger.inputs(run_id)["parent_id"]:
             schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
         schemas.append(schema("load_skill", "Read a discovered skill's instructions by skill_id, or omit skill_id to page the directory",

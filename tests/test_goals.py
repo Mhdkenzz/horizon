@@ -1,5 +1,6 @@
 """Goals: planned, done step by step and checked by the server without being prompted."""
 import json
+import subprocess
 import time
 
 import pytest
@@ -10,7 +11,7 @@ from horizon.goals import Goals, first_object, suggested_goal
 from horizon.providers import ProviderError
 from horizon.store import Store
 
-from test_ade import PATCH, ScriptedProvider, application, text, use
+from test_ade import PATCH, ScriptedProvider, application, finish, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
 
 ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
@@ -113,6 +114,21 @@ def test_steps_get_no_web_commands_or_goal_tools_and_the_check_only_reads(tmp_pa
     assert "write_file" in step and "read_file" in check
     assert not (step | check) & {"web_search", "web_fetch", "browser_open", "run_command", "start_goal"}
     assert "write_file" not in check
+
+
+def test_a_goal_step_cannot_start_a_coding_task(tmp_path):
+    repo = tmp_path / "source"
+    repo.mkdir()
+    for command in (["init", "-q"], ["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]):
+        subprocess.run(["git", *command], cwd=repo, check=True)
+    provider = Worker({"steps": ["Write a.txt"]}, writes)
+    with serve(tmp_path, provider) as client:
+        assert client.post("/api/repositories", json={"path": str(repo)}).status_code == 200
+        until(client, begin(client), "done")
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        finish(client, client.post(f"/api/conversations/{thread}/runs", json={"content": "Write c.txt"}).json()["run"]["id"])
+    assert "start_coding_task" in provider.tools["Write c.txt"]
+    assert "start_coding_task" not in provider.tools["[Goal step] Write a.txt"]
 
 
 def test_a_review_changes_the_remaining_steps(tmp_path):

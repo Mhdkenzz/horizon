@@ -211,7 +211,7 @@ def parser():
     actions = subcommands(groups.add_parser("code"), "list start review accept discard reconcile cleanup")
     options(actions["start"], "repository")
     message_options(actions["start"], new=False)
-    actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\'')
+    actions["start"].add_argument("--verify", type=json.loads, help='Approved argv, e.g. \'["python3","-m","unittest"]\' (default: a standard test command that works)')
     actions["start"].add_argument("--sandbox", type=json.loads,
                                   help='Verification sandbox, e.g. \'{"workspace":"scratch","mounts":["/opt/venv"],"memory_mb":2048}\'')
     for action in ("review", "accept", "discard"):
