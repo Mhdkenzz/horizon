@@ -53,6 +53,9 @@ CODEX_CONFIG = (
     'features.apps=false',
     'features.multi_agent=false',
     'features.multi_agent_v2=false',
+    # The features above lose to what the model's catalog entry asks for. This one wins. Codex's own subagents would
+    # use the owner's allowance unseen, in an empty folder, without Horizon's tools.
+    'agents.enabled=false',
     'features.skip_host_skill_discovery=true',
     'mcp_servers={}',
     'plugins={}',
