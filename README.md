@@ -35,6 +35,7 @@ Horizon does what you ask with the tools it has and says what it chose. It asks 
 - A chat starts with the same limits as a coding run: 24 tool calls, 30 model turns and 6 minutes (15 minutes and a larger context with Codex). Set `--budgets` or a model profile to change them.
 - Before a chat overwrites a workspace file, Horizon copies the old one to `replaced-files/` beside the database and gives the path in the tool result. Copies are removed after 30 days. A file over 50 MB is not overwritten. `run_command`, which is off by default, keeps no copies.
 - A coding run without a check [picks one](#coding-tasks).
+- Ask for a code change in a repository you registered and the chat starts the coding task itself. The work runs in its own conversation and worktree, and its result is posted in the chat that started it, even if you keep chatting. You still accept or discard the changes. Chats with an agent profile or a `tools_allow` list cannot start one, and a chat that has used web tools starts it without web access.
 
 ### Conversation guidance and skills
 
