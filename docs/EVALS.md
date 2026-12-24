@@ -126,6 +126,8 @@ The cases are in `horizon/evals/memory/cases.json`. The patterns are matched aga
 | `log-levels` | feature, easy | Implement count_levels in logstats.py as its docstring describes. |
 | `build-order` | feature, hard | Implement build_order in deps.py as its docstring describes, and add tests for it. |
 
+Until 24 December 2026, the `rename-across-modules` grade also failed correct work whose tests called the deprecated `get_usr` alias. Earlier scores for that task may be too low.
+
 ## Hard tasks
 
 Each visible check fails before any work, so a run that does nothing cannot look finished. Passing it is not enough either: the hidden grade also checks what the prompt, docs and docstrings promise. Everything graded is written down in the task's repository.

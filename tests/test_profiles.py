@@ -24,13 +24,21 @@ def test_model_sizes_are_read_from_ollama_tags(model, size):
 def test_builtin_profiles_fit_the_kind_of_model():
     small = resolve_profile("ollama", "qwen3:4b-instruct")
     assert small.name == "ollama-small" and small.text_tool_calls and small.instructions == SMALL_MODEL_GUIDANCE
-    assert small.timeout == 300 and small.context_tokens == 16384
+    assert small.timeout == 900 and small.context_tokens == 16384 and small.output_tokens == 2048
     assert resolve_profile("ollama", "qwen2.5-coder:32b").name == "ollama"
     assert not resolve_profile("ollama", "qwen2.5-coder:32b").instructions
     codex = resolve_profile("codex", "gpt-5")
     assert codex.name == "codex" and codex.timeout == 600 and not codex.text_tool_calls and codex.budgets_for("coding")["context_tokens"]
     assert resolve_profile("openai", "anything").describe()["name"] == "default"
-    assert small.budgets_for("chat") == {}
+    assert small.budgets_for("chat") == {"seconds": 900}
+
+
+def test_only_small_models_confirm_shared_checks_unless_overridden(tmp_path):
+    assert resolve_profile("ollama", "qwen3:4b").describe()["confirm_shared_checks"] is True
+    assert resolve_profile("ollama", "qwen3:32b").describe()["confirm_shared_checks"] is False
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps([{"provider": "ollama", "confirm_shared_checks": False}]))
+    assert not resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)}).confirm_shared_checks
 
 
 def test_stop_nudges_default_to_two_and_can_be_overridden(tmp_path):
@@ -48,7 +56,7 @@ def test_profile_file_overrides_builtin_settings(tmp_path):
     profile = resolve_profile("ollama", "qwen3:4b-instruct", env)
     # Fields the entry leaves out keep their built-in values.
     assert (profile.name, profile.timeout, profile.context_tokens, profile.text_tool_calls) == ("qwen", 600, 16384, True)
-    assert profile.budgets_for("chat") == {"tool_calls": 8}
+    assert profile.budgets_for("chat") == {"seconds": 900, "tool_calls": 8}
     assert resolve_profile("ollama", "llama3.2:3b", env).name == "ollama-small"
     provider = Provider("ollama", model="qwen3:4b-instruct", env=env)
     assert provider.timeout == 600
@@ -61,6 +69,7 @@ def test_profile_file_overrides_builtin_settings(tmp_path):
     ({"provider": "ollama", "budgets": {"chat": {"tool_calls": 999}}}, "tool_calls"),
     ({"provider": "ollama", "budgets": {"room": {}}}, "budgets"),
     ({"provider": "ollama", "stop_nudges": -1}, "stop_nudges"),
+    ({"provider": "ollama", "confirm_shared_checks": 1}, "confirm_shared_checks"),
 ])
 def test_bad_profile_files_are_rejected(tmp_path, entry, message):
     path = tmp_path / "profiles.json"
@@ -108,7 +117,7 @@ def test_a_model_override_uses_that_models_settings():
     transport = httpx.MockTransport(handler)
     provider = Provider("ollama", model="mistral-large:123b", env={}, transport=transport)
     asyncio.run(provider.complete([{"role": "user", "content": "x"}], model="qwen3:4b-instruct"))
-    assert bodies[0]["options"]["temperature"] == 0.2 and timeouts[0] == 300
+    assert bodies[0]["options"]["temperature"] == 0.2 and timeouts[0] == 900
     fixed = Provider("ollama", model="mistral-large:123b", env={}, timeout=45, transport=transport)
     asyncio.run(fixed.complete([{"role": "user", "content": "x"}], model="qwen3:4b-instruct"))
     assert timeouts[1] == 45 and bodies[1]["options"]["temperature"] == 0.2
@@ -417,10 +426,10 @@ def test_profile_budgets_apply_under_user_budgets(tmp_path):
             budgets.append(runtime.ledger.inputs(run["id"])["config"]["budgets"])
         return budgets
     profiled, overridden, capped = asyncio.run(go())
-    assert profiled["seconds"] == 900 and profiled["context_tokens"] == 14000 and profiled["model_turns"] == 40
+    assert profiled["seconds"] == 1800 and profiled["context_tokens"] == 14000 and (profiled["model_turns"], profiled["tool_calls"]) == (50, 40)
     assert overridden["seconds"] == 30 and overridden["context_tokens"] == 14000
     # A character cap the user set is not overridden by the profile's token window.
-    assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 900
+    assert capped["context_chars"] == 8000 and "context_tokens" not in capped and capped["seconds"] == 1800
 
 
 def test_context_token_budget_is_also_capped_by_context_chars():
@@ -572,8 +581,8 @@ def test_a_partial_budget_override_keeps_the_other_defaults(tmp_path):
     path.write_text(json.dumps([{"provider": "ollama", "budgets": {"coding": {"seconds": 60},
                                                                    "chat": {"model_turns": 5}}}]))
     profile = resolve_profile("ollama", "qwen3:4b", {"HORIZON_MODEL_PROFILES": str(path)})
-    assert profile.budgets == {"coding": {"context_tokens": 14000, "seconds": 60, "model_turns": 40},
-                               "chat": {"model_turns": 5}}
+    assert profile.budgets == {"coding": {"context_tokens": 14000, "seconds": 60, "model_turns": 50, "tool_calls": 40},
+                               "chat": {"seconds": 900, "model_turns": 5}}
 
 
 def test_room_agents_get_the_model_profile_instructions(tmp_path):
@@ -756,6 +765,21 @@ def test_stalled_stream_hits_the_idle_timeout(tmp_path):
     assert time.monotonic() - started < 4
 
 
+@pytest.mark.parametrize("settings,timeout,idle", [({}, None, 900), ({}, 45, 45), ({"idle_timeout": 7}, None, 7)])
+def test_silence_is_limited_only_when_the_profile_says_so(tmp_path, monkeypatch, settings, timeout, idle):
+    # Ollama sends nothing while it writes a tool call, so a long call from a slow model looks like a stall.
+    seen = {}
+
+    async def stream(url, **options):
+        seen.update(options)
+        return {"message": {"role": "assistant", "content": "hi"}, "done": True}
+
+    monkeypatch.setattr("horizon.providers._ollama_stream", stream)
+    provider = Provider("ollama", model="qwen3:4b-instruct", env=_profile_env(tmp_path, **settings), timeout=timeout)
+    asyncio.run(provider.complete([{"role": "user", "content": "x"}]))
+    assert seen["idle"] == idle and seen["overall"] == (timeout or 900)
+
+
 def test_progressing_stream_outlives_the_idle_timeout(tmp_path):
     env = _profile_env(tmp_path, idle_timeout=1, timeout=30)
     parts = [(0.6, _ndjson({"message": {"content": str(i)}, "done": False})) for i in range(4)]
@@ -811,7 +835,7 @@ def test_keep_alive_zero_is_sent_as_zero(tmp_path):
 @pytest.mark.parametrize("entry", [{"keep_alive": ""}, {"keep_alive": 1.5}, {"idle_timeout": 0},
                                    {"keep_alive": -1}, {"keep_alive": "-1"}, {"keep_alive": "soon"},
                                    {"keep_alive": "10 minutes"}, {"idle_timeout": 60, "timeout": 30},
-                                   {"idle_timeout": 400}])
+                                   {"idle_timeout": 1000}])
 def test_bad_streaming_settings_are_rejected(tmp_path, entry):
     path = tmp_path / "p.json"
     path.write_text(json.dumps([{"provider": "ollama", **entry}]))
