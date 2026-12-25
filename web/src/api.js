@@ -56,6 +56,7 @@ export const api = {
       method: "PUT", body: JSON.stringify({ provider, model }),
     });
   },
+  changeConversation(id, changes) { return request(`/conversations/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(changes) }); },
   async createRun(id, payload) { const b = await request(`/conversations/${encodeURIComponent(id)}/runs`, { method: "POST", body: JSON.stringify(payload) }); return b?.run ?? b; },
   events(id, after = 0) {
     const cursor = Number(after);

@@ -92,5 +92,6 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
     for (const goal of here.length && ENDED.includes(here[0].status) ? [here[0], ...open] : open) container.append(renderGoal(goal));
   }
 
-  return { sync, render };
+  const open = id => goals.some(goal => goal.conversation_id === id && !ENDED.includes(goal.status));
+  return { sync, render, open };
 }

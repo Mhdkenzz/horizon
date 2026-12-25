@@ -242,7 +242,7 @@ async function selectModel(provider, model) {
 }
 function renderConversations() {
   const key = `${state.view}|${state.currentId ?? ""}|${leads.key()}|${[...state.selectedAgents].sort().join(",")}|${state.expandedAgent}|${state.agentsLoading}|${state.agentsError}|${JSON.stringify([state.agents, state.agentSources])}|${state.conversations.map(c => `${c.id}:${c.title ?? c.name ?? ""}:${c.updated_at ?? ""}`).join("|")}`;
-  if (key === state.conversationRenderKey) return;
+  if (key === state.conversationRenderKey || state.renaming && state.view === "home") return;
   state.conversationRenderKey = key;
   const listKey = node => node.dataset?.key;
   const before = motion.measure(ui.convList.querySelectorAll("[data-key]"), listKey);
@@ -255,9 +255,10 @@ function renderConversations() {
   if (!homeConversations.length) ui.convList.append(el("p", { class: "sidebar-empty" }, "Your conversations will appear here."));
   const add = (conversation, thread = null) => {
     const item = conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true));
-    item.dataset.key = String(conversation.id);
     leads.decorate(item, conversation.id, thread);
-    ui.convList.append(item);
+    const row = el("div", { class: "conversation-row", "data-key": String(conversation.id) }, item);
+    if (!thread) row.append(conversationActions(conversation, row));  // A thread keeps the name its lead gave it.
+    ui.convList.append(row);
   };
   for (const conversation of homeConversations) {
     if (leads.thread(conversation.id)) continue;  // Listed under its lead chat.
@@ -267,6 +268,56 @@ function renderConversations() {
       if (own) add(own, thread);
     }
   }
+}
+function conversationActions(conversation, row) {
+  const rename = el("button", { class: "conversation-action", type: "button", title: "Rename", "aria-label": `Rename ${conversation.title}` }, icon("pencil", 13));
+  rename.addEventListener("click", () => renameConversation(conversation, row));
+  const archive = el("button", { class: "conversation-action", type: "button", title: "Archive", "aria-label": `Archive ${conversation.title}` }, icon("archive", 13));
+  archive.addEventListener("click", () => void archiveConversation(conversation));
+  return el("div", { class: "conversation-actions" }, rename, leads.leads(conversation.id) ? null : archive);
+}
+function renameConversation(conversation, row) {
+  const input = el("input", { class: "conversation-rename", value: conversation.title, maxlength: "300", "aria-label": "Conversation name" });
+  state.renaming = true;  // The list is not redrawn under someone who types in it.
+  const close = async save => {
+    if (!state.renaming) return;
+    state.renaming = false;
+    const title = input.value.trim();
+    if (save && title && title !== conversation.title) {
+      try {
+        await api.changeConversation(conversation.id, { title });
+        state.conversations = state.conversations.map(item => item.id === conversation.id ? { ...item, title } : item);
+        if (state.currentId === conversation.id) ui.currentTitle.textContent = title;
+      } catch (error) { showNotice(`Could not rename the conversation: ${error.message}`); }
+    }
+    state.conversationRenderKey = ""; renderConversations();
+  };
+  input.addEventListener("keydown", event => {
+    if (event.isComposing) return;
+    if (event.key === "Enter") void close(true);
+    else if (event.key === "Escape") void close(false);
+  });
+  input.addEventListener("blur", () => void close(true));
+  row.replaceChildren(input); input.focus(); input.select();
+}
+async function archiveConversation(conversation) {
+  if (goals.open(conversation.id)) { showNotice("A goal in this conversation is still open. Stop it first.", "info"); return; }
+  const isCurrent = state.currentId === conversation.id;
+  if (isCurrent && (state.busy || state.sending)) return;
+  try {
+    await api.changeConversation(conversation.id, { archived: true });
+    state.conversations = state.conversations.filter(item => item.id !== conversation.id);
+    renderConversations();
+    if (isCurrent) await createConversation();
+    showNotice(`Archived "${conversation.title}".`, "info");
+    const undo = el("button", { class: "text-action", type: "button" }, "Undo");
+    undo.addEventListener("click", async () => {
+      clearNotice();
+      try { await api.changeConversation(conversation.id, { archived: false }); await openConversation(conversation.id, true); await syncWorkspace(true); }
+      catch (error) { showNotice(`Could not bring the conversation back: ${error.message}`); }
+    });
+    ui.notice.append(" ", undo);
+  } catch (error) { showNotice(`Could not archive the conversation: ${error.message}`); }
 }
 function conversationAgents(conversation) { return Array.isArray(conversation?.agents) ? conversation.agents : []; }
 function isAgentConversation(conversation) { return conversationAgents(conversation).length > 0 || ["room", "agent_room"].includes(conversation?.mode); }
@@ -291,6 +342,8 @@ function renderAgentSidebar() {
   sourceRow.append(el("label", {}, gmail, " Gmail"), el("label", {}, github, " GitHub"));
   const interval = el("input", { name: "scan_interval_minutes", type: "number", min: "0", max: "1440", step: "1", value: "0", "aria-label": "Scan interval in minutes; zero pauses scanning" });
   const readOnly = el("input", { type: "checkbox", name: "read_only" });
+  name.title = "Letters, numbers, _ or -";
+  name.addEventListener("input", () => { if (/\s/.test(name.value.trimEnd())) name.value = name.value.replace(/\s+/g, "-"); });
   name.value = formState.name; name.disabled = Boolean(formState.editingName);
   instructions.value = formState.instructions; provider.value = formState.provider; model.value = formState.model;
   gmail.checked = formState.gmail; github.checked = formState.github; interval.value = formState.interval || "0";
@@ -347,6 +400,7 @@ function renderAgentSidebar() {
       state.agentFormBusy = false;
       state.agentForm = { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" };
       state.agentsLoaded = false; state.agentsError = ""; await loadAgents();
+      if (!formState.editingName && !state.currentId) { state.selectedAgents.add(saveName); state.conversationRenderKey = ""; renderConversations(); renderMessages(); }
       showNotice(`Agent ${saveName} saved.`, "info");
     } catch (error) { feedback.textContent = `Could not save agent: ${error.message}`; formState.feedback = feedback.textContent; }
     finally {
@@ -677,9 +731,14 @@ function resetRunActivityFor(runId, conversationId = state.currentId) {
   state.activityRunId = runId;
   state.activityConversationId = conversationId;
 }
+/** Whether the newest request made Horizon work on something. Asking how a run went after "thanks" only gets in the way. */
+function usedTools() {
+  const asked = state.messages.findLastIndex(message => message.role === "user");
+  return normalizeMessages(state.messages.slice(asked + 1)).some(message => message.role === "tool_activity");
+}
 function renderActivity() {
   const keepActivityInView = (state.running || state.sending || state.busy) && nearMessageBottom();
-  const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun]);
+  const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun, Boolean(state.completedRun) && usedTools()]);
   if (activityKey !== state.activityRenderKey) {
     state.activityRenderKey = activityKey;
     const previousStatus = activityMotion.status;
@@ -715,7 +774,7 @@ function renderActivity() {
       if (state.activity.output) card.append(el("pre", { class: "tool-output" }, state.activity.output));
       ui.activity.append(track(card, "current", `${state.activity.title}:${state.activity.status}`));
     }
-    if (state.completedRun) {
+    if (state.completedRun && usedTools()) {
       const feedback = el("section", { class: "run-feedback" });
       feedback.append(el("p", {}, "Did this run solve your task? Marking it succeeded creates an editable skill draft. You decide separately whether to activate it."));
       if (state.completedRun.outcome) feedback.append(el("span", { class: "feedback-status" }, `Marked ${state.completedRun.outcome}${state.completedRun.outcome === "succeeded" ? " · skill draft created" : ""}`));

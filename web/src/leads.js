@@ -176,5 +176,5 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
   }
 
   const key = () => JSON.stringify(board?.leads.map(lead => [lead.conversation_id, lead.enabled, lead.leader, lead.threads.map(item => [item.conversation_id, item.status])]) ?? null);
-  return { sync, render, thread, leading, program, expanded, decorate, key, ready: () => board !== null };
+  return { sync, render, thread, leading, program, leads: id => Boolean(leadOf(id)), expanded, decorate, key, ready: () => board !== null };
 }
