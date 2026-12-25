@@ -109,7 +109,7 @@ class Store:
                            if self.path != ":memory:" and not self.path.startswith("file:") else None)
         if self.path != ":memory:" and not self.path.startswith("file:"):
             self._secure_storage()
-        self._fts = False
+        self._fts = self._write_ahead = False
         self._run_waiters_lock = threading.Lock()
         self._run_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
         self._initialize()
@@ -140,7 +140,19 @@ class Store:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 10000")
+        if self._write_ahead:  # Waits for the disk only now and then. A power cut can lose the last moments, never the file.
+            conn.execute("PRAGMA synchronous = NORMAL")
         return conn
+
+    def _use_write_ahead_log(self, conn: sqlite3.Connection) -> None:
+        """Let reads go on while something is written. Otherwise several agents on a slow disk lock each other out."""
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if mode != "wal":
+                mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            self._write_ahead = mode == "wal"
+        except sqlite3.OperationalError:
+            pass  # Another server is busy with the file right now. The next start tries again.
 
     @contextmanager
     def _connection(self):
@@ -162,6 +174,7 @@ class Store:
             self._keeper = None
         conn = self._connect()
         try:
+            self._use_write_ahead_log(conn)
             conn.executescript(f"""
                 CREATE TABLE IF NOT EXISTS conversations (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL,

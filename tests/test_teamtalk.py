@@ -33,7 +33,7 @@ class Office(ScriptedProvider):
 
     async def complete(self, messages, tools=None):
         await asyncio.sleep(0.03)  # The server gets its turn, as with a real model.
-        if messages[0]["content"].startswith("You are \""):
+        if messages[0]["content"].startswith("You are an agent of Horizon"):
             assert tools is None
             self.answered.append(messages)
             reply = self.answer(messages[1]["content"])
@@ -313,11 +313,26 @@ def test_an_agent_that_cannot_answer_says_so_after_a_few_tries(tmp_path):
         assert len(office.answered) == teamtalk.ANSWER_TRIES
 
 
+def test_the_senders_name_alone_is_no_answer(tmp_path):
+    replies = iter(["\"Carl.\"", "Port 80"])
+    office = Office(lambda prompt: next(replies) if "Which port?" in prompt else "NOTHING", Bert=look, Carl=look)
+    with serve(tmp_path, office) as client:
+        for name in ("Bert", "Carl"):
+            work(client, name)
+            standing(client, name, "done")
+        room = client.app.state.runtime.room
+        room.say(room.find("Carl")["conversation_id"], "Bert", "Which port?")
+        eventually(lambda: ("Bert", "Carl", "Port 80") in said_in_room(client))
+        assert [item[2] for item in said_in_room(client)] == ["Which port?", "Port 80"]
+        system, user = office.answered[0]
+        assert "Carl" not in system["content"] and '"sender":"Carl"' in user["content"].replace('": "', '":"')
+
+
 def test_a_lead_answers_without_a_turn_in_its_chat(tmp_path):
     class Leading(Team):
         async def complete(self, messages, tools=None):
             await asyncio.sleep(0.01)
-            if messages[0]["content"].startswith("You are \""):
+            if messages[0]["content"].startswith("You are an agent of Horizon"):
                 return text("The deadline is Friday")
             return await super().complete(messages, tools)
 
@@ -398,7 +413,8 @@ reply("It is " + sent["new_messages"][0]["text"])
 
 
 def test_the_owner_reaches_claude_code_while_it_works(tmp_path, monkeypatch):
-    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + """
+    calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + """
+log(started=True)
 found = []
 while not found:
     time.sleep(0.05)
@@ -409,6 +425,7 @@ reply(found[0]["from"] + ": " + found[0]["text"])
         lead = open_lead(client)
         tell(client, lead)
         thread = standing(client, "Do the work", "working")["conversation_id"]
+        eventually(lambda: any("started" in item for item in calls()))  # Before that it gets the message with its briefing.
         client.post("/api/team-chat/messages", json={"text": "Make it blue", "to": thread})
         assert ended(client, lead, "done")["report"] == "the user: Make it blue"
         time.sleep(0.2)
