@@ -51,7 +51,7 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
       for (const step of goal.steps) {
         list.append(el("li", { class: `goal-step is-${step.status}`, title: step.learned || step.status },
           el("span", { "aria-hidden": "true" }, MARKS[step.status] ?? "✕"),
-          el("span", {}, step.kind === "check" ? "Check that the goal is met" : step.text)));
+          el("span", {}, step.kind === "check" ? "Check that the goal is met" : step.text === goal.text ? "Do all of it in one go" : step.text)));
       }
       section.append(list);
     }

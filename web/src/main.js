@@ -60,7 +60,7 @@ function buildShell() {
   const agentsMode = el("button", { class: "mode-option", type: "button", role: "radio", "aria-checked": "false", tabindex: "-1", "data-view": "agents" }, el("span", { class: "duet-mark", "aria-hidden": "true" }, ...Array.from({ length: 7 }, (_, index) => el("i", { style: `--dot:${index}` }))), "Agents");
   const modeTrack = el("span", { class: "mode-track", "aria-hidden": "true" }, el("span", { class: "mode-thumb" }));
   modeSwitch.append(modeTrack, homeMode, agentsMode);
-  const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, "⌘ K"));
+  const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, /mac|iphone|ipad/i.test(navigator.platform) ? "⌘ K" : "Ctrl K"));
   const teamButton = el("button", { class: "team-button", type: "button", id: "team-button", hidden: true, "aria-pressed": "false" }, icon("chat", 16), el("span", {}, "Team chat"));
   const sidebarHeading = el("div", { class: "sidebar-section-label", id: "sidebar-heading" }, "RECENT");
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
@@ -135,14 +135,14 @@ function draftKey(id = state.currentId, view = state.view) { return id ? `thread
 function rememberDraft() { state.drafts.set(draftKey(), ui.textarea.value); }
 function restoreDraft() { ui.textarea.value = state.drafts.get(draftKey()) ?? ""; autoSize(); }
 const goals = createGoalPanel({
-  changed: () => { if (state.contextTab === "tasks") renderContext(); },
-  notice: message => showNotice(message, "info"),
+  changed: () => { if (state.contextTab === "tasks") renderContext(); if (!state.messages.length) renderMessages(); },
+  notice: message => showNotice(message, "info", { stays: true }),
   getConversationId: () => state.currentId,
   openConversation: id => openConversation(id, true),
 });
 const leads = createLeadPanel({
   changed: () => { renderLeadToggle(); renderConversations(); if (state.contextTab === "tasks") renderContext(); },
-  notice: message => showNotice(message, "info"),
+  notice: message => showNotice(message, "info", { stays: true }),
   getConversationId: () => state.currentId,
   openConversation: id => openConversation(id, true),
   isRunning: () => state.running || state.busy || state.sending,
@@ -169,8 +169,13 @@ const team = createTeamChat({
 });
 setContextOpen(window.innerWidth > 760);
 setSidebarOpen(false);
-function showNotice(message, kind = "error") { ui.notice.className = `notice ${kind}`; ui.notice.textContent = message; ui.notice.hidden = !message; }
-function clearNotice() { ui.notice.hidden = true; ui.notice.textContent = ""; }
+let noticeTimer = null;
+/** News goes away by itself. An error, or something that waits for an answer, stays until the next notice. */
+function showNotice(message, kind = "error", { stays = kind !== "info" } = {}) {
+  clearTimeout(noticeTimer);
+  if (!stays && message) noticeTimer = setTimeout(clearNotice, 10_000);
+  ui.notice.className = `notice ${kind}`; ui.notice.textContent = message; ui.notice.hidden = !message; }
+function clearNotice() { clearTimeout(noticeTimer); ui.notice.hidden = true; ui.notice.textContent = ""; }
 function currentProvider() { return state.config?.providers?.find(p => p.id === state.provider); }
 function restoreModel(choice = {}) {
   if (!state.config) {
@@ -425,9 +430,10 @@ function renderAgentSidebar() {
     if (saved) {
       const sources = state.agentSources;
       const monitor = agent.monitor;
+      const watches = Boolean(agent.config?.sources?.length);  // Says nothing about mail and GitHub to someone who uses neither.
       const monitorFallback = Number(agent.config?.scan_interval_minutes ?? 0) === 0 ? "Scanning paused." : "Monitoring status unavailable from this server.";
-      section.append(el("p", { class: "agent-monitor" }, monitor ? `${monitor.status || "Monitor"}${monitor.last_checked_at ? ` · checked ${formatDate(monitor.last_checked_at)}` : ""}${monitor.error ? ` · ${monitor.error}` : ""}` : monitorFallback));
-      section.append(el("p", { class: "agent-connections" }, `Gmail ${typeof sources.gmail === "boolean" ? sources.gmail ? "available" : "unavailable" : "availability unknown"} · GitHub ${typeof sources.github === "boolean" ? sources.github ? "available" : "unavailable" : "availability unknown"}`));
+      if (watches) section.append(el("p", { class: "agent-monitor" }, monitor ? `${monitor.status || "Monitor"}${monitor.last_checked_at ? ` · checked ${formatDate(monitor.last_checked_at)}` : ""}${monitor.error ? ` · ${monitor.error}` : ""}` : monitorFallback));
+      if (watches) section.append(el("p", { class: "agent-connections" }, `Gmail ${typeof sources.gmail === "boolean" ? sources.gmail ? "available" : "unavailable" : "availability unknown"} · GitHub ${typeof sources.github === "boolean" ? sources.github ? "available" : "unavailable" : "availability unknown"}`));
       head.querySelector(".agent-edit").addEventListener("click", () => {
         const configuredSources = Array.isArray(agent.config?.sources) ? agent.config.sources : [];
         state.agentForm = { open: true, editingName: agentName, name: agentName, instructions: agent.config?.instructions ?? "", provider: agent.config?.provider ?? "", model: agent.config?.model ?? "", gmail: configuredSources.includes("gmail"), github: configuredSources.includes("github"), interval: String(agent.config?.scan_interval_minutes ?? 0), readOnly: agent.config?.allow_writes === false, config: { ...agent.config }, feedback: "" };
@@ -531,6 +537,9 @@ function renderMessages({ scrollToBottom = false } = {}) {
         choose.addEventListener("click", () => { state.selectedAgents.add(agent.name); renderConversations(); renderMessages(); }); choices.append(choose);
       });
       intro.append(choices); desired.push(intro);
+    } else if (goals.open(state.currentId)) {
+      if (!state.messageNodeCache.has("__goal__")) state.messageNodeCache.set("__goal__", activityCard("Planning your goal", "The first step shows up here in a moment."));
+      desired.push(state.messageNodeCache.get("__goal__"));
     } else desired.push(state.messageNodeCache.get("__empty__"));
   } else {
     const start = state.messageWindowStart;
@@ -686,7 +695,7 @@ function upsertActivityStep(id, changes) {
 }
 function finishActiveActivitySteps(status, suffix = "") {
   state.activityHistory = state.activityHistory.map(item => item.status === "working" ? {
-    ...item, status, detail: [item.detail, suffix].filter(Boolean).join(" · "),
+    ...item, status, title: item.title.replace(/ · in progress$/, ""), detail: [item.detail, suffix].filter(Boolean).join(" · "),
   } : item);
 }
 function finishRoomAgents(status) {
@@ -764,7 +773,6 @@ function renderActivity() {
       const history = el("div", { class: "activity-history", "aria-label": "Recent run activity" });
       state.activityHistory.forEach(item => {
         const card = activityCard(item.title, item.detail, item.status);
-        if (item.output) card.append(el("pre", { class: "tool-output" }, item.output));
         history.append(track(card, `step:${item.id}`, item.status));
       });
       ui.activity.append(history);
@@ -1199,7 +1207,25 @@ function leaveRun() {
   state.runGeneration += 1;
   state.sharedUpdated = null;
 }
+/** Chosen while a message is on its way: done as soon as that has started, with what was typed meanwhile. */
+function afterSending(action) {
+  state.afterSending = action;
+}
+function runAfterSending() {
+  const action = state.afterSending;
+  state.afterSending = null;
+  if (action) void action();
+}
 async function createConversation() {
+  if (state.sending && state.busy) {
+    afterSending(async () => {
+      const typed = ui.textarea.value;
+      ui.textarea.value = "";
+      await createConversation();
+      if (typed && !ui.textarea.value) { ui.textarea.value = typed; autoSize(); rememberDraft(); }
+    });
+    return;
+  }
   if (state.busy) return;
   const active = state.conversations.find(item => item.id === state.currentId);
   if (state.view === "home" && active && (active.title || active.name) === "New conversation"
@@ -1218,6 +1244,7 @@ async function createConversation() {
   const conversationMode = agentNames.length > 1 ? "agent_room" : "chat";
   state.completedRun = null;
   clearNotice(); state.busy = true; renderActivity();
+  if (state.currentId) { ui.textarea.value = ""; autoSize(); }  // What is typed from here on is for the new chat.
   try {
     const conversation = await api.createConversation("New conversation", conversationMode, { agents: agentNames, reuseEmpty: true });
     if (navigationToken !== state.navigationToken) return;
@@ -1228,7 +1255,11 @@ async function createConversation() {
     if (navigationToken !== state.navigationToken) return;
     state.conversations = [conversation, ...state.conversations.filter(item => item.id !== conversation.id)];
     state.currentId = conversation.id; state.currentAgents = conversationAgents(conversation).length ? conversationAgents(conversation) : agentNames; state.currentByView[state.view] = conversation.id; state.sharedUpdated = conversation.updated_at; state.messages = state.optimistic ? [state.optimistic] : []; state.messageNodeCache.clear(); state.messageWindowStart = 0; state.historyHasMore = false; state.historyBefore = null; state.loadedOlderPages = 0; if (!state.sending) state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = conversation.id; state.runEventCursor = 0; state.roomAgents = []; state.mode = normalizeRunMode(conversation.mode ?? conversationMode);
-    if (!starterDraft) restoreDraft();
+    if (!starterDraft) {
+      const typed = ui.textarea.value;
+      restoreDraft();
+      if (typed) { ui.textarea.value = typed; autoSize(); rememberDraft(); }
+    }
     else { state.drafts.set(draftKey(), starterDraft); ui.textarea.value = starterDraft; autoSize(); }
     if (starterDraftKey) tasks.moveMemoryOverrides(starterDraftKey, draftKey());
     state.drafts.delete(`view:${state.view}`);
@@ -1237,12 +1268,15 @@ async function createConversation() {
     ui.currentTitle.textContent = conversation.title || "New conversation"; renderConversations(); renderMessages({ scrollToBottom: true }); renderActivity();
     void writeSelection(conversation.id, navigationToken).catch(error => { if (navigationToken === state.navigationToken) showNotice(`Could not select conversation: ${error.message}`); });
     if (window.innerWidth <= 760) setSidebarOpen(false);
-  } catch (error) { showNotice(`Could not start a conversation: ${error.message}`); }
+  } catch (error) {
+    if (!ui.textarea.value) restoreDraft();
+    showNotice(`Could not start a conversation: ${error.message}`);
+  }
   finally { if (navigationToken === state.navigationToken) { state.busy = false; renderActivity(); } }
 }
 async function openConversation(id, publishSelection = false, preloadedData = null) {
+  if (state.sending) { afterSending(() => openConversation(id, publishSelection)); return; }
   if (state.busy) return;
-  if (state.sending) { showNotice("Wait for the current message to start before switching conversations."); return; }
   leaveRun();
   rememberDraft();
   const navigationToken = ++state.navigationToken;
@@ -1435,7 +1469,6 @@ function handleRunEvent(event) {
       const tool = d.tool ?? d.name;
       const result = d.result ?? d.output ?? d.content ?? d;
       const cleanResult = sanitizedToolResult(result);
-      const output = typeof cleanResult === "string" ? cleanResult : JSON.stringify(cleanResult, null, 2);
       const legacyFailure = cleanResult && typeof cleanResult === "object" && (
         cleanResult.error || cleanResult.timed_out || Object.hasOwn(cleanResult, "returncode") && cleanResult.returncode !== 0
       );
@@ -1446,8 +1479,8 @@ function handleRunEvent(event) {
       const title = status === "skipped" ? `${tool || "Tool"} skipped` : status === "failed" ? `${tool || "Tool"} failed` :
         status === "unknown" ? `${tool || "Tool"} outcome unknown` : `${tool || "Tool"} complete`;
       const detail = status === "skipped" ? "Tool was not started" : status === "failed" ? "Tool finished with an error" :
-        status === "unknown" ? "The saved output does not show whether the command succeeded" : "Tool output";
-      upsertActivityStep(activityId, { title, detail, output, status });
+        status === "unknown" ? "The saved output does not show whether the command succeeded" : "";
+      upsertActivityStep(activityId, { title, detail, status });
       const stepId = d.step_id ?? cleanResult?.step_id;
       if (commandTool && status === "unknown") void recoverToolOutcome(state.runId, state.currentId, stepId, activityId, tool);
       setRunActivity(null); break;
@@ -1460,10 +1493,11 @@ function handleRunEvent(event) {
       upsertActivityStep(`agent:${name}`, { title: `${name || "Agent"} finished`, detail: "Perspective added to the discussion", status: "done" });
       setRunActivity(null); break;
     }
-    case "run_completed": finishActiveActivitySteps("failed", "Final activity event was not received"); finishRoomAgents("Stopped · Agent completion event was not received"); setRunActivity(null); state.completedRun = { id: state.runId }; finishRun(true); return;
+    case "run_completed": state.activityHistory = [];  // The conversation has the steps and the answer.
+      finishRoomAgents("Stopped · Agent completion event was not received"); setRunActivity(null); state.completedRun = { id: state.runId }; finishRun(true); return;
     case "run_failed": state.completedRun = null; finishActiveActivitySteps("failed", "Run failed before this step finished"); finishRoomAgents("Stopped · Run failed"); setRunActivity({ title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }); showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false); return;
     case "run_incomplete": state.completedRun = null; finishActiveActivitySteps("failed", "Run ended before this step finished"); finishRoomAgents("Stopped · Run incomplete"); setRunActivity({ title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }); finishRun(false); return;
-    case "run_cancelled": state.completedRun = null; finishActiveActivitySteps("failed", "Run cancelled before this step finished"); finishRoomAgents("Stopped · Run cancelled"); setRunActivity({ title: "Run stopped", detail: "The run was cancelled.", status: "done" }); finishRun(false); return;
+    case "run_cancelled": state.completedRun = null; state.activityHistory = []; finishRoomAgents("Stopped · Run cancelled"); setRunActivity({ title: "You stopped this", detail: "Write again to go on.", status: "skipped" }); finishRun(false); return;
     case "run_interrupted": {
       state.completedRun = null;
       const reason = d.error ?? d.message ?? "The run ended before it completed.";
@@ -1589,7 +1623,7 @@ async function submitMessage(event) {
   if (!conversationId) {
     await createConversation(); conversationId = state.currentId;
     if (!conversationId) {
-      state.sending = false; state.activity = null; restoreComposer(); renderActivity();
+      state.sending = false; state.afterSending = null; state.activity = null; restoreComposer(); renderActivity();
       return;
     }
     if (!state.messages.some(item => item.id === optimisticId)) state.messages.push(optimistic);
@@ -1626,6 +1660,7 @@ async function submitMessage(event) {
   } finally {
     state.busy = false; state.sending = false; renderActivity();
     if (state.contextTab === "tasks") renderContext();
+    runAfterSending();
   }
 }
 async function stopRun() {
@@ -1645,7 +1680,7 @@ async function stopRun() {
 function autoSize() { ui.textarea.style.height = "auto"; ui.textarea.style.height = `${Math.min(ui.textarea.scrollHeight, 180)}px`; }
 function updateSlashMenu() {
   const value = ui.textarea.value.trimStart();
-  const show = /^\/[a-z-]*$/i.test(value) && !state.running && !state.busy;
+  const show = value.length > 0 && "/goal".startsWith(value.toLowerCase()) && !state.running && !state.busy;
   state.slashOpen = show;
   ui.slashMenu.hidden = !show;
   if (!show) return;
@@ -1780,8 +1815,8 @@ const RUN_STATUS_KINDS = {
 function runStatusKind(status) { return RUN_STATUS_KINDS[String(status ?? "").toLowerCase()] ?? "unknown"; }
 function terminalActivity(run, kind) {
   if (kind === "failed") return { title: "Run did not complete", detail: run.error || "The previous run ended before it completed.", status: "failed" };
-  if (kind === "stopped") return { title: "Run stopped", detail: "The previous run was cancelled.", status: "done" };
-  return { title: "Last run completed", detail: "The previous run completed.", status: "done" };
+  if (kind === "stopped") return { title: "You stopped this", detail: "Write again to go on.", status: "skipped" };
+  return null;  // The answer says it.
 }
 function loadRunFeedback(runId, stillCurrent) {
   api.runEpisode(runId).then(episode => {

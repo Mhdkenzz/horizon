@@ -123,7 +123,7 @@ export function createModelPicker({ onSelect, onManage }) {
     if (trigger.disabled && panel.matches(":popover-open")) panel.hidePopover();
     trigger.setAttribute("aria-label", `Choose provider and model. ${provider ? `${provider.label}, ` : ""}${label}`);
     trigger.replaceChildren(providerIcon(provider), el("span", { class: "model-picker-current" }, label),
-      provider ? el("span", { class: "model-picker-current-provider" }, provider.label) : null, icon("chevronDown", 13));
+      provider ? el("span", { class: "model-picker-current-provider" }, provider.label) : "", icon("chevronDown", 13));
     if (panel.matches(":popover-open")) { renderProviders(); renderModels(); }
   } };
 }

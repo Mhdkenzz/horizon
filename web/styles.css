@@ -661,7 +661,7 @@ html, body, #app { overflow-x: hidden; }
 .ws-field { display: grid; gap: 6px; font-size: 11px; }
 .ws-label { color: #8a867e; font-size: 10px; letter-spacing: .04em; }
 .ws-tool { border: 1px solid #2a2927; border-radius: 8px; background: #131312; padding: 8px 9px; display: grid; gap: 7px; }
-.ws-tool > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ws-tool > summary { cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ws-tool strong { font-size: 11px; font-weight: 560; color: #d3cec5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ws-tool .tool-output { grid-column: auto; max-height: 120px; background: #0f0f0e; }
 .skill-instructions { max-height: 160px; margin-top: 8px; }
@@ -706,6 +706,7 @@ html, body, #app { overflow-x: hidden; }
 
 @media (prefers-reduced-motion: reduce) { .ws-pill::before { animation: none !important; } }
 .run-history-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.run-history-goal { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #dcd7ce; }
 .run-history-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c9c4bb; }
 .context-body > .small-primary { align-self: flex-start; }
 .run-history-export { align-self: stretch; }
@@ -723,7 +724,7 @@ html, body, #app { overflow-x: hidden; }
 .lead-thread strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d3cec5; font-size: 12px; font-weight: 560; }
 .lead-thread-worker { margin: 0; color: #8a867e; font-size: 10px; }
 .lead-thread-activity { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lead-thread-report { max-height: 90px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.lead-thread-report { white-space: pre-wrap; overflow-wrap: anywhere; }
 .lead-starter { border-top: 1px solid var(--line); padding-top: 9px; }
 .lead-starter summary { color: #b9b3a8; font-size: 11px; cursor: pointer; }
 .lead-starter form { display: grid; gap: 10px; margin-top: 10px; }
@@ -787,3 +788,19 @@ html, body, #app { overflow-x: hidden; }
 .team-option { padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: #dcd7ce; font-size: 12px; text-align: left; cursor: pointer; }
 .team-option:hover, .team-option[aria-selected="true"] { background: #2b2521; }
 @media (max-width: 760px) { .team-top, .team-messages { padding-inline: 14px; } }
+.lead-thread-long > summary { cursor: pointer; list-style: none; overflow-wrap: anywhere; }
+.lead-thread-long > summary::after { content: " Show all"; color: #eba87d; }
+.lead-thread-long[open] > summary span { display: none; }
+.lead-thread-long[open] > summary::after { content: "Show less"; }
+.lead-thread-long > p { margin: 4px 0 0; }
+.task-advanced > summary { color: #aaa59b; font-size: 11px; cursor: pointer; }
+.task-advanced > .ws-field { margin-top: 10px; }
+/* The team chat has taken the place of the chat that was open. */
+[data-team="open"] .conversation-item.is-active { background: transparent; border-color: transparent; color: #aaa8a1; }
+[data-team="open"] .conversation-item.is-active > svg { color: #77756e; }
+@media (hover: none) { .new-chat kbd { display: none; } }
+@media (max-width: 480px) {
+  .breadcrumb-current { max-width: none; font-size: 12px; }
+  .lead-toggle { max-width: 82px; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; }
+  .model-picker-current { max-width: 74px; }
+}

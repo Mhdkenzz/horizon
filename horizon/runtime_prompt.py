@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .coding import EDIT_TOOLS
 from .ledger import encode
 from .providers import ProviderLimit
 from .runtime_compression import _bound_protocol_messages, checkpoint_transcript, transcript_messages
@@ -163,7 +164,7 @@ class PromptAssembly:
             status = ("\nCurrent user turn is the highest-priority task context; "
                       "current user instructions override defaults." + status)
         lineage = self.ledger.lineage(run_id)
-        changed = any(step["name"] in {"write_file", "apply_patch", "replace_text", "run_command"}
+        changed = any(step["name"] in EDIT_TOOLS | {"run_command"}
                       and step["status"] in {"succeeded", "unknown"}
                       for origin in lineage for step in self.ledger.steps(origin))
         fresh_memories = []

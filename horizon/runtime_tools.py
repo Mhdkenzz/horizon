@@ -411,7 +411,9 @@ class ToolDispatch:
     def _mutating_targets(name, inputs):
         if name == "run_command":
             return None  # A command can touch any path in its workspace.
-        if name in {"write_file", "replace_text"}:
+        if name == "move_file":
+            return {PurePosixPath(inputs[key]).as_posix() for key in ("path", "to") if isinstance(inputs.get(key), str)} or None
+        if name in {"write_file", "replace_text", "delete_file"}:
             path = inputs.get("path")
             return {PurePosixPath(path).as_posix()} if isinstance(path, str) else None
         if name == "apply_patch":
