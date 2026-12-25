@@ -503,3 +503,131 @@ def test_past_chats_are_found_whatever_the_case(tmp_path):
     for query, found in (("\u00e4pfel", 1), ("SICHER", 1), ("birnen", 0), ("die_x", 0)):
         assert len(store.search_past_chats(query, scope="conversation", conversation_id=conversation,
                                            through_rowid=store.past_chat_boundary())) == found, query
+
+
+# Found by Hermes in skills and monitoring
+
+def test_passes_without_the_skill_do_not_count_for_it(tmp_path, monkeypatch):
+    from horizon import skillgate
+    from test_skilltests import draft, fake_evaluate, gate
+    store = Store(tmp_path / "s.sqlite")
+    fake_evaluate(monkeypatch, {"a": 1 / 3, "b": 1 / 3, "c": 1 / 3}, {"a": 1, "b": 1, "c": 1})
+    working = skillgate.evaluate
+
+    async def loaded_once(suite, targets, **options):
+        data = await working(suite, targets, **options)
+        if options.get("extra_skills"):
+            for row in data["summary"][0]["by_task"].values():
+                row["candidate_exposed"] = row["candidate_passes"] = 1
+        return data
+    monkeypatch.setattr(skillgate, "evaluate", loaded_once)
+    result = gate(store, draft(store), "abc")
+    assert result["decision"] == "inconclusive" and "never loaded the skill" in result["reason"]
+
+
+def test_a_program_left_by_a_skill_test_does_not_hold_up_the_next(tmp_path, monkeypatch):
+    import sys
+    import time
+    from horizon import skilltests
+    tester = skilltests.SkillTester(Store(tmp_path / "s.sqlite"), tmp_path / "s.sqlite")
+    real = asyncio.create_subprocess_exec
+
+    async def leaves_one(*_, **options):
+        return await real(sys.executable, "-c", "import subprocess; subprocess.Popen(['sleep', '30']); print('done')", **options)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", leaves_one)
+    started = time.monotonic()
+    assert asyncio.run(tester._test("s")) == (0, "done") and time.monotonic() - started < 10
+
+
+def test_usage_is_read_again_when_the_owner_came_back_during_the_wait(tmp_path, monkeypatch):
+    from horizon import skillgate, skilltests
+    from horizon.codex import Codex
+    from test_skilltests import draft, suite_for
+    store = Store(tmp_path / "s.sqlite")
+    path = tmp_path / "suite.json"
+    path.write_text(json.dumps(suite_for("a")))
+    readings, active = [10, 90, 20], [False, True, True, False, False, False]
+    order = []
+
+    async def usage(self):
+        order.append(readings.pop(0))
+        return [{"used_percent": order[-1]}]
+
+    async def evaluate(*_, ready, **__):
+        await ready()
+        raise ValueError("far enough")
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(skilltests.asyncio, "sleep", lambda seconds: real_sleep(0))
+    monkeypatch.setattr(skilltests, "user_active", lambda _: active.pop(0) if active else False)
+    monkeypatch.setattr(Codex, "usage", usage)
+    monkeypatch.setattr(skillgate, "evaluate", evaluate)
+    asyncio.run(skilltests.run_tests(store, [draft(store)], target="codex:m", suite=str(path), when_idle=True, report=lambda _: None))
+    assert order == [10, 90, 20]
+
+
+def test_a_draft_edited_during_its_failed_test_does_not_wait(tmp_path, monkeypatch):
+    from horizon import skilltests
+    from horizon.skillgate import skill_hash
+    store = Store(tmp_path / "s.sqlite")
+    skill = store.create_skill("T", "D", "I")
+    tester = skilltests.SkillTester(store, tmp_path / "s.sqlite")
+
+    async def edited(ident):
+        store._transaction(lambda conn: conn.execute("UPDATE skills SET instructions='New' WHERE id=?", (ident,)))
+        return 1, "changed"
+    monkeypatch.setattr(tester, "_next", lambda: skill["id"])
+    monkeypatch.setattr(tester, "_test", edited)
+    asyncio.run(tester.scan_once())
+    assert set(tester.held) == {(skill["id"], skill_hash(skill))}
+
+
+def gmail(tmp_path, statuses):
+    """One scan of an inbox whose messages answer with these statuses. Returns which were read, and the error."""
+    from horizon.monitoring import AgentMonitor
+    from test_monitoring import FakeClient, FakeResponse, _profile
+    store = Store(tmp_path / "m.sqlite")
+    Ledger(store)
+    _profile(store, "reader", ["gmail"])
+    base = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+    routes = {"https://oauth2.googleapis.com/token": FakeResponse({"access_token": "a"}),
+              base: FakeResponse({"messages": [{"id": f"m{index}"} for index in range(len(statuses))]}),
+              **{f"{base}/m{index}": FakeResponse({"payload": {"headers": []}}, status=status) for index, status in enumerate(statuses)}}
+    monitor = AgentMonitor(store, environ={"HORIZON_GMAIL_CLIENT_ID": "i", "HORIZON_GMAIL_CLIENT_SECRET": "s",
+                                           "HORIZON_GMAIL_REFRESH_TOKEN": "r"},
+                           client_factory=lambda **_: FakeClient(routes, []))
+    asyncio.run(monitor.scan_once())
+    with store._connection() as conn:
+        return ({row["item_id"] for row in conn.execute("SELECT item_id FROM agent_monitor_cache")},
+                conn.execute("SELECT error FROM agent_monitor_sources").fetchone()["error"])
+
+
+def test_one_message_that_gmail_cannot_give_does_not_block_the_rest(tmp_path):
+    read, error = gmail(tmp_path, [500, 200, 503, 200])
+    assert read == {"m1", "m3"} and "2 message(s) could not be read" in error
+
+
+def test_a_scan_gives_up_when_gmail_itself_is_down(tmp_path):
+    assert gmail(tmp_path, [200, 500, 500, 500, 200]) == ({"m0"}, "gmail scan stopped early (HTTP 500)")
+
+
+def test_a_draft_skill_knows_the_work_from_before_an_interruption(tmp_path):
+    from horizon.learning import _tool_steps
+    runtime, conversation, run = open_chat(tmp_path)
+
+    def used(run_id, tool):
+        runtime._event(run_id, "tool_started", {"activity_id": tool, "tool": tool, "arguments": {}})
+        runtime._event(run_id, "tool_result", {"activity_id": tool, "tool": tool, "status": "done", "result": {"ok": True}})
+    used(run, "read_file")
+    runtime.ledger.finish(run, "interrupted")
+    again = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {}, parent_id=run)["id"]
+    assert ["read_file" in step for step in _tool_steps(runtime.store, {"run_id": again})] == [True]
+    runtime.ledger.finish(again, "completed")
+    other = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {}, parent_id=again)["id"]
+    assert _tool_steps(runtime.store, {"run_id": other}) == []
+
+
+def test_a_skill_may_hold_a_code_block():
+    from horizon.learning import _parse_skill_json
+    skill = {"name": "N", "steps": ["Write ```json\n{}\n``` first"]}
+    assert _parse_skill_json(json.dumps(skill)) == skill
+    assert _parse_skill_json("Here:\n```json\n{\"name\": \"N\"}\n```") == {"name": "N"}

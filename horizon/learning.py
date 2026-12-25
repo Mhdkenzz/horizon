@@ -43,6 +43,21 @@ def propose_skill(store: Any, episode: dict[str, Any]) -> dict[str, Any] | None:
                               provenance="deterministic draft from a user-approved episode")
 
 
+def _same_task(store: Any, run_id: str) -> list[str]:
+    """This run and the unfinished ones it continues, oldest first. Much of the work may have been done in those."""
+    if not callable(getattr(store, "_connection", None)):
+        return [run_id]
+    found = [run_id]
+    with store._connection() as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='run_inputs'").fetchone():
+            return found  # A database without a Ledger, as in tools and tests.
+        while row := conn.execute(
+                "SELECT i.parent_id FROM run_inputs i JOIN run_inputs p ON p.run_id=i.parent_id JOIN runs r ON r.id=i.parent_id "
+                "WHERE i.run_id=? AND p.task_id IS i.task_id AND r.status!='completed'", (found[0],)).fetchone():
+            found.insert(0, row["parent_id"])
+    return found
+
+
 def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
     run_id = episode.get("run_id")
     if not run_id or not callable(getattr(store, "events", None)):
@@ -50,7 +65,7 @@ def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
     starts: dict[str, dict[str, Any]] = {}
     steps: list[str] = []
     seen: set[str] = set()
-    for event in store.events(run_id):
+    for event in (event for origin in _same_task(store, run_id) for event in store.events(origin)):
         kind, data = event.get("kind"), event.get("data") or {}
         # Providers may use the same call id again in a later reply. Horizon's own id is unique.
         call_id = str(data.get("activity_id") or data.get("tool_call_id") or "")
@@ -164,6 +179,11 @@ _WRITER_PROMPT = (
 
 def _parse_skill_json(text: str) -> dict[str, Any] | None:
     text = (text or "").strip()
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except (ValueError, RecursionError):
+        pass  # Perhaps there is something around it. A field of a whole reply may hold a code block itself.
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if fence:
         text = fence.group(1).strip()
