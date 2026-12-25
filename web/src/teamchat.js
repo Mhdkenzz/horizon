@@ -6,7 +6,7 @@ const WORDS = { working: "started", done: "done", needs_you: "needs you", failed
 const STATES = { ...WORDS, working: "working", queued: "waiting" };
 const POLL = 1500;
 
-/** The room where every working agent shows its status and the owner can write to them. The server posts and delivers. */
+/** The room where agents show their status and write to each other, and the owner to them. The server posts and delivers. */
 export function createTeamChat({ button, page, notice, openConversation, opened }) {
   let data = null, older = [], more = false, shown = "", isOpen = false, sending = false, choice = 0;
   const count = el("span", { class: "tab-count", hidden: true });
@@ -20,7 +20,8 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
   const send = el("button", { class: "send-button", type: "submit", "aria-label": "Send to the team chat" }, icon("send", 16));
   const form = el("form", { class: "composer-card" }, input, el("div", { class: "composer-footer" },
     el("div", { class: "composer-hint" }, el("span", {}, "Enter to send")), send));
-  page.append(strip, list, el("div", { class: "composer-wrap" }, menu, form));
+  const pause = el("button", { class: "team-pause", type: "button" });
+  page.append(el("div", { class: "team-top" }, strip, pause), list, el("div", { class: "composer-wrap" }, menu, form));
 
   const agents = () => data?.agents ?? [];
   /** The agent a text starts with, by the longest name that fits, and the text after it. */
@@ -86,6 +87,9 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     const messages = [...older, ...data.messages];
     strip.replaceChildren(...agents().map(chip));
     strip.hidden = !agents().length;
+    pause.textContent = data.paused ? "Resume talk" : "Pause talk";
+    pause.title = data.paused ? "Let the agents write to each other again" : "Stop the agents from writing to each other. Their work goes on, and you can still write to them";
+    pause.classList.toggle("is-on", data.paused);
     const nodes = messages.map(row);
     if (more) {
       const button = el("button", { class: "small-primary team-older", type: "button" }, "Show older messages");
@@ -142,6 +146,13 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     finally { sending = false; send.disabled = false; }
   }
 
+  async function togglePause() {
+    pause.disabled = true;
+    try { await api.pauseTeam(!data?.paused); await sync(); }
+    catch (error) { notice(`Could not change the team chat: ${error.message}`); }
+    finally { pause.disabled = false; }
+  }
+
   function open(on) {
     if (on === isOpen) return;
     isOpen = on; page.hidden = !on;
@@ -161,6 +172,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     else if (event.key === "Enter" && !event.shiftKey) void submit(event);
   });
   form.addEventListener("submit", submit);
+  pause.addEventListener("click", togglePause);
   button.addEventListener("click", () => open(!isOpen));
 
   const start = async () => {

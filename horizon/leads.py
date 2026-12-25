@@ -346,6 +346,7 @@ class Leads:
         """Whether a web page may have shaped what this lead knows. Work it sends to a repository then gets no web."""
         return any((thread["worker"] != HORIZON and not thread["task_id"])
                    or self.store.conversation_used_tools(thread["conversation_id"], UNTRUSTED_TOOLS)
+                   or self.runtime.room is not None and self.runtime.room.read_web(thread["conversation_id"])
                    for thread in self._rows("SELECT * FROM lead_threads WHERE lead_id=?", (lead_id,)))
 
     def launch(self, thread: dict[str, Any], text: str, *, request_id: str | None = None, fingerprint: str | None = None,

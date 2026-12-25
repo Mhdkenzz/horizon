@@ -713,7 +713,11 @@ html, body, #app { overflow-x: hidden; }
 [data-team="open"] .breadcrumb::before { content: "Team chat"; color: var(--text); }
 .team-page { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
 .team-page[hidden] { display: none; }
-.team-agents { flex: none; display: flex; gap: 7px; padding: 12px 22px; border-bottom: 1px solid var(--line-soft); overflow-x: auto; scrollbar-width: thin; }
+.team-top { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 22px; border-bottom: 1px solid var(--line-soft); }
+.team-agents { flex: 1; min-width: 0; display: flex; gap: 7px; overflow-x: auto; scrollbar-width: thin; }
+.team-pause { flex: none; height: 31px; padding: 0 11px; border: 1px solid #32312e; border-radius: 6px; background: #1b1b19; color: #aaa79f; font-size: 11px; cursor: pointer; }
+.team-pause:hover:not(:disabled) { color: #e0ddd6; background: #232321; }
+.team-pause.is-on { color: #dcb069; border-color: #473a24; background: #231e16; }
 .team-agents[hidden] { display: none; }
 .team-agent { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 7px; width: 170px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); text-align: left; cursor: pointer; }
 .team-agent:hover { background: var(--panel-hover); }
@@ -739,4 +743,4 @@ html, body, #app { overflow-x: hidden; }
 .team-names[hidden] { display: none; }
 .team-option { padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: #dcd7ce; font-size: 12px; text-align: left; cursor: pointer; }
 .team-option:hover, .team-option[aria-selected="true"] { background: #2b2521; }
-@media (max-width: 760px) { .team-agents, .team-messages { padding-inline: 14px; } }
+@media (max-width: 760px) { .team-top, .team-messages { padding-inline: 14px; } }

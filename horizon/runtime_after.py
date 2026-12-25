@@ -118,6 +118,8 @@ class AfterRun:
         """Build a bounded prompt and return exactly the user text eligible as evidence. Blocking."""
         if self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS):
             return None
+        if self.room is not None and self.room.read_web(conversation_id):
+            return None
         inputs = self.ledger.inputs(run_id)
         parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None
         if parent and parent["goal"] == content:

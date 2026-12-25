@@ -251,7 +251,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
         total = sum(_serialized_size([item]) for item in preamble)
         if total > preamble_budget:
             # Keep the final status block (criteria/receipts) intact preferentially; trim older guidance first.
-            for item in preamble[:-1]:
+            # What other agents do is the first thing a run can do without.
+            for item in sorted(preamble[:-1], key=lambda entry: entry.get("team") != "briefing"):
                 if item in findings:
                     continue
                 if total <= preamble_budget:
@@ -262,6 +263,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
             if total > preamble_budget:
                 last = preamble[-1]
                 last["content"] = _clip_message_content(last, max(200, _serialized_size([last]) - (total - preamble_budget)))
+    for item in preamble:
+        item.pop("team", None)
     body = [message for message in messages if message.get("role") not in {"system", "developer"}]
     # Horizon's own notices to the model travel as user messages. They must not pass for the owner's request.
     notices = {index for index, message in enumerate(body) if message.get("notice")}

@@ -1,11 +1,12 @@
-"""Team chat: one shared room that shows what every working agent does, and where the owner can write to them.
+"""Team chat: one shared room that shows what every working agent does, and where the owner and the agents write.
 
 An agent is a conversation that does work: a goal, a thread of a lead chat, a lead with threads, code work, or a chat
 once it uses tools. The keeper, a background worker of the server, reads how each stands from what Horizon saves
 anyway and posts every change, so a status costs no model call and no agent can forget it.
 
 A message to an agent that is working reaches it before its next step. One that is not working gets the owner's
-message as its next turn in its own conversation. Everything is saved, so nothing is lost in a restart.
+message as its next turn in its own conversation, while other agents get a short answer from what it knows
+(teamtalk.py). Everything is saved, so nothing is lost in a restart.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from fastapi import HTTPException, Request
 from . import leads as lead_work
 from .common import switched_on, utc_stamp
 from .errors import RunBusyError
+from .leadtools import READ_ROOM
 from .memory import UNTRUSTED_TOOLS
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
@@ -45,13 +47,17 @@ CREATE TABLE IF NOT EXISTS team_messages (
     status TEXT, text TEXT NOT NULL, web INTEGER NOT NULL DEFAULT 0,  -- web: a web page may have shaped the text.
     waiting INTEGER NOT NULL DEFAULT 0, hold_until REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS team_pause (id INTEGER PRIMARY KEY CHECK(id=1), since TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS team_web (  -- Conversations that read a message a web page may have shaped.
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS team_messages_waiting ON team_messages(target) WHERE waiting=1;
 """
 
 OWNER = "You"
 EVERYONE = "everyone"
 ACTIVE = ("working", "queued")
-QUIET_TOOLS = ("load_skill", "tool_status", "read_artifact")  # A chat that uses only these does no work.
+QUIET_TOOLS = ("load_skill", "tool_status", "read_artifact", READ_ROOM)  # A chat that uses only these does no work.
 MAX_MESSAGE_CHARS = 4_000
 NAME_CHARS = 48
 DETAIL_CHARS = 300
@@ -193,11 +199,22 @@ class TeamChat:
 
     def from_web(self, conversation_id: str) -> bool:
         """Whether a web page may have shaped what this agent says."""
-        # Claude Code and Hermes read the web with tools of their own when they work outside a repository.
-        return self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS) or (
+        # Claude Code and Hermes read the web with tools of their own when they work outside a repository. Email and
+        # GitHub text that Horizon watches comes from outside as well.
+        return self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS) or self.read_web(conversation_id) or bool(
+            self._rows("SELECT 1 FROM messages WHERE conversation_id=? AND role='reference' LIMIT 1", (conversation_id,))) or (
             self.runtime.leads is not None and bool(self._rows(
                 "SELECT 1 FROM lead_threads WHERE conversation_id=? AND worker!=? AND task_id IS NULL",
                 (conversation_id, lead_work.HORIZON))))
+
+    def read_web(self, conversation_id: str) -> bool:
+        """Whether the agent read a message here that a web page may have shaped."""
+        return bool(self._rows("SELECT 1 FROM team_web WHERE conversation_id=?", (conversation_id,)))
+
+    @staticmethod
+    def _has_read(conn, conversation_id: str, items: list[dict[str, Any]]) -> None:
+        if any(item["web"] and item["sender"] != conversation_id for item in items):
+            conn.execute("INSERT OR IGNORE INTO team_web VALUES (?)", (conversation_id,))
 
     def look(self, conversation_id: str) -> None:
         """Post how an agent stands if that has changed. Several servers can look; one of them posts."""
@@ -249,6 +266,18 @@ class TeamChat:
         return self._rows("SELECT * FROM team_messages WHERE id<? ORDER BY id DESC LIMIT ?",
                           (before or 2**62, limit))[::-1]
 
+    @property
+    def paused(self) -> bool:
+        return bool(self._rows("SELECT 1 FROM team_pause"))
+
+    def pause(self, on: bool) -> None:
+        """Stop the agents from writing to each other, or let them again. The owner can always write."""
+        if on:
+            self._write("INSERT OR IGNORE INTO team_pause VALUES (1,?)", (_now(),))
+        else:
+            self._write("DELETE FROM team_pause")
+        self.wake()
+
     def write(self, text: str, to: str | None = None) -> dict[str, Any]:
         """The owner's message to one agent, or to everyone who is working."""
         text = text.strip() if isinstance(text, str) else ""
@@ -261,25 +290,25 @@ class TeamChat:
         self.wake()
         return self._rows("SELECT * FROM team_messages WHERE id=?", (ident,))[0]
 
-    def news(self, conversation_id: str) -> str | None:
-        """What an agent in the middle of its work has not read yet. It counts as read from now on."""
-        # A message to everyone is for those who work when it is written. updated_at says since when an agent does.
-        unread = ("FROM team_messages m JOIN team_agents a ON a.conversation_id=? WHERE m.kind='message' AND m.sender IS NULL "
-                  "AND ((m.target=a.conversation_id AND m.waiting=1) OR (m.target_name IS NULL AND m.id>a.seen "
-                  "AND a.status IN ('working','queued') AND m.created_at>=a.updated_at))")
+    # A message to everyone is for those who work when it is written. updated_at says since when an agent does.
+    _UNREAD = ("FROM team_messages m JOIN team_agents a ON a.conversation_id=? WHERE m.kind='message' AND m.sender IS NOT a.conversation_id "
+               "AND ((m.target=a.conversation_id AND m.waiting=1) OR (m.target_name IS NULL AND m.id>a.seen "
+               "AND a.status IN ('working','queued') AND m.created_at>=a.updated_at))")
 
+    def unread(self, conversation_id: str) -> bool:
+        return bool(self._rows(f"SELECT 1 {self._UNREAD} LIMIT 1", (conversation_id,)))
+
+    def news(self, conversation_id: str) -> list[dict[str, Any]]:
+        """What an agent in the middle of its work has not read yet. It counts as read from now on."""
         def take(conn):
-            found = [dict(row) for row in conn.execute(f"SELECT m.* {unread} ORDER BY m.id", (conversation_id,))]
+            found = [dict(row) for row in conn.execute(f"SELECT m.* {self._UNREAD} ORDER BY m.id", (conversation_id,))]
             if found:
                 conn.execute("UPDATE team_agents SET seen=max(seen,?) WHERE conversation_id=?", (found[-1]["id"], conversation_id))
                 self._delivered(conn, found)
+                self._has_read(conn, conversation_id, found)
             return found
         # Almost every look finds nothing, and that must not take the database's write lock.
-        if not self._rows(f"SELECT 1 {unread} LIMIT 1", (conversation_id,)):
-            return None
-        found = self.store._transaction(take)
-        return ("The user wrote to you in the team chat while you were working:\n" + "\n".join(f"- {item['text']}" for item in found)
-                + "\nTake it into account from now on, and answer it in your reply.") if found else None
+        return self.store._transaction(take) if self.unread(conversation_id) else []
 
     # Messages to agents that are not working
 
@@ -373,15 +402,15 @@ class TeamChat:
 
     def describe(self) -> dict[str, Any]:
         agents = self.agents()
-        return {"agents": [{**{key: item[key] for key in ("conversation_id", "name", "kind", "status", "detail", "updated_at")},
+        return {"paused": self.paused, "agents": [{**{key: item[key] for key in ("conversation_id", "name", "kind", "status", "detail", "updated_at")},
                             "worker": lead_work.NAMES.get(item["worker"], item["worker"])} for item in agents]}
 
 
 class Keeper:
     """The server's background worker that posts how agents stand and passes messages on."""
 
-    def __init__(self, room: TeamChat):
-        self.room = room
+    def __init__(self, room: TeamChat, answers: Any):
+        self.room, self.answers = room, answers  # Who has agents that are not working answer each other.
         self._wake = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stamp = room.since
@@ -394,6 +423,12 @@ class Keeper:
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
+        try:
+            await self._keep()
+        finally:
+            await self.answers.close()
+
+    async def _keep(self) -> None:
         while True:
             self._wake.clear()
             try:
@@ -416,10 +451,22 @@ class Keeper:
 
     async def advance(self) -> None:
         await asyncio.to_thread(self._look)
+        paused = await asyncio.to_thread(lambda: self.room.paused)
         for conversation_id, items in (await asyncio.to_thread(self.room.due)).items():
-            if await asyncio.to_thread(self.room.busy, conversation_id) or not await asyncio.to_thread(self.room.claim, items):
+            busy = await asyncio.to_thread(self.room.busy, conversation_id)
+            owner = [item for item in items if item["sender_name"] == OWNER]
+            if owner and not busy and await asyncio.to_thread(self.room.claim, owner):
+                self._pass_on(conversation_id, owner)
+                continue  # It works now, and reads what others wrote while it does.
+            agent = await asyncio.to_thread(self.room.agent, conversation_id)
+            if paused or owner or busy and not (agent and agent["kind"] == "lead"):
                 continue
-            self._pass_on(conversation_id, items)
+            by_sender: dict[str | None, list[dict[str, Any]]] = {}
+            for item in items:
+                by_sender.setdefault(item["sender"], []).append(item)
+            for found in by_sender.values():
+                if not self.answers.full and await asyncio.to_thread(self.room.claim, found, self.answers.seconds):
+                    self.answers.start(conversation_id, found)
 
     def _pass_on(self, conversation_id: str, items: list[dict[str, Any]]) -> None:
         try:
@@ -437,6 +484,15 @@ def install(app, room: TeamChat, guard, body, valid_id) -> None:
     def show(before: int | None = None):
         found = room.messages(before=before)
         return {**room.describe(), "messages": found, "more": len(found) == PAGE}
+
+    @app.put("/api/team-chat")
+    async def change(request: Request):
+        guard(request)
+        data = await body(request)
+        if data.keys() != {"paused"} or not isinstance(data["paused"], bool):
+            raise HTTPException(422, "paused must be true or false")
+        await asyncio.to_thread(room.pause, data["paused"])
+        return {"paused": data["paused"]}
 
     @app.post("/api/team-chat/messages")
     async def write(request: Request):

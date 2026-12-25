@@ -29,6 +29,7 @@ from fastapi import HTTPException, Request
 from .coding import EDIT_TOOLS
 from .common import first_json, switched_on
 from .errors import RunBusyError
+from .leadtools import ROOM_TOOLS
 from .ledger import encode
 from .memory import same_words
 from .providers import ProviderError, prepare_provider
@@ -75,7 +76,7 @@ CHAT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 900}
 STEP_PREFIX = "[Goal step] "
 CHECK_PREFIX = "[Goal check] "
 WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "apply_patch", "run_verification",
-              "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact")
+              "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact", *ROOM_TOOLS)
 WEB = ("web_search", "web_fetch", "browser_search", "browser_open")
 
 # Without this, models ask for permission, or for web access, to do things that no tool can do.

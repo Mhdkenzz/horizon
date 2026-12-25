@@ -110,6 +110,7 @@ export const api = {
     return request(`/goals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });
   },
   teamChat(before) { return request(`/team-chat${before ? `?before=${encodeURIComponent(before)}` : ""}`, { cache: "no-store" }); },
+  pauseTeam(paused) { return request("/team-chat", { method: "PUT", body: JSON.stringify({ paused }) }); },
   writeToTeam(text, to) { return request("/team-chat/messages", { method: "POST", body: JSON.stringify({ text, to }) }); },
   leads() { return request("/leads", { cache: "no-store" }); },
   setLead(id, enabled, leader) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled, ...(leader ? { leader } : {}) }) }); },

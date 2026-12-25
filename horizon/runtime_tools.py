@@ -19,7 +19,7 @@ from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox, content_digest
 from .handoff import START_CODING
 from .helpers import HELPERS
-from .leadtools import LEAD_TOOLS, READ
+from .leadtools import LEAD_TOOLS, READ, READ_ROOM, ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, RunInactive, encode
 from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
@@ -35,6 +35,7 @@ PAGE_CHARS = 3_000  # A preview or a read_artifact page, counted as the JSON the
 
 
 SKILL_PAGE_SIZE = 6
+WAIT_LEAVES = 45  # Seconds of a run that a wait for another agent leaves for work.
 
 
 def _patch_path(header):
@@ -662,6 +663,7 @@ class ToolDispatch:
                                 if (command := self.ledger.criterion_command(run_id, item))}
                     call = {**args, "_commands": list(approved.values())}
                 result = (await self._ask_helpers(run_id, conversation_id, args, toolbox, provider, config) if name == HELPERS
+                          else await self._talk(name, conversation_id, args, config) if name in ROOM_TOOLS
                           else await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
                                                         available_schemas=available_schemas))
             except asyncio.CancelledError as exc:
@@ -748,7 +750,7 @@ class ToolDispatch:
         if name == "read_file" and isinstance(result.get("content"), str) and (receipt := _file_page(result, source)):
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
-        elif (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ}
+        elif (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ, READ_ROOM}
               and len(json.dumps(result, ensure_ascii=False, default=str)) > (  # As _truncate_result measures it.
                   READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
@@ -889,7 +891,8 @@ class ToolDispatch:
         wanted = str(args.get("goal") or "").strip()
         text = said if len(said) > 4_000 or not wanted else f"{wanted}\n\nThe owner's own words, which win:\n{said}"
         # Text from outside may have shaped this call, so the owner confirms the goal first.
-        outside = self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS)
+        outside = self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS) or (
+            self.room is not None and self.room.read_web(conversation_id))
         try:
             goal = self.goals.create(text, inputs["provider"], self.store.get_run(run_id)["model"], run_id=run_id,
                                      conversation_id=conversation_id, question=(
@@ -899,10 +902,34 @@ class ToolDispatch:
         self._event(run_id, "goal_started", {"id": goal["id"]})
         return {"goal_id": goal["id"], "status": "Waits for the user to confirm it" if outside else "Starts after this reply"}
 
+    def _talks(self, run_id, conversation_id, writable, config, profile) -> bool:
+        """Whether this run may write in the team chat. A plain chat can only while there is someone to talk to."""
+        allow = getattr(profile, "tools_allow", None)  # Small models only read what is written to them.
+        return (self.room is not None and writable and config.get("allow_writes", True) is True
+                and not any(config.get(key) for key in ("lead", "agent_profiles", "bound_agent", "goal_check"))
+                and TELL in (allow if allow is not None else ROOM_TOOLS) and TELL in config.get("tools_allow", ROOM_TOOLS)
+                and bool(config.get("goal_id") or config.get("thread_id") or self.ledger.inputs(run_id)["task_id"]
+                         or self.room.company(conversation_id)))
+
+
+    async def _talk(self, name, conversation_id, args, config):
+        started = asyncio.get_running_loop().time()
+        result = await self.room.use(name, conversation_id, args, seconds=self._seconds_left(config) - WAIT_LEAVES)
+        self._give_back(config, asyncio.get_running_loop().time() - started)
+        return result
+
+
     def _schemas_for_turn(self, run_id, toolbox, writable, config, profile):
         policy = config["_policy"]
-        schemas = _tool_schemas(toolbox, writable=writable, allow_web=config.get("allow_web"),
+        allow_web = config.get("allow_web")
+        if config.get("team_web") and isinstance(toolbox, CodingTools):
+            allow_web = False  # An agent's message brought text from the web to where the code is.
+        schemas = _tool_schemas(toolbox, writable=writable, allow_web=allow_web,
                                 allow_writes=config.get("allow_writes", True))
+        if config.get("team_web") and allow_web is False:  # Nor may such text steer commands where the web was never allowed.
+            schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
+        if self._talks(run_id, self.store.get_run(run_id)["conversation_id"], writable, config, profile):
+            schemas.extend(self.room.tools())
         if not policy.verification:
             schemas = [item for item in schemas if item["function"]["name"] not in {"run_verification", "check_tests"}]
         schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
