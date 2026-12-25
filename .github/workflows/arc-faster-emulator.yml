@@ -1,0 +1,71 @@
+name: Arc speed
+
+on:
+  push:
+    branches: [claude/arc-faster-emulator]
+
+permissions:
+  contents: write
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [perf, release, debug]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Build
+        working-directory: android
+        run: |
+          case ${{ matrix.job }} in
+            debug) ./gradlew --no-daemon -ParcEmulator assembleDebug assembleDebugAndroidTest ;;
+            release) ./gradlew --no-daemon -ParcEmulator -ParcTestRelease assembleRelease assembleReleaseAndroidTest ;;
+            perf)
+              ./gradlew --no-daemon -ParcEmulator assembleDebug assembleRelease assembleDebugAndroidTest
+              mkdir -p ../apks && cd app/build/outputs/apk
+              cp debug/app-debug.apk ../../../../../apks/new-debug.apk
+              cp release/app-release.apk ../../../../../apks/new-release.apk
+              cp androidTest/debug/app-debug-androidTest.apk ../../../../../apks/test.apk
+              cd ../../../../.. && git worktree add old 71311b4 && mkdir -p old/android/.gradle && cp -r android/.gradle/voice old/android/.gradle/
+              cd old/android && ./gradlew --no-daemon -ParcEmulator assembleDebug && cp app/build/outputs/apk/debug/app-debug.apk ../../apks/old.apk ;;
+          esac
+      - name: Run
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          BUILD: ${{ matrix.job }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          cores: 4
+          ram-size: 4096M
+          disk-size: 8G
+          disable-animations: true
+          script: python3 android/tests/${{ matrix.job == 'perf' && 'perf' || 'emulator' }}.py 2>&1 | tee run.log
+      - name: Save the results
+        if: always()
+        run: |
+          mkdir -p out && cp run.log out/ || true
+          echo "commit $GITHUB_SHA" >> out/report.md
+          cd out
+          git init -q -b results
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "Arc results for $GITHUB_SHA"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" results:claude/arc-faster-results-${{ matrix.job }}
