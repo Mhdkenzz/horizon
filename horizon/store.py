@@ -87,6 +87,9 @@ def _memory_cutoff(now: str) -> str:
     return utc_stamp(datetime.fromisoformat(now.replace("Z", "+00:00")) - MEMORY_RETENTION)
 
 
+FORGOTTEN = "forgotten"  # In ``superseded_by``: the owner asked to forget it, so nothing replaces it.
+
+
 class MemoryRunInactive(Exception):
     """A memory write was refused because its run is no longer active."""
 
@@ -853,6 +856,24 @@ class Store:
         self._transaction(add)
         item["key"] = item.pop("memory_key")
         return item
+
+    def forget_memory(self, memory_id: str, *, run_id: str | None = None) -> bool:
+        """Stop using an automatic memory because the owner asked to. The row stays in the history as forgotten.
+
+        With ``run_id``, the run whose message asked, nothing changes when the memory was said again later."""
+        def forget(conn):
+            if run_id is not None and conn.execute(
+                    "SELECT 1 FROM memory_sightings s JOIN runs seen ON seen.id=s.run_id JOIN runs mine ON mine.id=? "
+                    "WHERE s.memory_id=? AND seen.created_at>mine.created_at", (run_id, memory_id)).fetchone():
+                return False
+            now = _now()
+            done = conn.execute("UPDATE memories SET superseded_by=?,updated_at=? WHERE id=? AND source='auto' "
+                                "AND superseded_by IS NULL", (FORGOTTEN, now, memory_id)).rowcount
+            if done:
+                conn.execute("UPDATE suggestions SET status='dismissed',decided_at=? WHERE memory_id=? AND status='pending'",
+                             (now, memory_id))
+            return bool(done)
+        return self._transaction(forget)
 
     def record_verification_fact(self, *, content, repository_id, key, command_id, revision,
                                  checked_at, expires_at, receipt_step_id, passed):

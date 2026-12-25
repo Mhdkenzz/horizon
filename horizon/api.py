@@ -1058,10 +1058,18 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
 
     @app.post("/api/memories")
     @app.patch("/api/memories/{memory_id}")
-    @app.delete("/api/memories/{memory_id}")
     async def historical_memory_is_read_only(request: Request):
         _write_guard(request)
         raise HTTPException(410, "SQLite memory is read-only; edit MEMORY.md or USER.md instead")
+
+    @app.delete("/api/memories/{memory_id}")
+    def forget_memory(memory_id: str, request: Request):
+        """Stop using a memory Horizon saved by itself. It stays in the history as forgotten."""
+        _write_guard(request)
+        if not store.forget_memory(_valid_id(memory_id)):
+            raise HTTPException(410, "Only a memory that Horizon saved by itself, and still uses, can be forgotten. "
+                                     "Edit MEMORY.md or USER.md instead.")
+        return {"forgotten": memory_id}
 
     @app.get("/api/memory/documents/{name}")
     def get_memory_document(name: str):

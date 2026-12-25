@@ -56,6 +56,7 @@ export const api = {
       method: "PUT", body: JSON.stringify({ provider, model }),
     });
   },
+  changeConversation(id, changes) { return request(`/conversations/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(changes) }); },
   async createRun(id, payload) { const b = await request(`/conversations/${encodeURIComponent(id)}/runs`, { method: "POST", body: JSON.stringify(payload) }); return b?.run ?? b; },
   events(id, after = 0) {
     const cursor = Number(after);
@@ -99,6 +100,7 @@ export const api = {
     const suffix = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
     return listFrom(await request(`/memories${suffix}`), "memories");
   },
+  forgetMemory(id) { return request(`/memories/${encodeURIComponent(id)}`, { method: "DELETE" }); },
   async suggestions(status = "pending") {
     return listFrom(await request(`/suggestions?status=${encodeURIComponent(status)}`), "suggestions");
   },
