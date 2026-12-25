@@ -28,6 +28,7 @@ from .common import switched_on
 from .embeddings import default_embedder
 from . import goals as goal_work
 from . import leads as lead_work
+from . import teamchat
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
@@ -237,6 +238,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leads = lead_work.Leads(store, runtime)
         supervisor = lead_work.Supervisor(leads, read_usage=getattr(codex, "usage", None))
         runtime.leads = leads
+    room = keeper = None
+    if getattr(runtime, "ledger", None) and teamchat.enabled():
+        room = teamchat.TeamChat(store, runtime)
+        keeper = teamchat.Keeper(room)
+        runtime.room = room
 
     def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
         """Rewrite a draft skill with the run's model in the background; failures are logged, never raised."""
@@ -288,9 +294,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         tester_task = asyncio.create_task(skill_tester.run()) if skill_tester and skill_tester.enabled() else None
         goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
         lead_task = asyncio.create_task(supervisor.run()) if supervisor else None
+        room_task = asyncio.create_task(keeper.run()) if keeper else None
         yield
         await stop(goal_task)  # Before the runs are stopped below, so their steps start again next time.
-        await stop(lead_task)
+        await stop(lead_task, room_task)
         await stop(tester_task)
         await stop(*background)
         await stop(monitor_task, memory_task, lease_task)
@@ -1158,6 +1165,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goal_work.install(app, goals, goal_driver, runtime, workspaces, _write_guard, _body, _valid_id, choose_model)
     if leads:
         lead_work.install(app, leads, _write_guard, _body, _valid_id, choose_model)
+    if room:
+        teamchat.install(app, room, _write_guard, _body, _valid_id)
     web_dir = SOURCE_WEB if (SOURCE_WEB / "index.html").is_file() else Path(sys.prefix) / "share" / "horizon" / "web"
     if web_dir.is_dir():
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")

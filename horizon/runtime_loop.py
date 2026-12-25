@@ -354,6 +354,11 @@ class ConversationLoop:
         return name, answer
 
 
+    def _reads_room(self, writable, config) -> bool:
+        """A lead gets the owner's messages as turns of their own, and helpers and group members have no name there."""
+        return self.room is not None and writable and not config.get("lead")
+
+
     async def _agent_loop(self, run_id: str, conversation_id: str, provider: Provider,
                           messages: list[dict[str, Any]], agent: str | None,
                           writable: bool, max_calls: int, config, toolbox) -> str:
@@ -395,6 +400,11 @@ class ConversationLoop:
         held = None  # A reply that only asked, kept in case the model cannot do better.
         while True:
             await self._keep_time(run_id, config)
+            # Not between a reply that was sent back and its second try, which belong together.
+            if held is None and self._reads_room(writable, config):
+                if news := await asyncio.to_thread(self.room.news, conversation_id):
+                    messages.append({"role": "developer", "content": news})
+                    self._event(run_id, "team_news", {"agent": agent})
             turn_messages = list(messages)
             visible = (await asyncio.to_thread(self._visible_skills, run_id, denied_skills)
                        if "load_skill" in definitions else [])

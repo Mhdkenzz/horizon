@@ -3,6 +3,7 @@ import { el, icon, segmented, emptyState, messageNode, conversationButton, norma
 import { createGoalPanel } from "./goals.js";
 import { createLeadPanel } from "./leads.js";
 import { createTaskPanel } from "./tasks.js";
+import { createTeamChat } from "./teamchat.js";
 import { createModelPicker, createProviderSettings } from "./models.js";
 import * as motion from "./motion.js";
 
@@ -60,11 +61,12 @@ function buildShell() {
   const modeTrack = el("span", { class: "mode-track", "aria-hidden": "true" }, el("span", { class: "mode-thumb" }));
   modeSwitch.append(modeTrack, homeMode, agentsMode);
   const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, "⌘ K"));
+  const teamButton = el("button", { class: "team-button", type: "button", id: "team-button", hidden: true, "aria-pressed": "false" }, icon("chat", 16), el("span", {}, "Team chat"));
   const sidebarHeading = el("div", { class: "sidebar-section-label", id: "sidebar-heading" }, "RECENT");
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
   const workspaceToggle = el("button", { class: "workspace-chip", type: "button", id: "workspace-label", "aria-label": "Toggle workspace context" }, el("span", { class: "online-dot" }), el("span", {}, "Workspace"));
   const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
-  sidebar.append(brand, modeSwitch, newChat, sidebarHeading, convList, sideBottom);
+  sidebar.append(brand, modeSwitch, newChat, teamButton, sidebarHeading, convList, sideBottom);
 
   const main = el("main", { class: "main-column" });
   const topbar = el("header", { class: "topbar" });
@@ -112,11 +114,12 @@ function buildShell() {
   const contextBody = el("div", { class: "context-body", id: "context-body", role: "tabpanel", tabindex: "0" });
   context.append(contextHead, tabs, contextBody);
 
-  content.append(chat, context);
+  const teamPage = el("section", { class: "team-page", "aria-label": "Team chat", hidden: true });
+  content.append(chat, teamPage, context);
   main.append(topbar, notice, content);
   shell.append(sidebar, main);
   root.replaceChildren(shell, settings.node);
-  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, leadToggle, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
+  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, teamButton, teamPage, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, leadToggle, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
 }
 
 const ui = buildShell();
@@ -157,6 +160,12 @@ const tasks = createTaskPanel({
     try { reconnectRun((await api.resumeRun(id)).run); }
     finally { state.busy = false; renderActivity(); }
   },
+});
+const team = createTeamChat({
+  button: ui.teamButton, page: ui.teamPage,
+  notice: message => showNotice(message),
+  openConversation: id => { team.close(); if (id !== state.currentId) void openConversation(id, true); },
+  opened: on => { root.dataset.team = on ? "open" : ""; clearNotice(); if (on && window.innerWidth <= 760) setSidebarOpen(false); },
 });
 setContextOpen(window.innerWidth > 760);
 setSidebarOpen(false);
@@ -1589,6 +1598,8 @@ function updateSlashMenu() {
   });
   ui.slashMenu.replaceChildren(goal);
 }
+// Whatever else is chosen in the sidebar takes the place of the team chat.
+for (const place of [ui.newChat, ui.modeSwitch, ui.convList]) place.addEventListener("click", () => team.close(), true);
 document.querySelector("#new-chat").addEventListener("click", createConversation);
 ui.homeMode.addEventListener("click", () => setView("home", true)); ui.agentsMode.addEventListener("click", () => setView("agents", true));
 let switchPointer = null;

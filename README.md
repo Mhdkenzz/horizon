@@ -65,6 +65,15 @@ Press **Lead chat** at the top of a regular chat and it stops doing work itself.
 - Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only; `HORIZON_HERMES_TERMINAL=1` gives it a terminal with your full access.
 - `HORIZON_LEADS=0` turns lead chats off.
 
+### Team chat
+
+**Team chat** in the sidebar is one room for every agent that works: goals, threads and their lead chats, code work, and chats once they use tools. Horizon posts by itself when one starts, finishes, stops, fails or needs you, so a status uses no model call. A quick question stays out of it.
+
+- Write to one agent with `@name`, or to everyone who is working without a name. A Horizon agent that is working reads the message before its next step. One that is not working gets it as the next message in its own chat; without a name it reaches only those that work.
+- Claude Code and Hermes read only messages with their name, when their current run ends.
+- **Answer** under a question replies to the agent that asked. Accepting changes and allowing access stay under **Workspace → Tasks**.
+- There is no limit on messages. `HORIZON_TEAM_CHAT=0` turns the room off.
+
 ### Automatic skill tests
 
 Marking a run as succeeded drafts a skill. When Horizon has been idle for 10 minutes it tests each new draft: the eval tasks run without and with the skill, on your default model. A skill that helps waits under **Workspace → Skills → Ready for your approval** with its results. It becomes active only when you approve it (or run `horizon skill activate ID`). [docs/EVALS.md](docs/EVALS.md#testing-skills) explains the rule.
