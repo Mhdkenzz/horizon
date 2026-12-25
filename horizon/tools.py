@@ -35,7 +35,8 @@ MAX_BROWSER_RESULTS = 8
 MAX_BROWSER_SECONDS = 20
 MAX_BROWSER_CLOSE_SECONDS = 5
 FILE_MOVES = (
-    ("move_file", "Rename a file, or move it to another folder. Never replaces an existing file",
+    ("move_file", "Rename a file, or move it to another folder. When the new name is taken, change nothing "
+     "and ask the user; never move or delete the other file to make room",
      {"path": {"type": "string"}, "to": {"type": "string", "description": "The new path"}}, ["path", "to"]),
     ("delete_file", "Delete one file. A copy is kept for 30 days, so this can be undone and needs no permission when "
      "the user asked for it", {"path": {"type": "string"}}, ["path"]),
