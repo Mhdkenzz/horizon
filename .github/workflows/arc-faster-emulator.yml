@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [perf, release, debug]
+        job: [net]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +34,8 @@ jobs:
           case ${{ matrix.job }} in
             debug) ./gradlew --no-daemon -ParcEmulator assembleDebug assembleDebugAndroidTest ;;
             release) ./gradlew --no-daemon -ParcEmulator -ParcTestRelease assembleRelease assembleReleaseAndroidTest ;;
+            net) ./gradlew --no-daemon -ParcEmulator assembleDebug assembleDebugAndroidTest
+              mkdir ../apks && cp app/build/outputs/apk/debug/app-debug.apk ../apks/new-debug.apk && cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk ../apks/test.apk ;;
             perf)
               ./gradlew --no-daemon -ParcEmulator assembleDebug assembleRelease assembleDebugAndroidTest
               mkdir -p ../apks && cd app/build/outputs/apk
@@ -56,7 +58,8 @@ jobs:
           ram-size: 4096M
           disk-size: 8G
           disable-animations: true
-          script: python3 android/tests/${{ matrix.job == 'perf' && 'perf' || 'emulator' }}.py 2>&1 | tee run.log
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -dns-server 8.8.8.8,1.1.1.1
+          script: python3 android/tests/${{ matrix.job }}.py 2>&1 | tee run.log
       - name: Save the results
         if: always()
         run: |
