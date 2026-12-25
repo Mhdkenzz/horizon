@@ -142,6 +142,8 @@ class _BoundedDecoder:
         self._head = b""
         self.size = 0
         self.capped = False
+        self._later: int | None = None  # The size at the start of a second or later gzip member.
+        self._ended = False
 
     def _start_deflate(self, data: bytes) -> bytes:
         """Pick zlib-wrapped or raw deflate from the first two bytes; returns data still to be fed ('' if waiting)."""
@@ -155,7 +157,7 @@ class _BoundedDecoder:
         return data
 
     def feed(self, data: bytes) -> bytes:
-        if self.capped or not data:
+        if self.capped or self._ended or not data:
             return b""
         if self._d is None:
             data = self._start_deflate(data)
@@ -163,15 +165,23 @@ class _BoundedDecoder:
                 return b""
         out: list[bytes] = []
         try:
-            while data and not self.capped and not self._d.eof:
+            while data and not self.capped:
+                if self._d.eof:
+                    data = data.lstrip(b"\x00") if self._kind == "gzip" else b""  # Zeros may pad a finished member.
+                    if not data:
+                        break
+                    self._d, self._later = zlib.decompressobj(47), self.size
                 remaining = MAX_DOWNLOAD_BYTES - self.size
                 piece = self._d.decompress(data, remaining + 1)
                 if len(piece) > remaining:
                     piece, self.capped = piece[:remaining], True
                 self.size += len(piece)
                 out.append(piece)
-                data = self._d.unconsumed_tail
+                data = self._d.unused_data if self._d.eof else self._d.unconsumed_tail
         except zlib.error as exc:
+            if self._later == self.size:  # Not another member: stray bytes after the page, which browsers ignore too.
+                self._ended = True
+                return b"".join(out)
             raise ValueError(f"Invalid {self._kind} response body: {exc}") from exc
         return b"".join(out)
 
