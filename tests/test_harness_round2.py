@@ -435,3 +435,12 @@ def test_an_older_database_gets_the_new_column(tmp_path):
     with goals.store._connection() as conn:
         conn.execute("ALTER TABLE goals DROP COLUMN revision")
     assert Goals(goals.store).get(goal["id"])["revision"] == 0
+
+
+@pytest.mark.parametrize("agent, status", (("helper 1", "done"), (None, "failed")))
+def test_a_helper_that_used_its_calls_does_not_fail_the_thread(tmp_path, agent, status):
+    leads, supervisor, _, thread = offline(tmp_path)
+    run = ran(leads, thread, "completed")
+    leads.runtime._event(run, "tool_budget_exhausted", {"agent": agent, "limit": 10})
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["status"] == status

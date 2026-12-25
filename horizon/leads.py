@@ -35,7 +35,7 @@ from .autonomy import QUESTION_CHARS, asking
 from .coding import schema
 from .common import switched_on, utc_stamp
 from .errors import RunBusyError
-from .goals import CHAT_BUDGETS, MAX_ANSWER_CHARS, USAGE_UNREAD, codex_wait
+from .goals import CHAT_BUDGETS, MAX_ANSWER_CHARS, USAGE_UNREAD, codex_wait, ran_out
 from .leadtools import CLAUDE, HERMES, LEAD_TOOLS, MESSAGE, READ, START, STOP
 from .ledger import encode
 from .memory import UNTRUSTED_TOOLS
@@ -778,7 +778,7 @@ class Supervisor:
             question = marked[1].strip()[:QUESTION_CHARS] if marked else asked[-1] if asked else asking(words)
             if question:
                 return self._end(thread, "needs_you", report, question, after=run["id"])
-            if not thread["task_id"] and self.store.events(run["id"], kind="tool_budget_exhausted"):
+            if not thread["task_id"] and ran_out(self.store, run["id"]):
                 # Nothing but its own word says that the work is whole. A coding run has its criteria for that.
                 return self._end(thread, "failed", f"{RAN_OUT}\n\n{report}", after=run["id"])
             return self._end(thread, "review" if self._changed(thread) else "done", report, after=run["id"])

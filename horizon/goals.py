@@ -200,6 +200,11 @@ def says_open(report: str) -> str | None:
     return said[-1].strip(" \t\r\n:.,;-\u2013\u2014") if len(said) > 1 else None
 
 
+def ran_out(store: Any, run_id: str) -> bool:
+    """Whether a run used up its tool calls. Its helpers have a small limit of their own, which says nothing about it."""
+    return any(not event["data"].get("agent") for event in store.events(run_id, kind="tool_budget_exhausted"))
+
+
 class Goals:
     """Saved goals and their steps."""
 
@@ -701,7 +706,7 @@ class GoalDriver:
             "step": "Check whether the whole goal is met" if step["kind"] == "check" else step["text"],
             "outcome": status + (f": {_line(run['error'], 500)}" if run["error"] else "")
             + (", but it used up its tool calls, so part of the work may be missing" if status == "completed" and work and
-               self.store.events(run["id"], kind="tool_budget_exhausted") else ""),
+               ran_out(self.store, run["id"]) else ""),
             "report": _sanitize_text(report)[-6_000:], **({"asked_the_owner": asked[-1]} if asked else {}),
             "planned_next": plan}) or {}
         done = work and (reply["step_done"] if type(reply.get("step_done")) is bool else status == "completed")
