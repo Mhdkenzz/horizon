@@ -79,7 +79,8 @@ USAGE_UNREAD = "Waiting: Codex usage could not be read"
 CHAT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 900}
 STEP_PREFIX = "[Goal step] "
 CHECK_PREFIX = "[Goal check] "
-WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "apply_patch", "run_verification",
+WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "move_file", "delete_file", "restore_file",
+              "apply_patch", "run_verification",
               "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact", *ROOM_TOOLS)
 WEB = ("web_search", "web_fetch", "browser_search", "browser_open")
 
@@ -674,7 +675,7 @@ class GoalDriver:
 
     def _looked(self, goal, run_id: str) -> bool:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. A list of
-        files shows what exists, so it is enough only where a command or a patch may have moved or deleted something."""
+        files shows what exists, so it is enough only where the goal may have moved or deleted something."""
         def used(ident):
             return {step["name"] for step in self.runtime.ledger.steps(ident) if step["status"] == "succeeded"}
         done = set().union(*(used(step["run_id"]) for step in self.goals.steps(goal["id"])
@@ -682,7 +683,7 @@ class GoalDriver:
         looked = used(run_id)
         if not done & {*EDIT_TOOLS, "run_command"} or looked & {"read_file", "search_code"}:
             return True
-        return "list_files" in looked and ("run_command" in done or self._removed(goal))
+        return "list_files" in looked and (bool(done & {"run_command", "move_file", "delete_file"}) or self._removed(goal))
 
     def _removed(self, goal) -> bool:
         """Whether a patch of the goal deleted a file, so that there is nothing left of it to read."""
@@ -727,7 +728,8 @@ class GoalDriver:
             elif status == "completed" and (goal["task_id"] or says_met(report)):
                 if goal["task_id"] or await asyncio.to_thread(self._looked, goal, run["id"]):
                     return await self._done(goal, step, report)
-                report = "The check said that the goal is met but opened no file, so it proves nothing. Check again."
+                report = ("The check said that the goal is met but it opened no file that shows it. "
+                          "Check again and read the files: a list of their names is not enough.")
         work = step["kind"] == "work"
         asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
         plan = [item["text"] for item in self.goals.steps(goal["id"])

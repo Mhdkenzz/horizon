@@ -455,15 +455,16 @@ def cancelled(store, run):
         return conn.execute("SELECT 1 FROM run_cancellations WHERE run_id=?", (run,)).fetchone() is not None
 
 
-@pytest.mark.parametrize("patch, enough", (("*** Update File: a.txt", False), ("*** Delete File: a.txt", True)))
-def test_a_list_of_files_does_not_prove_an_edit(tmp_path, patch, enough):
+@pytest.mark.parametrize("tool, patch, enough", (("apply_patch", "*** Update File: a.txt", False),
+                                                 ("apply_patch", "*** Delete File: a.txt", True), ("delete_file", "", True)))
+def test_a_list_of_files_does_not_prove_an_edit(tmp_path, tool, patch, enough):
     goals, driver, goal = driven(tmp_path, "")
     ledger, step = driver.runtime.ledger, goals.steps(goal["id"])[0]
 
     def used(run, name, **args):
         ledger.finish_step(ledger.begin_step(run, "tool", name, None, args, mutates=False), "succeeded", {})
     work = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {})["id"]
-    used(work, "apply_patch", patch=patch)
+    used(work, tool, patch=patch)
     ledger.finish(work, "completed")
     goals.set_step(step["id"], run_id=work, status="done")
     check = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Check", {})["id"]

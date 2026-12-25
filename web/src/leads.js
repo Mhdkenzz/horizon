@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { el, icon, segmented } from "./components.js";
+import { markdown } from "./markdown.js";
 import { button, card, pill } from "./tasks.js";
 
 const WORDS = { queued: "waiting", working: "working", needs_you: "needs you", review: "to review", done: "done",
@@ -57,7 +58,7 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
       form.addEventListener("submit", async event => {
         event.preventDefault();
         const text = input.value.trim();
-        if (text && await act(() => api.changeThread(item.id, "message", { text }), "Could not answer the thread")) answers.delete(key);
+        if (text && await act(() => api.changeThread(item.id, "message", { text, question: item.question ?? null }), "Could not answer the thread")) answers.delete(key);
       });
       answers.set(key, form);
     }
@@ -67,6 +68,12 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
   const workerLine = item => el("p", { class: "lead-thread-worker" }, [item.worker_label, item.repository, item.subagents ? "with subagents" : null].filter(Boolean).join(" · "));
   const stopButton = item => button("Stop", () => act(() => api.changeThread(item.id, "stop"), "Could not stop the thread"), pending);
 
+  function reportNode(report) {
+    if (report.length <= 260) return el("div", { class: "ws-note lead-thread-report is-rich" }, markdown(report));
+    return el("details", { class: "ws-note lead-thread-long" }, el("summary", {}, el("span", {}, `${report.split(/\n\s*\n/)[0].slice(0, 200).replace(/\s+\S*$/, "").replace(/\*\*|`/g, "")}…`)),
+      el("div", { class: "lead-thread-report is-rich" }, markdown(report)));
+  }
+
   function renderThread(item) {
     const row = el("article", { class: `lead-thread is-${item.status}` },
       el("header", {}, el("strong", { title: item.title }, `${item.number}. ${item.title}`), pill(WORDS[item.status] ?? item.status, item.status)),
@@ -74,7 +81,7 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     if (item.status === "needs_you") row.append(el("p", { class: "goal-question" }, item.question ?? "It asks you something."), answerForm(item));
     else if (item.activity) row.append(el("p", { class: "ws-note lead-thread-activity" }, item.activity));
     else if (item.note && item.status === "queued") row.append(el("p", { class: "ws-note" }, item.note));
-    else if (item.report && !OPEN.includes(item.status)) row.append(el("p", { class: "ws-note lead-thread-report" }, item.report));
+    else if (item.report && !OPEN.includes(item.status)) row.append(reportNode(item.report));
     const actions = el("div", { class: "skill-actions" });
     if (OPEN.includes(item.status)) actions.append(stopButton(item));
     actions.append(button(item.status === "review" ? "Review changes" : "Open", () => openConversation(item.conversation_id)));
@@ -176,5 +183,5 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
   }
 
   const key = () => JSON.stringify(board?.leads.map(lead => [lead.conversation_id, lead.enabled, lead.leader, lead.threads.map(item => [item.conversation_id, item.status])]) ?? null);
-  return { sync, render, thread, leading, program, expanded, decorate, key, ready: () => board !== null };
+  return { sync, render, thread, leading, program, leads: id => Boolean(leadOf(id)), expanded, decorate, key, ready: () => board !== null };
 }

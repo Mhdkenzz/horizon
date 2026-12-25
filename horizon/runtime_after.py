@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from .common import first_json
 from .memory import (EXTRACTION_PROMPT, UNTRUSTED_TOOLS, looks_unsafe, parse_memory_items, recall_memories,
-                     recall_section, store_auto_memories)
+                     recall_section, same_words_memories, store_auto_memories)
 from .runtime_support import _safe_error, _sanitize_text
 
 if TYPE_CHECKING:
@@ -84,7 +84,12 @@ class AfterRun:
             return ""
         if memories:
             self._event(run_id, "memories_recalled", {"ids": [memory["id"] for memory in memories]})
-        return recall_section(memories)
+        run = self.store.get_run(run_id)
+        return recall_section(memories, learns=not self._read_web(run["conversation_id"]) if run else True)
+
+    def _read_web(self, conversation_id: str) -> bool:
+        return (self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS)
+                or self.room is not None and self.room.read_web(conversation_id))
 
     def _schedule_after_run(self, run_id: str, conversation_id: str, provider: Any, content: str, result: Any,
                             repository_id: str | None, status: str) -> None:
@@ -116,9 +121,7 @@ class AfterRun:
 
     def _extraction_context(self, run_id, conversation_id, content, repository_id):
         """Build a bounded prompt and return exactly the user text eligible as evidence. Blocking."""
-        if self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS):
-            return None
-        if self.room is not None and self.room.read_web(conversation_id):
+        if self._read_web(conversation_id):
             return None
         inputs = self.ledger.inputs(run_id)
         parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None
@@ -150,10 +153,11 @@ class AfterRun:
         earlier_runs = tuple(history[index].get("run_id") for index in sorted(previous) if previous[index]["role"] == "user")
         known = []
         remaining = EXTRACTION_KNOWN_CHARS
-        for memory in self.store.search_memories("\n".join((current, *reversed(earlier))),
-                                                EXTRACTION_KNOWN_LIMIT * 3, repository_id, use_embeddings=False):
+        found = self.store.search_memories("\n".join((current, *reversed(earlier))),
+                                           EXTRACTION_KNOWN_LIMIT * 3, repository_id, use_embeddings=False)
+        for memory in (*found, *same_words_memories(self.store, current)):
             text = memory["content"]
-            if (memory["source"] != "auto" or memory["kind"] == "fact" or memory.get("provenance")
+            if (text in known or memory["source"] != "auto" or memory["kind"] == "fact" or memory.get("provenance")
                     or (memory["scope"] == "project" and memory["repository_id"] != repository_id)
                     or len(text) > remaining or _sanitize_text(text) != text or looks_unsafe(text)):
                 continue
@@ -184,6 +188,8 @@ class AfterRun:
             if saved:
                 self._event(run_id, "memories_saved", {"ids": [item["id"] for item in saved],
                                                        "replaced": report.get("replaced", [])})
+            if report.get("forgotten"):
+                self._event(run_id, "memories_forgotten", {"ids": report["forgotten"]})
             for suggestion in report.get("suggestions", []):
                 self._event(run_id, "suggestion_created", {"id": suggestion["id"], "kind": suggestion["kind"]})
             return saved
