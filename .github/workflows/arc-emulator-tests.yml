@@ -34,4 +34,5 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_7
+          disable-animations: false
           script: bash android/tests/emulator.sh

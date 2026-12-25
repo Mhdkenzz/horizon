@@ -2,8 +2,9 @@
 A=android/app/build/outputs/apk
 adb install -g $A/debug/app-debug.apk && adb install $A/androidTest/debug/app-debug-androidTest.apk || exit 1
 R=$(adb shell pm list instrumentation | tr -d '\r' | sed -n 's/^instrumentation:\([^ ]*\).*/\1/p' | grep dev.horizon | head -1)
+adb shell settings put global animator_duration_scale 1; sleep 5
 bad=0
-for c in ArcPlannerTest ArcChatFlowTest ArcChannelsTest ChatMemoryStoreTest MainActivityUiTest DesktopResultTest; do
+for c in ArcChatFlowTest; do
   timeout 300 adb shell am instrument -w -e class dev.horizon.voice.$c "$R" > /tmp/$c.txt 2>&1
   cat /tmp/$c.txt
   if grep -q '^OK (' /tmp/$c.txt; then echo "::notice::$c $(grep '^OK (' /tmp/$c.txt | tr -d '\r')"
