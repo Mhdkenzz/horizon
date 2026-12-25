@@ -1,11 +1,8 @@
 """What a run sends to the model again on each step: as little as possible, and never less than it needs."""
-import asyncio
 import json
 import os
-import time
 
-from horizon import codex
-from horizon.codex import Codex, _live_context, _protected_context, _Session
+from horizon.codex import _live_context, _protected_context
 from horizon.common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING
 from horizon.providers import Provider
 from horizon.runtime_compression import _bound_protocol_messages
@@ -48,19 +45,6 @@ def test_context_that_is_gone_is_replaced_as_a_whole():
     assert gone.startswith("Current Horizon context (replaces") and "which port" not in gone
     new_block = _live_context((GUIDE,), (GUIDE, recalled))
     assert new_block == f"Horizon context update:\n{recalled}"
-
-
-async def test_a_step_ends_soon_after_its_usage_and_keeps_every_call(monkeypatch):
-    monkeypatch.setattr(codex, "TOOL_CALL_GRACE", 30)
-    session = _Session("t", "m", "[]", asyncio.Queue(), "system", turn_id="turn")
-    call = {"method": "item/tool/call", "params": {"turnId": "turn", "tool": "horizon_read_file", "arguments": {}}}
-    for message in ({**call, "id": 1}, {"method": "thread/tokenUsage/updated", "params": {"turnId": "turn", "tokenUsage": {
-            "last": {"inputTokens": 9, "outputTokens": 1, "totalTokens": 10}}}}, {**call, "id": 2}):
-        session.queue.put_nowait(message)
-    started = time.monotonic()
-    reply = await Codex._collect(Codex({}), session)
-    assert len(reply["tool_calls"]) == 2 and reply["usage"]["total_tokens"] == 10
-    assert time.monotonic() - started < 5
 
 
 def exchange(number, size=900):

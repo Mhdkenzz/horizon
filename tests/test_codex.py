@@ -935,7 +935,7 @@ async def test_identical_runs_never_share_a_codex_thread():
     assert provider._resume(history, tools, "m", binding[:3], binding[3]) == (None, None, None)
 
 
-async def test_late_tool_call_is_refused_instead_of_leaking_into_the_next_step():
+async def test_a_tool_call_that_comes_late_is_the_next_step_and_is_not_lost():
     from horizon.codex import Codex
 
     class Server:
@@ -945,13 +945,19 @@ async def test_late_tool_call_is_refused_instead_of_leaking_into_the_next_step()
         async def respond(self, ident, result):
             self.responses.append((ident, result["success"]))
 
-    late = {"id": 9, "method": "item/tool/call", "params": {"turnId": "turn-1", "callId": "late"}}
-    other = {"method": "item/completed", "params": {"turnId": "turn-1", "item": {"type": "agentMessage", "text": "x"}}}
-    session = _queued_session([late, other])
-    server = Server()
-    await Codex._refuse_late_calls(server, session)
-    assert server.responses == [(9, False)]
-    assert session.queue.qsize() == 1 and session.queue.get_nowait() is other
+    def call(ident, path):
+        return {"id": ident, "method": "item/tool/call", "params": {
+            "turnId": "turn-1", "callId": f"c{ident}", "tool": "horizon_read_file", "arguments": {"path": path}}}
+    session, server, provider = _queued_session([call(1, "a.py")]), Server(), Codex({})
+    first = await provider._collect(session)
+    assert [item["function"]["arguments"] for item in first["tool_calls"]] == ['{"path": "a.py"}']
+    session.queue.put_nowait(call(2, "b.py"))  # While Horizon works on the first.
+    anchor = {"role": "assistant", "tool_calls": [{"id": "call_run_chat_0"}]}
+    result = {"role": "tool", "tool_call_id": "call_run_chat_0", "content": "{}"}
+    await provider._advance(server, session, [result], session.system, anchor, "")
+    second = await provider._collect(session, continuing=True)
+    assert server.responses == [(1, True)]
+    assert [item["function"]["arguments"] for item in second["tool_calls"]] == ['{"path": "b.py"}']
 
 
 def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_threads_may_not():

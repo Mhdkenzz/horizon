@@ -30,11 +30,10 @@ SESSION_TTL = 600
 SERVER_TTL = 900
 HEALTH_CHECK_TIMEOUT = 2
 MAX_SESSIONS = 8
-# After Codex asks for a tool, wait this long for parallel calls and the step's token usage before handing
-# the calls to Horizon. Codex does not say when it has sent every call, so the queue is never left blocking.
-TOOL_CALL_GRACE = 0.25
-# The usage of a step comes once its model reply has ended, so every call it holds is on its way by then.
-TOOL_CALL_SETTLE = 0.03
+# After Codex asks for a tool, wait this long for calls sent with it. It sends the calls of a reply one at a time,
+# each once the one before is answered (seen with a real CLI), so a longer wait would only slow down every call. A call
+# that comes later is not lost: it stays queued and becomes Horizon's next step.
+TOOL_CALL_GRACE = 0.02
 # Keep shutdown bounded even when a killed child does not reap promptly.
 PROCESS_WAIT_TIMEOUT = 1
 # Requests that release a Codex thread give up after this long, so shutdown never hangs on them.
@@ -737,7 +736,6 @@ class Codex:
         extra = [item for item in new if item["role"] not in {"tool", "assistant"}]
         note = "\n\n".join(part for part in (
             update, extra and "New Horizon messages: " + json.dumps(extra, ensure_ascii=False)) if part)
-        await self._refuse_late_calls(server, session)
         sent = 0
         try:
             for index, request in enumerate(session.pending):
@@ -753,23 +751,6 @@ class Codex:
                 sent += 1
         finally:
             del session.pending[:sent]  # Cleanup still needs any calls whose results were not sent.
-
-    @staticmethod
-    async def _refuse_late_calls(server, session):
-        """Answer tool calls that reached the queue after the finished step, so they cannot leak into the next."""
-        kept = []
-        while not session.queue.empty():
-            message = session.queue.get_nowait()
-            if (isinstance(message, dict) and message.get("method") == "item/tool/call" and "id" in message
-                    and (message.get("params") or {}).get("turnId", session.turn_id) == session.turn_id):
-                log.warning("Dropping late Codex tool call %s for a step that already completed",
-                            (message.get("params") or {}).get("callId"))
-                await server.respond(message["id"], {"contentItems": [
-                    {"type": "inputText", "text": "Horizon did not run this tool call."}], "success": False})
-            else:
-                kept.append(message)
-        for message in kept:
-            session.queue.put_nowait(message)
 
     async def _collect(self, session, continuing=False, clip=True):
         answer, commentary, prompt = "", "", None
@@ -800,8 +781,6 @@ class Codex:
                 step_prompt = _absorb_usage(session, params.get("tokenUsage") or {})
                 if fresh and step_prompt is not None:
                     prompt = step_prompt
-                if session.pending:
-                    tool_deadline = min(tool_deadline, time.monotonic() + TOOL_CALL_SETTLE)
                 continue
             fresh = True
             if method == "item/tool/call" and "id" in message:
