@@ -134,6 +134,10 @@ class RunInactive(RuntimeError):
     """The run was finished, recovered or cancelled, so its worker must stop."""
 
 
+class StopRequested(RunInactive):
+    """Someone asked to stop this run, perhaps through another worker, so it may not begin anything more."""
+
+
 def _may_edit(config):
     allowed = config.get("tools_allow")
     return config.get("allow_writes", True) is True and (
@@ -295,7 +299,8 @@ class Ledger:
 
     def finish(self, run_id, status, *, error=None, episode=None, only_if_lease_expired_at=None, resume_at=None):
         """Record how a run ended and return that status, or None when it had ended already. One that stopped with
-        the server, or that has a ``resume_at`` time, is noted for automatic resume, unless someone asked to stop it."""
+        the server, or that has a ``resume_at`` time, is noted for automatic resume. One that someone asked to stop is
+        cancelled, however it ended."""
         now = _now()
         finished = []
         def finish(conn):
@@ -307,7 +312,7 @@ class Ledger:
                     "SELECT 1 FROM run_leases WHERE run_id=? AND expires_at > ?",
                     (run_id, only_if_lease_expired_at)).fetchone():
                 return  # Renewed since recovery looked; its worker is alive.
-            if (resume_at is not None or status == "interrupted") and conn.execute(
+            if status != "cancelled" and conn.execute(
                     "SELECT 1 FROM run_cancellations WHERE run_id=?", (run_id,)).fetchone():
                 status, error, resume_at = "cancelled", None, None
                 if only_if_lease_expired_at is not None:  # Its worker is gone. An overdue plan is only reported.
@@ -479,6 +484,8 @@ class Ledger:
             # A worker that lost its run (recovered or cancelled elsewhere) must not record new actions.
             if not conn.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone():
                 raise RunInactive("This run is no longer active")
+            if conn.execute("SELECT 1 FROM run_cancellations WHERE run_id=?", (run_id,)).fetchone():
+                raise StopRequested("Someone asked to stop this run")
             conn.execute("INSERT INTO run_steps VALUES (?, ?, ?, ?, ?, 'running', ?, ?, NULL, ?, NULL)",
                          (step_id, run_id, kind, name, agent, int(mutates), encode(data), now))
         self.store._transaction(insert)

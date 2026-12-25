@@ -21,7 +21,7 @@ from .handoff import START_CODING
 from .helpers import HELPERS
 from .leadtools import LEAD_TOOLS, READ, READ_ROOM, ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, RunInactive, encode
-from .redaction import MARK
+from .redaction import MARK, URL_MARK
 from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -144,6 +144,10 @@ def _normalize_tool_call(call: Any, index: int, run_id: str, offset: int) -> dic
             }}
 
 
+def _marks(text: str) -> int:
+    return text.count(MARK) + text.count(URL_MARK)
+
+
 def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None:
     if isinstance(value, dict):
         return value
@@ -151,7 +155,7 @@ def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None
         return None
     try:
         parsed = json.loads(value)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):  # A number of thousands of digits is a plain ValueError.
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -484,7 +488,7 @@ class ToolDispatch:
             old, new = ("\n".join(line for line in args["patch"].splitlines() if line.startswith(sign)) for sign in "-+")
         else:
             old, new = args.get("before", ""), args.get("content", args.get("after", ""))
-        if new.count(MARK) <= old.count(MARK):
+        if _marks(new) <= _marks(old):
             return None
         if name != "apply_patch":
             paths = {args["path"]}
@@ -501,8 +505,8 @@ class ToolDispatch:
                 current = toolbox._read_bytes(toolbox._path(path, allow_missing=True)).decode("utf-8")
             except (OSError, ValueError):
                 continue
-            if new.count(MARK) > current.count(MARK) and _sanitize_text(current).count(MARK) > current.count(MARK):
-                return (f"{path} holds a secret that Horizon shows as {MARK}. This edit would write {MARK} over it. Leave "
+            if _marks(new) > _marks(current) and _marks(_sanitize_text(current)) > _marks(current):
+                return (f"{path} holds a secret that Horizon shows as {MARK} or {URL_MARK}. This edit would write that over it. Leave "
                         "that line out of the edit: change the other lines with replace_text")
         return None
 

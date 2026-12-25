@@ -374,8 +374,16 @@ class ConversationLoop:
         items = await asyncio.to_thread(self.room.news, conversation_id)
         if items:
             self.room.show(messages, items, can_write=can_write)
-            self._event(run_id, "team_news", {"agent": agent, "count": len(items)})
+            self._event(run_id, "team_news", {"agent": agent, "count": len(items), "ids": [item["id"] for item in items]})
         return bool(items)
+
+
+    def _earlier_news(self, run_id) -> list[dict[str, Any]]:
+        """What the owner wrote in the team chat to the runs that this one continues. They had read it, and only their
+        prompt held it."""
+        ids = [ident for origin in self.ledger.lineage(run_id)[:-1] for event in self.store.events(origin, kind="team_news")
+               for ident in event["data"].get("ids", ())]
+        return self.room.from_owner(ids) if ids else []
 
 
     async def _agent_loop(self, run_id: str, conversation_id: str, provider: Provider,
@@ -407,6 +415,8 @@ class ConversationLoop:
         # its provider thread.
         if in_room and (told := await asyncio.to_thread(self.room.briefing, conversation_id, can_write=TELL in definitions)):
             messages.insert(1, {"role": "developer", "team": "briefing", "content": f"Team chat:\n{told}"})
+        if in_room and (told := await asyncio.to_thread(self._earlier_news, run_id)):
+            self.room.show(messages, told, can_write=TELL in definitions)
         denied_skills = frozenset(config.get("skills_deny", ()))
         skill_responses: dict[str, set[str]] = {}
         first_reply = True
@@ -431,7 +441,8 @@ class ConversationLoop:
         while True:
             await self._keep_time(run_id, config)
             # Not between a reply that was sent back and its second try, which belong together.
-            if held is None and in_room and await self._room_news(run_id, conversation_id, agent, messages,
+            sent_back = held is not None and messages[-1].get("content") == DECIDE_NUDGE
+            if not sent_back and in_room and await self._room_news(run_id, conversation_id, agent, messages,
                                                                   can_write=TELL in definitions):
                 # Someone wrote, so this run may answer now, and a message shaped by a web page can cost it web access.
                 schemas, definitions, denied = await offered()
@@ -463,7 +474,6 @@ class ConversationLoop:
                 first_reply = False
             context = await self._context(run_id, turn_messages, config, provider, schemas)
             repeats.visible = {item.get("tool_call_id") for item in context if item.get("role") == "tool"}
-            sent_back = held is not None and messages[-1].get("content") == DECIDE_NUDGE
             try:
                 async with asyncio.timeout(self._seconds_left(config) - 5 if sent_back else None):
                     response = await self._complete(run_id, provider, context, schemas or None, config, "act",
@@ -658,6 +668,14 @@ class ConversationLoop:
                             "one is wrong, change nothing for it and say why, quoting the requirement. Then give your "
                             "complete final answer.")})
                         continue
+                    reason, unverified = await self._criteria_gap(run_id, policy)
+                    if reason and not _review_reason(findings):
+                        # Someone changed the files while the review read them, so what passed is not what is there now.
+                        auto_checked, nudges = False, 0
+                        messages.append({"role": "user", "notice": True, "content": (
+                            "The files changed while your finished work was being reviewed, so the checks no longer prove it. "
+                            "Look at what changed, keep it, and run the verification again. Then give your complete final answer.")})
+                        continue
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),
                                    unproven=await self._unproven(run_id, unverified,
                                                                  confirm_shared_checks=confirm_shared) if reason
@@ -671,8 +689,6 @@ class ConversationLoop:
                 name = function.get("name") if isinstance(function, dict) else None
                 raw_arguments = function.get("arguments") if isinstance(function, dict) else None
                 calls_used += 1
-                used = self._tool_uses.get(run_id, 0)
-                member_used = self._member_tool_uses.get(member_key, 0)
                 spare = spare_calls > 0 and name in {"run_verification", "check_criterion"}
                 talk = name in ROOM_TOOLS and name in definitions  # Talking to other agents is not limited.
                 if spare or talk:
@@ -680,8 +696,8 @@ class ConversationLoop:
 
                 def over_limit():
                     return calls_used > max_calls or (not spare and not talk and (
-                        used >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
-                        or member_used >= config["budgets"]["tool_calls"]))
+                        self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
+                        or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"]))
 
                 if over_limit():
                     max_calls += await self._grow(run_id, config, "tool_calls")
@@ -693,8 +709,8 @@ class ConversationLoop:
                     if spare:
                         spare_calls -= 1
                     elif not talk:
-                        self._tool_uses[run_id] = used + 1
-                        self._member_tool_uses[member_key] = member_used + 1
+                        self._tool_uses[run_id] = self._tool_uses.get(run_id, 0) + 1
+                        self._member_tool_uses[member_key] = self._member_tool_uses.get(member_key, 0) + 1
                     args = _parse_tool_arguments(raw_arguments, 100_000 if name in EDIT_TOOLS else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
@@ -847,6 +863,7 @@ class ConversationLoop:
                 if reason is None and reviews < review_limit:
                     found = await self._review_work(run_id, provider, config, agent, findings, final_message["content"])
                     findings = findings if found is None else found
+                    reason, unverified = await self._criteria_gap(run_id, policy)
                 self._settle_reply(run_id, conversation_id, agent, final_message, reason or _review_reason(findings),
                                    unproven=await self._unproven(run_id, unverified,
                                                                  confirm_shared_checks=confirm_shared) if reason
@@ -874,14 +891,12 @@ class ConversationLoop:
         binding = ((run_record or {}).get("conversation_id"), str(profile_identity), agent)
         if instructions_hash is not None:
             binding = (*binding, instructions_hash)
-        count = self._turns.get(run_id, 0)
         member_key = (run_id, agent or "__run__")
-        member_count = self._member_turns.get(member_key, 0)
-        if not self._model_turn_available(run_id, member_key, config) and not await self._grow(
-                run_id, config, "model_turns"):
-            raise IncompleteRun("Model turn budget exhausted")
-        self._turns[run_id] = count + 1
-        self._member_turns[member_key] = member_count + 1
+        while not self._model_turn_available(run_id, member_key, config):  # Again, as a helper may have used what was added.
+            if not await self._grow(run_id, config, "model_turns"):
+                raise IncompleteRun("Model turn budget exhausted")
+        self._turns[run_id] = self._turns.get(run_id, 0) + 1
+        self._member_turns[member_key] = self._member_turns.get(member_key, 0) + 1
         attempt = 0
         while True:
             step = self.ledger.begin_step(run_id, "model", phase, agent, {

@@ -74,6 +74,7 @@ class RunRecovery:
         fixed = config.get("fixed_budgets", GROWING_BUDGETS)
         self.left = {kind: 0 if kind in fixed else extensions for kind in GROWING_BUDGETS}
         self.marks = dict.fromkeys(GROWING_BUDGETS, 0)
+        self.growing = asyncio.Lock()  # Helpers share the budgets and may reach a limit at the same time.
         self.timer: asyncio.Timeout | None = None
         self._check_stuck = False
         self._check: tuple[str, int] | None = None  # The last failure of the check, and how often it came back.
@@ -152,6 +153,13 @@ class Recovery:
         state = config.get("_recovery")
         if state is None or not state.left[kind]:
             return 0
+        before = state.left[kind]
+        async with state.growing:
+            if state.left[kind] < before:
+                return state.base[kind]  # Another helper asked first, and what it got is shared.
+            return await self._grow_now(run_id, config, kind, state)
+
+    async def _grow_now(self, run_id, config, kind, state) -> int:
         steps = [step for step in await asyncio.to_thread(self.ledger.steps, run_id)
                  if step["kind"] == "tool" and not step["input"].get("harness")]
         if not state.progressing(steps, kind):

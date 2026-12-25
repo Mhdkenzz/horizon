@@ -17,7 +17,7 @@ _SECRET_PATTERNS = (
     re.compile(r"(?im)(?P<prefix>\bAuthorization\s*[:=]\s*)[^\r\n\"']*"),
     re.compile(r"(?i)(?P<scheme>(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://)[^\s/@?#\"']+@"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}"),
-    re.compile(r"(?i)(?P<prefix>(?<![a-z0-9_.-])[0-9_.-]*(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
+    re.compile(r"(?i)(?P<prefix>(?<![a-z0-9_.-])[0-9_.-]*(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*(?P<bold>(?:\*\*|__)[ \t]*)?)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
     re.compile(r"\b(?:sk|pk|rk)[_-](?:live[_-])?[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\b(?:github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abeoprs]-[A-Za-z0-9-]{20,}|npm_[A-Za-z0-9]{36,}|"
@@ -28,6 +28,7 @@ _SECRET_PATTERNS = (
     re.compile(r"-----BEGIN (?:[A-Z]{2,9} )?PRIVATE KEY-----(?:\s|\\n)+[A-Za-z0-9+/=]{16}[A-Za-z0-9+/=\s\\]*"),
 )
 MARK = "[redacted]"
+URL_MARK = "***@"  # In place of the name and password in an address.
 
 # "token" alone also names page cursors, parser tokens and counts, so its value has to look like a key as well.
 _TOKEN_KEY = re.compile(r"(?i)(?:^|[_-])token$")
@@ -85,7 +86,7 @@ def sanitize_text(value: str, depth: int = 0) -> str:
     for pattern in _SECRET_PATTERNS:
         if "prefix" not in pattern.groupindex:
             if "scheme" in pattern.groupindex:
-                text = pattern.sub(lambda match: match.group("scheme") + "***@", text)
+                text = pattern.sub(lambda match: match.group("scheme") + URL_MARK, text)
             else:
                 text = pattern.sub("[redacted]", text)
             continue
@@ -99,7 +100,9 @@ def sanitize_text(value: str, depth: int = 0) -> str:
                 return prefix + "[redacted]"
             quoted = raw_value[0] in "\"'"
             if _holds_secret(key, raw_value[1:-1] if quoted else raw_value.split("&")[0]):
-                if not quoted and _CODE_VALUE.fullmatch(raw_value):
+                # In "**Password:** see the vault" a remark follows the heading, and in "**Password:**" nothing does.
+                remark = not raw_value.strip("*_") or (match.group("bold") and not re.search(r"[0-9]", raw_value))
+                if not quoted and (remark or _CODE_VALUE.fullmatch(raw_value)):
                     return match.group(0)
                 return prefix + "\"[redacted]\""
             if raw_value.startswith('"'):
