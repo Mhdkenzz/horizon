@@ -330,6 +330,9 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
     # else: its results are clipped to at most half the budget and the user turn yields the rest.
     reserved: list[dict[str, Any]] = []
     newest = len(groups) - 1
+    while newest in selected_indexes and newest != latest_user_index and newest > 0:
+        newest -= 1  # Behind the notice about it.
+    noticed = newest < len(groups) - 1
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
@@ -359,11 +362,12 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
                 exchange = None
         if exchange is not None and size(system + preamble + opening_group + exchange) > selection_budget:
             exchange = None
-        if exchange is None:
+        if exchange is not None:
+            groups[newest] = exchange
+            selected_indexes.add(newest)
+            reserved = exchange
+        elif not noticed:  # With a notice the model has something to go on.
             raise ProviderLimit("The model's context window cannot fit the newest tool exchange")
-        groups[newest] = exchange
-        selected_indexes.add(newest)
-        reserved = exchange
     if latest_user_index is not None:
         latest = groups[latest_user_index]
         if size(system + preamble + opening_group + reserved + latest) > selection_budget:

@@ -269,13 +269,11 @@ class Recovery:
                 self.ledger.clear_resume(run_id)
                 continue  # The goal, or the lead chat's supervisor, decides what follows its own runs.
             try:
-                attempt = self._auto_resumes(run_id) + 1
                 if item["resume_at"] < time.time() - RESUME_WINDOW:
                     raise ValueError("It was stopped, or Horizon was off when it should have gone on")
-                if attempt > MAX_AUTO_RESUMES:
+                if self._auto_resumes(run_id) >= MAX_AUTO_RESUMES:
                     raise ValueError(f"Horizon already continued this {MAX_AUTO_RESUMES} times in a row")
-                run = self.auto_resume(run_id)
-                self._event(run["id"], "auto_resumed", {"from": run_id, "reason": item["reason"], "attempt": attempt})
+                self.auto_resume(run_id)
             except Exception as exc:
                 if not self.ledger.clear_resume(run_id):
                     continue  # Stopped or continued since the list was read; whoever did that reports it.

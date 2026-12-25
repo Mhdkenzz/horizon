@@ -515,7 +515,8 @@ class Store:
             return self._dict(c.execute("SELECT * FROM conversations WHERE id = ?", (id,)).fetchone())
         return self._transaction(update)
 
-    def add_message(self, conversation_id: str, role: str, content: str, agent: str | None = None) -> dict[str, Any] | None:
+    def add_message(self, conversation_id: str, role: str, content: str, agent: str | None = None, *,
+                    connection=None) -> dict[str, Any] | None:
         now, ident = _now(), str(uuid.uuid4())
         item = {"id": ident, "conversation_id": conversation_id, "role": role, "content": content, "agent": agent, "created_at": now}
         def insert(c):
@@ -524,7 +525,7 @@ class Store:
             c.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)", tuple(item.values()))
             c.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
             return item
-        return self._transaction(insert)
+        return insert(connection) if connection is not None else self._transaction(insert)
 
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         with self._connection() as c:

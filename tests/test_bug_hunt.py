@@ -631,3 +631,87 @@ def test_a_skill_may_hold_a_code_block():
     skill = {"name": "N", "steps": ["Write ```json\n{}\n``` first"]}
     assert _parse_skill_json(json.dumps(skill)) == skill
     assert _parse_skill_json("Here:\n```json\n{\"name\": \"N\"}\n```") == {"name": "N"}
+
+
+# Found by Hermes in recovery and verification
+
+def test_files_changed_while_the_tests_are_tried_are_checked_again(tmp_path, repo, bubblewrap, monkeypatch):  # noqa: F811
+    async def gaps(self, run_id, *_):
+        path, = (path for path in tmp_path.rglob("calc.py") if path.parent != repo)
+        path.write_text(path.read_text() + "# The owner's note\n")
+    monkeypatch.setattr(Runtime, "_test_gaps", gaps)
+    provider = Reviewed(lambda turn, *_: use("apply_patch", patch=PATCH) if turn == 1 else text(f"Answer {turn}."), limit=0)
+    detail = review_run(tmp_path, repo, provider)
+    assert detail["run"]["status"] == "completed" and [item["status"] for item in detail["criteria"]] == ["verified"]
+    assert len([step for step in detail["steps"] if step["name"] == "run_verification"]) == 2
+
+
+def test_the_report_of_code_work_is_saved_together_with_its_end(tmp_path):
+    runtime, origin, _ = open_chat(tmp_path)
+    store, ledger = runtime.store, runtime.ledger
+
+    def code_run():
+        return ledger.start(store.create_conversation()["id"], "ollama", "m", "chat", "Fix it",
+                            {"origin_conversation": origin, "origin_repository": "shop"})["id"]
+    first, second = code_run(), code_run()
+    save = store.add_message
+    store.add_message = lambda *_, **__: (_ for _ in ()).throw(OSError("crash"))
+    with pytest.raises(OSError):
+        runtime._finish(first, "completed")
+    assert store.get_run(first)["status"] == "running"  # Neither is saved, so a restart recovers and reports it.
+    store.add_message = save
+    runtime._finish(second, "completed")
+    assert [item["content"] for item in store.messages(origin) if "code work in shop is done" in item["content"]]
+
+
+def test_every_automatic_resume_counts_from_the_moment_it_is_saved(tmp_path):
+    runtime, conversation, run = open_chat(tmp_path)
+    ledger = runtime.ledger
+    for attempt in (1, 2):
+        ledger.finish(run, "interrupted", error="Restarted")
+        run = ledger.start(conversation, "ollama", "m", "chat", "g", {}, parent_id=run, planned=True)["id"]
+        assert runtime._auto_resumes(run) == attempt
+        assert kinds(runtime.store, run, "auto_resumed")[0]["attempt"] == attempt
+
+
+def test_a_fresh_failure_of_the_check_wins_over_a_saved_pass(tmp_path, monkeypatch):
+    runtime, _, run = open_chat(tmp_path)
+    task = {"repository_id": "r", "path": str(tmp_path), "id": "t"}
+
+    async def snapshot(_):
+        return "rev", True
+    monkeypatch.setattr(runtime, "_verification_snapshot", snapshot)
+    asked = []
+    monkeypatch.setattr(runtime, "_fresh_fact", lambda *_: asked.append(1) or {"content": "passed"})
+    monkeypatch.setattr(runtime, "_save_check_fact", lambda *args: asked.append(args[-1]))
+    monkeypatch.setattr(runtime.store, "verification_fact", lambda *_: "new")
+    failed = {"command_completed": True, "returncode": 1, "stdout": ""}
+    config = {"verification": ["make", "test"], "_check_result": failed, "_check_before": ("rev", True)}
+    assert asyncio.run(runtime._auto_repository_check(run, task, config)) == "new" and asked == [False]
+
+
+def test_a_large_result_is_shortened_and_kept_when_a_notice_follows():
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "Look"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {
+                    "name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "a", "content": json.dumps({"content": "found it " + "x" * 20_000})},
+                {"role": "user", "notice": True, "content": "One call was not run."}]
+    bounded = _bound_protocol_messages(messages, 8_000)
+    assert bounded[-1]["content"] == "One call was not run." and any("found it" in str(item["content"]) for item in bounded)
+
+
+def test_go_without_tests_is_no_check(tmp_path):
+    from horizon.autonomy import usable_check
+
+    def tried(output):
+        return usable_check(["go", "test", "./..."], {"command_completed": True, "returncode": 0, "stdout": output}, tmp_path)
+    assert not tried("?   \tshop\t[no test files]\n") and not tried("ok  \tshop\t0.01s [no tests to run]\n")
+    assert tried("?   \tshop\t[no test files]\nok  \tshop/prices\t0.01s\n")
+
+
+def test_a_text_about_binary_patches_is_reviewed(tmp_path):
+    from horizon.completion_review import review_prompt
+    from horizon.coding import git
+    git(tmp_path, "init", "-q")
+    diff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Old\n+See GIT binary patch\n"
+    assert review_prompt(tmp_path, lambda _: diff, "Goal", ["Done"], 20_000)

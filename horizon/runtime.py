@@ -405,13 +405,16 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None, resume_at=None):
-        ended = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
+        report = self._report_for(run_id)
+
+        def tell(conn, ended, reason):  # In the same step, or a crash in between would leave the other chat waiting.
+            # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
+            continues = self.auto_resume is not None and ended != "cancelled" and (
+                resume_at is not None or ended == "interrupted")
+            if not continues:
+                report(ended, reason, conn)
+        ended = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at, within=report and tell)
         self._terminal_runs.add(run_id)
-        # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
-        continues = self.auto_resume is not None and ended != "cancelled" and (
-            resume_at is not None or ended == "interrupted")
-        if ended and not continues:
-            self._report_back(run_id, ended, error)
         return ended
 
 

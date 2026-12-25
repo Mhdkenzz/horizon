@@ -656,8 +656,9 @@ class ConversationLoop:
                         reason = f"{reason}; no approved check can verify {unapproved}, so a check must be approved"
                 if coding_run:  # Said before any nudge, and no nudge was left to send.
                     self._respect_incomplete_reply(run_id, conversation_id, agent, recorded)
+                looked = False
                 if reason is None and not gaps_checked and "check_tests" in definitions and isinstance(toolbox, CodingTools):
-                    gaps_checked = True
+                    gaps_checked = looked = True
                     gaps = await self._test_gaps(run_id, conversation_id, agent, toolbox, config)
                     if gaps:
                         # New tests need their own check, as after a review.
@@ -666,6 +667,7 @@ class ConversationLoop:
                         continue
                 if reason is None and reviews < review_limit:
                     reviews += 1
+                    looked = True
                     found = await self._review_work(run_id, provider, config, agent, findings,
                                                     assistant_message["content"])
                     findings = findings if found is None else found
@@ -679,13 +681,14 @@ class ConversationLoop:
                             "one is wrong, change nothing for it and say why, quoting the requirement. Then give your "
                             "complete final answer.")})
                         continue
+                if looked:
                     reason, unverified, note = await self._gap_after_review(run_id, conversation_id, agent, toolbox, policy,
                                                                             confirm_shared)
                     if reason and not _review_reason(findings) and self._model_turn_available(run_id, member_key, config):
                         # Someone changed the files while the review read them, so what passed is not what is there now.
                         auto_checked, nudges = False, 0
                         messages.append({"role": "user", "notice": True, "content": (
-                            "The files changed while your finished work was being reviewed. " + (note + " " if note else "") +
+                            "The files changed while your finished work was being looked at. " + (note + " " if note else "") +
                             "Look at what changed, keep it, and run the verification again. Then give your complete final answer.")})
                         continue
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),

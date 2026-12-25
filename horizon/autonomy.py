@@ -113,6 +113,8 @@ def usable_check(command: list[str], result: dict, root: str | Path) -> bool:
     output = f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}\n{result.get('stdout_tail') or ''}"
     if command[:3] == ["python3", "-m", "unittest"] and re.search(r"^Ran 0 tests", output, re.MULTILINE):
         return False
+    if command[:2] == ["go", "test"] and not re.search(r"^ok\s(?!.*\[no tests to run\])", output, re.MULTILINE):
+        return False  # Without any test it succeeds as well.
     if code == 0:
         return True
     if command[0] != "python3" or code != 1:

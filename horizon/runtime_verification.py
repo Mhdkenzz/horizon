@@ -197,12 +197,13 @@ class TaskVerification:
         if not chosen:
             source = "repository"
             for command in await asyncio.to_thread(candidate_checks, task["path"]):
+                before = await self._verification_snapshot(task)
                 result = await CodingTools(task["path"], command, config["budgets"]["verification_seconds"],
                                            sandbox=config.get("sandbox"), private_roots=self._private_roots(),
                                            workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
                     "run_verification", {"criteria": []})
                 if usable_check(command, result, task["path"]):
-                    chosen = {"verification": command, "_check_result": result}  # So nobody has to run it again.
+                    chosen = {"verification": command, "_check_result": result, "_check_before": before}  # So nobody has to run it again.
                     break
                 if isinstance(result, dict) and result.get("timed_out"):
                     break  # The other commands would run the same slow tests.
@@ -216,10 +217,10 @@ class TaskVerification:
 
 
     async def _auto_repository_check(self, run_id, task, config):
-        argv, result = config["verification"], config.pop("_check_result", None)
+        argv, result, before = config["verification"], config.pop("_check_result", None), config.pop("_check_before", None)
         command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
         revision, clean = await self._verification_snapshot(task)
-        if clean and not (config.get("sandbox") or {}).get("mounts"):
+        if result is None and clean and not (config.get("sandbox") or {}).get("mounts"):
             if saved := self._fresh_fact(task["repository_id"], command_id, revision):
                 return saved
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
@@ -242,7 +243,7 @@ class TaskVerification:
                       {"timed_out": bool(result.get("timed_out")), "error": "Verification infrastructure unavailable"})}
         self.ledger.finish_step(step, status, summary)
         after_revision, after_clean = await self._verification_snapshot(task)
-        stable = clean and after_clean and revision == after_revision
+        stable = clean and after_clean and revision == after_revision and before in (None, (revision, clean))
         if stable:
             self._save_check_fact(task["repository_id"], command_id, key, revision, step, observed_at,
                                   passed if completed else None)
