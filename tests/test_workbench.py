@@ -103,10 +103,10 @@ def test_a_chat_uses_it(tmp_path, bubblewrap):
     assert {"run_code", "view_page"} <= offered[0]
 
 
-def test_a_read_only_chat_gets_neither_tool(tmp_path):
+def test_a_read_only_chat_can_look_but_not_run(tmp_path):
     *_, shown = chat(tmp_path, lambda turn, messages, tools: text(" ".join(sorted(names(tools)))), allow_writes=False)
     shown = shown[0]
-    assert "read_file" in shown and "run_code" not in shown and "view_page" not in shown
+    assert "view_page" in shown and "run_code" not in shown
 
 
 def view(box, **args):
