@@ -28,6 +28,7 @@ from .runtime_support import _safe_error
 from .runtime_tools import _validate_arguments
 
 SERVER = "horizon"
+NEWS = "new_messages"  # Where the answer of any tool can carry messages for the agent.
 PROTOCOL = "2025-06-18"
 MAX_MESSAGE = 4 * 1024 * 1024
 # The block that ends a reply. A closing fence with text after it means that it does not.
@@ -39,7 +40,14 @@ class Tools:
     schemas: list[dict[str, Any]]
     call: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
     silent: frozenset[str] = frozenset()  # Tools whose success tells the agent nothing it has to act on.
+    # What the agent has not read yet, for tools that bring messages. Hermes gets it before a run may end.
+    news: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
+    limited: bool = True  # Whether Hermes may go on with results only a few times in one run.
     used: bool = False
+
+    def tells(self, name: Any, result: dict[str, Any]) -> bool:
+        """Whether an answer holds something that the agent has to act on."""
+        return name not in self.silent or "error" in result or NEWS in result
 
     @property
     def names(self) -> list[str]:
