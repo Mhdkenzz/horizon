@@ -32,7 +32,8 @@ def read(box, name):
 def test_update_add_and_delete_in_one_patch(box):
     result = patch(box, "*** Update File: a.py", "@@ class B:", "     def run(self):", "-        x = 1", "+        x = 2",
                    "         return x", "*** Add File: new/b.py", "+B = 1", "+", "*** Delete File: note.txt")
-    assert result == {"applied": True, "paths": ["a.py", "new/b.py", "note.txt"]}
+    assert result["applied"] and result["paths"] == ["a.py", "new/b.py", "note.txt"]
+    assert list(result["digests"]) == result["paths"] and result["digests"]["note.txt"] is None
     assert read(box, "a.py") == CODE[:CODE.index("class B")] + CODE[CODE.index("class B"):].replace("x = 1", "x = 2")
     assert read(box, "new/b.py") == "B = 1\n\n"
     assert not (box.workspace / "note.txt").exists()
@@ -103,7 +104,7 @@ def test_absolute_paths_inside_the_workspace_are_accepted(box):
     root = box.workspace
     result = patch(box, f"*** Update File: {root}/note.txt", f"*** Move to: {root}/docs/n.txt", "@@", "-two", "+2",
                    f"*** Add File: {root}/b.txt", "+b")
-    assert result == {"applied": True, "paths": ["docs/n.txt", "note.txt", "b.txt"]}
+    assert result["applied"] and result["paths"] == ["docs/n.txt", "note.txt", "b.txt"]
     assert read(box, "docs/n.txt") == "one\n2\nthree\n" and read(box, "b.txt") == "b\n"
 
 
@@ -129,7 +130,7 @@ def test_symlinks_and_ignored_files_are_refused(box):
 
 def test_git_diff_with_wrong_line_counts_is_applied(box):
     diff = "--- a/note.txt\n+++ b/note.txt\n@@ -1,3 +1,9 @@\n one\n-two\n+2\n three\n"
-    assert asyncio.run(box.execute("apply_patch", {"patch": diff})) == {"applied": True, "paths": ["note.txt"]}
+    assert asyncio.run(box.execute("apply_patch", {"patch": diff}))["paths"] == ["note.txt"]
     assert read(box, "note.txt") == "one\n2\nthree\n"
     wrong = "--- a/note.txt\n+++ b/note.txt\n@@ -1,3 +1,9 @@\n one\n-absent\n+2\n three\n"
     assert "error" in asyncio.run(box.execute("apply_patch", {"patch": wrong}))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -73,7 +74,19 @@ class CodeHandoff:
             config["allow_web"] = False
         workspace = None
         try:
-            workspace = await asyncio.to_thread(self.workspaces.create, repository["id"])
+            creating = asyncio.create_task(asyncio.to_thread(self.workspaces.create, repository["id"]))
+            try:
+                workspace = await asyncio.shield(creating)
+            except asyncio.CancelledError:  # The thread goes on regardless, and nobody would use its worktree.
+                async def clean_up():
+                    with contextlib.suppress(Exception):
+                        unused = await creating
+                        await asyncio.to_thread(self.workspaces.decide, unused["id"], "discarded")
+                cleaning = asyncio.create_task(clean_up())
+                while not cleaning.done():  # However often it is stopped meanwhile.
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait({cleaning})
+                raise
             conversation = self.store.create_conversation(
                 title=_sanitize_text(task_text.splitlines()[0])[:80], mode="coding")["id"]
             coding = self.start(conversation, task_text, model=run["model"], mode="coding",

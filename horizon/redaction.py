@@ -11,11 +11,13 @@ _SECRET_KEY = re.compile(
     r"authorization|auth|password|passwd|secret|credential|client[_-]?secret|"
     r"private[_-]?key|session[_-]?token|cookie)(?:$|[_-])"
 )
+# The address and key patterns try each run of name characters once, from its start. Trying again from every letter
+# takes minutes on a long unbroken text, such as base64 or minified code, and all of Horizon waits for it.
 _SECRET_PATTERNS = (
     re.compile(r"(?im)(?P<prefix>\bAuthorization\s*[:=]\s*)[^\r\n\"']*"),
-    re.compile(r"(?i)(?P<scheme>\b[a-z][a-z0-9+.-]*://)[^\s/@?#\"']+@"),
+    re.compile(r"(?i)(?P<scheme>(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://)[^\s/@?#\"']+@"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}"),
-    re.compile(r"(?i)(?P<prefix>[\"']?(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
+    re.compile(r"(?i)(?P<prefix>(?<![a-z0-9_.-])[0-9_.-]*(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
     re.compile(r"\b(?:sk|pk|rk)[_-](?:live[_-])?[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),

@@ -269,11 +269,11 @@ def test_worker_waits_for_idle_and_backs_off_after_a_crash(monkeypatch, store):
 
 def test_worker_is_off_when_disabled_or_without_a_sandbox(monkeypatch, store):
     tester = skilltests.SkillTester(store, store.path)
-    monkeypatch.setattr(skilltests.shutil, "which", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setattr(skilltests, "trusted_executable", lambda name: "/usr/bin/bwrap")
     assert not tester.enabled()  # conftest switches it off
     monkeypatch.setenv("HORIZON_SKILL_TESTS", "1")
     assert tester.enabled() and not skilltests.SkillTester(store, ":memory:").enabled()
-    monkeypatch.setattr(skilltests.shutil, "which", lambda name: None)
+    monkeypatch.setattr(skilltests, "trusted_executable", lambda name: None)
     assert not tester.enabled()
 
 

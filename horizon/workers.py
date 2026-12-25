@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from .coding import CodingTools, git
 from .common import switched_on
 from .leadtools import CLAUDE, HERMES
-from .runtime_support import _safe_error, _sanitize_text
+from .runtime_support import _safe_episode_text, _safe_error, _sanitize_text
 from .runtime_tools import _confirmed_pass
 from .toollink import SERVER, Tools
 from .tools import trusted_executable
@@ -412,7 +412,8 @@ class WorkerRuns:
                 note, problem = await self._check_external(run_id, task, config)
                 report += f"\n\n{note}" if note else ""
             self._publish_message(run_id, conversation_id, worker.label, {"role": "assistant", "content": report})
-            self._finish(run_id, "incomplete" if problem else "completed", error=problem)
+            self._finish(run_id, "incomplete" if problem else "completed", error=problem, episode=None if problem else (
+                _safe_episode_text(content, 600), _safe_episode_text(report, 1_000)))
         except asyncio.CancelledError:
             self._finish_cancelled(run_id)
             raise
@@ -432,7 +433,11 @@ class WorkerRuns:
     async def _check_external(self, run_id, task, config) -> tuple[str, str | None]:
         """Run the repository's tests on what the worker changed. Gives a line for the report and what is wrong."""
         def changes():
+            self._require_task_owned(task["id"])  # The program had this folder to itself for a while.
             head = git(task["path"], "rev-parse", "--verify", "HEAD").strip()
+            if git(task["path"], "symbolic-ref", "-q", "HEAD", allowed=(0, 1)).strip():
+                # A reset would move that branch, which can be the owner's. Going back to no branch moves nothing.
+                git(task["path"], "update-ref", "--no-deref", "HEAD", head)
             if head != task["base"]:  # It committed anyway: keep the changes, undo only the commit.
                 git(task["path"], "reset", "--soft", task["base"])
             return self.workspaces.changes(task)  # type: ignore[attr-defined]

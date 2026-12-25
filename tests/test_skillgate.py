@@ -38,7 +38,8 @@ def suite_for(names):
 def report(rates, name="p:m", repeat=3, extra=(), **settings):
     by_task = {task: {"graded_attempts": repeat, "attempts": repeat, "graded_pass": round(rate * repeat),
                       "false_completions": 0, "median_seconds": 1, "infra_failures": 0,
-                      "candidate_exposed": repeat if extra else None} for task, rate in rates.items()}
+                      "candidate_exposed": repeat if extra else None,
+                      "candidate_passes": round(rate * repeat) if extra else None} for task, rate in rates.items()}
     total = sum(v["graded_pass"] for v in by_task.values())
     return {"suite": "t", "repeat": repeat, "tasks": list(rates), "skills": True, "memories": True,
             "extra_skills": list(extra), **settings,
@@ -624,6 +625,23 @@ def test_concurrent_openers_do_not_erase_gate_and_provenance(tmp_path):
     assert not errors and skill["provenance"] == "deterministic" and skill["gate"] == '{"decision": "forced"}'
 
 
+def test_only_attempts_that_loaded_the_skill_count_as_its_gain(monkeypatch):
+    monkeypatch.setattr(skillgate, "INFRA_RETRY_SECONDS", 0)
+    for passes, decision in ((3, "passed"), (0, "inconclusive")):
+        store, _, _ = make_store()
+        seed_skill(store)
+
+        async def fake(suite, targets, _passes=passes, **options):
+            extra = options.get("extra_skills")
+            data = report({"a": 1.0 if extra else 0.0}, repeat=options["repeat"], extra=[e["name"] for e in extra or ()])
+            if extra:
+                data["summary"][0]["by_task"]["a"].update(candidate_exposed=3, candidate_passes=_passes)
+            return data
+        monkeypatch.setattr(skillgate, "evaluate", fake)
+        gate = asyncio.run(skillgate.gate_skill(store, "s1", suite_for("a"), "p:m", repeat=3))
+        assert gate["decision"] == decision, gate["reason"]
+
+
 def test_gate_is_inconclusive_on_infrastructure_failures_or_no_exposure(monkeypatch):
     monkeypatch.setattr(skillgate, "INFRA_RETRY_SECONDS", 0)
     for key, value, word in (("infra_failures", 1, "infrastructure"), ("candidate_exposed", 0, "never saw")):
@@ -684,3 +702,19 @@ def test_the_skill_writer_sees_rules_at_the_end_of_a_long_task_and_must_copy_the
 
     assert asyncio.run(improve_draft(store, propose_skill(store, episode), episode, Recorder(GOOD)))
     assert "copy it exactly" in sent[0] and "YYYY/MM/DD" in sent[1]
+
+
+def test_a_gain_on_tasks_that_never_loaded_the_skill_proves_nothing(monkeypatch):
+    store, *_ = make_store()
+    seed_skill(store)
+
+    async def fake(suite, targets, **options):
+        extra = options.get("extra_skills")
+        found = report({task["name"]: 1 if extra and task["name"] == "a" else 0 for task in suite["tasks"]},
+                       repeat=options["repeat"], extra=[item["name"] for item in extra or ()])
+        if extra and "a" in found["summary"][0]["by_task"]:
+            found["summary"][0]["by_task"]["a"]["candidate_exposed"] = 0
+        return found
+    monkeypatch.setattr(skillgate, "evaluate", fake)
+    result = asyncio.run(skillgate.gate_skill(store, "s1", suite_for("ab"), "p:m", repeat=3))
+    assert "never loaded the skill" in json.dumps(result) and store.get_skill("s1")["status"] == "draft"

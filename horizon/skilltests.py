@@ -11,7 +11,6 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import signal
 import sys
 import time
@@ -23,6 +22,7 @@ from typing import Any
 from .common import switched_on, utc_stamp
 from .providers import ProviderError, ProviderRegistry
 from .store import skill_hash
+from .tools import trusted_executable
 
 log = logging.getLogger(__name__)
 
@@ -254,7 +254,7 @@ class SkillTester:
         self.held: dict[tuple[str, str], float] = {}  # tests whose process failed, and when to try again
 
     def enabled(self) -> bool:
-        return switched_on("HORIZON_SKILL_TESTS") and self.database != ":memory:" and shutil.which("bwrap") is not None
+        return switched_on("HORIZON_SKILL_TESTS") and self.database != ":memory:" and trusted_executable("bwrap") is not None
 
     async def run(self) -> None:
         while True:

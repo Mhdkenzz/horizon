@@ -34,7 +34,7 @@ from .providers import PROVIDER_LABELS, ProviderError
 from .errors import RunBusyError
 from .runtime_recovery import auto_resume_enabled
 from .skilltests import SkillTester
-from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, write_owner_document
+from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, read_owner_document_to_change, write_owner_document
 from .store import MemoryPromotionUnavailable, Store, skill_test_passed
 from .tools import Toolbox
 
@@ -79,6 +79,21 @@ def _run_request_fingerprint(body: dict[str, Any]) -> str:
     payload = {key: value for key, value in body.items() if key != "request_id"}
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _turned_off(body: dict[str, Any]) -> tuple[str, ...]:
+    """What this message turns off."""
+    for name in ("allow_writes", "allow_web"):
+        if type(body.get(name, True)) is not bool:
+            raise HTTPException(422, f"{name} must be a boolean")
+    return tuple(name for name in ("allow_writes", "allow_web") if body.get(name) is False)
+
+
+def _refuse_limits(body: dict[str, Any], where: str, *also: str) -> None:
+    """A limit that would not be kept is refused, so that nobody relies on it."""
+    if given := [name for name in ("tools_allow", "skills_deny", "budgets", *also) if body.get(name) is not None]:
+        raise HTTPException(422, f"{where} sets its own {', '.join(given)}, so this was not sent. Send it without that limit "
+                                 "or use a regular chat")
 
 
 async def _body(request: Request) -> dict[str, Any]:
@@ -611,8 +626,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(503, "Runtime is unavailable")
         if leads and (thread := leads.thread_in(conversation_id)):
             # The owner writes to a thread directly: it goes to that thread's worker, whatever the page has selected.
+            _refuse_limits(body, "A thread", "agent")
             try:
-                return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True)}
+                return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True,
+                                            without=_turned_off(body))}
             except RunBusyError:
                 raise HTTPException(409, "A run is already active for this conversation") from None
             except (ValueError, OSError) as exc:
@@ -621,6 +638,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leading = lead is not None
         if leading:
             mode = "chat"
+            _refuse_limits(body, "A lead chat")
+            if _turned_off(body):
+                raise HTTPException(422, "A lead chat hands work to threads that can change files and read the web, so it "
+                                         "cannot take a message with those turned off. Use a regular chat for that")
         if leading and lead["leader"] != lead_work.HORIZON:
             try:
                 # The page's model is not the lead's here. It is what the lead's Horizon threads use.
@@ -1070,7 +1091,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if root is None:
             raise HTTPException(409, "MEMORY.md is unavailable for this store")
         line = "- " + " ".join(text.split())
-        current = read_owner_document(root, "MEMORY.md")
+        try:
+            current = read_owner_document_to_change(root, "MEMORY.md")
+        except ValueError:
+            raise HTTPException(409, f"MEMORY.md is longer than {DOCUMENT_LIMIT} characters or cannot be read as text; "
+                                     "fix it first, then accept again") from None
         if line in current.splitlines():
             return  # An interrupted write may already have added the line; retry without duplicating it.
         updated = (current.rstrip("\n") + "\n" if current.strip() else "") + line + "\n"

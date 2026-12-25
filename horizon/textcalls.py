@@ -28,6 +28,10 @@ _QUOTED = re.compile(r"(```|~~~).*?(?:\1|\Z)|`[^`\n]+`", re.DOTALL)
 _LEAD_IN = re.compile(r"(?i)\b(for example|for instance|e\.g\.?|example|examples|such as|like this|looks like)\b[^\n]*:\s*$")
 _DOUBLE_QUOTED = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
 MAX_TEXT_CALLS = 8
+UNREADABLE_CALL = "its JSON could not be read"
+OVER_LIMIT = f"no more than {MAX_TEXT_CALLS} calls run from one reply"
+_NAMED = re.compile(r'"(?:name|tool|tool_name)"\s*:\s*"([^"\\]{1,100})"')
+_ARGUMENTS = re.compile(r'"(?:arguments|parameters|args|input)"\s*:')
 MAX_TEXT_CALL_INPUT = 100_000
 
 
@@ -50,14 +54,31 @@ def _call(value: Any) -> tuple[str, dict[str, Any]] | None:
     return name.strip(), arguments
 
 
+def _broken(text: str, known: set[str]) -> str | None:
+    """The tool that JSON-like text asks for when that text is no usable call: broken itself, or with broken arguments."""
+    named = _NAMED.search(text)
+    return named[1] if named and named[1] in known and text[:1] in ("{", "[") and _ARGUMENTS.search(text) else None
+
+
+def _items(values: Iterable[Any]) -> list[Any]:
+    """The places where a call can stand: each value, or each item of a list."""
+    return [item for value in values for item in (value if isinstance(value, list) else [value])]
+
+
+def _broken_items(values: Iterable[Any], known: set[str]) -> list[str]:
+    """The tools that readable JSON asks for with arguments nobody can read."""
+    names = []
+    for item in _items(values):
+        call = item.get("function") if isinstance(item, dict) and isinstance(item.get("function"), dict) else item
+        if isinstance(call, dict) and _call(item) is None and any(key in call for key in ("arguments", "parameters", "args", "input")):
+            name = call.get("name") or call.get("tool") or call.get("tool_name")
+            if isinstance(name, str) and name.strip() in known:
+                names.append(name.strip())
+    return names
+
+
 def _calls(values: Iterable[Any]) -> list[tuple[str, dict[str, Any]]]:
-    calls = []
-    for value in values:
-        for item in value if isinstance(value, list) else [value]:
-            call = _call(item)
-            if call:
-                calls.append(call)
-    return calls
+    return [call for item in _items(values) if (call := _call(item))]
 
 
 def _standalone(content: str, start: int) -> bool:
@@ -71,8 +92,8 @@ def _standalone(content: str, start: int) -> bool:
     return not (lines and _LEAD_IN.search(lines[-1]))
 
 
-def _envelope_calls(body: str) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
-    """Calls from a body that is only JSON, and whether it was one complete value.
+def _envelope(body: str) -> tuple[list[Any], bool]:
+    """The values of a body that is only JSON, and whether it was one complete value.
 
     Several back-to-back values separated only by whitespace, commas or list brackets (a trailing
     comma, a truncated list) still count, but are not one complete envelope (so callers keep mutating tools out of them). Any other text yields nothing.
@@ -84,7 +105,7 @@ def _envelope_calls(body: str) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
     except (ValueError, RecursionError):
         pass
     else:
-        return _calls(envelope if isinstance(envelope, list) else [envelope]), True
+        return envelope if isinstance(envelope, list) else [envelope], True
     decoder, values, index = json.JSONDecoder(), [], 0
     while index < len(body):
         if body[index].isspace() or body[index] in "[],":  # tolerate a stray list wrapper or trailing comma
@@ -95,9 +116,7 @@ def _envelope_calls(body: str) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
         except (ValueError, RecursionError):
             return [], False
         values.append(value)
-        if len(values) > MAX_TEXT_CALLS:
-            return [], False
-    return _calls(values), False
+    return values, False
 
 
 def _json_envelope(payload: str) -> list[Any]:
@@ -197,12 +216,24 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
     if blocks:
         # The reply is one tagged call only when nothing but whitespace surrounds the only tag, and that tag
         # holds exactly one call. A batch may not mutate, since its calls would run before the model sees a result.
-        sole = (len(blocks) == 1 and len(_calls(blocks[0][2])) == 1 and not content[:blocks[0][0]].strip()
+        sole = (len(blocks) == 1 and len(_items(blocks[0][2])) == 1 and not content[:blocks[0][0]].strip()
                 and not content[blocks[0][1]:].strip())
         for start, end, values in blocks:
+            broken = _broken_items(values, exposed | refused) if values else [name] if (name := _broken(
+                _TAG_OPEN.sub("", content[start:end], count=1).strip(), exposed | refused)) else []
             found = [call for call in _calls(values) if any_tagged or call[0] in exposed or call[0] in refused]
             if not found:  # Unexposed or unparsable tags stay in the text, inert.
+                if (rejected is not None and not values and len(blocks) == 1 and not content[:start].strip()
+                        and not content[end:].strip() and _TAG_OPEN.sub("", content, count=1).lstrip()[:1] in ("{", "[")):
+                    # A reply that is only a broken call is no answer. Nothing of it runs, but the model is told.
+                    rejected.append(("tool_call", UNREADABLE_CALL))
+                    spans.append((start, end))
+                elif rejected is not None and broken:
+                    rejected += [(name, UNREADABLE_CALL) for name in broken]
+                    spans.append((start, end))
                 continue
+            if rejected is not None:
+                rejected += [(name, UNREADABLE_CALL) for name in broken]
             accepted += _accept(found, mutating, refused, sole, coding_run, rejected)
             spans.append((start, end))  # A block that held a call leaves the text, whether or not it ran.
     else:
@@ -212,13 +243,17 @@ def parse_text_tool_calls(content: str, tools: Iterable[str], *, mutating_tools:
         else:
             body = content.strip()
         # Only a reply that is nothing but JSON is a call; JSON mixed with prose is an answer.
-        calls, complete_envelope = _envelope_calls(body)
-        found = [call for call in calls if call[0] in exposed or call[0] in refused]
-        accepted = _accept(found, mutating, refused, complete_envelope and len(calls) == 1, coding_run, rejected)
-        spans = [(0, len(content))] if found else []  # The whole reply was the call.
+        values, complete = _envelope(body)
+        found = [call for call in _calls(values) if call[0] in exposed or call[0] in refused]
+        accepted = _accept(found, mutating, refused, complete and len(_items(values)) == 1, coding_run, rejected)
+        broken = [] if rejected is None else _broken_items(values, exposed | refused) if values or complete else [
+            name for name in [_broken(body, exposed | refused)] if name]
+        if rejected is not None:
+            rejected += [(name, UNREADABLE_CALL) for name in broken]
+        spans = [(0, len(content))] if found or broken else []  # The whole reply was the call.
     calls = accepted[:MAX_TEXT_CALLS]
     if rejected is not None:
-        rejected += [(name, f"no more than {MAX_TEXT_CALLS} calls run from one reply") for name, _ in accepted[MAX_TEXT_CALLS:]]
+        rejected += [(name, OVER_LIMIT) for name, _ in accepted[MAX_TEXT_CALLS:]]
     if not calls and not (strip_rejected and spans):
         return [], content
     pieces, kept = [], 0

@@ -33,7 +33,7 @@ Horizon does what you ask with the tools it has and says what it chose. It asks 
 
 - A writable chat whose reply only asks for a go-ahead or a detail, such as "Would you like me to…?", is sent back once to do the work. If it still asks, you get the question, and the run records an `owner_question` event. This costs one extra model call. Read-only runs, rooms and saved-agent groups are never sent back.
 - A chat starts with the same limits as a coding run: 24 tool calls, 30 model turns and 6 minutes (15 minutes and a larger context with Codex). Set `--budgets` or a model profile to change them.
-- Before a chat overwrites a workspace file, Horizon copies the old one to `replaced-files/` beside the database and gives the path in the tool result. Copies are removed after 30 days. A file over 50 MB is not overwritten. `run_command`, which is off by default, keeps no copies.
+- Before a chat overwrites a workspace file, Horizon copies the old one to `replaced-files/` beside the database and gives the path in the tool result. Copies are removed after 30 days. A file over 50 MB is not overwritten. `run_command`, which is off by default, keeps no copies. A coding task keeps copies only of files that Git does not track.
 - A coding run without a check [picks one](#coding-tasks).
 - Ask for a code change in a repository you registered and the chat starts the coding task itself. The work runs in its own conversation and worktree, and its result is posted in the chat that started it, even if you keep chatting. You still accept or discard the changes. Chats with an agent profile or a `tools_allow` list cannot start one, and a chat that has used web tools starts it without web access.
 
@@ -125,7 +125,7 @@ For a cloud provider that exposes the OpenAI chat-completions protocol, set `HOR
 
 `OPENAI_COMPATIBLE_ENDPOINT` and `OPENAI_COMPATIBLE_MODEL` override the corresponding base URL and model variables. OpenAI-compatible local servers can use their existing endpoint without downloading another model.
 
-For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_completion_tokens`. `OPENAI_MAX_TOKENS` controls the cloud output budget (default 1024, capped at 8192). The initial harness uses conservative context and tool budgets for small-model testing; these are application limits, separate from a model's advertised maximum context.
+For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_completion_tokens`. `OPENAI_MAX_TOKENS` controls the cloud output budget (default 4096, or a quarter of `OPENAI_CONTEXT_TOKENS` when that is smaller; capped at 8192). When it is not set and the server refuses a request with HTTP 400 or 422, Horizon asks once more for 1,024 tokens, since the server may not allow the usual length. The initial harness uses conservative context and tool budgets for small-model testing; these are application limits, separate from a model's advertised maximum context.
 
 ## Memory
 
