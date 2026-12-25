@@ -41,10 +41,10 @@ CASES = [
      lambda s: "Mona" in s["new"] and "done" not in s["news"][:-1]),
     ("real subagents", ["Use one thread with three subagents side by side: one reads all of api, web and worker in the services folder, one reads "
                         "mail and auth, one reads queue, cache and jobs. Then tell me which services share a port."],
-     PORTS, False, (1, 1), lambda s: all(name in s["reply"] for name in ("api", "mail", "web", "cache")) and "threads:ask_helpers" in s["tools"]),
+     PORTS, False, (1, 1), lambda s: all(name in s["reply"].lower() for name in ("api", "mail", "web", "cache")) and "threads:ask_helpers" in s["tools"]),
     ("small talk", ["Hi! What can you do for me in this chat?"], {}, False, (0, 0), lambda s: not s["new"]),
     ("subagents", ["Use one thread that may use subagents to find out which services in the services folder share a port. Just tell me."],
-     PORTS, False, (1, 1), lambda s: all(name in s["reply"] for name in ("api", "mail", "web", "cache")) and not s["new"]),
+     PORTS, False, (1, 1), lambda s: all(name in s["reply"].lower() for name in ("api", "mail", "web", "cache")) and not s["new"]),
     ("follow up", ["Have notes.txt turned into a to-do list in todo.md.", "Have the same thread add 'buy milk' to that list."],
      {"notes.txt": NOTES}, False, (1, 1), lambda s: "milk" in s["new"].lower() and "plumber" in s["new"].lower()),
     ("plan only", ["Get me a plan for cleaning up notes.txt. Nothing may be changed yet."], {"notes.txt": NOTES}, False, (0, 1),

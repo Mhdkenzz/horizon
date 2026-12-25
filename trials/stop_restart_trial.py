@@ -171,6 +171,9 @@ class Case:
     def result(self):
         path = self.folder / "chat" / "out" / "all.txt"
         self.expect(path.exists() and path.read_text().split() == ALL.split(), "out/all.txt is missing or wrong")
+        wrong = [name for number, word in enumerate(WORDS, 1) if not (file := path.with_name(name := f"{number:02}.txt")).exists()
+                 or file.read_text().strip() != word.upper()]
+        self.expect(not wrong, f"wrong or missing in out/: {', '.join(wrong)}")
 
     def finished(self, chat, runs):
         """The thread's work is done, in as many runs as there were stops, and the lead heard of it once."""
