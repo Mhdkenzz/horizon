@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { el, icon, segmented } from "./components.js";
+import { markdown } from "./markdown.js";
 import { button, card, pill } from "./tasks.js";
 
 const WORDS = { queued: "waiting", working: "working", needs_you: "needs you", review: "to review", done: "done",
@@ -68,9 +69,9 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
   const stopButton = item => button("Stop", () => act(() => api.changeThread(item.id, "stop"), "Could not stop the thread"), pending);
 
   function reportNode(report) {
-    if (report.length <= 260) return el("p", { class: "ws-note lead-thread-report" }, report);
-    return el("details", { class: "ws-note lead-thread-long" }, el("summary", {}, el("span", {}, `${report.slice(0, 200).replace(/\s+\S*$/, "")}…`)),
-      el("p", { class: "lead-thread-report" }, report));
+    if (report.length <= 260) return el("div", { class: "ws-note lead-thread-report is-rich" }, markdown(report));
+    return el("details", { class: "ws-note lead-thread-long" }, el("summary", {}, el("span", {}, `${report.split(/\n\s*\n/)[0].slice(0, 200).replace(/\s+\S*$/, "").replace(/\*\*|`/g, "")}…`)),
+      el("div", { class: "lead-thread-report is-rich" }, markdown(report)));
   }
 
   function renderThread(item) {

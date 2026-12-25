@@ -84,7 +84,12 @@ class AfterRun:
             return ""
         if memories:
             self._event(run_id, "memories_recalled", {"ids": [memory["id"] for memory in memories]})
-        return recall_section(memories)
+        run = self.store.get_run(run_id)
+        return recall_section(memories, learns=not self._read_web(run["conversation_id"]) if run else True)
+
+    def _read_web(self, conversation_id: str) -> bool:
+        return (self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS)
+                or self.room is not None and self.room.read_web(conversation_id))
 
     def _schedule_after_run(self, run_id: str, conversation_id: str, provider: Any, content: str, result: Any,
                             repository_id: str | None, status: str) -> None:
@@ -116,9 +121,7 @@ class AfterRun:
 
     def _extraction_context(self, run_id, conversation_id, content, repository_id):
         """Build a bounded prompt and return exactly the user text eligible as evidence. Blocking."""
-        if self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS):
-            return None
-        if self.room is not None and self.room.read_web(conversation_id):
+        if self._read_web(conversation_id):
             return None
         inputs = self.ledger.inputs(run_id)
         parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None

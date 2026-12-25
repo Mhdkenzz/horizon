@@ -413,7 +413,7 @@ class ToolDispatch:
             return None  # A command can touch any path in its workspace.
         if name == "move_file":
             return {PurePosixPath(inputs[key]).as_posix() for key in ("path", "to") if isinstance(inputs.get(key), str)} or None
-        if name in {"write_file", "replace_text", "delete_file"}:
+        if name in {"write_file", "replace_text", "delete_file", "restore_file"}:
             path = inputs.get("path")
             return {PurePosixPath(path).as_posix()} if isinstance(path, str) else None
         if name == "apply_patch":

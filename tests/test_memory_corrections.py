@@ -153,3 +153,9 @@ def test_a_chat_forgets_what_the_owner_asks(tmp_path):
     assert "Allergic to peanuts" in json.loads(provider.side_requests[0][1]["content"])["known_memories"]
     assert store.events(run, kind="memories_forgotten")[0]["data"]["ids"] == [memory["id"]]
     assert _live(store) == []
+
+
+def test_the_model_knows_that_memories_change_by_themselves():
+    memory = [{"content": OLD, "created_at": "2026-12-25T12:00:00+00:00"}]
+    assert "you need no tool" in recall_section(memory)
+    assert "Forget button" in recall_section(memory, learns=False) and "you need no tool" not in recall_section(memory, learns=False)
