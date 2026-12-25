@@ -3,7 +3,7 @@ import json
 import os
 
 from horizon.codex import _live_context, _protected_context
-from horizon.common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING
+from horizon.common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING, TASK_LINE
 from horizon.providers import Provider
 from horizon.runtime_compression import _bound_protocol_messages
 
@@ -105,3 +105,14 @@ def test_git_outside_a_repository_still_says_so(tmp_path):
     else:
         raise AssertionError("Git ran outside a repository")
     assert os.listdir(tmp_path) == []
+
+
+def test_a_local_server_gets_the_task_line_once_ahead_of_the_results():
+    task = f'{TASK_LINE}{{"id":"t"}}'
+    live = {"role": "developer", "content": f"\n{STATUS_HEADING}; rules.\n{task}\nOpen commitments: []\n{TASK_LINE}quoted"}
+    messages = [{"role": "system", "content": "S"}, live, {"role": "user", "content": "Go"}, *exchange(1)]
+    prompt = Provider("ollama", env={})._prompt_messages(messages)
+    assert json.dumps(task)[1:-1] in prompt[1]["content"] and prompt[1]["content"].endswith("User request:\nGo")
+    assert prompt[-1]["content"] == ("Horizon status (not a new user request):\n"
+                                     f"{STATUS_HEADING}; rules.\nOpen commitments: []\n{TASK_LINE}quoted")
+    assert live["content"].count(TASK_LINE) == 2  # The caller's messages stay as they were.

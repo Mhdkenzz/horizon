@@ -16,7 +16,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from .common import STATUS_HEADING
+from .common import STATUS_HEADING, TASK_LINE
 from .profiles import LOCAL_OUTPUT_TOKENS, ModelProfile, resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
@@ -912,12 +912,17 @@ def _portable_context(messages):
     """Use roles understood by native Ollama and older Chat Completions clones.
 
     Attach reference context to the latest user turn, never between a tool call
-    and its result or inside the stable system message. The live status follows the newest results.
+    and its result or inside the stable system message. The live status follows the newest results,
+    without the line about the task: that stays the same for the whole run, so it is read only once.
     """
     messages, status = _split_status(messages)
-    last = [{"role": "user", "content": "Horizon status (not a new user request):\n" + "\n\n".join(
-        item["content"].strip() for item in status)}] if status else []
-    context = [item["content"] for item in messages if item.get("role") == "developer"]
+    context, live = [item["content"] for item in messages if item.get("role") == "developer"], []
+    for item in status:
+        lines = item["content"].strip().split("\n")
+        if len(lines) > 1 and lines[1].startswith(TASK_LINE):
+            context.append(lines.pop(1))
+        live.append("\n".join(lines))
+    last = [{"role": "user", "content": "Horizon status (not a new user request):\n" + "\n\n".join(live)}] if live else []
     if not context:
         return [*messages, *last]
     body = [item for item in messages if item.get("role") != "developer"]

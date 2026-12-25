@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from .coding import EDIT_TOOLS
-from .common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING
+from .common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING, TASK_LINE
 from .ledger import encode
 from .providers import ProviderLimit
 from .runtime_compression import _bound_protocol_messages, checkpoint_transcript, transcript_messages
 from .runtime_support import _sanitize_text
 from .session_context import read_guidance_document, read_session_documents
 
+# What a model can use of a saved check. The ids and hashes are only for Horizon, which has already compared them.
+REFERENCE_FIELDS = ("content", "checked_at", "expires_at")
 
 SYSTEM_PROMPT = (
     "You are Horizon, a helpful assistant. Follow the current user's request and owner controls. "
@@ -147,7 +149,7 @@ class PromptAssembly:
         steps = {origin: self.ledger.steps(origin) for origin in self.ledger.lineage(run_id)}
         status = ""
         if task:
-            status += "\nActive coding task: " + encode({key: task.get(key) for key in
+            status += "\n" + TASK_LINE + encode({key: task.get(key) for key in
                 ("id", "repository_id", "path", "base", "branch", "status")})
         commitments = self._run_commitments.get(run_id, [])
         if commitments or policy.checklist:
@@ -210,7 +212,8 @@ class PromptAssembly:
                 fresh_memories.append(memory)
         if fresh_memories:
             status += (f"\n{CHECK_REFERENCE} (reverify against repository state; never use as "
-                       "verification evidence): " + encode(fresh_memories)[:4_000])
+                       "verification evidence): " + encode([{key: item[key] for key in REFERENCE_FIELDS if item.get(key)}
+                                                             for item in fresh_memories])[:4_000])
         if recall:
             status += recall
         reserved = len(encode(tools)) if tools else 0
