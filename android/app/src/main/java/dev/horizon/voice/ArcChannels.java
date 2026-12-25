@@ -88,7 +88,7 @@ final class ArcChannels {
         String purpose = checkedAbout(about);
         long id;
         try (ChatMemoryStore memory = new ChatMemoryStore(context)) { id = memory.addChannel(cleaned, purpose, checkedIcon(icon)); }
-        ArcTaskService.changed(context);
+        ArcTaskService.changed();
         return byId(all(context), id);
     }
 
@@ -99,7 +99,7 @@ final class ArcChannels {
         String newAbout = about == null ? channel.about : checkedAbout(about);
         String newIcon = icon == null ? channel.icon : checkedIcon(icon);
         try (ChatMemoryStore memory = new ChatMemoryStore(context)) { memory.updateChannel(id, newName, newAbout, newIcon); }
-        ArcTaskService.changed(context);
+        ArcTaskService.changed();
     }
 
     /** Deletes the channel and everything said in it, for good. */
@@ -110,14 +110,14 @@ final class ArcChannels {
         }
         try (ChatMemoryStore memory = new ChatMemoryStore(context)) { memory.deleteChannel(id); }
         if (currentId(context) == id) settings(context).edit().putLong(OPEN, MAIN).apply();
-        ArcTaskService.changed(context);
+        ArcTaskService.changed();
     }
 
     /** Puts a channel on screen. New messages then go there. */
     static void open(Context context, long id) {
         if (byId(all(context), id) == null) throw new IllegalArgumentException("That channel doesn't exist any more.");
         settings(context).edit().putLong(OPEN, id).apply();
-        ArcTaskService.changed(context);
+        ArcTaskService.changed();
     }
 
     /** What to tell the model about the channel it is answering in. The main one has no subject of its own. */

@@ -66,12 +66,13 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_BLUETOOTH = 42;
     private static final int REQUEST_WAKE_PERMISSIONS = 43;
     private static final int REQUEST_TASK_NOTIFICATIONS = 44;
+    private static final android.util.LruCache<String, CharSequence> BUBBLES = new android.util.LruCache<>(100);
     public static final String EXTRA_WAKE_WORD_TRIGGERED = "wake_word_triggered";
     static final String EXTRA_CHANNEL = "channel";
     public static final String EXTRA_WAKE_GREETING_SPOKEN = "wake_greeting_spoken";
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SharedPreferences prefs;
-    private SecretStore secrets;
+    private SecretStore secrets;  // Set once the first frame is up, or when settings are saved.
     private ChatMemoryStore memory;
     private SpeechRecognizer speech;
     private ArcVoice.Speech greeting;
@@ -148,19 +149,18 @@ public final class MainActivity extends Activity {
     private boolean wakeGreetingPending;
     private boolean wakeReceiverRegistered;
     private boolean wakeSpeechPending;
-    private boolean activityResumed;
+    private volatile boolean activityResumed;
+    private final java.util.concurrent.atomic.AtomicBoolean refreshQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private boolean bluetoothPermissionDenied;
     private AudioManager speechAudio;
     private int previousAudioMode;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final BroadcastReceiver taskReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) {
-            updateTaskUi();
-            restoreLatestConversation();
-            showWhatArcOpened();
-            continueVoiceChat();
-            if (!ArcTaskService.isActive()) resumeWakeWordIfEnabled();
-        }
+    private final Runnable taskChanged = () -> {
+        updateTaskUi();
+        restoreLatestConversation();
+        showWhatArcOpened();
+        continueVoiceChat();
+        if (!ArcTaskService.isActive()) resumeWakeWordIfEnabled();
     };
     private final BroadcastReceiver wakeWordReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -194,12 +194,8 @@ public final class MainActivity extends Activity {
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         memory = new ChatMemoryStore(this);
         channel = ArcChannels.currentId(this);
-        try {
-            secrets = new SecretStore(this);
-        } catch (Exception error) {
-            Toast.makeText(this, "Secure storage could not start.", Toast.LENGTH_LONG).show();
-        }
         buildUi();
+        afterFirstFrame(this::finishStarting);
         // A restored or relaunched-from-Recents screen carries the old wake intent; nobody just said "Arc".
         if (saved == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
             handleWakeIntent(getIntent());
@@ -207,14 +203,40 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Runs {@code work} once the chat is on screen. */
+    private void afterFirstFrame(Runnable work) {
+        View decor = getWindow().getDecorView();
+        decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                decor.getViewTreeObserver().removeOnPreDrawListener(this);
+                mainHandler.post(work);
+                return true;
+            }
+        });
+    }
+
+    /** What the first frame doesn't show. */
+    private void finishStarting() {
+        buildSettings();
+        buildVoicePanel();
+        worker.execute(() -> {
+            try {
+                SecretStore ready = new SecretStore(this);
+                runOnUiThread(() -> { if (secrets == null) secrets = ready; });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    if (!isDestroyed()) Toast.makeText(this, "Secure storage could not start.", Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
     private void buildUi() {
         tabletLayout = getResources().getConfiguration().screenWidthDp >= 600;
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(ui.surface);
+        FrameLayout root = new FrameLayout(this);  // The window behind it is already the surface color.
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(16), dp(8), dp(16), dp(8));
-        page.setBackgroundColor(ui.surface);
         int contentWidth = tabletLayout
                 ? dp(Math.min(getResources().getConfiguration().screenWidthDp, 840)) : -1;
         FrameLayout.LayoutParams pageParams = new FrameLayout.LayoutParams(
@@ -282,93 +304,8 @@ public final class MainActivity extends Activity {
         setupPanel = new ScrollView(this);
         setupPanel.setId(R.id.setup_panel);
         setupPanel.setFillViewport(true);
-        setupPanel.setBackgroundColor(ui.surface);
         setupPanel.setVisibility(View.GONE);
-        LinearLayout setupContent = new LinearLayout(this);
-        setupContent.setOrientation(LinearLayout.VERTICAL);
-        int settingsWidth = tabletLayout
-                ? dp(Math.min(getResources().getConfiguration().screenWidthDp, 640)) : -1;
-        FrameLayout.LayoutParams setupContentParams = new FrameLayout.LayoutParams(
-                settingsWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        setupContent.setLayoutParams(setupContentParams);
-        setupContent.setPadding(dp(4), dp(16), dp(4), dp(24));
-        TextView settingsTitle = section("Connections and setup");
-        setupContent.addView(settingsTitle);
-        apiKeyField = field("OpenRouter API key (saved encrypted on this phone)", true);
-        setupContent.addView(apiKeyField);
-        modelField = field("OpenRouter model", false);
-        modelField.setText(prefs.getString("model", "nvidia/nemotron-3-ultra-550b-a55b:free"));
-        setupContent.addView(modelField);
-        setupContent.addView(section("Slack handoffs"));
-        TextView connectionsHint = new TextView(this);
-        connectionsHint.setTextColor(ui.onSurfaceVariant);
-        connectionsHint.setText("Arc uses Slack for Hermes and Boris. Personal inbox and calendar requests never go to Slack.");
-        connectionsHint.setPadding(dp(4), dp(4), dp(4), dp(12));
-        setupContent.addView(connectionsHint);
-
-        slackOptIn = new android.widget.CheckBox(this);
-        slackOptIn.setText("Send allowed tasks to this Slack channel");
-        slackOptIn.setMinHeight(dp(48));
-        slackOptIn.setChecked(prefs.getBoolean("slack_delegation_enabled", false));
-        slackOptIn.setButtonTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{ui.primary, ui.onSurfaceVariant}));
-        ArcMotion.press(slackOptIn);
-        setupContent.addView(slackOptIn);
-        slackChannelField = field("Slack channel ID", false);
-        slackChannelField.setText(prefs.getString("slack_channel", ""));
-        setupContent.addView(slackChannelField);
-        slackPublicOptIn = new android.widget.CheckBox(this);
-        slackPublicOptIn.setText("Allow limited, non-sensitive tasks in this workspace-wide channel");
-        slackPublicOptIn.setMinHeight(dp(48));
-        slackPublicOptIn.setChecked(!slackChannelField.getText().toString().isEmpty()
-                && slackChannelField.getText().toString().equals(prefs.getString("slack_public_channel", "")));
-        slackPublicOptIn.setButtonTintList(slackOptIn.getButtonTintList());
-        ArcMotion.press(slackPublicOptIn);
-        setupContent.addView(slackPublicOptIn);
-        slackExpandedOptIn = new android.widget.CheckBox(this);
-        slackExpandedOptIn.setText("Allow all supported agent tasks here, including read-only email and calendar questions. Channel members can see requests and replies.");
-        slackExpandedOptIn.setId(R.id.slack_expanded_handoffs);
-        slackExpandedOptIn.setMinHeight(dp(48));
-        slackExpandedOptIn.setButtonTintList(slackOptIn.getButtonTintList());
-        slackExpandedOptIn.setChecked(!slackChannelField.getText().toString().isEmpty()
-                && slackChannelField.getText().toString().equals(prefs.getString("slack_expanded_channel", "")));
-        setupContent.addView(slackExpandedOptIn);
-        slackChannelField.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                slackPublicOptIn.setChecked(false);
-                slackExpandedOptIn.setChecked(false);
-            }
-            @Override public void afterTextChanged(Editable s) { }
-        });
-        slackHermesField = field("Hermes Slack member ID", false);
-        slackHermesField.setText(prefs.getString("slack_hermes_member", ""));
-        setupContent.addView(slackHermesField);
-        slackBorisField = field("Boris Slack member ID", false);
-        slackBorisField.setText(prefs.getString("slack_boris_member", ""));
-        setupContent.addView(slackBorisField);
-        slackTokenField = field("Arc Slack bot token (leave blank to keep saved)", true);
-        slackTokenField.setId(R.id.slack_bot_token);
-        setupContent.addView(slackTokenField);
-
-        Button save = button("Save settings");
-        save.setId(R.id.save_arc_settings);
-        stylePrimaryButton(save);
-        save.setOnClickListener(v -> saveSettings(slackExpandedOptIn.isChecked()));
-        setupContent.addView(save);
-
-        setupContent.addView(section("Voice"));
-        wakeWordButton = button("Wake word");
-        wakeWordButton.setId(R.id.wake_word_toggle);
-        wakeWordButton.setOnClickListener(v -> toggleWakeWord());
-        setupContent.addView(wakeWordButton);
-        updateWakeWordButton();
-
-        setupPanel.addView(setupContent);
-        refreshSettingsFields();
-        LinearLayout.LayoutParams setupParams = new LinearLayout.LayoutParams(-1, 0, 1f);
-        page.addView(setupPanel, setupParams);
+        page.addView(setupPanel, new LinearLayout.LayoutParams(-1, 0, 1f));
         menuButton.setOnClickListener(v -> {
             if (settingsOpen) setSettingsOpen(false);
             else drawer.setOpen(true);
@@ -475,7 +412,15 @@ public final class MainActivity extends Activity {
             if (actionId == EditorInfo.IME_ACTION_SEND) { submitQuestion(); return true; }
             return false;
         });
-        buildVoicePanel(root);
+        voicePanel = new LinearLayout(this);
+        voicePanel.setId(R.id.voice_chat_panel);
+        voicePanel.setOrientation(LinearLayout.VERTICAL);
+        voicePanel.setGravity(Gravity.CENTER_HORIZONTAL);
+        voicePanel.setPadding(dp(24), dp(16), dp(24), dp(24));
+        voicePanel.setBackgroundColor(ui.surface);
+        voicePanel.setClickable(true);  // Touches must not reach the chat underneath.
+        voicePanel.setVisibility(View.GONE);
+        root.addView(voicePanel, new FrameLayout.LayoutParams(-1, -1));
         if (Build.VERSION.SDK_INT >= 30) {
             Window window = getWindow();
             window.setDecorFitsSystemWindows(false);
@@ -509,6 +454,95 @@ public final class MainActivity extends Activity {
         page.setFocusableInTouchMode(true);
         page.requestFocus();
         root.requestApplyInsets();
+    }
+
+    /** The settings page is filled in once the chat is up, or when it's opened, if that comes first. */
+    private void buildSettings() {
+        if (wakeWordButton != null) return;
+        LinearLayout setupContent = new LinearLayout(this);
+        setupContent.setOrientation(LinearLayout.VERTICAL);
+        int settingsWidth = tabletLayout
+                ? dp(Math.min(getResources().getConfiguration().screenWidthDp, 640)) : -1;
+        FrameLayout.LayoutParams setupContentParams = new FrameLayout.LayoutParams(
+                settingsWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        setupContent.setLayoutParams(setupContentParams);
+        setupContent.setPadding(dp(4), dp(16), dp(4), dp(24));
+        TextView settingsTitle = section("Connections and setup");
+        setupContent.addView(settingsTitle);
+        apiKeyField = field("OpenRouter API key (saved encrypted on this phone)", true);
+        setupContent.addView(apiKeyField);
+        modelField = field("OpenRouter model", false);
+        modelField.setText(prefs.getString("model", "nvidia/nemotron-3-ultra-550b-a55b:free"));
+        setupContent.addView(modelField);
+        setupContent.addView(section("Slack handoffs"));
+        TextView connectionsHint = new TextView(this);
+        connectionsHint.setTextColor(ui.onSurfaceVariant);
+        connectionsHint.setText("Arc uses Slack for Hermes and Boris. Personal inbox and calendar requests never go to Slack.");
+        connectionsHint.setPadding(dp(4), dp(4), dp(4), dp(12));
+        setupContent.addView(connectionsHint);
+
+        slackOptIn = new android.widget.CheckBox(this);
+        slackOptIn.setText("Send allowed tasks to this Slack channel");
+        slackOptIn.setMinHeight(dp(48));
+        slackOptIn.setChecked(prefs.getBoolean("slack_delegation_enabled", false));
+        slackOptIn.setButtonTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{ui.primary, ui.onSurfaceVariant}));
+        ArcMotion.press(slackOptIn);
+        setupContent.addView(slackOptIn);
+        slackChannelField = field("Slack channel ID", false);
+        slackChannelField.setText(prefs.getString("slack_channel", ""));
+        setupContent.addView(slackChannelField);
+        slackPublicOptIn = new android.widget.CheckBox(this);
+        slackPublicOptIn.setText("Allow limited, non-sensitive tasks in this workspace-wide channel");
+        slackPublicOptIn.setMinHeight(dp(48));
+        slackPublicOptIn.setChecked(!slackChannelField.getText().toString().isEmpty()
+                && slackChannelField.getText().toString().equals(prefs.getString("slack_public_channel", "")));
+        slackPublicOptIn.setButtonTintList(slackOptIn.getButtonTintList());
+        ArcMotion.press(slackPublicOptIn);
+        setupContent.addView(slackPublicOptIn);
+        slackExpandedOptIn = new android.widget.CheckBox(this);
+        slackExpandedOptIn.setText("Allow all supported agent tasks here, including read-only email and calendar questions. Channel members can see requests and replies.");
+        slackExpandedOptIn.setId(R.id.slack_expanded_handoffs);
+        slackExpandedOptIn.setMinHeight(dp(48));
+        slackExpandedOptIn.setButtonTintList(slackOptIn.getButtonTintList());
+        slackExpandedOptIn.setChecked(!slackChannelField.getText().toString().isEmpty()
+                && slackChannelField.getText().toString().equals(prefs.getString("slack_expanded_channel", "")));
+        setupContent.addView(slackExpandedOptIn);
+        slackChannelField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                slackPublicOptIn.setChecked(false);
+                slackExpandedOptIn.setChecked(false);
+            }
+            @Override public void afterTextChanged(Editable s) { }
+        });
+        slackHermesField = field("Hermes Slack member ID", false);
+        slackHermesField.setText(prefs.getString("slack_hermes_member", ""));
+        setupContent.addView(slackHermesField);
+        slackBorisField = field("Boris Slack member ID", false);
+        slackBorisField.setText(prefs.getString("slack_boris_member", ""));
+        setupContent.addView(slackBorisField);
+        slackTokenField = field("Arc Slack bot token (leave blank to keep saved)", true);
+        slackTokenField.setId(R.id.slack_bot_token);
+        setupContent.addView(slackTokenField);
+
+        Button save = button("Save settings");
+        save.setId(R.id.save_arc_settings);
+        stylePrimaryButton(save);
+        save.setOnClickListener(v -> saveSettings(slackExpandedOptIn.isChecked()));
+        setupContent.addView(save);
+
+        setupContent.addView(section("Voice"));
+        wakeWordButton = button("Wake word");
+        wakeWordButton.setId(R.id.wake_word_toggle);
+        wakeWordButton.setOnClickListener(v -> toggleWakeWord());
+        setupContent.addView(wakeWordButton);
+        wakeWordButton.setEnabled(!ArcTaskService.isActive());
+        updateWakeWordButton();
+
+        setupPanel.addView(setupContent);
+        refreshSettingsFields();
     }
 
     private void updateComposerAction(boolean animate) {
@@ -588,12 +622,14 @@ public final class MainActivity extends Activity {
 
     /** Brings the conversation and the channel list up to date, and shows another channel if one was opened. */
     private void restoreLatestConversation() {
-        boolean watching = activityResumed;
+        // One that hasn't started yet will read everything there is to show.
+        if (refreshQueued.getAndSet(true)) return;
         worker.execute(() -> {
+            refreshQueued.set(false);
             try {
                 int asOf = sends;
                 long open = ArcChannels.currentId(this);
-                if (watching) memory.markRead(open);
+                if (activityResumed) memory.markRead(open);
                 List<ArcChannels.Channel> all = memory.channels();
                 // Read before the database: a message that starts its turn in between is then in both, not in neither.
                 List<ChatMemoryStore.Message> waiting, saved;
@@ -604,6 +640,8 @@ public final class MainActivity extends Activity {
                 java.util.Set<String> started = new java.util.HashSet<>();
                 for (ChatMemoryStore.Message message : saved) started.add(message.getTurnId());
                 for (ChatMemoryStore.Message message : waiting) if (!started.contains(message.getTurnId())) saved.add(message);
+                // Formatted here, so the screen only has to lay it out.
+                for (ChatMemoryStore.Message message : saved) bubbleText(message);
                 runOnUiThread(() -> {
                     // If the channel changed meanwhile, another update is on its way.
                     if (isDestroyed() || asOf != sends || open != ArcChannels.currentId(this)) return;
@@ -726,7 +764,7 @@ public final class MainActivity extends Activity {
                 questionField.setSelection(questionField.length());
             }
         }
-        wakeWordButton.setEnabled(!busy);
+        if (wakeWordButton != null) wakeWordButton.setEnabled(!busy);
         stopButton.setContentDescription(reading ? "Stop reading aloud" : "Stop");
         updateComposerAction(true);
         showProgress(here && !reading && !listening);
@@ -933,7 +971,10 @@ public final class MainActivity extends Activity {
         closeDrawer();
         hideKeyboard();
         settingsOpen = open;
-        if (open) refreshSettingsFields();
+        if (open) {
+            buildSettings();
+            refreshSettingsFields();
+        }
         setupPanel.setVisibility(open ? View.VISIBLE : View.GONE);
         conversationArea.setVisibility(open ? View.GONE : View.VISIBLE);
         chatFooter.setTranslationY(0);
@@ -1139,7 +1180,6 @@ public final class MainActivity extends Activity {
         transcript.addView(swipe, transcript.indexOfChild(tail), rowParams);
 
         ArcWidgets.RevealText bubble = new ArcWidgets.RevealText(this);
-        bubble.setText(fromUser ? content : formattedReply(content));
         bubble.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View view,
                     android.view.accessibility.AccessibilityNodeInfo info) {
@@ -1160,8 +1200,9 @@ public final class MainActivity extends Activity {
         bubble.setBackground(fill);
         bubble.setMaxWidth(dp(tabletLayout ? 680 : 360));
         bubble.setTextIsSelectable(true);
-        if (fromUser) Linkify.addLinks(bubble, Linkify.WEB_URLS | Linkify.EMAIL_ADDRESSES);
         bubble.setMovementMethod(LinkMovementMethod.getInstance());
+        // Last, because everything above would otherwise set the text again.
+        bubble.setText(bubbleText(message));
         LinearLayout.LayoutParams bubbleParams = new LinearLayout.LayoutParams(-2, -2);
         bubbleParams.setMarginStart(fromUser ? dp(40) : 0);
         bubbleParams.setMarginEnd(fromUser ? 0 : dp(40));
@@ -1201,6 +1242,21 @@ public final class MainActivity extends Activity {
         return index > 0 && index < messages.size()
                 && messages.get(index).getRole().equals(messages.get(index - 1).getRole())
                 && messages.get(index).getCreatedAt() - messages.get(index - 1).getCreatedAt() < 60 * 60_000L;
+    }
+
+    /** A message as its bubble shows it, with its links and styles. Any thread. */
+    private static CharSequence bubbleText(ChatMemoryStore.Message message) {
+        boolean fromUser = "user".equals(message.getRole());
+        String key = (fromUser ? "u" : "a") + message.getContent();
+        CharSequence text = BUBBLES.get(key);
+        if (text != null) return text;
+        if (fromUser) {
+            SpannableString linked = new SpannableString(message.getContent());
+            Linkify.addLinks(linked, Linkify.WEB_URLS | Linkify.EMAIL_ADDRESSES);
+            text = linked;
+        } else text = formattedReply(message.getContent());
+        BUBBLES.put(key, text);
+        return text;
     }
 
     private static CharSequence formattedReply(String content) {
@@ -1286,6 +1342,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             String enteredKey = apiKeyField.getText().toString().trim();
+            if (secrets == null) secrets = new SecretStore(this);
             if (!enteredKey.isEmpty()) secrets.put("openrouter_key", enteredKey);
             boolean settingsSaved = prefs.edit().putString("model", modelField.getText().toString().trim())
                     .putString("slack_channel", channel)
@@ -1338,14 +1395,12 @@ public final class MainActivity extends Activity {
         filter.addAction(WakeWordService.ACTION_LISTENING_ERROR);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(wakeWordReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            registerReceiver(taskReceiver, new IntentFilter(ArcTaskService.CHANGED), Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(wakeWordReceiver, filter,
                     "dev.horizon.voice.permission.INTERNAL", null);
-            registerReceiver(taskReceiver, new IntentFilter(ArcTaskService.CHANGED),
-                    "dev.horizon.voice.permission.INTERNAL", null);
         }
         wakeReceiverRegistered = true;
+        ArcTaskService.watch(taskChanged);
         activityResumed = true;
         updateTaskUi();
         restoreLatestConversation();
@@ -1367,7 +1422,7 @@ public final class MainActivity extends Activity {
         activityResumed = false;
         if (wakeReceiverRegistered) {
             unregisterReceiver(wakeWordReceiver);
-            unregisterReceiver(taskReceiver);
+            ArcTaskService.watch(null);
             wakeReceiverRegistered = false;
         }
         super.onPause();
@@ -1764,16 +1819,8 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void buildVoicePanel(FrameLayout root) {
-        voicePanel = new LinearLayout(this);
-        voicePanel.setId(R.id.voice_chat_panel);
-        voicePanel.setOrientation(LinearLayout.VERTICAL);
-        voicePanel.setGravity(Gravity.CENTER_HORIZONTAL);
-        voicePanel.setPadding(dp(24), dp(16), dp(24), dp(24));
-        voicePanel.setBackgroundColor(ui.surface);
-        voicePanel.setClickable(true);  // Touches must not reach the chat underneath.
-        voicePanel.setVisibility(View.GONE);
-
+    private void buildVoicePanel() {
+        if (voiceOrb != null) return;
         voicePanel.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
         voiceOrb = new ArcAvatarView(this);
         voiceOrb.setId(R.id.voice_chat_orb);
@@ -1804,7 +1851,6 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams endSize = new LinearLayout.LayoutParams(-2, dp(52));
         endSize.topMargin = dp(12);
         voicePanel.addView(end, endSize);
-        root.addView(voicePanel, new FrameLayout.LayoutParams(-1, -1));
     }
 
     private void startVoiceChat() {
@@ -1814,6 +1860,7 @@ public final class MainActivity extends Activity {
             setStatus("Arc is still working on your last message.");
             return;
         }
+        buildVoicePanel();
         voiceChat = true;
         voiceSilences = 0;
         voiceAwaitingReply = false;
@@ -1979,7 +2026,7 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if (wakeReceiverRegistered) {
             unregisterReceiver(wakeWordReceiver);
-            unregisterReceiver(taskReceiver);
+            ArcTaskService.watch(null);
             wakeReceiverRegistered = false;
         }
         mainHandler.removeCallbacksAndMessages(null);

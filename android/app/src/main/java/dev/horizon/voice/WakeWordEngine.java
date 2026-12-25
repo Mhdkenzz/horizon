@@ -21,7 +21,8 @@ final class WakeWordEngine {
         OnlineModelConfig model = new OnlineModelConfig();
         model.setTransducer(transducer);
         model.setTokens("wakeword/tokens.txt");
-        model.setNumThreads(2);
+        // A second thread would busy-wait between steps, using far more power than the model itself.
+        model.setNumThreads(1);
         model.setProvider("cpu");
         model.setModelType("zipformer2");
         model.setModelingUnit("bpe");
