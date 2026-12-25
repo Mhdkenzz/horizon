@@ -338,11 +338,16 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
         room = selection_budget - size(system + preamble + opening_group + exchange[:1])
         user = groups[latest_user_index] if latest_user_index is not None else []
         allowance = room - min(_serialized_size(user), room // 2)
-        if allowance < sum(_serialized_size([dict(message, content="")]) + 64 for message in results):
-            # What the model said next to its calls matters less than the results it asked for.
-            exchange[0] = _compact_call_arguments({**exchange[0], "content": _clip_system_content(exchange[0], selection_budget // 8)})
+        needed = sum(_serialized_size([dict(message, content="")]) + 64 for message in results)
+        if allowance < needed:
+            exchange[0] = _compact_call_arguments(exchange[0])
             room = selection_budget - size(system + preamble + opening_group + exchange[:1])
             allowance = room - min(_serialized_size(user), room // 2)
+            if allowance < needed:  # What the model said next to its calls matters less than the results it asked for.
+                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, selection_budget // 8)
+                exchange[0] = {**exchange[0], "content": remark}
+                room = selection_budget - size(system + preamble + opening_group + exchange[:1])
+                allowance = room - min(_serialized_size(user), room // 2)
         if results and _serialized_size(exchange[1:]) > allowance:
             share = allowance // len(results)
             # Each result needs room for its envelope and some content; below that the exchange is left

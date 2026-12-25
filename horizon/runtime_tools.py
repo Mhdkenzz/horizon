@@ -144,8 +144,13 @@ def _normalize_tool_call(call: Any, index: int, run_id: str, offset: int) -> dic
             }}
 
 
-def _marks(text: str) -> int:
-    return text.count(MARK) + text.count(URL_MARK)
+def _marked(text: str) -> bool:
+    return MARK in text or URL_MARK in text
+
+
+def _until_mark(line: str) -> str:
+    """What a line says before the mark for a hidden secret, however it is spaced and quoted."""
+    return re.sub(r"[\s\"']", "", re.split(re.escape(MARK) + "|" + re.escape(URL_MARK), line, maxsplit=1)[0])
 
 
 def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None:
@@ -485,27 +490,41 @@ class ToolDispatch:
 
         The model sees the mark in place of the secret, so writing back what it read would destroy the real value."""
         if name == "apply_patch":
-            old, new = ("\n".join(line for line in args["patch"].splitlines() if line.startswith(sign)) for sign in "-+")
+            written = args["patch"]
         else:
-            old, new = args.get("before", ""), args.get("content", args.get("after", ""))
-        if _marks(new) <= _marks(old):
+            written = args.get("content", args.get("after", ""))
+        if not _marked(written):
             return None
         if name != "apply_patch":
             paths = {args["path"]}
-        elif is_codex_patch(args["patch"]):
+        elif is_codex_patch(written):
             try:
-                paths = patch_paths(parse_patch(args["patch"]))
+                paths = patch_paths(parse_patch(written))
             except ValueError:
                 return None  # The tool itself reports what is wrong with the patch.
         else:
-            paths = {path for line in args["patch"].splitlines()
+            paths = {path for line in written.splitlines()
                      if line.startswith(("+++ ", "--- ")) and (path := _patch_path(line[4:]))}
         for path in sorted(paths):
             try:
                 current = toolbox._read_bytes(toolbox._path(path, allow_missing=True)).decode("utf-8")
             except (OSError, ValueError):
                 continue
-            if _marks(new) > _marks(current) and _marks(_sanitize_text(current)) > _marks(current):
+            shown = _sanitize_text(current)
+            if shown == current:
+                continue
+            before = set(current.splitlines())
+            if name == "apply_patch":
+                added, gone = ({line[1:] for line in written.splitlines() if line.startswith(sign)} for sign in "+-")
+            else:
+                after = set((written if name == "write_file" else current.replace(args.get("before", ""), written)
+                             if args.get("before") else current).splitlines())
+                added, gone = after - before, before - after
+            marked = [line for line in added - before if _marked(line)]
+            hidden = set(shown.splitlines()) - before  # As the model sees the lines that hold a secret.
+            # Either a line that hides a secret is written as it was shown, or such a line goes and a mark comes.
+            if marked and (gone & (before - set(shown.splitlines())) or {_until_mark(line) for line in marked}
+                           & {_until_mark(line) for line in hidden if _marked(line)}):
                 return (f"{path} holds a secret that Horizon shows as {MARK} or {URL_MARK}. This edit would write that over it. Leave "
                         "that line out of the edit: change the other lines with replace_text")
         return None

@@ -17,7 +17,7 @@ from .coding import EDIT_TOOLS, CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
 from .completion_review import findings_text
 from .leadtools import ROOM_TOOLS, TELL
-from .ledger import MUTATING_TOOLS, budgets_for, encode
+from .ledger import MUTATING_TOOLS, StopRequested, budgets_for, encode, event
 from .profiles import KNOWN_TOOLS
 from .providers import (Provider, ProviderAllowance, ProviderError, ProviderLimit, ProviderUnavailable,
                         prepare_provider)
@@ -27,6 +27,7 @@ from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_arguments, _truncate_result,
                             _validate_arguments, _web_allowed)
 from .runtime_verification import CONFIRM_WITH
+from .store import _now
 from .textcalls import OVER_LIMIT, UNREADABLE_CALL, parse_text_tool_calls
 
 
@@ -185,6 +186,8 @@ class ConversationLoop:
         incomplete summary with the reason instead of the model's claim, and end the run as incomplete.
         A ``partial`` answer cut short by the budget is kept under that summary, labelled as not verified.
         So is one whose checks pass but prove nothing (``unproven`` says why): the work may still be right."""
+        if self.ledger.stop_requested(run_id):
+            raise StopRequested("Someone asked to stop this run")
         if reason and unproven:
             self._publish_message(run_id, conversation_id, agent, {"role": "assistant", "content": (
                 f"This run is not marked complete: {unproven}.\n\nAnswer, not verified:\n{message['content']}")})
@@ -371,18 +374,26 @@ class ConversationLoop:
 
     async def _room_news(self, run_id, conversation_id, agent, messages, *, can_write) -> bool:
         """Put unread team chat messages in front of the model. Returns whether there were any."""
-        items = await asyncio.to_thread(self.room.news, conversation_id)
+        def note(conn, found):  # Saved together with "read", or a stop in between would lose what the owner wrote.
+            event(conn, run_id, "team_news", {"agent": agent, "count": len(found), "ids": [item["id"] for item in found]}, _now())
+        items = await asyncio.to_thread(self.room.news, conversation_id, note)
         if items:
             self.room.show(messages, items, can_write=can_write)
-            self._event(run_id, "team_news", {"agent": agent, "count": len(items), "ids": [item["id"] for item in items]})
+            self.store._notify_run(run_id)
         return bool(items)
 
 
     def _earlier_news(self, run_id) -> list[dict[str, Any]]:
-        """What the owner wrote in the team chat to the runs that this one continues. They had read it, and only their
-        prompt held it."""
-        ids = [ident for origin in self.ledger.lineage(run_id)[:-1] for event in self.store.events(origin, kind="team_news")
-               for ident in event["data"].get("ids", ())]
+        """What the owner wrote in the team chat to the unfinished runs of the same request that this one continues.
+        They had read it, and only their prompt held it."""
+        *earlier, this = self.ledger.lineage(run_id)
+        goal, ids = self.ledger.inputs(this)["goal"], []
+        for origin in reversed(earlier):
+            inputs = self.ledger.inputs(origin)
+            if not inputs or inputs["goal"] != goal or self.store.get_run(origin)["status"] == "completed":
+                break
+            for item in self.store.events(origin, kind="team_news"):
+                ids.extend(item["data"].get("ids", ()))
         return self.room.from_owner(ids) if ids else []
 
 
@@ -668,12 +679,13 @@ class ConversationLoop:
                             "one is wrong, change nothing for it and say why, quoting the requirement. Then give your "
                             "complete final answer.")})
                         continue
-                    reason, unverified = await self._criteria_gap(run_id, policy)
-                    if reason and not _review_reason(findings):
+                    reason, unverified, note = await self._gap_after_review(run_id, conversation_id, agent, toolbox, policy,
+                                                                            confirm_shared)
+                    if reason and not _review_reason(findings) and self._model_turn_available(run_id, member_key, config):
                         # Someone changed the files while the review read them, so what passed is not what is there now.
                         auto_checked, nudges = False, 0
                         messages.append({"role": "user", "notice": True, "content": (
-                            "The files changed while your finished work was being reviewed, so the checks no longer prove it. "
+                            "The files changed while your finished work was being reviewed. " + (note + " " if note else "") +
                             "Look at what changed, keep it, and run the verification again. Then give your complete final answer.")})
                         continue
                 self._settle_reply(run_id, conversation_id, agent, recorded, reason or _review_reason(findings),
@@ -699,8 +711,9 @@ class ConversationLoop:
                         self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
                         or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"]))
 
-                if over_limit():
-                    max_calls += await self._grow(run_id, config, "tool_calls")
+                # Again while there is more, as another helper may have used what was added.
+                while over_limit() and (added := await self._grow(run_id, config, "tool_calls")):
+                    max_calls += added
                 if over_limit():
                     result = {"error": "Tool call limit reached"}
                     limit_refused = True
@@ -863,12 +876,23 @@ class ConversationLoop:
                 if reason is None and reviews < review_limit:
                     found = await self._review_work(run_id, provider, config, agent, findings, final_message["content"])
                     findings = findings if found is None else found
-                    reason, unverified = await self._criteria_gap(run_id, policy)
+                    reason, unverified, _ = await self._gap_after_review(run_id, conversation_id, agent, toolbox, policy,
+                                                                         confirm_shared)
                 self._settle_reply(run_id, conversation_id, agent, final_message, reason or _review_reason(findings),
                                    unproven=await self._unproven(run_id, unverified,
                                                                  confirm_shared_checks=confirm_shared) if reason
                                    else _review_reason(findings))
                 return final_message["content"]
+
+
+    async def _gap_after_review(self, run_id, conversation_id, agent, toolbox, policy, confirm_shared):
+        """The checklist once a review has ended. Someone may have changed the files while it read them, and then the
+        harness runs the check again itself. Returns ``(reason, unverified, note)``."""
+        reason, unverified = await self._criteria_gap(run_id, policy)
+        if not unverified or not isinstance(toolbox, CodingTools):
+            return reason, unverified, ""
+        note = await self._verify_on_stop(run_id, conversation_id, agent, toolbox, unverified, confirm_shared_checks=confirm_shared)
+        return *await self._criteria_gap(run_id, policy), note
 
 
     def _cut_reply_notice(self, run_id, agent, attempt):

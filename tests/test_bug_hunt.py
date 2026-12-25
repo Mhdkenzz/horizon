@@ -77,9 +77,9 @@ def test_a_bold_heading_with_such_a_word_stays(words):
     assert sanitize_text(words) == words
 
 
-@pytest.mark.parametrize("words", ["**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
+@pytest.mark.parametrize("words", ["**Password:** hunter", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
 def test_a_value_after_a_heading_is_hidden(words):
-    assert "hunter" not in sanitize_text(words) and VALUE not in sanitize_text(words)
+    assert "hunter" not in sanitize_text(words) and "String" not in sanitize_text(words) and VALUE not in sanitize_text(words)
 
 
 def test_empty_values_keep_their_meaning():
@@ -89,7 +89,7 @@ def test_empty_values_keep_their_meaning():
 
 @pytest.mark.parametrize("name, args", [
     ("write_file", {"content": "PASSWORD = \"[redacted]\"\nDEBUG = False\n"}),
-    ("replace_text", {"before": "DEBUG = True", "after": "DEBUG = False  # PASSWORD = \"[redacted]\""})])
+    ("replace_text", {"before": "DEBUG = True", "after": "PASSWORD = \"[redacted]\"\nDEBUG = False"})])
 def test_the_mark_for_a_secret_is_never_written_over_it(tmp_path, name, args):
     runtime, conversation, run = open_chat(tmp_path)
     before = "PASSWORD = \"hunter2hunter2\"\nDEBUG = True\n"
@@ -210,7 +210,7 @@ def test_files_changed_during_the_review_are_checked_again(tmp_path, repo, bubbl
     provider = Meddled(lambda turn, *_: use("apply_patch", patch=PATCH) if turn == 1 else text(f"Answer {turn}."), verdict(), verdict())
     detail = review_run(tmp_path, repo, provider)
     assert detail["run"]["status"] == "completed" and "owner's note" in paths[0].read_text()
-    assert any("changed while your finished work" in str(item["content"]) for item in provider.requests[-1])
+    assert len(provider.requests) == 2  # The harness runs the check again itself, so it costs no reply.
     assert [item["status"] for item in detail["criteria"]] == ["verified"]
     assert len([step for step in detail["steps"] if step["name"] == "run_verification"]) == 2
 
@@ -237,6 +237,7 @@ def test_a_stop_saved_by_another_server_prevents_the_next_action(tmp_path):
 def test_a_stop_saved_by_another_server_is_not_lost_to_a_finished_answer(tmp_path):
     store, _, run = stopped_elsewhere(tmp_path, text("All done"))
     assert run["status"] == "cancelled"
+    assert not any("All done" in str(item["content"]) for item in store.messages(run["conversation_id"]))
 
 
 def test_helpers_that_reach_a_limit_together_share_what_is_added(tmp_path):
@@ -263,7 +264,7 @@ def test_the_owner_is_heard_again_after_a_nudge(tmp_path):
     looks = []
 
     class Room:
-        def news(self, conversation):
+        def news(self, conversation, within=None):
             looks.append(conversation)
             return []
 
@@ -305,6 +306,29 @@ def test_a_continued_run_still_knows_what_the_owner_wrote_to_it(tmp_path):
         runtime.ledger.finish(run, "incomplete")
         again = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {}, parent_id=run)["id"]
         assert [item["text"] for item in runtime._earlier_news(again)] == ["Keep the old file"]
+        runtime.ledger.finish(again, "incomplete")
+        other = runtime.ledger.start(conversation, "ollama", "m", "chat", "Something new", {}, parent_id=again)["id"]
+        assert runtime._earlier_news(other) == []
+        runtime.ledger.finish(other, "completed")
+        after = runtime.ledger.start(conversation, "ollama", "m", "chat", "Something new", {}, parent_id=other)["id"]
+        assert runtime._earlier_news(after) == []
+
+
+def test_what_the_owner_wrote_is_noted_in_the_same_step_as_read(tmp_path):
+    from test_leads import serve
+    with serve(tmp_path, ScriptedProvider(lambda *_: text("ok"))) as client:
+        runtime = client.app.state.runtime
+        room, conversation = runtime.room, runtime.store.create_conversation()["id"]
+        runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {})
+        room.store._transaction(lambda conn: room._add(conn, conversation, "Anna", {
+            "kind": "chat", "status": "working", "detail": "g", "mark": "m", "worker": "horizon"}))
+        room.write("Keep the old file", conversation)
+
+        def fail(*_):
+            raise RuntimeError("stopped here")
+        with pytest.raises(RuntimeError):
+            room.news(conversation, fail)
+        assert [item["text"] for item in room.news(conversation)] == ["Keep the old file"]
 
 
 def test_a_finished_call_is_remembered_when_the_next_one_was_stopped():
@@ -337,3 +361,65 @@ def test_a_long_remark_gives_way_to_the_results(tmp_path):
                 {"role": "tool", "tool_call_id": "a", "content": "found.txt"}]
     bounded = _bound_protocol_messages(messages, 8_000)
     assert bounded[-1]["content"] == "found.txt" and "context trimmed" in bounded[-2]["content"]
+
+
+SECRET_FILE = "PASSWORD = \"hunter2hunter2\"\nDEBUG = True\n# Shown as [redacted]\n"
+
+
+@pytest.mark.parametrize("name, args, refused", [
+    # A mark that was in the file before does not make up for a new one.
+    ("write_file", {"content": "PASSWORD = \"[redacted]\"\nDEBUG = True\n"}, True),
+    ("write_file", {"content": "DB_PASSWORD='[redacted]'\nDEBUG = True\n# Shown as [redacted]\n"}, True),
+    ("write_file", {"content": SECRET_FILE + "# Logs say [redacted]\n"}, False),
+    ("replace_text", {"before": "DEBUG = True", "after": "DEBUG = True  # not [redacted]"}, False),
+    ("replace_text", {"before": "PASSWORD = \"hunter2hunter2\"", "after": "PASSWORD = \"[redacted]\""}, True)])
+def test_only_a_mark_in_place_of_a_secret_is_refused(tmp_path, name, args, refused):
+    runtime, conversation, run = open_chat(tmp_path)
+    (tmp_path / "settings.py").write_text(SECRET_FILE)
+    result = asyncio.run(runtime._tool(run, name, {"path": "settings.py", **args}, conversation, None, runtime.toolbox))
+    assert ("holds a secret" in result.get("error", "")) is refused
+    assert "hunter2hunter2" in (tmp_path / "settings.py").read_text()
+
+
+def test_a_patch_with_a_mark_in_place_of_a_secret_is_refused(tmp_path):
+    runtime, conversation, run = open_chat(tmp_path)
+    (tmp_path / "settings.py").write_text(SECRET_FILE)
+    patch = ("--- a/settings.py\n+++ b/settings.py\n@@ -1,2 +1,2 @@\n-PASSWORD = \"hunter2hunter2\"\n+PASSWORD = \"[redacted]\"\n"
+             " DEBUG = True\n")
+    assert "holds a secret" in runtime._writes_mark("apply_patch", {"patch": patch}, runtime.toolbox)
+
+
+def test_a_short_remark_next_to_a_large_edit_stays():
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "Change it"},
+                {"role": "assistant", "content": "This moves the prices.", "tool_calls": [{"id": "a", "type": "function", "function": {
+                    "name": "apply_patch", "arguments": json.dumps({"patch": "+x" * 6_000})}}]},
+                {"role": "tool", "tool_call_id": "a", "content": "{}"}]
+    assert _bound_protocol_messages(messages, 8_000)[-2]["content"] == "This moves the prices."
+
+
+def test_a_helper_that_waited_asks_again_when_the_added_calls_are_gone(tmp_path):
+    (tmp_path / "files").mkdir()
+    grown = []
+
+    async def go():
+        store = Store(tmp_path / "s.sqlite")
+        provider = ScriptedProvider(lambda turn, *_: use("list_files") if turn == 1 else text("Done"))
+        runtime = Runtime(store, Toolbox(tmp_path / "files"), provider, auto_memory=False)
+
+        async def grow(run_id, config, kind):
+            if kind != "tool_calls" or len(grown) == 2:
+                return 0
+            grown.append(kind)
+            for budgets in (config["budgets"], config["run_budget_caps"]):
+                budgets[kind] += 1
+            if len(grown) == 1:  # Another helper uses it before this one goes on.
+                runtime._tool_uses[run_id] = runtime._tool_uses.get(run_id, 0) + 1
+            return 1
+        runtime._grow = grow
+        run = runtime.start(store.create_conversation()["id"], "Look", config={"budgets": {"tool_calls": 1}})
+        runtime._tool_uses[run["id"]] = 1  # All used up by others.
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+        await runtime.close()
+        return [item["content"] for item in provider.requests[1] if item["role"] == "tool"]
+    result, = asyncio.run(go())
+    assert "limit reached" not in result and len(grown) == 2

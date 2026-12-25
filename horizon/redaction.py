@@ -17,7 +17,7 @@ _SECRET_PATTERNS = (
     re.compile(r"(?im)(?P<prefix>\bAuthorization\s*[:=]\s*)[^\r\n\"']*"),
     re.compile(r"(?i)(?P<scheme>(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://)[^\s/@?#\"']+@"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}"),
-    re.compile(r"(?i)(?P<prefix>(?<![a-z0-9_.-])[0-9_.-]*(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*(?P<bold>(?:\*\*|__)[ \t]*)?)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
+    re.compile(r"(?i)(?P<prefix>(?<![a-z0-9_.-])[0-9_.-]*(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*(?P<bold>(?:\*\*|__)[ \t]+)?)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
     re.compile(r"\b(?:sk|pk|rk)[_-](?:live[_-])?[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\b(?:github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abeoprs]-[A-Za-z0-9-]{20,}|npm_[A-Za-z0-9]{36,}|"
@@ -37,11 +37,12 @@ _KEY_LIKE = re.compile(r"(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9_.+/=~:
 # Code that only names a secret: a type, an empty value, a lookup or a call. Hiding it tells the model that the file
 # says something else, and an edit made from that would break the file.
 _CODE_VALUE = re.compile(
-    r"(?:str|bytes|int|bool|string|String|SecretStr|Any|None|null|nil|undefined|[Tt]rue|[Ff]alse)[)|]*"
+    r"(?:None|null|nil|undefined|[Tt]rue|[Ff]alse)[)|]*"
     r"|(?:os\.environ|process\.env|import\.meta\.env|self|this)(?:\.[A-Za-z_]+)*[)]*(?:\(\)?)?"
     r"|(?:os\.)?getenv\("
     r"|(?:get|load|read|fetch|make|create|generate)(?:_[a-z]+)*\([a-z_.]*\)*"
     r"|\$[A-Z_][A-Z0-9_]*")
+_TYPE_NAME = re.compile(r"(?:str|bytes|int|bool|string|String|SecretStr|Any)[)|]*")  # After a colon, not after "=".
 
 
 def is_secret_key(value: str) -> bool:
@@ -101,8 +102,11 @@ def sanitize_text(value: str, depth: int = 0) -> str:
             quoted = raw_value[0] in "\"'"
             if _holds_secret(key, raw_value[1:-1] if quoted else raw_value.split("&")[0]):
                 # In "**Password:** see the vault" a remark follows the heading, and in "**Password:**" nothing does.
-                remark = not raw_value.strip("*_") or (match.group("bold") and not re.search(r"[0-9]", raw_value))
-                if not quoted and (remark or _CODE_VALUE.fullmatch(raw_value)):
+                # A single word is taken for the password.
+                remark = raw_value in ("**", "__") or (match.group("bold") and not re.search(r"[0-9]", raw_value)
+                                                       and re.compile(r"[ \t]+[^\s*_]").match(match.string, match.end()))
+                typed = prefix.rstrip().endswith(":") and _TYPE_NAME.fullmatch(raw_value)
+                if not quoted and (remark or typed or _CODE_VALUE.fullmatch(raw_value)):
                     return match.group(0)
                 return prefix + "\"[redacted]\""
             if raw_value.startswith('"'):

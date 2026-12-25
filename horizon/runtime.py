@@ -383,8 +383,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         except RunInactive:
             pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
-            self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
-            if not config.get("goal_id") and not config.get("automatic"):
+            ended = self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
+            if ended == "incomplete" and not config.get("goal_id") and not config.get("automatic"):
                 self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
         except Exception as exc:
             try:
