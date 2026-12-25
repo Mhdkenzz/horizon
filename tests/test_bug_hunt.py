@@ -786,18 +786,16 @@ def test_no_answer_is_published_once_a_stop_is_saved(tmp_path):
 
 def test_a_reader_left_over_from_an_ended_run_takes_no_news(tmp_path):
     from horizon.ledger import RunInactive
-    from test_leads import serve
-    with serve(tmp_path, ScriptedProvider(lambda *_: text("ok"))) as client:
-        runtime = client.app.state.runtime
-        room, conversation = runtime.room, runtime.store.create_conversation()["id"]
-        run = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {})["id"]
-        room.store._transaction(lambda conn: room._add(conn, conversation, "Anna", {
-            "kind": "chat", "status": "working", "detail": "g", "mark": "m", "worker": "horizon"}))
-        room.write("Keep the old file", conversation)
-        runtime.ledger.finish(run, "interrupted")
-        with pytest.raises(RunInactive):
-            asyncio.run(runtime._room_news(run, conversation, None, [], can_write=True))
-        assert [item["text"] for item in room.news(conversation)] == ["Keep the old file"]
+    from horizon.teamtalk import TeamTalk
+    runtime, conversation, run = open_chat(tmp_path)
+    runtime.room = room = TeamTalk(runtime.store, runtime)  # Not a whole server, which answers for agents that are idle.
+    room.store._transaction(lambda conn: room._add(conn, conversation, "Anna", {
+        "kind": "chat", "status": "working", "detail": "g", "mark": "m", "worker": "horizon"}))
+    room.write("Keep the old file", conversation)
+    runtime.ledger.finish(run, "interrupted")
+    with pytest.raises(RunInactive):
+        asyncio.run(runtime._room_news(run, conversation, None, [], can_write=True))
+    assert [item["text"] for item in room.news(conversation)] == ["Keep the old file"]
 
 
 def test_every_open_check_is_run_once_more(tmp_path):
