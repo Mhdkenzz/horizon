@@ -429,7 +429,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
         if trimmed and (candidate := fitting(kept)) is not None:
             selected_indexes, current, turns = kept, candidate, ()
-        else:
+        elif body[-1].get("role") == "tool":  # The first prompt of a run still gets all that fits.
             room = selection_budget * 7 // 10
     for start, end in turns:
         pending = [i for i in range(start, end) if i not in selected_indexes]

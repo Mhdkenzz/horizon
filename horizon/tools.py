@@ -808,6 +808,8 @@ class Toolbox:
                     text = self._read_bytes(path).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
                 except (OSError, UnicodeError, ValueError):
                     continue  # Too large, protected, or no longer a regular file.
+                if query not in text:
+                    continue
                 for number, line in enumerate(text.splitlines(), 1):
                     if query in line:
                         matches.append({"path": path.relative_to(self.workspace).as_posix(),
