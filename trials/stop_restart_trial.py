@@ -281,6 +281,15 @@ def stop_a_goal(case):
     case.stays_stopped(chat, 40)
 
 
+def plain_work(case):
+    """The same task without any stop, to count wrong writes. Runs only with --only plain."""
+    chat = case.chat()
+    case.say(chat, TASK)
+    case.until("the run ended", lambda: case.runs(chat)[-1]["status"] != "running")
+    case.expect(case.runs(chat)[-1]["status"] == "completed", f"the run is {case.runs(chat)[-1]['status']}")
+    case.result()
+
+
 CASES = [stop_on_the_board, stop_by_the_lead, close_in_the_middle, kill_in_the_middle, close_during_the_leads_turn,
          stop_a_chat_and_resume_it, close_during_a_goal, stop_a_goal]
 
@@ -322,7 +331,8 @@ def main():
         (out / "results.json").write_text(json.dumps(results, indent=1))
         shutil.copytree(folder, out / name, dirs_exist_ok=True)  # The database and the server's log.
         shutil.rmtree(folder, ignore_errors=True)
-    jobs = [(number, run) for number in range(1, args.repeat + 1) for run in CASES if re.search(args.only, run.__name__)]
+    jobs = [(number, run) for number in range(1, args.repeat + 1) for run in (CASES if args.only != "plain" else [plain_work])
+            if re.search(args.only, run.__name__)]
     with ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(one, jobs))
     print(f"fine {sum(not row['problems'] for row in results)}/{len(results)}\nALL DONE", flush=True)
