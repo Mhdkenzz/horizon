@@ -89,9 +89,9 @@ def _turned_off(body: dict[str, Any]) -> tuple[str, ...]:
     return tuple(name for name in ("allow_writes", "allow_web") if body.get(name) is False)
 
 
-def _refuse_limits(body: dict[str, Any], where: str) -> None:
+def _refuse_limits(body: dict[str, Any], where: str, *also: str) -> None:
     """A limit that would not be kept is refused, so that nobody relies on it."""
-    if given := [name for name in ("tools_allow", "skills_deny", "budgets") if body.get(name) is not None]:
+    if given := [name for name in ("tools_allow", "skills_deny", "budgets", *also) if body.get(name) is not None]:
         raise HTTPException(422, f"{where} sets its own {', '.join(given)}, so this was not sent. Send it without that limit "
                                  "or use a regular chat")
 
@@ -626,7 +626,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(503, "Runtime is unavailable")
         if leads and (thread := leads.thread_in(conversation_id)):
             # The owner writes to a thread directly: it goes to that thread's worker, whatever the page has selected.
-            _refuse_limits(body, "A thread")
+            _refuse_limits(body, "A thread", "agent")
             try:
                 return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True,
                                             without=_turned_off(body))}

@@ -316,8 +316,10 @@ class Leads:
         return self.thread(thread["id"])
 
     def stop(self, thread: dict[str, Any]) -> dict[str, Any]:
-        if not self._update(thread["id"], only=(*OPEN, "needs_you"), status="stopped", message=None, note=None, question=None,
-                            **({"report": STOPPED} if thread["status"] in OPEN else {})):
+        changes = {"status": "stopped", "message": None, "note": None, "question": None}
+        # By the status it has now: a report that has just come in stays.
+        if not (self._update(thread["id"], only=OPEN, report=STOPPED, **changes)
+                or self._update(thread["id"], only=("needs_you",), **changes)):
             raise ValueError("This thread is not working")
         goals = self.runtime.goals
         if goals is not None and (goal := goals.open_in(thread["conversation_id"])):

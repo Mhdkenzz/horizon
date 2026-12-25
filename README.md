@@ -125,7 +125,7 @@ For a cloud provider that exposes the OpenAI chat-completions protocol, set `HOR
 
 `OPENAI_COMPATIBLE_ENDPOINT` and `OPENAI_COMPATIBLE_MODEL` override the corresponding base URL and model variables. OpenAI-compatible local servers can use their existing endpoint without downloading another model.
 
-For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_completion_tokens`. `OPENAI_MAX_TOKENS` controls the cloud output budget (default 4096, or a quarter of `OPENAI_CONTEXT_TOKENS` when that is smaller; capped at 8192). When neither is set and the server refuses a request with HTTP 400, Horizon asks once more for 1,024 tokens, since a small window may not fit the usual answer. The initial harness uses conservative context and tool budgets for small-model testing; these are application limits, separate from a model's advertised maximum context.
+For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_completion_tokens`. `OPENAI_MAX_TOKENS` controls the cloud output budget (default 4096, or a quarter of `OPENAI_CONTEXT_TOKENS` when that is smaller; capped at 8192). When it is not set and the server refuses a request with HTTP 400 or 422, Horizon asks once more for 1,024 tokens, since the server may not allow the usual length. The initial harness uses conservative context and tool budgets for small-model testing; these are application limits, separate from a model's advertised maximum context.
 
 ## Memory
 

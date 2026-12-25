@@ -223,6 +223,7 @@ def parser():
     actions["accept"].add_argument("--digest", required=True, help="Digest returned by code review")
     return root
 
+RUN_ENDS = {"run_completed", "run_incomplete", "run_failed", "run_cancelled", "run_interrupted"}
 WATCH_RETRIES = 10  # Connections in a row that brought no event.
 
 
@@ -261,6 +262,7 @@ class Client:
     def watch(self, run_id, after=0):
         """Print a run's events until it ends. A dropped connection goes on after the last event it showed."""
         path, connected, misses = f"runs/{quote(run_id, safe='')}", False, 0
+        ended = looked_again = False
         while True:
             try:
                 with self.http.stream("GET", f"{path}/events", params={"after": after},
@@ -277,9 +279,13 @@ class Client:
                                 raise httpx.ReadError("The event stream was cut off") from None
                             print(json.dumps(event, ensure_ascii=_ascii_only()), flush=True)
                             after, misses = event.get("id", after), 0
+                            ended = ended or event.get("kind") in RUN_ENDS
                 run = self.call("GET", path)["run"]
                 if run["status"] != "running":
-                    return run
+                    if ended or looked_again:
+                        return run
+                    looked_again = True  # The stream closed before the answer came, and the run has ended since.
+                    continue
             except httpx.TransportError:
                 if not connected:
                     raise

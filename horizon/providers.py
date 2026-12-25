@@ -549,7 +549,7 @@ class Provider:
                 output = default
             output = max(1, min(output, 8192))  # As requests clamp it.
             settings.update(output_tokens=output, guessed_output=(
-                window <= 0 and not profile.output_tokens and not self._env.get("OPENAI_MAX_TOKENS")))
+                not profile.output_tokens and not self._env.get("OPENAI_MAX_TOKENS")))
             if window > 0:
                 if window - output < 1024:
                     source = "OPENAI_CONTEXT_TOKENS, OPENAI_MAX_TOKENS or the model profile"
@@ -619,7 +619,7 @@ class Provider:
         self.context_tokens = settings["context_tokens"]
         self.output_tokens = settings["output_tokens"]
         self.prompt_tokens = settings["prompt_tokens"]  # Tokens for the prompt; None means not known.
-        self.guessed_output = bool(settings.get("guessed_output"))  # Nobody set the answer's length or the window.
+        self.guessed_output = bool(settings.get("guessed_output"))  # Nobody set the answer's length.
 
     def get_profile(self) -> dict[str, Any]:
         if self._codex:
@@ -725,9 +725,9 @@ class Provider:
             try:
                 result = await send()
             except ProviderError as exc:
-                # A server refuses a prompt and answer that do not fit its window together. When nobody told Horizon
-                # the window or the answer's length, a shorter answer may still fit.
-                if exc.status != 400 or not settings.get("guessed_output") or request[token_field] <= SMALL_OUTPUT:
+                # A server refuses an answer longer than it allows, or one that does not fit its window with the
+                # prompt. When nobody told Horizon the answer's length, a shorter one may still do.
+                if exc.status not in (400, 422) or not settings.get("guessed_output") or request[token_field] <= SMALL_OUTPUT:
                     raise
                 request[token_field] = SMALL_OUTPUT
                 result = await send()
