@@ -114,7 +114,8 @@ def add_program(monkeypatch, tmp_path, name, script):
                     "def log(**item):\n    with LOG.open('a') as out: out.write(json.dumps(item) + '\\n')\n" + script)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv(f"HORIZON_{name.upper()}_BIN", str(path))
-    return lambda: [json.loads(line) for line in (tmp_path / (name + ".log")).read_text().splitlines()]
+    log = tmp_path / (name + ".log")
+    return lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
 CLAUDE = """
