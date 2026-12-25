@@ -770,9 +770,10 @@ def test_no_answer_is_published_once_a_stop_is_saved(tmp_path):
     save = runtime._persist_message
 
     def meanwhile(*args):  # The other server cannot save its stop while the answer is being published.
-        with Store(runtime.store.path)._connection() as conn, pytest.raises(sqlite3.OperationalError):
-            conn.execute("PRAGMA busy_timeout=0")
-            conn.execute("BEGIN IMMEDIATE")
+        other = sqlite3.connect(runtime.store.path, timeout=0)
+        with pytest.raises(sqlite3.OperationalError):
+            other.execute("BEGIN IMMEDIATE")
+        other.close()
         return save(*args)
     runtime._persist_message = meanwhile
     runtime._settle_reply(run, conversation, None, {"role": "assistant", "content": "First"}, None)
