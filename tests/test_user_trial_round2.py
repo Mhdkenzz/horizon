@@ -80,6 +80,19 @@ def test_nothing_is_lost_when_horizon_is_killed(tmp_path):
         assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 50
 
 
+def test_stopping_the_server_leaves_one_complete_file(tmp_path):
+    path = tmp_path / "h.sqlite3"
+    app = create_app(db_path=path)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        client.post("/api/conversations", json={"title": "Kept"})
+        assert Path(f"{path}-wal").exists()
+    assert not Path(f"{path}-wal").exists()
+    copy = tmp_path / "copy.sqlite3"
+    copy.write_bytes(path.read_bytes())
+    assert [item["title"] for item in Store(copy).list_conversations()] == ["Kept"]
+    assert app.state.store.create_conversation("Still works")
+
+
 def test_a_database_without_the_log_works_as_before(tmp_path, monkeypatch):
     monkeypatch.setattr(Store, "_use_write_ahead_log", lambda self, conn: None)
     store = Store(tmp_path / "h.sqlite3")

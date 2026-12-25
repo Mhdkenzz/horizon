@@ -307,8 +307,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 if hasattr(runtime, "close"):
                     await runtime.close()
         finally:
-            if codex:
-                await codex.close()
+            try:
+                if codex:
+                    await codex.close()
+            finally:
+                store.close()
 
     app = FastAPI(title="Horizon", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.toolbox = store, toolbox
