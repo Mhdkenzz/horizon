@@ -48,7 +48,7 @@ def fake_registry():
                     return call("message_thread", thread=1, message="Finish it")
                 return {"role": "assistant", "content": "Ok."}
             if said.startswith("[Goal check]"):
-                return call("list_files") if turn == 0 else {"role": "assistant", "content": "There.\nGOAL MET"}
+                return call("read_file", path="out/all.txt") if turn == 0 else {"role": "assistant", "content": "There.\nGOAL MET"}
             if turn < 10:
                 return call("write_file", path=f"out/{turn + 1:02}.txt", content=WORDS[turn].upper())
             return call("write_file", path="out/all.txt", content=ALL) if turn == 10 else {"role": "assistant", "content": "Done."}
