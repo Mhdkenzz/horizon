@@ -580,7 +580,7 @@ class Ledger:
     def commitments(self, conversation_id, *, task_id=None, run_id=None, open_only=False, applicable=False):
         with self.store._connection() as conn:
             rows = [dict(row) for row in conn.execute(
-                "SELECT * FROM conversation_commitments WHERE conversation_id=? ORDER BY created_at,id",
+                "SELECT * FROM conversation_commitments WHERE conversation_id=? ORDER BY created_at,rowid",
                 (conversation_id,))]
         return [item for item in rows if (not open_only or item["status"] == "open")
                 and (not (applicable or task_id is not None)
