@@ -875,7 +875,8 @@ class ToolDispatch:
                           "the steps, does them and checks the result without the user. Do not use it for questions, small "
                           "edits or work the user did not ask for. After calling it, say in one sentence what will happen.",
                           {"goal": {"type": "string", "maxLength": 4000}}, ["goal"])
-        if goal["status"] == "waiting" and goal["waiting_for"] in ("answer", "steps"):
+        # Only the owner's own message can answer, not one that Horizon or a lead sent.
+        if goal["status"] == "waiting" and goal["waiting_for"] in ("answer", "steps") and not config.get("automatic"):
             return schema("continue_goal", "The goal in this chat waits for the user: " + (goal["question"] or "")[:300]
                           + " Call this when the user's current message answers that, so the work goes on.", {}, [])
         return None

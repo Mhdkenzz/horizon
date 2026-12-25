@@ -776,7 +776,7 @@ def test_only_news_that_a_turn_shows_counts_as_told(tmp_path):
     leads, supervisor, lead, thread = offline(tmp_path)
     for _ in range(lead_work.SHOWN_THREADS):
         leads.create(lead, "Wait", worker="horizon", provider="ollama", model="test-model")
-    supervisor._end(thread, "done", "First report")
+    supervisor._end(thread, "done", "First report", only=("queued",))
     turn = leads.lead_turn(lead, owner=True)
     assert "First report" in turn.config["thread_context"]
     time.sleep(0.005)
@@ -793,7 +793,7 @@ def test_news_waits_for_a_lead_turn_that_will_be_resumed(tmp_path):
     ledger = leads.runtime.ledger
     leads.runtime.auto_resume = leads.runtime.resume
     ledger.finish(ledger.start(lead, "ollama", "test-model", "chat", "[Thread update] x", {})["id"], "interrupted")
-    supervisor._end(thread, "done", "Report")
+    supervisor._end(thread, "done", "Report", only=("queued",))
     supervisor._tell(leads.lead(lead))
     assert len(leads.store.runs(lead)) == 1 and leads.thread(thread["id"])["told"] == 0
 

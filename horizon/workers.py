@@ -51,7 +51,10 @@ _ENVIRONMENT = ("HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ", "TMP
 _PRIVATE = ("~/.ssh", "~/.gnupg", "~/.aws", "~/.config/gh", "~/.netrc", "~/.hermes", "~/.codex", "~/.claude")
 _EDITS = re.compile(r"\A(?:[ \t]*[│┊][^\n]*(?:\n|\Z)|[ \t]*\n)+")
 _LIMIT = re.compile(r"usage limit|rate.?limit|(?:hit|reached) (?:your|the) .{0,30}limit|limit reached|quota", re.I)
-_SESSION = re.compile(r"^\s*session(?:_id)?:\s*(\S+)", re.I | re.M)
+# A line with nothing but an id, so that "Session: Monday" in a report is not taken for one.
+_SESSION = re.compile(r"^[ \t]*session(?:_id)?:[ \t]*(?=\S*\d)([\w-]{4,})[ \t]*\r?$", re.I | re.M)
+_LOST_SESSION = re.compile(r"no (?:conversation|session) found|session(?: id)?:? ?\S* not found|session not found", re.I)
+_CHECKED = re.compile(r"\n\nHorizon (?:ran `|found no test command it can run here).*\Z", re.S)
 _MCP = f"mcp__{SERVER}__"  # How Claude Code names the tools of that server.
 MAX_LINE = 32 * 1024 * 1024  # One line of Claude Code's output holds a whole tool result.
 MAX_REPORT = 8_000
@@ -73,6 +76,11 @@ GUIDANCE = (
 REPOSITORY = ("It is a separate copy of a Git repository. Leave your changes in the files: do not commit, switch branches or "
               "push. Horizon runs the tests afterwards and the user accepts the changes.")
 SUBAGENTS = " Use subagents for the parts that can be done side by side."
+
+
+def without_check(report: str) -> str:
+    """A report without what Horizon added about the repository's tests."""
+    return _CHECKED.sub("", report)
 
 
 class WorkerError(RuntimeError):
@@ -108,6 +116,7 @@ class Job:
     folder: Path
     repository: Path | None = None  # The repository that ``folder`` is a worktree of.
     session: str | None = None
+    began: bool = False  # Whether the program got as far as working, so that running it again could repeat something.
     subagents: bool = False
     private: tuple[str, ...] = ()  # Files the program must not read.
     leading: str | None = None  # The guidance of a lead, which has only Horizon's tools.
@@ -282,6 +291,7 @@ async def run_claude(path: str, job: Job) -> str:
         if not isinstance(item, dict):
             return
         kind = item.get("type")
+        job.began = job.began or kind in ("system", "assistant")
         if kind == "system" and item.get("subtype") == "init" and isinstance(item.get("session_id"), str):
             job.in_session(item["session_id"])
         elif kind == "rate_limit_event" and isinstance(info := item.get("rate_limit_info"), dict):
@@ -346,6 +356,7 @@ async def _ask_hermes(path: str, job: Job, message: str) -> str:
     # Older versions print the session on standard output.
     if found := _SESSION.findall(errors) or _SESSION.findall("".join(output[-3:])):
         job.in_session(found[-1])
+    job.began = job.began or bool(_SESSION.sub("", "".join(output)).strip())
     # It prints the edits it made before its reply.
     text = _EDITS.sub("", _SESSION.sub("", "".join(output)).replace("\r\n", "\n").strip()).strip()
     if code == 0 and text:
@@ -414,12 +425,14 @@ class WorkerRuns:
                         report = await program_run(path, job)
                     except WorkerLimit:
                         raise
-                    except WorkerError:
-                        if not (leading and config.get("worker_session")) or job.tools.used:
+                    except WorkerError as exc:
+                        if not config.get("worker_session") or job.tools and job.tools.used or not (
+                                leading or not job.began and _LOST_SESSION.search(str(exc))):
                             raise
-                        # Most likely the program no longer has the session. The lead goes on in a new one.
+                        # The program no longer has the session, so it goes on in a new one and is told what was said.
                         job.session = None
-                        job.prompt = self.leads.program_prompt(conversation_id, content, {**config, "worker_session": None})
+                        job.prompt = (self.leads.program_prompt(conversation_id, content, {**config, "worker_session": None}) if leading
+                                      else "\n\n".join([*self.leads.so_far(conversation_id), f"Your task now:\n{content}"]))
                         report = await program_run(path, job)
                 finally:
                     if job.usage:
