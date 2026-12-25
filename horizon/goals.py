@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS goal_driver (
 OPEN = ("active", "waiting", "paused")
 ACCESS = {"web": "read public web pages", "commands": "run terminal commands in the workspace"}
 MAX_GOAL_CHARS = 20_000
+MAX_ANSWER_CHARS = 4_000
 MAX_STEPS, STEPS_LIMIT = 12, 50
 PLAN_STEPS = 8
 MAX_STALLS = 3  # Steps in a row that made no progress before the owner is asked.
@@ -254,6 +255,11 @@ class Goals:
                                (conversation_id,)).fetchone()
         return self._load(row) if row else None
 
+    def was_stopped(self, run_id: str, goal_id: str | None) -> bool:
+        """Whether a run belongs to a goal that the owner stopped, as one of its steps or as the run that began it."""
+        with self.store._connection() as conn:
+            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=?)", (goal_id, run_id)).fetchone() is not None
+
     def next_due(self) -> dict[str, Any] | None:
         with self.store._connection() as conn:
             row = conn.execute("SELECT * FROM goals WHERE status='active' AND hold_until<=? "
@@ -264,22 +270,33 @@ class Goals:
         with self.store._connection() as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM goal_steps WHERE goal_id=? ORDER BY rowid", (goal_id,))]
 
-    def update(self, goal_id: str, *, only: tuple[str, ...] = OPEN, **changes) -> dict[str, Any] | None:
-        """Change a goal whose status is still one of ``only``. None when the owner changed it meanwhile."""
-        for key in ("options", "answers"):
-            if key in changes:
-                changes[key] = encode(changes[key])
+    def update(self, goal_id: str, *, only: tuple[str, ...] = OPEN, options: dict[str, Any] | None = None,
+               **changes) -> dict[str, Any] | None:
+        """Change a goal whose status is still one of ``only``. None when the owner changed it meanwhile. ``options``
+        names only those that change, because the owner may have allowed something since the goal was read."""
+        if "answers" in changes:
+            changes["answers"] = encode(changes["answers"])
         changes["updated_at"] = _now()
         names = ",".join(f"{key}=?" for key in changes)
         marks = ",".join("?" for _ in only)
-        changed = self.store._transaction(lambda conn: conn.execute(
-            f"UPDATE goals SET {names} WHERE id=? AND status IN ({marks})",
-            (*changes.values(), goal_id, *only)).rowcount)
-        return self.get(goal_id) if changed else None
 
-    def plan(self, goal_id: str, texts: list[str]) -> None:
-        """Replace the steps that have not started."""
         def write(conn):
+            if not conn.execute(f"UPDATE goals SET {names} WHERE id=? AND status IN ({marks})",
+                                (*changes.values(), goal_id, *only)).rowcount:
+                return False
+            if options:
+                saved = json.loads(conn.execute("SELECT options FROM goals WHERE id=?", (goal_id,)).fetchone()["options"])
+                conn.execute("UPDATE goals SET options=? WHERE id=?", (encode({**saved, **options}), goal_id))
+            return True
+        return self.get(goal_id) if self.store._transaction(write) else None
+
+    def plan(self, goal_id: str, texts: list[str], *, ended: tuple[str, str, str | None] | None = None) -> None:
+        """Replace the steps that have not started. ``ended`` is a step that closes with it, as its id, status and
+        what it learned, so that a crash cannot lose the work that has to be done again."""
+        def write(conn):
+            if ended:
+                ident, status, learned = ended
+                conn.execute("UPDATE goal_steps SET status=?,learned=coalesce(?,learned) WHERE id=?", (status, learned, ident))
             conn.execute("DELETE FROM goal_steps WHERE goal_id=? AND status='pending'", (goal_id,))
             conn.executemany("INSERT INTO goal_steps(id,goal_id,kind,text,status) VALUES (?,?,'work',?,'pending')",
                              [(str(uuid.uuid4()), goal_id, text) for text in texts])
@@ -309,16 +326,14 @@ class Goals:
 
     def again(self, step: dict[str, Any], status: str) -> None:
         """Close a step that never got its result and put the same work first in the plan."""
-        self.set_step(step["id"], status=status)
         waiting = [item["text"] for item in self.steps(step["goal_id"])
-                   if item["status"] == "pending" and item["kind"] == "work"]
-        self.plan(step["goal_id"], ([step["text"]] if step["kind"] == "work" else []) + waiting)
+                   if item["status"] == "pending" and item["kind"] == "work" and item["id"] != step["id"]]
+        self.plan(step["goal_id"], ([step["text"]] if step["kind"] == "work" else []) + waiting, ended=(step["id"], status, None))
 
     def answer(self, goal: dict[str, Any], text: str = "", allow=()) -> dict[str, Any] | None:
         """Take the owner's answer, or their go-ahead, and carry on."""
-        options, answers = goal["options"], goal["answers"]
-        if allow:
-            options = {**options, "access": sorted({*options.get("access", []), *allow})}
+        answers = goal["answers"]
+        options = {"access": sorted({*goal["options"].get("access", []), *allow})} if allow else None
         if goal["status"] == "waiting" and not text and not allow and not goal["failures"]:
             # Without an answer on record the same question comes back.
             text = {"answer": JUDGMENT, "access": "Not allowed. " + JUDGMENT}.get(goal["waiting_for"], "")
@@ -480,7 +495,7 @@ class GoalDriver:
     def _ask(self, goal, kind: str, question: str, wants=()) -> None:
         """Stop until the owner answers, and say so in the conversation."""
         if self.goals.update(goal["id"], only=("active",), status="waiting", waiting_for=kind, question=question,
-                             note=None, options={**goal["options"], "wants": list(wants)}):
+                             note=None, options={"wants": list(wants)}):
             self.store.add_message(goal["conversation_id"], "assistant", question)
 
     def _needs_owner(self, goal, reply) -> bool:
@@ -505,7 +520,7 @@ class GoalDriver:
         if not isinstance(reply.get("left"), list):
             return goal
         left = [line for item in reply["left"] if (line := _line(item, 300))][:5]
-        return self.goals.update(goal["id"], options={**goal["options"], "left": left}) or goal
+        return self.goals.update(goal["id"], options={"left": left}) or goal
 
     # Steps
 
@@ -518,7 +533,7 @@ class GoalDriver:
         return first_json(reply.get("content") if isinstance(reply, dict) else None, "{")
 
     def _brief(self, goal) -> dict[str, Any]:
-        return {"goal": goal["text"][:8_000], "owner_answers": goal["answers"][-6:],
+        return {"goal": goal["text"], "owner_answers": goal["answers"][-6:],
                 "left_for_the_owner": goal["options"].get("left", []),
                 "allowed_access": goal["options"].get("access", []), "access_you_can_ask_for": self._can_ask_for(goal),
                 "workspace": ("a Git worktree; every step must leave this check passing: "
@@ -537,7 +552,7 @@ class GoalDriver:
     async def _plan(self, goal) -> None:
         if goal["task_id"] and not goal["options"].get("criteria"):
             drafted = await self.runtime.draft_criteria(goal["text"], goal["provider"], goal["model"])
-            goal = self.goals.update(goal["id"], options={**goal["options"], "criteria": drafted["criteria"]}) or goal
+            goal = self.goals.update(goal["id"], options={"criteria": drafted["criteria"]}) or goal
         reply = await self._call(goal, PLAN_PROMPT, {**self._brief(goal), "files": await asyncio.to_thread(self._files, goal)})
         reply = reply or {}
         goal = self._left(goal, reply)
@@ -553,13 +568,13 @@ class GoalDriver:
         access = options.get("access", [])
         tools = [*WORK_TOOLS, *(WEB if "web" in access else ()), *(("run_command",) if "commands" in access else ())]
         lines = [STEP_GUIDANCE if not check else CHECK_GUIDANCE + (CODING_VERDICT if coding else CHAT_VERDICT),
-                 "", "Goal:", goal["text"][:8_000]]
+                 "", "Goal:", goal["text"]]
         if check and not coding and "web" in access:
             lines[0] += CHECK_WEB
         if options.get("left"):
             lines += ["", "Left for the owner, not for you:", *(f"- {item}" for item in options["left"])]
         if goal["answers"]:
-            lines += ["", "The owner's answers:", *(f"- {item['question'][:300]} -> {item['answer'][:600]}"
+            lines += ["", "The owner's answers:", *(f"- {item['question'][:300]} -> {item['answer'][:MAX_ANSWER_CHARS]}"
                                                     for item in goal["answers"][-6:])]
         others = [item for item in self.goals.steps(goal["id"]) if item["id"] != step["id"] and item["kind"] == "work"]
         if done := [item for item in others if item["status"] not in ("pending", "running")]:
@@ -608,7 +623,7 @@ class GoalDriver:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open."""
         def used(ident, names):
             return any(step["name"] in names and step["status"] == "succeeded" for step in self.runtime.ledger.steps(ident))
-        wrote = any(used(step["run_id"], ("write_file", "replace_text", "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
+        wrote = any(used(step["run_id"], (*EDIT_TOOLS, "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
         return not wrote or used(run_id, ("read_file", "search_code", "list_files"))
 
     def _unsure(self, run_id: str) -> str | None:
@@ -662,8 +677,7 @@ class GoalDriver:
         learned = _line(reply.get("learned"), 400)
         if status == "incomplete" and run["error"]:  # The last check has to see what this run left open.
             learned = f"{learned} Still open when the step ended: {_line(run['error'], 400)}".strip()
-        self.goals.set_step(step["id"], status="done" if done else "unfinished", learned=learned or None)
-        self.goals.plan(goal["id"], following)
+        self.goals.plan(goal["id"], following, ended=(step["id"], "done" if done else "unfinished", learned or None))
         stalls = 0 if done else goal["stalls"] + 1
         checked = not work and not goal["task_id"] and status == "completed"
         goal = self.goals.update(goal["id"], only=("active",), stalls=stalls, failures=0,
@@ -696,7 +710,7 @@ class GoalDriver:
             if noticed and suggest and self.store.add_suggestion(
                     "improvement", f"Noticed: {noticed}\nSuggest: {suggest}", run_id=run_id):
                 count += 1
-        return {**options, "followups": count}
+        return {"followups": count}
 
     async def _done(self, goal, step, report: str) -> None:
         left = goal["options"].get("left", [])
@@ -708,7 +722,7 @@ class GoalDriver:
         reports = [{"step": item["text"][:300], "report": _sanitize_text(self._report(item["run_id"]))[-1_500:]}
                    for item in self.goals.steps(goal["id"]) if item["kind"] == "work" and item["status"] == "done"][-8:]
         try:
-            reply = await self._call(goal, REPORT_PROMPT, {"goal": goal["text"][:8_000], "work": reports, "left": left,
+            reply = await self._call(goal, REPORT_PROMPT, {"goal": goal["text"], "work": reports, "left": left,
                                                            "last_check": _sanitize_text(report)[-3_000:]}) or {}
         except Exception as exc:  # The goal is met either way; the check's own words will do.
             log.warning("Could not write a goal's report (%s)", type(exc).__name__)
@@ -743,7 +757,7 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
         return {"goal": goals.describe(goal)}
 
     def access(value) -> list[str]:
-        if not isinstance(value, list) or any(name not in ACCESS for name in value):
+        if not isinstance(value, list) or any(name not in tuple(ACCESS) for name in value):
             raise HTTPException(422, "access may contain web and commands")
         if "commands" in value and not getattr(runtime.toolbox, "allow_terminal", False):
             raise HTTPException(422, "Terminal commands are off on this server (HORIZON_ALLOW_TERMINAL)")
@@ -821,7 +835,7 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
         if action == "answer":
             data = await body(request)
             text, allow = data.get("text", ""), access(data.get("access", []))
-            if data.keys() - {"text", "access"} or not isinstance(text, str) or len(text) > 4_000:
+            if data.keys() - {"text", "access"} or not isinstance(text, str) or len(text) > MAX_ANSWER_CHARS:
                 raise HTTPException(422, "Answer with text, access or both")
             if not text.strip() and not allow:
                 raise HTTPException(422, "Give an answer or allow access")
@@ -832,6 +846,8 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
             changed = goals.update(goal["id"], only=("active",), status="paused", note=None)
         else:
             changed = goals.update(goal["id"], status="stopped", waiting_for=None, question=None, note=None)
+            if changed and runtime.leads is not None:
+                runtime.leads.goal_stopped(goal["conversation_id"])
             for step in goals.steps(goal["id"]) if changed else []:
                 if step["status"] == "running":
                     goals.set_step(step["id"], status="stopped")

@@ -238,6 +238,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leads = lead_work.Leads(store, runtime)
         supervisor = lead_work.Supervisor(leads, read_usage=getattr(codex, "usage", None))
         runtime.leads = leads
+        if goal_driver:
+            leads.goal_answered = goal_driver.wake
     room = keeper = None
     if getattr(runtime, "ledger", None) and teamchat.enabled():
         room = teamtalk.TeamTalk(store, runtime)
@@ -636,9 +638,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             _refuse_limits(body, "A thread", "agent")
             try:
                 return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True,
-                                            without=_turned_off(body))}
+                                            without=_turned_off(body), expected_run_id=expected_run_id)}
             except RunBusyError:
                 raise HTTPException(409, "A run is already active for this conversation") from None
+            except ProviderError as exc:
+                raise HTTPException(503, str(exc)) from None
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from None
         lead = leads.lead(conversation_id) if leads else None
@@ -661,6 +665,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     if request_id else {}))
             except RunBusyError:
                 raise HTTPException(409, "A run is already active for this conversation") from None
+            except ProviderError as exc:
+                raise HTTPException(503, str(exc)) from None
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from None
             store.set_conversation_title_if_default(conversation_id, content.strip().splitlines()[0][:80])
