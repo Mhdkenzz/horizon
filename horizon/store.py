@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import uuid
+import weakref
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -175,6 +176,12 @@ class Store:
         conn = self._connect()
         try:
             self._use_write_ahead_log(conn)
+            if self._write_ahead and self._keeper is None:
+                # When the last connection closes, SQLite empties the log and waits for the disk. Every operation here
+                # opens its own connection, so one idle connection stays open to keep that from happening each time.
+                self._keeper = sqlite3.connect(self.path, uri=self._uri, isolation_level=None, check_same_thread=False)
+                self._keeper.execute("SELECT 1 FROM sqlite_master").fetchall()  # Opens the log; leaves nothing open to read.
+                weakref.finalize(self, self._keeper.close)  # Also when the process ends, which empties the log.
             conn.executescript(f"""
                 CREATE TABLE IF NOT EXISTS conversations (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL,

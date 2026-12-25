@@ -343,7 +343,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
     async def artifact(run_id: str, step_id: str):
         result = ledger.artifact(valid_id(run_id), valid_id(step_id))
         if result is None:
-            raise HTTPException(404, "Artifact not found")
+            raise HTTPException(404, "No separate output is stored for this step. A short result is in the "
+                                     "run's own details: horizon run show RUN")
         return {"artifact": result}
 
     @app.post("/api/runs/{run_id}/resume")
