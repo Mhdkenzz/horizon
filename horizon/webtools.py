@@ -26,6 +26,8 @@ from .common import switched_on
 MAX_RESULTS = 8
 DEFAULT_FETCH_CHARS = 8_000
 MAX_FETCH_CHARS = 20_000
+MAX_LINKS = 60
+MAX_LINK_CHARS = 7_000  # All links of one answer, so that they reach the model whole.
 MAX_DOWNLOAD_BYTES = 2_000_000
 MAX_REDIRECTS = 5
 TIMEOUT = httpx.Timeout(12.0, connect=6.0)
@@ -431,6 +433,69 @@ def html_to_text(markup: str) -> tuple[str, str]:
     return _squash(parser.title), "\n".join(out).strip()
 
 
+class _LinkParser(HTMLParser):
+    """The links of a page: those in its content first, then those in menus, headers and footers."""
+
+    ASIDE = {"nav", "footer", "header", "aside"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.base = ""
+        self.content: list[tuple[str, str]] = []
+        self.menus: list[tuple[str, str]] = []
+        self._aside = 0
+        self._href: str | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.ASIDE:
+            self._aside += 1
+        elif tag == "base" and not self.base:
+            self.base = dict(attrs).get("href") or ""
+        elif tag == "a":
+            self._finish()
+            self._href, self._text = dict(attrs).get("href"), []
+
+    def handle_endtag(self, tag):
+        if tag in self.ASIDE:
+            self._aside = max(0, self._aside - 1)
+        elif tag == "a":
+            self._finish()
+
+    def handle_data(self, data):
+        if self._href:
+            self._text.append(data)
+
+    def _finish(self):
+        if self._href:
+            (self.menus if self._aside else self.content).append((self._href, _squash("".join(self._text))))
+        self._href = None
+
+    def close(self):
+        super().close()
+        self._finish()
+
+
+def page_links(markup: str, url: str) -> list[dict[str, str]]:
+    """The addresses a page links to that web_fetch would accept, each once."""
+    parser = _LinkParser()
+    parser.feed(markup)
+    parser.close()
+    links, seen, size = [], {url.partition("#")[0]}, 0
+    for href, text in parser.content + parser.menus:
+        try:
+            target = _tools._normalize_public_url(urljoin(urljoin(url, parser.base), href.strip()))
+        except (ValueError, UnicodeError):
+            continue
+        length = len(target) + len(text[:100]) + 24
+        if target in seen or len(links) == MAX_LINKS or size + length > MAX_LINK_CHARS:
+            continue
+        seen.add(target)
+        size += length
+        links.append({"text": text[:100], "url": target})
+    return links
+
+
 async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str, Any]:
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 256:
         raise ValueError("query must contain 1 to 256 characters")
@@ -485,14 +550,14 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
                      "; the search provider may be rate-limiting this network") + ". Try different words or ask the user for a URL."}
 
 
-async def web_fetch(url: Any, max_chars: Any = None, start: Any = None) -> dict[str, Any]:
+async def web_fetch(url: Any, max_chars: Any = None, start: Any = None, *, links: Any = None) -> dict[str, Any]:
     try:
-        return await _web_fetch(url, max_chars, start)
+        return await _web_fetch(url, max_chars, start, links is True)
     except TimeoutError:
         return {"error": f"Fetch exceeded the {TOTAL_DEADLINE:g}s total time limit", "url": str(url)[:300]}
 
 
-async def _web_fetch(url: Any, max_chars: Any, start: Any) -> dict[str, Any]:
+async def _web_fetch(url: Any, max_chars: Any, start: Any, links: bool) -> dict[str, Any]:
     url = _tools._normalize_public_url(url)
     if max_chars is None:
         max_chars = DEFAULT_FETCH_CHARS
@@ -522,12 +587,17 @@ async def _web_fetch(url: Any, max_chars: Any, start: Any) -> dict[str, Any]:
     text = body.decode(encoding, "replace")
     title = ""
     if is_html or (not ctype and "<html" in text[:2048].casefold()):
+        if links:
+            return {"url": final_url, "links": await asyncio.to_thread(page_links, text, final_url),
+                    "untrusted_web_content": True, "notice": NOTICE}
         title, text = html_to_text(text)
     elif ctype.endswith("json") or ctype == "application/json":
         try:
             text = json.dumps(json.loads(text), ensure_ascii=False, indent=1)
         except ValueError:
             pass
+    if links:
+        return {"error": "Only an HTML page has links; fetch this one without links", "url": final_url}
     total = len(text)
     chunk = text[start:start + max_chars]
     result: dict[str, Any] = {"url": final_url, "title": title[:300], "text": chunk,

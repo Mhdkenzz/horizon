@@ -890,9 +890,11 @@ class CodingTools(Toolbox):
             expected = (None, None)
         return self._write_file(path, content, expected=expected, create_mode=0o644)
 
-    async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None):
+    async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None, prepared=None,
+                         finished=None):
         """Run an approved check in the sandbox. ``overlay`` (file, workspace path) shows that file in place of the
-        workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times."""
+        workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times.
+        ``prepared`` and ``finished`` get the scratch copy before the command starts and after it has ended."""
         bubblewrap = trusted_executable("bwrap")
         if not bubblewrap:
             return {"error": "Bubblewrap is required for repository verification"}
@@ -900,6 +902,8 @@ class CodingTools(Toolbox):
                 tempfile.TemporaryFile() as status_file:
             if self.sandbox.get("workspace") == "scratch":
                 await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes())
+                if prepared:
+                    await asyncio.to_thread(prepared, scratch)
                 workspace_mount = ["--bind", scratch, "/workspace"]
                 workspace_masks = []
                 command_cwd = scratch
@@ -954,6 +958,8 @@ class CodingTools(Toolbox):
                                                         "PYTHONDONTWRITEBYTECODE": "1"},
                                              timeout=timeout, pass_fds=(fd, *self.extra_fds),
                                              limits=limits, cwd=command_cwd)
+            if finished:
+                await asyncio.to_thread(finished, scratch)
             status_file.seek(0)
             try:
                 reports = [json.loads(line) for line in status_file.read(8192).splitlines()]

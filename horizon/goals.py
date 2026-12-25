@@ -80,13 +80,14 @@ CHAT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 900}
 STEP_PREFIX = "[Goal step] "
 CHECK_PREFIX = "[Goal check] "
 WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "move_file", "delete_file", "restore_file",
-              "apply_patch", "run_verification",
+              "apply_patch", "run_code", "view_page", "run_verification",
               "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact", *ROOM_TOOLS)
 WEB = ("web_search", "web_fetch", "browser_search", "browser_open")
 
 # Without this, models ask for permission, or for web access, to do things that no tool can do.
 ABILITIES = (
-    "What the assistant can do: read and write files in the workspace; with \"web\" also read public web pages; with "
+    "What the assistant can do: read and write files in the workspace, run Python or shell code on a copy of them without "
+    "internet, and open web pages it built there; with \"web\" also read public web pages; with "
     "\"commands\" also run terminal commands. It has no tool to send email or messages, post, buy, book or sign in "
     "anywhere, and web access does not change that.\n"
     "left: the parts of the goal that it has no tool for, each as an instruction to the owner such as 'Email plan.md to "
@@ -681,7 +682,7 @@ class GoalDriver:
         done = set().union(*(used(step["run_id"]) for step in self.goals.steps(goal["id"])
                              if step["run_id"] and step["run_id"] != run_id))
         looked = used(run_id)
-        if not done & {*EDIT_TOOLS, "run_command"} or looked & {"read_file", "search_code"}:
+        if not done & {*EDIT_TOOLS, "run_command", "run_code"} or looked & {"read_file", "search_code", "view_page"}:
             return True
         return "list_files" in looked and (bool(done & {"run_command", "move_file", "delete_file"}) or self._removed(goal))
 

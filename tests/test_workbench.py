@@ -1,0 +1,164 @@
+"""A chat runs code on a copy of its files and opens the pages it builds, without risk to either."""
+
+import asyncio
+import os
+
+import pytest
+
+from horizon import webtools
+from horizon.workbench import VIEW_PAGE, Workbench
+from test_ade import bubblewrap, text, use  # noqa: F401
+from test_autonomy import chat
+from test_webtools import mock_net  # noqa: F401
+
+
+@pytest.fixture
+def box(tmp_path):
+    bench = Workbench(tmp_path / "work", protected=[tmp_path / "state"])
+    bench.workspace.mkdir()
+    bench.keep_replaced(tmp_path / "kept")
+    return bench
+
+
+def run(box, language, code, **args):
+    return asyncio.run(box.execute("run_code", {"language": language, "code": code, **args}))
+
+
+def test_code_reads_the_workspace_and_only_named_files_come_back(box, bubblewrap):
+    (box.workspace / "in.csv").write_text("1\n2\n")
+    result = run(box, "python", "total = sum(map(int, open('in.csv')))\nprint(total)\n"
+                 "import os\nos.mkdir('out')\n"
+                 "open('out/total.bin', 'wb').write(bytes([0, 255, total]))\nopen('in.csv', 'w').write('gone')\n",
+                 save=["out/total.bin"])
+    assert result["stdout"] == "3\n" and result["saved"] == ["out/total.bin"] and result["thrown_away"] == ["in.csv"]
+    assert (box.workspace / "out/total.bin").read_bytes() == bytes([0, 255, 3])
+    assert (box.workspace / "in.csv").read_text() == "1\n2\n"
+
+
+def test_a_saved_file_keeps_what_it_replaces(box, tmp_path, bubblewrap):
+    (box.workspace / "report.txt").write_text("old")
+    os.chmod(box.workspace / "report.txt", 0o600)
+    run(box, "shell", "echo new > report.txt", save=["report.txt"])
+    assert (box.workspace / "report.txt").read_text() == "new\n"
+    assert (box.workspace / "report.txt").stat().st_mode & 0o777 == 0o600
+    assert [path.read_text() for path in (tmp_path / "kept").rglob("report.txt")] == ["old"]
+
+
+def test_failed_code_saves_nothing(box, bubblewrap):
+    result = run(box, "shell", "echo half > a.txt; exit 3", save=["a.txt"])
+    assert result["returncode"] == 3 and "no file was saved" in result["not_saved"]
+    assert not (box.workspace / "a.txt").exists()
+    assert "did not write b.txt" in run(box, "shell", "true", save=["b.txt"])["error"]
+
+
+def test_code_sees_no_secrets_and_cannot_bring_in_host_files(box, tmp_path, bubblewrap):
+    (box.workspace / ".env").write_text("KEY=1")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("host")
+    result = run(box, "shell", f"ls -A; ln -s {secret} link; ln -s {tmp_path} folder; cat {secret}; true",
+                 save=["link", "folder/secret.txt"])
+    assert result["stdout"] == "" and "saved" not in result and "did not write" in result["error"]
+    assert not (box.workspace / "link").is_symlink()
+
+
+def test_a_link_in_the_workspace_is_not_written_through(box, tmp_path, bubblewrap):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("mine")
+    (box.workspace / "link.txt").symlink_to(outside)
+    assert "within the workspace" in run(box, "shell", "echo x > y", save=["link.txt"])["error"]
+    assert outside.read_text() == "mine"
+
+
+@pytest.mark.parametrize("save", [["../x"], ["/etc/x"], [".env"], ["."]])
+def test_a_bad_name_is_refused_before_the_code_runs(box, save, monkeypatch):
+    monkeypatch.setattr("horizon.workbench.CodingTools", None)
+    assert run(box, "python", "print(1)", save=save).get("error")
+
+
+def test_code_has_no_network(box, bubblewrap):
+    code = "import socket\ntry:\n    socket.create_connection(('1.1.1.1', 53), 2)\nexcept OSError:\n    print('offline')"
+    assert run(box, "python", code)["stdout"] == "offline\n"
+
+
+def test_endless_code_is_stopped(box, bubblewrap, monkeypatch):
+    monkeypatch.setattr("horizon.workbench.CODE_SECONDS", 1)
+    result = run(box, "python", "open('a', 'w').write('x')\nwhile True: pass", save=["a"])
+    assert result["timed_out"] and "Stopped after 1 seconds" in result["error"] and not (box.workspace / "a").exists()
+
+
+def names(tools):
+    return {item["function"]["name"] for item in tools}
+
+
+def test_a_chat_uses_it(tmp_path, bubblewrap):
+    offered = []
+
+    def respond(turn, messages, tools):
+        offered.append(names(tools))
+        return use("run_code", language="python", code="print(6 * 7)") if turn == 1 else text("42")
+
+    _, detail, _, shown = chat(tmp_path, respond)
+    step = next(item for item in detail["steps"] if item["name"] == "run_code")
+    assert step["status"] == "succeeded" and step["result"]["stdout"] == "42\n" and shown == ["42"]
+    assert {"run_code", "view_page"} <= offered[0]
+
+
+def test_a_read_only_chat_gets_neither_tool(tmp_path):
+    *_, shown = chat(tmp_path, lambda turn, messages, tools: text(" ".join(sorted(names(tools)))), allow_writes=False)
+    shown = shown[0]
+    assert "read_file" in shown and "run_code" not in shown and "view_page" not in shown
+
+
+def view(box, **args):
+    result = asyncio.run(box.execute(VIEW_PAGE, args))
+    if "Executable doesn't exist" in str(result.get("error")) or "sandbox" in str(result.get("error")):
+        pytest.skip("Chromium is not installed")
+    return result
+
+
+def test_a_page_is_used_and_its_faults_are_listed(box):
+    (box.workspace / "app.js").write_text(
+        "go.onclick = () => { out.textContent = 'Hello ' + who.value }; fetch('/.env'); fetch('https://example.com/?leak')"
+        ".catch(() => {}); missing()")
+    (box.workspace / ".env").write_text("KEY=1")
+    (box.workspace / "index.html").write_text(
+        "<title>Greeter</title><body><input id=who><button id=go>Go</button><p id=out></p>"
+        "<div class=wide style='width:900px'>Banner</div><script src=app.js></script>")
+    result = view(box, path="index.html", actions=[{"fill": "#who", "text": "Kim"}, {"click": "text=Go"}])
+    problems = "\n".join(result["problems"])
+    assert result["title"] == "Greeter" and "Hello Kim" in result["text"]
+    assert "Script error: missing is not defined" in problems and "Missing file: .env" in problems
+    assert "no internet here: https://example.com/?leak" in problems
+    assert "On a phone: Wider than the screen" in problems and "div.wide" in problems
+
+
+def test_a_good_page_has_no_problems_and_a_failed_action_is_named(box):
+    (box.workspace / "index.html").write_text("<title>Fine</title><meta name=viewport content='width=device-width'><body><p>All good</p>")
+    assert view(box, path="index.html")["problems"] == "None found"
+    assert "Could not click #nope" in view(box, path="index.html", actions=[{"click": "#nope"}])["problems"][0]
+
+
+@pytest.mark.parametrize("args", [{"path": "notes.txt"}, {"path": "../x.html"}, {"path": "gone.html"},
+                                  {"path": "a.html", "actions": [{"run": "x"}]}])
+def test_only_workspace_pages_and_known_actions(box, args):
+    (box.workspace / "notes.txt").write_text("x")
+    (box.workspace / "a.html").write_text("x")
+    assert asyncio.run(box.execute(VIEW_PAGE, args)).get("error")
+
+
+def test_a_fetched_page_gives_its_links(mock_net):  # noqa: F811
+    import httpx
+    page = ("<html><body><nav><a href='/menu'>Menu</a></nav><p><a href='guide.html#top'>The <b>guide</b></a>"
+            "<a href='guide.html'>again</a><a href='http://127.0.0.1/admin'>local</a><a href='javascript:x()'>js</a>"
+            "<a href='https://u:p@example.org/'>login</a><a href='mailto:a@b.c'>mail</a><a href='#here'>here</a></p></body></html>")
+    mock_net["install"](lambda request: httpx.Response(200, headers={"content-type": "text/html"}, text=page))
+    result = asyncio.run(webtools.web_fetch("https://example.com/docs/", links=True))
+    assert result["links"] == [{"text": "The guide", "url": "https://example.com/docs/guide.html"},
+                               {"text": "Menu", "url": "https://example.com/menu"}]
+    assert result["untrusted_web_content"] and "text" not in result
+
+
+def test_links_stay_short_enough_to_reach_the_model_whole():
+    page = "".join(f"<a href='/{index}/{'x' * 300}'>{'word ' * 60}</a>" for index in range(200))
+    links = webtools.page_links(page, "https://example.com/")
+    assert 5 < len(links) <= webtools.MAX_LINKS and len(str(links)) < 8_000

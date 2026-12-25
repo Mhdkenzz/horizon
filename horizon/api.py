@@ -39,6 +39,7 @@ from .skilltests import SkillTester
 from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, read_owner_document_to_change, write_owner_document
 from .store import MemoryPromotionUnavailable, Store, skill_test_passed
 from .tools import Toolbox
+from .workbench import Workbench
 
 MAX_JSON_BYTES = 1_000_000
 MAX_TEXT_CHARS = 100_000
@@ -214,7 +215,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     if any(resolved_workdir == item or resolved_workdir.is_relative_to(item) or item.is_relative_to(resolved_workdir)
            for item in guarded):
         raise ValueError("The workspace must not contain or sit inside Horizon's database or worktrees")
-    toolbox = Toolbox(workdir, allow_terminal=terminal, protected=guarded)
+    toolbox = Workbench(workdir, allow_terminal=terminal, protected=guarded)
     toolbox.keep_replaced(database.resolve().parent / "replaced-files")
     if registry is None:
         try:
