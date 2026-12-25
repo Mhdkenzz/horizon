@@ -1,5 +1,6 @@
 import threading
 import sqlite3
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -133,6 +134,23 @@ def test_state_directory_and_database_are_private(tmp_path):
         candidate = type(path)(str(path) + suffix)
         if candidate.exists():
             assert stat.S_IMODE(os.stat(candidate).st_mode) & 0o077 == 0
+
+
+def test_a_long_read_does_not_hold_up_writing(tmp_path):
+    path = tmp_path / "h.sqlite3"
+    with sqlite3.connect(path) as old:  # A database from before the write-ahead log is moved to it.
+        old.execute("CREATE TABLE anything (id)")
+    old.close()
+    store = Store(path)
+    item = store.create_conversation("Before")
+    with store._connection() as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT title FROM conversations").fetchone()[0] == "Before"
+        began = time.monotonic()
+        store.create_conversation("Meanwhile")
+        assert time.monotonic() - began < 5
+        assert reader.execute("SELECT count(*) FROM conversations").fetchone()[0] == 1
+    assert item and len(store.list_conversations()) == 2
 
 
 def test_retired_skill_search_index_survives_startup_and_explicit_migration_drops_it(tmp_path):
