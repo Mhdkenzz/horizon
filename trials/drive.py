@@ -242,6 +242,11 @@ def again(u):
     u.p.click("#composer-input"); u.p.keyboard.press("Enter"); u.wait(); u.note("second chat", u.last())
 
 
+def clash(u):
+    for text in ("Rename menu.txt to expenses.csv", "rename shopping.txt to trip.txt pls"):
+        u.new(); u.say(text, shot="taken"); u.note("files", {k: v[:30] for k, v in u.files().items()})
+
+
 def agents(u):
     u.p.click('[data-view="agents"]'); u.p.wait_for_timeout(1200); u.shot("empty")
     u.p.click(".agent-create summary"); u.p.fill('[name="name"]', "My Editor"); u.p.fill('.agent-form [name="instructions"]', "You are a strict editor. You shorten text.")
@@ -272,7 +277,7 @@ def wrong(u):
     u.say("x " * 30000 + "\nHow many x are above, roughly?", shot="long")
 
 
-SCENARIOS = {f.__name__: f for f in (basics, interrupt, files, goal, lead, team, memory, memory2, tidy, again, agents, phone, wrong)}
+SCENARIOS = {f.__name__: f for f in (basics, interrupt, files, goal, lead, team, memory, memory2, tidy, again, clash, agents, phone, wrong)}
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get("CHROME") or None)
     for name in sys.argv[2:]:
