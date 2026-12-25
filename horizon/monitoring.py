@@ -206,7 +206,7 @@ class AgentMonitor:
                 with self.store._connection() as conn:
                     cached = {entry["item_id"]: entry["summary"] for entry in conn.execute(
                         "SELECT item_id,summary FROM agent_monitor_cache WHERE source='gmail'")}
-                partial_failures, stopped = 0, None
+                partial_failures, unreadable, stopped = 0, 0, None
                 for message in messages:
                     ident = str(message.get("id", ""))
                     if not ident or ident in seen_ids:
@@ -229,14 +229,18 @@ class AgentMonitor:
                         if code == 404:
                             partial_failures += 1
                             continue
+                        if not isinstance(exc, httpx.HTTPError):  # This one alone. It is tried again with the next scan.
+                            unreadable += 1
+                            continue
                         if not result:
                             raise
                         # What was read so far is kept, so the next scan starts after it.
                         stopped = f"gmail scan stopped early ({f'HTTP {code}' if code else type(exc).__name__})"
                         break
                     result.append((ident, summary))
-                error = (f"gmail scan partially failed (HTTP 404 for {partial_failures} vanished message(s))"
-                         if partial_failures else None)
+                failures = [*([f"HTTP 404 for {partial_failures} vanished message(s)"] if partial_failures else []),
+                            *([f"{unreadable} message(s) could not be read"] if unreadable else [])]
+                error = f"gmail scan partially failed ({', '.join(failures)})" if failures else None
                 return result, stopped or error
             response = await client.get(
                 "https://api.github.com/notifications",

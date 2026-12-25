@@ -9,10 +9,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from horizon import testcheck, tools as file_tools
+from horizon import memory as memories, testcheck, tools as file_tools
 from horizon.coding import CodingTools, _readonly_workspace_masks
 from horizon.completion_review import _aliased
+from horizon.codex import _failed
 from horizon.evaluation import compare, comparison_markdown
+from horizon.goals import says_open
 from horizon.learning import _both_ends
 from horizon.ledger import Ledger
 from horizon.memory import _grounding, same_words, store_auto_memories
@@ -25,10 +27,11 @@ from horizon.store import Store
 from horizon.textcalls import MAX_TEXT_CALLS, OVER_LIMIT, parse_text_tool_calls
 from horizon.tools import Toolbox
 
-from test_ade import ScriptedProvider, text
-from test_goals import driven
+from test_ade import ScriptedProvider, text, use
+from test_goals import Worker, begin, driven, serve as serve_goals, until
+from test_goals import _quick  # noqa: F401  (fixture)
 from test_harness_audit import patched, scores, watching
-from test_leads import Team, ended, open_lead, serve, starter, tell
+from test_leads import Team, ended, offline, ran, open_lead, serve, starter, tell
 
 READS = {"read_file": {"type": "object", "properties": {"path": {"type": "string"}}}}
 
@@ -472,7 +475,8 @@ def test_a_limit_that_a_thread_cannot_keep_is_refused(tmp_path):
         tell(client, lead)
         thread = ended(client, lead, "done")
         for conversation in (lead, thread["conversation_id"]):
-            for limit in ({"tools_allow": ["read_file"]}, {"skills_deny": ["x"]}):
+            for limit in ({"tools_allow": ["read_file"]}, {"skills_deny": ["x"]},
+                          *([{"agent": "reader"}] if conversation != lead else [])):
                 answer = client.post(f"/api/conversations/{conversation}/runs", json={"content": "Look", **limit})
                 assert answer.status_code == 422 and next(iter(limit)) in answer.json()["detail"]
 
@@ -494,6 +498,212 @@ def test_work_sent_again_keeps_what_was_turned_off(tmp_path):
 
 def test_watch_connects_again_when_an_event_is_cut_off(monkeypatch, capsys):
     whole = 'id: 4\ndata: {"id": 4, "kind": "x", "data": {}}\n\n'
-    client, asked = watching(monkeypatch, [whole + 'data: {"id": 5, "ki', whole.replace("4", "5")], ["completed"])
-    assert client.watch("r")["status"] == "completed" and asked == ["0", "4"]
+    client, asked = watching(monkeypatch, [whole + 'data: {"id": 5, "ki', whole.replace("4", "5")], ["completed"] * 2)
+    assert client.watch("r")["status"] == "completed" and asked == ["0", "4", "5"]
     assert capsys.readouterr().out.count('"kind"') == 2
+
+
+# What the last two parts of the review found
+
+@pytest.mark.parametrize("verdict", ("**NOT MET**: a.txt lacks the prices", "I am not sure about this."))
+def test_a_goal_is_not_done_without_a_clear_verdict(tmp_path, verdict):
+    provider = Worker({"steps": ["Write a.txt"], "left": ["Email a.txt to Sam."]},
+                      lambda message, turn, _: use("write_file", path="a.txt", content="x") if turn == 0 else text("Wrote it."),
+                      [{"step_done": True, "next": []}, *({"step_done": False, "next": []} for _ in range(6))], check=verdict)
+    with serve_goals(tmp_path, provider) as client:
+        assert until(client, begin(client, "Write a.txt and email it to Sam"), "waiting")["question"]
+    assert says_open("__NOT MET__ - the prices") == "the prices" and says_open("All good") is None
+
+
+@pytest.mark.parametrize("status", ("completed", "cancelled"))
+def test_a_goal_asks_before_it_repeats_an_unclear_command(tmp_path, status):
+    goals, driver, goal = driven(tmp_path, {"step_done": False, "next": ["Pay again"]})
+    ledger, step = driver.runtime.ledger, goals.steps(goal["id"])[0]
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Pay", {"goal_id": goal["id"]})["id"]
+    arguments = driver.runtime._logged_arguments("run_command", {"argv": ["pay", "--now"]})
+    ledger.finish_step(ledger.begin_step(run, "tool", "run_command", None, arguments, mutates=True), "unknown", {"timed_out": True})
+    ledger.finish(run, status)
+    goals.set_step(step["id"], status="running", run_id=run)
+
+    async def review(*_):
+        return {"step_done": False, "next": ["Pay again"]}
+    driver._call = review
+    asyncio.run(driver.advance())
+    now = goals.get(goal["id"])
+    assert now["status"] == "waiting" and "`pay --now`" in now["question"]
+
+
+def test_a_new_amount_replaces_the_old_one(tmp_path):
+    store = Store(tmp_path / "a.sqlite")
+    item = {"kind": "fact", "scope": "user", "topic": None}
+    for amount in ("1,050", "900"):
+        said = f"My rent is {amount} euros."
+        assert store_auto_memories(store, [{**item, "kind": "preference", "text": f"Rent is {amount} euros"}], user_text=said)
+    assert [found["content"] for found in store.list_memories() if not found["superseded_by"]] == ["Rent is 900 euros"]
+
+
+def test_signs_and_labels_belong_to_their_numbers():
+    def supported(claim, said):
+        return _grounding(claim, None, said, (), kind="preference")[0]
+    assert not supported("Wants an offset of 2 hours", "I want an offset of minus two hours.")
+    assert supported("Wants an offset of -2 hours", "I want an offset of minus two hours.")
+    both = "My limits are Python: 80 characters, JavaScript: 20 characters."
+    assert not supported("Limits Python to 20 characters", both) and supported("Limits JavaScript to 20 characters", both)
+    assert not supported("Limits Python to 20 characters", "My limits are Python 80 characters JavaScript 20 characters.")
+    assert supported("Office hours are from 9 to 5", "My office hours are from 9 to 5.")
+
+
+def test_memories_are_saved_one_chat_at_a_time(monkeypatch):
+    inside, most = [], []
+
+    def slow():
+        inside.append(1)
+        most.append(len(inside))
+        time.sleep(0.03)
+        inside.pop()
+    monkeypatch.setattr(memories, "_store_auto_memories", slow)
+    workers = [threading.Thread(target=store_auto_memories) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert most == [1, 1, 1]
+
+
+@pytest.mark.parametrize("status, window", ((422, None), (400, "8192")))
+def test_a_known_window_does_not_mean_a_known_answer_length(status, window):
+    asked = []
+
+    def answer(request):
+        asked.append(json.loads(request.content)["max_tokens"])
+        return httpx.Response(status) if asked[-1] > 1_024 else httpx.Response(200, json={
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+    env = {"OPENAI_BASE_URL": "http://127.0.0.1:1/v1", "OPENAI_MODEL": "m", **({"OPENAI_CONTEXT_TOKENS": window} if window else {})}
+    provider = Provider("openai", env=env, transport=httpx.MockTransport(answer))
+    assert asyncio.run(provider.complete([{"role": "user", "content": "x"}]))["content"] == "ok"
+    assert len(asked) == 2 and asked[1] == 1_024
+
+
+def test_a_failure_stays_a_failure_however_short_it_is_cut():
+    for budget in (300, 200, 160, 130, 110):
+        for ended in ({"error": "No such file " * 40}, {"returncode": 2}, {"outcome_unknown": True}):
+            assert _failed(_clip_tool_content(tool_message(**ended, **{f"f{n}": "x" * 90 for n in range(30)}, step_id="s" * 36), budget))
+    assert not _failed(_clip_tool_content(tool_message(**{f"f{n}": "x" * 90 for n in range(30)}, step_id="s"), 130))
+
+
+def test_an_old_summary_does_not_push_out_a_prompt_that_fits():
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "Do it"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {
+                    "name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "1", "content": "x" * 200},
+                {"role": "user", "notice": True, "content": "n" * 3_300}]
+    saved = {"role": "developer", "content": "", "history_summary": [{"speaker": "user", "text": "Earlier words"}]}
+    for given in (messages, [saved, *messages]):
+        bounded = _bound_protocol_messages(given, 4_000)
+        assert bounded[-1]["content"] == "n" * 3_300 and any(item["content"] == "Do it" for item in bounded)
+
+
+@pytest.mark.parametrize("name, result", (
+    ("web_fetch", {"url": "https://a.example", "text": "0123456789" * 800, "next_start": 8_000}),
+    ("browser_open", {"url": "https://a.example", "text": "0123456789" * 800}),
+    ("read_file", {"path": "a.txt", "start_line": 1, "content": "0123456789" * 700 + "\nlast"})))
+def test_text_that_was_cut_can_be_read_on(tmp_path, name, result):
+    runtime, conversation, run = chat(tmp_path)
+
+    class Tools(Toolbox):
+        async def execute(self, *_):
+            return dict(result)
+    tools = Tools(tmp_path)
+    arguments = {"path": "a.txt"} if name == "read_file" else {"url": "https://a.example"}
+    whole = result.get("text") or result["content"]
+
+    async def read():
+        first = await runtime._tool(run, name, arguments, conversation, None, tools)
+        cut = json.loads(_clip_tool_content(tool_message(**first), 3_000))
+        shown = (cut.get("text") or cut["content"]).removesuffix("...[cut to fit]")
+        assert not cut.get("next_start") and f"offset {len(shown)} " in cut["note"]
+        assert ("start 8000" in cut["note"]) is ("next_start" in result)
+        offset = len(shown)
+        while offset is not None:
+            page = await runtime._tool(run, "read_artifact", {"step_id": first["step_id"], "offset": offset}, conversation, None, tools)
+            shown, offset = shown + page["text"], page["next_offset"]
+        return shown
+    assert asyncio.run(read()) == whole
+
+
+def test_calls_that_never_ran_leave_the_run_incomplete(tmp_path):
+    from horizon.profiles import resolve_profile
+    one = '<tool_call>{"name": "list_files", "arguments": {}}</tool_call>\n'
+
+    class Text(ScriptedProvider):
+        profile = resolve_profile("ollama", "qwen3:4b", {})
+    seen = Text(lambda turn, *_: text(one * (MAX_TEXT_CALLS + 1)) if turn == 1 else text("All read."))
+    assert seen.profile.text_tool_calls
+
+    async def go():
+        store = Store(tmp_path / "t.sqlite")
+        runtime = Runtime(store, Toolbox(tmp_path), seen, auto_memory=False)
+        run = runtime.start(store.create_conversation()["id"], "Read", config={"budgets": {"tool_calls": MAX_TEXT_CALLS}})["id"]
+        await asyncio.gather(runtime.tasks[run], return_exceptions=True)
+        await runtime.close()
+        return store.get_run(run)["status"]
+    assert asyncio.run(go()) == "incomplete"
+    said = json.dumps(seen.requests[-1])
+    assert "No more calls are allowed" in said and "again in your next reply" not in said
+
+
+def test_only_places_where_a_call_can_stand_are_calls():
+    answer = json.dumps({"log": [{"name": "read_file", "arguments": "{bad"}], "ok": True})
+    rejected = []
+    assert parse_text_tool_calls(answer, READS, rejected=rejected) == ([], answer) and rejected == []
+    good, bad = '{"name": "read_file", "arguments": {"path": "a"}}', '{"name": "read_file", "arguments": "{bad"}'
+    for reply in (f"[{good}, {bad}]", f"<tool_call>[{good}, {bad}]</tool_call>", f"{good}\n{bad}"):
+        rejected = []
+        calls, _ = parse_text_tool_calls(reply, READS, rejected=rejected)
+        assert len(calls) == 1 and [name for name, _ in rejected] == ["read_file"]
+
+
+def test_not_done_yet_as_a_heading_is_understood():
+    assert _SAID_INCOMPLETE.match("**Not done yet**\n\nThe tests fail") and _SAID_INCOMPLETE.match("Not finished")
+
+
+def test_a_whole_file_stands_only_byte_for_byte(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"one\r\ntwo\r\n")
+    in_effect = Runtime._edit_in_effect
+    assert not in_effect("write_file", {"path": "a.txt", "content": "one\ntwo\n"}, Toolbox(tmp_path))
+    assert in_effect("write_file", {"path": "a.txt", "content": "one\r\ntwo\r\n"}, Toolbox(tmp_path))
+
+
+def test_watch_reads_once_more_for_the_answer(monkeypatch, capsys):
+    first = 'data: {"id": 4, "kind": "x", "data": {}}\n\n'
+    last = 'data: {"id": 5, "kind": "run_completed", "data": {}}\n\n'
+    client, asked = watching(monkeypatch, [first, last], ["completed"] * 2)
+    assert client.watch("r")["status"] == "completed" and asked == ["0", "4"]
+    assert "run_completed" in capsys.readouterr().out
+
+
+def test_one_unreadable_mail_does_not_block_the_next(tmp_path):
+    from horizon.monitoring import AgentMonitor
+    from test_monitoring import FakeClient, FakeResponse, _profile
+    store = Store(tmp_path / "monitor.sqlite")
+    Ledger(store)
+    _profile(store, "reader", ["gmail"])
+    url = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+    mail = FakeResponse({"payload": {"headers": []}})
+    routes = {"https://oauth2.googleapis.com/token": FakeResponse({"access_token": "t"}), f"{url}/1": mail, f"{url}/3": mail,
+              url: FakeResponse({"messages": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}), f"{url}/2": FakeResponse(["bad"])}
+    monitor = AgentMonitor(store, environ={"HORIZON_GMAIL_CLIENT_ID": "i", "HORIZON_GMAIL_CLIENT_SECRET": "s",
+                                           "HORIZON_GMAIL_REFRESH_TOKEN": "r"}, client_factory=lambda **_: FakeClient(routes, []))
+    asyncio.run(monitor.scan_once())
+    with store._connection() as conn:
+        assert {row["item_id"] for row in conn.execute("SELECT item_id FROM agent_monitor_cache")} == {"1", "3"}
+
+
+def test_a_stop_keeps_a_report_that_has_just_come_in(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path)
+    ran(leads, thread, "completed")
+    before = leads.thread(thread["id"])
+    supervisor._end(thread, "done", "The report")
+    with pytest.raises(ValueError):
+        leads.stop(before)
+    assert (leads.thread(thread["id"])["status"], leads.thread(thread["id"])["report"]) == ("done", "The report")
