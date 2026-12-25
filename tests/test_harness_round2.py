@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from horizon.goals import Goals
+from horizon.leads import RAN_OUT
 from horizon.leadtools import CLAUDE as CLAUDE_CODE
 from horizon.providers import ProviderError
 from horizon.workers import _SESSION, without_check
@@ -25,12 +27,19 @@ def test_access_allowed_while_the_model_thinks_is_kept(tmp_path):
     goals, driver, goal = driven(tmp_path, "")
     goals.plan(goal["id"], [])
 
-    async def plan(*_):
-        goals.update(goal["id"], status="paused")
-        goals.answer(goals.get(goal["id"]), allow=("web",))
+    briefs = []
+
+    async def plan(_, __, brief):
+        briefs.append(brief)
+        if len(briefs) == 1:
+            goals.update(goal["id"], status="paused", decided=True)
+            goals.answer(goals.get(goal["id"]), allow=("web",))
         return {"steps": ["Write a.txt"], "left": ["Email it"]}
     driver._call = plan
     asyncio.run(driver.advance())
+    assert not goals.steps(goal["id"])  # That plan did not know what the owner said.
+    asyncio.run(driver.advance())
+    assert [item["text"] for item in goals.steps(goal["id"])] == ["Write a.txt"] and briefs[1]["owner_answers"]
     assert goals.get(goal["id"])["options"] == {"access": ["web"], "left": ["Email it"]}
 
 
@@ -70,7 +79,6 @@ def test_steps_see_a_long_goal_and_a_long_answer_whole(tmp_path):
 def goal_thread(tmp_path, **ask):
     """A thread whose goal waits, with the goal's own run as its latest."""
     leads, supervisor, lead, thread = offline(tmp_path)
-    from horizon.goals import Goals
     goals = leads.runtime.goals = Goals(leads.store)
     goal = goals.create("Do it", "ollama", "test-model", conversation_id=thread["conversation_id"])
     run = ran(leads, thread, "completed", goal_id=goal["id"])
@@ -90,14 +98,14 @@ def test_a_message_to_a_thread_answers_its_goal(tmp_path):
     assert goal["status"] == "active" and goal["answers"] == [{"question": "Which colour?", "answer": "Blue"}] and woken
 
 
-@pytest.mark.parametrize("kind, owner, allowed", (("access", True, False), ("start", False, False), ("start", True, True)))
+@pytest.mark.parametrize("kind, owner, allowed", (("access", True, False), ("start", False, False), ("steps", False, False), ("start", True, True), ("steps", True, True)))
 def test_a_lead_cannot_give_the_permission_only_the_owner_can(tmp_path, kind, owner, allowed):
     it = goal_thread(tmp_path, waiting_for=kind)
     thread = it.leads.thread(it.thread["id"])
     if allowed:
         assert it.leads.send(thread, "Yes", owner=owner)["status"] == "working"
         return
-    with pytest.raises(ValueError, match="permission"):
+    with pytest.raises(ValueError, match="decision"):
         it.leads.send(thread, "Yes", owner=owner)
     assert it.goals.get(it.goal["id"])["status"] == "waiting" and it.leads.thread(thread["id"])["status"] == "needs_you"
 
@@ -237,3 +245,193 @@ def test_a_busy_database_asks_to_try_again(tmp_path, monkeypatch, error, status)
         assert response.status_code == status
         if status == 503:
             assert "Try again" in response.json()["detail"] and response.headers["retry-after"] == "1"
+
+
+# What the stop and restart trial found with a real model
+
+@pytest.mark.parametrize("files, status", ((30, "done"), (200, "failed")))
+def test_a_thread_gets_more_calls_while_its_work_moves(tmp_path, files, status):
+    left = iter(range(files))
+
+    class Writer(Team):
+        async def complete(self, messages, tools=None):
+            self.spent = not tools
+            return await super().complete(messages, tools)
+
+    def work(*_):
+        number = None if provider.spent else next(left, None)
+        return text("All written.") if number is None else use("write_file", path=f"{number}.txt", content="x")
+    provider = Writer(starter(), work)
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, status)
+        assert thread["report"].endswith("All written.") and (RAN_OUT in thread["report"]) is (status == "failed")
+        assert len(list((tmp_path / "chat").glob("[0-9]*.txt"))) == (files if status == "done" else 72)
+
+
+def test_the_review_of_a_step_hears_that_its_calls_ran_out(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    ledger, step, briefs = driver.runtime.ledger, goals.steps(goal["id"])[0], []
+    assert driver._config(goal, step)["fixed_budgets"] == []
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {})["id"]
+    driver.runtime._event(run, "tool_budget_exhausted", {"agent": None, "limit": 72})
+    ledger.finish(run, "completed")
+    goals.set_step(step["id"], status="running", run_id=run)
+
+    async def review(_, __, brief):
+        briefs.append(brief)
+        return {"step_done": False, "next": ["Write the rest"]}
+    driver._call = review
+    asyncio.run(driver.advance())
+    assert "used up its tool calls" in briefs[0]["outcome"]
+
+
+# What Hermes found in the fixes above
+
+def test_one_answer_never_replaces_another(tmp_path):
+    goals, _, goal = driven(tmp_path, "")
+    goals.update(goal["id"], status="waiting", waiting_for="access", question="May I?", decided=True)
+    asked = goals.get(goal["id"])
+    assert goals.answer(asked, "Yes", allow=("web",)) and goals.answer(asked, "Also", allow=("commands",)) is None
+    now = goals.get(goal["id"])
+    assert now["options"]["access"] == ["web"] and [item["answer"] for item in now["answers"]] == ["Yes"]
+
+
+def test_a_review_made_before_the_owners_correction_is_made_again(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    ledger, step, briefs = driver.runtime.ledger, goals.steps(goal["id"])[0], []
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {})["id"]
+    ledger.finish(run, "completed")
+    goals.set_step(step["id"], status="running", run_id=run)
+
+    async def review(_, __, brief):
+        briefs.append(brief)
+        if len(briefs) == 1:
+            goals.update(goal["id"], status="paused", decided=True)
+            goals.answer(goals.get(goal["id"]), "Keep the draft")
+            return {"step_done": True, "next": ["Replace the draft"]}
+        return {"step_done": True, "next": ["Extend the draft"]}
+    driver._call = review
+    asyncio.run(driver.advance())
+    assert [item["status"] for item in goals.steps(goal["id"])] == ["running"]
+    asyncio.run(driver.advance())
+    assert [item["text"] for item in goals.steps(goal["id"])] == ["Write a.txt", "Extend the draft"]
+
+
+def test_a_check_from_before_the_owners_correction_does_not_end_the_goal(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    ledger, briefs = driver.runtime.ledger, []
+    goals.plan(goal["id"], [])
+    step = goals.add_check(goal["id"])
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Check", {"goal_answers": 0})["id"]
+    driver.runtime._event(run, "message", {"role": "assistant", "content": "GOAL MET"})
+    ledger.finish(run, "completed")
+    goals.set_step(step["id"], status="running", run_id=run)
+    goals.answer(goals.get(goal["id"]), "Make it blue")
+
+    async def review(_, __, brief):
+        briefs.append(brief)
+        return {"next": ["Paint it blue"]}
+    driver._call = review
+    asyncio.run(driver.advance())
+    assert goals.get(goal["id"])["status"] == "active" and "does not settle" in briefs[0]["report"]
+    assert goals.steps(goal["id"])[-1]["text"] == "Paint it blue"
+
+
+def test_a_question_is_saved_together_with_the_plan_it_belongs_to(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    ledger, step = driver.runtime.ledger, goals.steps(goal["id"])[0]
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {})["id"]
+    ledger.finish(run, "completed")
+    goals.set_step(step["id"], status="running", run_id=run)
+    seen, transaction = [], goals.store._transaction
+
+    def watched(write):
+        done = transaction(write)
+        seen.append((goals.get(goal["id"])["status"], len(goals.steps(goal["id"]))))
+        return done
+    goals.store._transaction = watched
+
+    async def review(*_):
+        return {"step_done": True, "next": ["Send it"], "ask": "To whom?"}
+    driver._call = review
+    asyncio.run(driver.advance())
+    assert ("active", 2) not in seen and seen[-1] == ("waiting", 2)
+
+
+def test_a_late_answer_starts_no_work_beside_the_goal(tmp_path):
+    it = goal_thread(tmp_path, waiting_for="answer")
+    shown = it.leads.thread(it.thread["id"])
+    it.goals.answer(it.goals.get(it.goal["id"]), "Blue")
+    with pytest.raises(ValueError, match="moved on"):
+        it.leads.send(shown, "Red")
+    assert it.leads.thread(it.thread["id"])["message"] is None
+
+
+def test_an_answer_does_not_reach_another_goal(tmp_path):
+    it = goal_thread(tmp_path, waiting_for="answer")
+    it.goals.update(it.goal["id"], status="stopped", decided=True)
+    it.leads.goal_stopped(it.thread["conversation_id"])
+    other = it.goals.create("Another", "ollama", "test-model", conversation_id=it.thread["conversation_id"])
+    it.goals.update(other["id"], status="waiting", waiting_for="answer", question="How many?", decided=True)
+    with pytest.raises(ValueError, match="moved on"):
+        it.leads.send(it.leads.thread(it.thread["id"]), "Blue")
+    assert it.goals.get(other["id"])["status"] == "waiting"
+
+
+def test_a_lead_does_not_undo_the_owners_pause(tmp_path):
+    it = goal_thread(tmp_path)
+    it.goals.update(it.goal["id"], status="paused", decided=True)
+    it.supervisor._settle(it.leads.thread(it.thread["id"]))
+    thread = it.leads.thread(it.thread["id"])
+    with pytest.raises(ValueError, match="decision"):
+        it.leads.send(thread, "Go on", owner=False)
+    assert it.goals.get(it.goal["id"])["status"] == "paused"
+    assert it.leads.send(thread, "Go on")["status"] == "working"
+
+
+def test_a_goal_stopped_while_its_question_is_read_leaves_no_question(tmp_path):
+    it = goal_thread(tmp_path)
+    it.goals.update(it.goal["id"], status="waiting", waiting_for="answer", question="Which colour?", decided=True)
+    stale = it.goals.get(it.goal["id"])
+    it.goals.update(it.goal["id"], status="stopped", question=None, decided=True)
+    read, it.goals.open_in = it.goals.open_in, lambda _: stale
+    it.supervisor._settle(it.leads.thread(it.thread["id"]))
+    assert it.leads.thread(it.thread["id"])["status"] == "working"
+    it.goals.open_in = read
+    it.supervisor._settle(it.leads.thread(it.thread["id"]))
+    assert it.leads.thread(it.thread["id"])["status"] == "stopped"
+
+
+def test_settling_old_work_keeps_a_message_that_waits(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path)
+    ran(leads, thread, "completed")
+    old = leads.thread(thread["id"])
+    leads.stop(old)
+    leads.send(leads.thread(thread["id"]), "Do this instead")
+    supervisor._settle(old)
+    now = leads.thread(thread["id"])
+    assert (now["status"], now["message"]) == ("queued", "Do this instead")
+    supervisor._end({**now, "message_id": "older"}, "failed", "x", only=("queued",), queued="older")
+    assert leads.thread(thread["id"])["status"] == "queued"
+
+
+def test_a_program_that_began_is_not_run_again(tmp_path, monkeypatch):
+    script = CLAUDE_START + "if '--resume' in sys.argv:\n    print('session not found', file=sys.stderr); sys.exit(1)\n" \
+        + 'say(type="result", is_error=False, result="ok")\n'
+    calls = add_program(monkeypatch, tmp_path, "claude", script)
+    with serve(tmp_path, Team(starter(worker=CLAUDE_CODE))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        thread = ended(client, lead, "done")
+        client.post(f"/api/threads/{thread['id']}/message", json={"text": "More"})
+        ended(client, lead, "failed")
+        assert len(calls()) == 2
+
+
+def test_an_older_database_gets_the_new_column(tmp_path):
+    goals, _, goal = driven(tmp_path, "")
+    with goals.store._connection() as conn:
+        conn.execute("ALTER TABLE goals DROP COLUMN revision")
+    assert Goals(goals.store).get(goal["id"])["revision"] == 0

@@ -91,6 +91,7 @@ USAGE_SECONDS = 60
 CONTINUE = ("Horizon restarted while you were working on this. Look at what is already there, then finish the task you were "
             "given. Do not start over.")
 STOPPED = "This thread was stopped before it finished."
+RAN_OUT = "It used up its tool calls, so the work may not be finished."
 AGAIN = "Your last turn was cut short. Look at the threads, then finish answering this: "
 TASK_AGAIN = "\n\nThe task you were given:\n"
 
@@ -202,16 +203,23 @@ class Leads:
         return self._rows("SELECT * FROM lead_threads WHERE lead_id=? ORDER BY told=0 OR status IN ('queued','working','needs_you',"
                           "'review') DESC,updated_at DESC LIMIT ?", (lead_id, MAX_THREADS))
 
-    def _update(self, thread_id: str, *, only: tuple[str, ...] | None = None, after: str | None = None, **changes) -> bool:
-        """Change a thread whose status is still one of ``only`` and whose latest run is still ``after``."""
+    def _update(self, thread_id: str, *, only: tuple[str, ...] | None = None, after: str | None = None,
+                queued: str | None = None, goal: dict[str, Any] | None = None, **changes) -> bool:
+        """Change a thread whose status is still one of ``only``, whose latest run is still ``after``, which still waits to
+        send the message ``queued``, and whose goal still stands as in ``goal``."""
         changes["updated_at"] = _now()
         names = ",".join(f"{key}=?" for key in changes)
         where = f" AND status IN ({','.join('?' for _ in only)})" if only else ""
         if after:
             where += (" AND ?=(SELECT r.id FROM runs r WHERE r.conversation_id=lead_threads.conversation_id "
                       "ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1)")
-        return bool(self._write(f"UPDATE lead_threads SET {names} WHERE id=?{where}",
-                                (*changes.values(), thread_id, *(only or ()), *([after] if after else ()))))
+        if queued:
+            where += " AND message_id=?"
+        if goal:
+            where += " AND EXISTS (SELECT 1 FROM goals g WHERE g.id=? AND g.status=? AND g.revision=?)"
+        return bool(self._write(f"UPDATE lead_threads SET {names} WHERE id=?{where}", (
+            *changes.values(), thread_id, *(only or ()), *([after] if after else ()), *([queued] if queued else ()),
+            *((goal["id"], goal["status"], goal["revision"]) if goal else ()))))
 
     def switch(self, conversation_id: str, on: bool, leader: str | None = None) -> None:
         """Turn a chat into a lead chat, or back, and choose who leads. Its threads keep working either way."""
@@ -316,16 +324,18 @@ class Leads:
         if thread["task_id"] and (self.runtime.workspaces.task(thread["task_id"]) or {}).get("status") != "open":
             raise ValueError("The changes of this thread were already accepted or discarded; start a new thread")
         goals = self.runtime.goals
-        if thread["status"] in ("needs_you", "stopped") and goals is not None and (goal := goals.open_in(thread["conversation_id"])):
-            # The thread works on a goal, which asked or was paused: the message is its answer, not a task beside it.
-            if goal["waiting_for"] == "access" or goal["waiting_for"] == "start" and not owner:
-                raise ValueError("This thread needs the user's permission, which only they can give: on the goal, under Workspace > Tasks")
+        if thread["status"] not in OPEN and goals is not None and (goal := goals.open_in(thread["conversation_id"])):
+            # The thread works on a goal, which asked or was paused: the message is its answer, never a task beside it.
+            if goal["waiting_for"] == "access" or not owner and goal["waiting_for"] != "answer" and goal["status"] != "active":
+                raise ValueError("This thread needs the user's decision, which only they can give: on the goal, under Workspace > Tasks")
             if len(text) > MAX_ANSWER_CHARS:
                 raise ValueError(f"This thread works on a goal, and an answer to it has at most {MAX_ANSWER_CHARS} characters")
-            if goal["status"] != "active" and goals.answer(goal, text):
-                self._update(thread["id"], only=("needs_you", "stopped"), status="working", note=None, question=None, told=1)
-                self.goal_answered()
-                return self.thread(thread["id"])
+            shown = ("needs_you", goal["question"]) if goal["status"] == "waiting" else ("stopped", None)
+            if goal["status"] == "active" or (thread["status"], thread["question"]) != shown or not goals.answer(goal, text):
+                raise ValueError("The goal of this thread has moved on meanwhile, so this was not sent. Look at it again")
+            self._update(thread["id"], only=("needs_you", "stopped"), status="working", note=None, question=None, told=1)
+            self.goal_answered()
+            return self.thread(thread["id"])
         if not self._update(thread["id"], only=("needs_you", "review", "done", "failed", "stopped"), status="queued", message=text,
                             message_id=str(uuid.uuid4()), retries=None, note=None, question=None, restarts=0, told=1):
             raise ValueError("This thread is still working; wait for its report or stop it first")
@@ -340,7 +350,7 @@ class Leads:
             raise ValueError("This thread is not working")
         goals = self.runtime.goals
         if goals is not None and (goal := goals.open_in(thread["conversation_id"])):
-            goals.update(goal["id"], status="stopped", waiting_for=None, question=None, note=None)
+            goals.update(goal["id"], status="stopped", waiting_for=None, question=None, note=None, decided=True)
         latest = self.store.latest_run(thread["conversation_id"])
         if latest and not self.runtime.cancel(latest["id"]):
             self.runtime.ledger.stop(latest["id"])  # Also when it only waits to go on after an outage.
@@ -397,6 +407,7 @@ class Leads:
             config["thread_context"] = THREAD_GUIDANCE + (HELPER_NOTE if thread["subagents"] else "")
             # The helpers' calls count against the thread's own run, so a thread with subagents starts with more.
             config["budgets"] = {**({} if task_id else CHAT_BUDGETS), **(HELPER_BUDGETS if thread["subagents"] else {})}
+            config["fixed_budgets"] = []  # The user chose none of these, so they grow while the work moves.
             if task_id and self._touched_by_web(thread["lead_id"]):
                 config["allow_web"] = False
             config.update(dict.fromkeys(without, False))
@@ -648,6 +659,10 @@ class Supervisor:
             self.leads._write, "UPDATE lead_threads SET status='working',question=NULL,told=1 WHERE status NOT IN ('queued','working') "
             "AND EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id=lead_threads.conversation_id AND r.status='running' "
             "AND r.created_at>lead_threads.updated_at)")
+        if self.runtime.goals is not None:  # An answered goal can also plan, and ask again, before it has a run.
+            await asyncio.to_thread(
+                self.leads._write, "UPDATE lead_threads SET status='working',question=NULL,told=1 WHERE status IN ('needs_you','stopped') "
+                "AND EXISTS (SELECT 1 FROM goals g WHERE g.conversation_id=lead_threads.conversation_id AND g.status='active')")
         for thread in await asyncio.to_thread(self.leads._rows, "SELECT * FROM lead_threads WHERE status='working'"):
             with self._apart("A thread could not be settled"):
                 await asyncio.to_thread(self._settle, thread)
@@ -686,7 +701,7 @@ class Supervisor:
         except RunBusyError:  # Also when the thread was stopped or changed while usage was read.
             pass
         except (ValueError, OSError, RuntimeError) as exc:
-            self._end(thread, "failed", f"The thread could not start: {_safe_error(exc)}")
+            self._end(thread, "failed", f"The thread could not start: {_safe_error(exc)}", only=("queued",), queued=thread["message_id"])
 
     async def _must_wait(self, thread) -> str | None:
         """Why a thread cannot start yet, or None."""
@@ -715,9 +730,11 @@ class Supervisor:
 
     # Ending
 
-    def _end(self, thread, status: str, report: str, question: str | None = None, *, after: str | None = None) -> None:
-        self.leads._update(thread["id"], only=OPEN, after=after, status=status, report=report, question=question,
-                           message=None, note=None, told=0)
+    def _end(self, thread, status: str, report: str, question: str | None = None, *, only: tuple[str, ...] = ("working",),
+             **still) -> None:
+        """Close exactly the work that was looked at. ``still`` is what has to be unchanged, as for ``Leads._update``."""
+        self.leads._update(thread["id"], only=only, status=status, report=report, question=question,
+                           message=None, note=None, told=0, **still)
 
     def _resumes_itself(self, thread) -> bool:
         """Horizon's runs are continued by the runtime. The outside programs' runs are sent again from here."""
@@ -745,9 +762,9 @@ class Supervisor:
         if goals is not None and (goal := goals.open_in(thread["conversation_id"])):
             # The thread took its task up as a goal, which goes on after the run that started it.
             if goal["status"] == "waiting":
-                self._end(thread, "needs_you", goal["question"] or "", goal["question"], after=run["id"])
+                self._end(thread, "needs_you", goal["question"] or "", goal["question"], after=run["id"], goal=goal)
             elif goal["status"] == "paused":
-                self._end(thread, "stopped", "The work was paused.", after=run["id"])
+                self._end(thread, "stopped", "The work was paused.", after=run["id"], goal=goal)
             return
         if goals is not None and goals.was_stopped(run["id"], (self.runtime.ledger.inputs(run["id"]) or {}).get("config", {}).get("goal_id")):
             return self._end(thread, "stopped", STOPPED, after=run["id"])
@@ -761,6 +778,9 @@ class Supervisor:
             question = marked[1].strip()[:QUESTION_CHARS] if marked else asked[-1] if asked else asking(words)
             if question:
                 return self._end(thread, "needs_you", report, question, after=run["id"])
+            if not thread["task_id"] and self.store.events(run["id"], kind="tool_budget_exhausted"):
+                # Nothing but its own word says that the work is whole. A coding run has its criteria for that.
+                return self._end(thread, "failed", f"{RAN_OUT}\n\n{report}", after=run["id"])
             return self._end(thread, "review" if self._changed(thread) else "done", report, after=run["id"])
         if run["status"] == "cancelled":
             return self._end(thread, "stopped", STOPPED, after=run["id"])
