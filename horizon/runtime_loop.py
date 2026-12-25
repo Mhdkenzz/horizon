@@ -19,7 +19,8 @@ from .completion_review import findings_text
 from .leadtools import ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, budgets_for, encode
 from .profiles import KNOWN_TOOLS
-from .providers import Provider, ProviderError, ProviderLimit, prepare_provider
+from .providers import (Provider, ProviderAllowance, ProviderError, ProviderLimit, ProviderUnavailable,
+                        prepare_provider)
 from .runtime_compression import _omit_tool_exchanges, _serialized_size
 from .runtime_prompt import developer_context
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -92,6 +93,14 @@ class _RepeatedCalls:
             return {**note, **({"step_id": result["step_id"]} if "step_id" in result else {})}
         old["call_id"] = call_id
         return {**note, **result}
+
+
+def _call_id(run_id, agent, number):
+    """A call id that no other agent of the run uses. OpenAI refuses ids of more than 40 characters."""
+    name = agent or "chat"
+    if len(name) > 16:
+        name = hashlib.sha256(name.encode()).hexdigest()[:16]
+    return f"call_{run_id.replace('-', '')[:12]}_{name}_{number}"
 
 
 class IncompleteRun(Exception):
@@ -521,7 +530,7 @@ class ConversationLoop:
             tool_calls = [_normalize_tool_call(call, index, run_id, calls_used)
                           for index, call in enumerate(tool_calls[:MAX_CALLS_PER_RESPONSE])]
             for index, call in enumerate(tool_calls):
-                call["id"] = f"call_{run_id.replace('-', '')[:12]}_{agent or 'chat'}_{calls_used + index}"
+                call["id"] = _call_id(run_id, agent, calls_used + index)
             if tool_calls:
                 assistant_message["tool_calls"] = tool_calls
             elif not assistant_message["content"].strip() and not truncated and not refused:
@@ -776,6 +785,10 @@ class ConversationLoop:
                     messages.append({"role": "developer", "content": (
                         f"The last {dropped_calls} calls of your reply did not run, and no more calls are allowed. "
                         "Say what is left to do.")})
+                # Without this a model whose tools are gone reports that it never had any.
+                messages.append({"role": "developer", "content": (
+                    "This run has used all its tool calls, so there are no tools for this last reply. They worked until now. "
+                    "Say what is done, from the results above, and what is left to do. Do not say that tools are missing.")})
                 try:
                     final_messages = messages
                     if skill_responses:
@@ -786,6 +799,8 @@ class ConversationLoop:
                     final = await self._complete(run_id, provider,
                                                  await self._context(run_id, final_messages, config, provider),
                                                  None, config, "summarize_budget", agent, instructions_hash)
+                except (ProviderUnavailable, ProviderAllowance):
+                    raise  # Not the budget's fault. The run can be continued once the provider is back.
                 except ProviderError as exc:
                     raise IncompleteRun("Tool call budget exhausted before a final answer") from exc
                 if not isinstance(final, dict) or final.get("tool_calls"):

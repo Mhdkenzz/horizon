@@ -107,6 +107,7 @@ class RunRecovery:
     def _note_check(self, result, failed):
         if not failed:
             self._check, self._check_stuck, self._edited = None, False, False
+            self._failed_calls = 0
             return result
         output = str(result.get("stdout") or "") + str(result.get("stderr") or "") + str(result.get("error") or "")
         signature = f"{result.get('returncode')} {_NOISE.sub('#', output)[-1500:]}"
@@ -286,4 +287,6 @@ class Recovery:
         return ("An earlier run of this same request stopped before it was done. Reason (data): "
                 + encode(str(parent.get("error") or parent["status"])[:300])
                 + ". Continue from the current state" + (" of the files" if coding else "")
-                + " and the receipts; do not start over. If the earlier approach kept failing, use a different one.")
+                + " and the receipts; do not start over. If the earlier approach kept failing, use a different one. "
+                "Whoever reads your final answer sees only that one, so it must cover the whole request, also what the "
+                "earlier run already did.")

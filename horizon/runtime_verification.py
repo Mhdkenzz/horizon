@@ -15,7 +15,7 @@ from .autonomy import candidate_checks, usable_check
 from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
 from .common import utc_stamp
 from .completion_review import _split_diff, parse_review, review_prompt
-from .ledger import ALREADY_PASSING, NOTHING_CHANGED, _may_edit, encode
+from .ledger import ALREADY_PASSING, NOTHING_CHANGED, RunInactive, _may_edit, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
@@ -341,6 +341,8 @@ class TaskVerification:
             response = await asyncio.wait_for(
                 self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
             findings = parse_review(response.get("content") if isinstance(response, dict) else None)
+        except RunInactive:
+            raise  # Another worker has this run now, so nothing more may be said in it.
         except Exception as exc:
             skip(_safe_error(exc))
             return None
