@@ -432,8 +432,8 @@ def watching(monkeypatch, streams, statuses):
 
 def test_watch_goes_on_after_a_lost_connection(monkeypatch, capsys):
     event = 'id: {0}\ndata: {{"id": {0}, "kind": "x", "data": {{}}}}\n\n'
-    client, asked = watching(monkeypatch, [event.format(4), None, event.format(9)], ["running", "completed"])
-    assert client.watch("r")["status"] == "completed" and asked == ["0", "4", "4"]
+    client, asked = watching(monkeypatch, [event.format(4), None, event.format(9)], ["running", "completed", "completed"])
+    assert client.watch("r")["status"] == "completed" and asked == ["0", "4", "4", "9"]
     assert capsys.readouterr().out.count('"kind"') == 2
 
 
@@ -443,7 +443,7 @@ def test_watch_does_not_call_a_running_run_ended(monkeypatch):
         client.watch("r")
 
 
-@pytest.mark.parametrize("broken, error", ((FakeResponse({}, status=429), "HTTP 429"), (FakeResponse(["no message"]), "AttributeError")))
+@pytest.mark.parametrize("broken, error", ((FakeResponse({}, status=429), "HTTP 429"), (FakeResponse(["no message"]), "1 message(s) could not be read")))
 def test_mail_read_before_an_error_is_kept(tmp_path, broken, error):
     store = Store(tmp_path / "monitor.sqlite")
     Ledger(store)

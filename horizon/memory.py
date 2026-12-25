@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import re
+import threading
 from typing import Any, Callable
 
 from .common import first_json, switched_on
@@ -469,26 +470,31 @@ _NUMBER_WORDS = {word: str(index) for index, word in enumerate(
 
 def _numbers(text: str) -> set[str]:
     words = text.casefold()
-    return {*_NUMBER.findall(words), *(_NUMBER_WORDS[word] for word in re.findall(r"[a-z]+", words) if word in _NUMBER_WORDS)}
+    return {*_SIGNED.findall(words), *(_NUMBER_WORDS[word] for word in re.findall(r"[a-z]+", words) if word in _NUMBER_WORDS)}
 
 
-_NUMBER = re.compile(r"(?<![\w.,:])-\d+(?:[.,:]\d+)*|\d+(?:[.,:]\d+)*")
-_NUMBER_PARTS = re.compile(r"[,;:]\s|\b(?:and|but|while|then|versus|vs)\b", re.I)
+_SIGNED = re.compile(r"(?<![\w.,:])-\d+(?:[.,:]\d+)*|\d+(?:[.,:]\d+)*")
+_NUMBER_PARTS = re.compile(r"[,;]\s|\b(?:and|but|while|then|versus|vs)\b", re.I)
 
 
 def _signed(text: str) -> str:
-    return re.sub(r"\bminus\s+(?=\d)", "-", text.replace("\u2212", "-"), flags=re.I)
+    return re.sub(r"\b(?:minus|negative)\s+(\d|(?:" + "|".join(_NUMBER_WORDS) + r")\b)",
+                  lambda found: "-" + _NUMBER_WORDS.get(found[1].casefold(), found[1]), text.replace("\u2212", "-"), flags=re.I)
 
 
 def _numbers_agree(text: str, clause: str) -> bool:
     """Every number of the claim is in the user's clause, with its sign, and about the same thing."""
     text, clause = _signed(text), _signed(clause)
-    wanted = set(_NUMBER.findall(text))
+    wanted = set(_SIGNED.findall(text))
     if not wanted <= _numbers(clause):
         return False
     parts = [(_numbers(part), _content_roots(part) - _NUMBER_WORDS.keys()) for part in _NUMBER_PARTS.split(clause)]
     parts = [(numbers, words) for numbers, words in parts if numbers]
     mine = _content_roots(text)
+    for part in _NUMBER_PARTS.split(clause):
+        # Several numbers side by side: which words go with which cannot be told, so the claim has to take them all.
+        if len(found := set(_SIGNED.findall(part))) > 1 and found & wanted and found - wanted and _content_roots(part) - mine:
+            return False
     for number in wanted:
         own = [words for numbers, words in parts if number in numbers]
         others = set().union(*(words for numbers, words in parts if number not in numbers))
@@ -558,7 +564,15 @@ def _note_sighting(store: Any, memory: dict[str, Any], conversation_id: str | No
         log.warning("could not record a recurring memory", exc_info=True)
 
 
-def store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_id: str | None = None,
+_SAVING = threading.Lock()  # Two chats can end together. Each compares with what the other has already saved.
+
+
+def store_auto_memories(*args, **kwargs) -> list[dict[str, Any]]:
+    with _SAVING:
+        return _store_auto_memories(*args, **kwargs)
+
+
+def _store_auto_memories(store: Any, items: list[dict[str, str]], *, repository_id: str | None = None,
                         sanitize: Callable[[str], str] = lambda value: value,
                         user_text: str | None = None, earlier_user_texts: tuple[str, ...] = (),
                         earlier_run_ids: tuple[str | None, ...] = (), run_id: str | None = None,

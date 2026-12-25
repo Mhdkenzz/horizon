@@ -212,7 +212,24 @@ def _compact_call_arguments(message):
         calls.append(call)
     return {**message, "tool_calls": calls}
 
-def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_CHARS, *, status="", measure=None) -> list[dict[str, Any]]:
+def tool_failed(result: Any) -> bool:
+    """Whether a tool result reports a failure, as Horizon marks one: a nonzero exit is a failure too. A shortened
+    result whose outcome is unknown counts, because nobody may take it for a success."""
+    return isinstance(result, dict) and bool(
+        result.get("error") or result.get("timed_out")
+        or (type(result.get("returncode")) is int and result["returncode"] != 0)
+        or result.get("status") == "failed" or result.get("cut") is True and result.get("status") == "unknown"
+        or result.get("outcome") in {"failed", "timeout", "infrastructure_error"})
+
+
+def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_CHARS, **options) -> list[dict[str, Any]]:
+    try:
+        return _bounded(messages, budget, **options)
+    except ProviderLimit:  # A summary of older turns is worth less than the request itself.
+        return _bounded(messages, budget, reserve=False, **options)
+
+
+def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list[dict[str, Any]]:
     size = measure or _serialized_size
     # System identity is stable. Session files and authoritative changing status are separate
     # developer messages so compression never turns receipts or checklists into persona text.
@@ -280,7 +297,7 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
     message_cap = max(MAX_HISTORY_MESSAGES, MAX_HISTORY_MESSAGES * budget // MAX_CONTEXT_CHARS)
     too_long = size(system + preamble + body) > budget
     needs_summary = saved or too_long or len(body) > message_cap
-    summary_reserve = min(1_600, max(200, budget // 4)) if needs_summary else 0
+    summary_reserve = min(1_600, max(200, budget // 4)) if needs_summary and reserve else 0
     selection_budget = max(500, budget - summary_reserve)
     selected_indexes: set[int] = set()
     latest_user_index = max(owner_groups, default=None)
@@ -465,8 +482,11 @@ def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
     if best is None:
         # Too tight for the text. How it ended is still worth having, and as JSON that can be read.
         receipt = {key: item for key, item in value.items() if key in RECEIPT_FIELDS}
+        ended = {"status": "failed"} if tool_failed(value) else {"status": "unknown"} if (
+            value.get("outcome_unknown") or value.get("uncertain")) else {}
         for names in (list(receipt), ["step_id", "status", "returncode"], ["step_id"]):
-            candidate = json.dumps({**{key: receipt[key] for key in names if key in receipt}, "cut": True}, ensure_ascii=False)
+            candidate = json.dumps({**{key: receipt[key] for key in names if key in receipt}, **ended, "cut": True},
+                                   ensure_ascii=False)
             if _serialized_size([{**message, "content": candidate}]) - 2 <= serialized_budget:
                 return candidate
     return best if best is not None else _clip_message_content(message, serialized_budget)
@@ -476,11 +496,14 @@ def _read_on(value: dict[str, Any], key: str, shown: int) -> dict[str, Any]:
     """Where to read on once ``key`` was cut after ``shown`` characters. What the result said is no longer true."""
     if key == "text" and "next_offset" in value and type(value.get("offset")) is int:
         return {"next_offset": value["offset"] + shown}
-    if key == "preview" and value.get("artifact") and value.get("step_id"):
-        return {"note": f"This is only the first {shown} characters. Call read_artifact with this step_id and offset "
-                        f"{shown} for the rest"}
     if key == "content" and "path" in value and (lines := value[key][:shown].count("\n")):
         return {"note": f"The file continues: call read_file with start_line {value.get('start_line', 1) + lines} for more"}
+    if value.get("step_id") and (key == "preview" and value.get("artifact") or key == "content" and "path" in value
+                                 or key == "text" and "url" in value):
+        following = value.get("next_start")  # Only true once the rest of this part has been read.
+        return {"note": f"This is only the first {shown} characters. Call read_artifact with this step_id and offset "
+                        f"{shown} for the rest" + (f", then web_fetch with start {following} for what follows" if following else ""),
+                **({"next_start": None} if following else {})}
     return {}
 
 
