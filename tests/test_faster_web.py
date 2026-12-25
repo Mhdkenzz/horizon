@@ -153,3 +153,9 @@ def test_a_goal_made_in_the_same_millisecond_as_the_run_before_it_counts_as_late
     store._transaction(lambda conn: conn.execute("UPDATE goals SET created_at=? WHERE id=?", (run["created_at"], goal["id"])))
     goals.update(goal["id"], status="stopped", decided=True)
     assert goals.was_stopped(run, None)
+
+
+def test_memories_saved_in_the_same_millisecond_keep_their_order(store):
+    saved = [store.add_memory(f"The user has cat number {n}", scope="user")["id"] for n in range(12)]
+    store._transaction(lambda conn: conn.execute("UPDATE memories SET created_at='2026-01-01T00:00:00.000Z'"))
+    assert [item["id"] for item in store.list_memories()] == saved

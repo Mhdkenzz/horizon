@@ -970,7 +970,7 @@ class Store:
             previous = conn.execute("SELECT v.memory_id FROM verification_provenance v "
                 "JOIN memory_projects p ON p.memory_id=v.memory_id JOIN memories m ON m.id=v.memory_id "
                 "WHERE p.repository_id=? AND v.command_id=? AND m.superseded_by IS NULL "
-                "ORDER BY m.created_at DESC LIMIT 1", (repository_id, command_id)).fetchone()
+                "ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1", (repository_id, command_id)).fetchone()
             if previous:
                 current = conn.execute("SELECT checked_at FROM memories WHERE id=?", (previous["memory_id"],)).fetchone()
                 if current and current["checked_at"] and current["checked_at"] >= checked_at:
@@ -1009,7 +1009,7 @@ class Store:
             row = conn.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome "
                 "FROM verification_provenance v JOIN memories m ON m.id=v.memory_id "
                 "JOIN memory_projects p ON p.memory_id=m.id WHERE p.repository_id=? AND v.command_id=? "
-                "AND m.repo_revision=? AND m.superseded_by IS NULL ORDER BY m.created_at DESC LIMIT 1",
+                "AND m.repo_revision=? AND m.superseded_by IS NULL ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1",
                 (repository_id, command_id, revision)).fetchone()
         if not row:
             return None
@@ -1050,7 +1050,7 @@ class Store:
         with self._connection() as c:
             rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m "
                 "LEFT JOIN memory_projects p ON p.memory_id=m.id LEFT JOIN verification_provenance v ON v.memory_id=m.id "
-                "ORDER BY m.created_at,m.id")
+                "ORDER BY m.created_at,m.rowid")
             items = [self._memory_dict(r) for r in rows]
             for item in items:
                 if item.get("command_id"):
@@ -1105,7 +1105,7 @@ class Store:
                 "SELECT m.id,m.content,m.memory_key FROM memories m LEFT JOIN memory_projects p ON p.memory_id=m.id "
                 "WHERE (m.embedding IS NULL OR m.embedding_model IS NULL OR "
                 "substr(m.embedding_model,1,?)!=? OR (? IS NOT NULL AND m.embedding_model!=?)) AND " + scope
-                + " ORDER BY m.created_at DESC LIMIT ?",
+                + " ORDER BY m.created_at DESC,m.rowid DESC LIMIT ?",
                 (len(base) + 1, base + "|", known, known, *scope_params, limit + len(self._backfill_failed))).fetchall()
         rows = [row for row in rows if (row["id"], row["content"]) not in self._backfill_failed][:limit]
         if not rows or self.embedder is None:
@@ -1216,7 +1216,7 @@ class Store:
                     rows = c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories_fts f JOIN memories m ON m.rowid=f.rowid"
                                      + join + "WHERE memories_fts MATCH ?"
                                      + " AND " + scope
-                                     + " ORDER BY bm25(memories_fts),m.created_at DESC LIMIT ?",
+                                     + " ORDER BY bm25(memories_fts),m.created_at DESC,m.rowid DESC LIMIT ?",
                                      (expression, *scope_params, limit))
                     return [self._memory_dict(r) for r in rows]
                 except sqlite3.OperationalError:
@@ -1225,7 +1225,7 @@ class Store:
             needles = ["%" + term.replace("_", "\\_") + "%" for term in meaningful]
             return [self._memory_dict(r) for r in c.execute("SELECT m.*,p.repository_id,v.command_id,v.receipt_step_id,v.outcome FROM memories m" + join
                         + "WHERE " + scope + " AND "
-                        + "(" + matches + ") ORDER BY m.created_at DESC LIMIT ?",
+                        + "(" + matches + ") ORDER BY m.created_at DESC,m.rowid DESC LIMIT ?",
                         ((*scope_params, *needles, limit)))]
 
     def record_memory_sighting(self, memory_id: str, conversation_id: str, run_id: str | None = None,
