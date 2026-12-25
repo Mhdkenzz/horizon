@@ -740,14 +740,16 @@ function resetRunActivityFor(runId, conversationId = state.currentId) {
   state.activityRunId = runId;
   state.activityConversationId = conversationId;
 }
-/** Whether the newest request made Horizon work on something. Asking how a run went after "thanks" only gets in the way. */
-function usedTools() {
+/** Whether the newest request took enough work to learn from. Asking how a run went after "thanks" or one renamed file only
+ * gets in the way, and a lead chat's work is done in its threads. */
+function wasWork() {
+  if (leads.leads(state.currentId)) return false;
   const asked = state.messages.findLastIndex(message => message.role === "user");
-  return normalizeMessages(state.messages.slice(asked + 1)).some(message => message.role === "tool_activity");
+  return normalizeMessages(state.messages.slice(asked + 1)).filter(message => message.role === "tool_activity").length >= 3;
 }
 function renderActivity() {
   const keepActivityInView = (state.running || state.sending || state.busy) && nearMessageBottom();
-  const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun, Boolean(state.completedRun) && usedTools()]);
+  const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun, Boolean(state.completedRun) && wasWork()]);
   if (activityKey !== state.activityRenderKey) {
     state.activityRenderKey = activityKey;
     const previousStatus = activityMotion.status;
@@ -782,7 +784,7 @@ function renderActivity() {
       if (state.activity.output) card.append(el("pre", { class: "tool-output" }, state.activity.output));
       ui.activity.append(track(card, "current", `${state.activity.title}:${state.activity.status}`));
     }
-    if (state.completedRun && usedTools()) {
+    if (state.completedRun && wasWork()) {
       const feedback = el("section", { class: "run-feedback" });
       feedback.append(el("p", {}, "Did this run solve your task? Marking it succeeded creates an editable skill draft. You decide separately whether to activate it."));
       if (state.completedRun.outcome) feedback.append(el("span", { class: "feedback-status" }, `Marked ${state.completedRun.outcome}${state.completedRun.outcome === "succeeded" ? " · skill draft created" : ""}`));
@@ -990,19 +992,25 @@ function renderMemories() {
   search.addEventListener("submit", event => { event.preventDefault(); void loadMemories(searchInput.value, { focusSearch: true }); });
   ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SAVED FROM YOUR CHATS"), search);
   if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, memoryQuery ? "Nothing matches." : "Nothing saved yet.")));
+  const old = el("details", { class: "memory-old" });
   state.memories.forEach(memory => {
     const card = el("article", { class: "memory-card" });
     const content = el("p", { class: "memory-content" }, memory.content || "");
     const status = memory.effective_status || memory.status || (memory.superseded_by === "forgotten" ? "forgotten" : memory.superseded_by || memory.superseded ? "replaced" : memory.stale ? "stale" : "current");
     const repositoryName = memory.repository_id ? memory.repository_name || memoryRepositories?.find(repo => repo.id === memory.repository_id)?.path || "Registered repository" : null;
     const automatic = memory.source === "repository_verification";
-    const source = automatic ? "Automatic verification" : memory.source ? `Source: ${memory.source}` : "";
+    const source = automatic ? "Automatic verification" : "";
     const checked = automatic ? "Check ran" : "User check recorded";
-    const meta = el("div", { class: "memory-meta" }, el("span", {}, memory.kind || "note"), el("span", {}, memory.scope || "project"), repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null, memory.superseded_by && memory.superseded_by !== "forgotten" ? el("span", {}, `Replaced by ${String(memory.superseded_by).slice(0, 8)}`) : null);
+    const meta = el("div", { class: "memory-meta" }, memory.kind && memory.kind !== "note" ? el("span", {}, memory.kind) : null, repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null);
     card.append(content, meta);
     if (memory.source === "auto" && !memory.superseded_by) card.append(el("div", { class: "memory-form-actions" }, forgetButton(memory)));
-    ui.contextBody.append(card);
+    (memory.superseded_by || memory.superseded ? old : ui.contextBody).append(card);
   });
+  if (old.childElementCount) {
+    old.prepend(el("summary", {}, `No longer used (${old.childElementCount})`));
+    old.open = Boolean(memoryQuery);
+    ui.contextBody.append(old);
+  }
 }
 function forgetButton(memory) {
   const button = el("button", { class: "text-action", type: "button", "aria-label": `Forget: ${memory.content}` }, "Forget");

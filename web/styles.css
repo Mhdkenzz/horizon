@@ -792,7 +792,10 @@ html, body, #app { overflow-x: hidden; }
 .lead-thread-long > summary::after { content: " Show all"; color: #eba87d; }
 .lead-thread-long[open] > summary span { display: none; }
 .lead-thread-long[open] > summary::after { content: "Show less"; }
-.lead-thread-long > p { margin: 4px 0 0; }
+.lead-thread-long > .lead-thread-report { margin: 4px 0 0; }
+.lead-thread-report.is-rich { white-space: normal; }
+.lead-thread-report :is(h3, h4, h5, h6, th, td), .lead-thread-report pre code { font-size: 11px; }
+.memory-old > summary { margin: 14px 2px 6px; cursor: pointer; color: #8a867e; font-size: 11px; }
 .task-advanced > summary { color: #aaa59b; font-size: 11px; cursor: pointer; }
 .task-advanced > .ws-field { margin-top: 10px; }
 /* The team chat has taken the place of the chat that was open. */

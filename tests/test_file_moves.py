@@ -63,14 +63,14 @@ def test_places_that_stay_out_of_reach(box, tmp_path, path, to):
 
 
 def test_only_offered_where_a_copy_is_kept(box, tmp_path):
-    assert {"move_file", "delete_file"} <= names(box) and {"move_file", "delete_file"} <= MUTATING_TOOLS
+    assert {"move_file", "delete_file", "restore_file"} <= names(box) and {"move_file", "delete_file"} <= MUTATING_TOOLS
     (box.workspace / "a.txt").write_text("a")
     bare = Toolbox(box.workspace)
-    assert not {"move_file", "delete_file"} & names(bare)
+    assert not {"move_file", "delete_file", "restore_file"} & names(bare)
     assert "error" in call(bare, "delete_file", path="a.txt")
     coding = CodingTools(box.workspace, None)
     coding.keep_replaced(tmp_path / "kept")
-    assert not {"move_file", "delete_file"} & names(coding)
+    assert not {"move_file", "delete_file", "restore_file"} & names(coding)
     assert "apply_patch" in call(coding, "delete_file", path="a.txt")["error"]
     assert (box.workspace / "a.txt").exists()
 
@@ -82,3 +82,24 @@ def test_recovery_sees_whether_the_edit_still_stands(box):
     (box.workspace / "a.txt").write_text("again")
     assert not ToolDispatch._files_match(digests, box)
     assert ToolDispatch._mutating_targets("move_file", {"path": "a.txt", "to": "b.txt"}) == {"a.txt", "b.txt"}
+
+
+def test_a_deleted_or_overwritten_file_comes_back(box, tmp_path):
+    (box.workspace / "notes").mkdir()
+    (box.workspace / "notes/a.bin").write_bytes(b"\xff\x00one")
+    call(box, "delete_file", path="notes/a.bin")
+    back = call(box, "restore_file", path="notes/a.bin")
+    assert back["restored"] == "notes/a.bin" and (box.workspace / "notes/a.bin").read_bytes() == b"\xff\x00one"
+    assert ToolDispatch._files_match(back["digests"], box)
+    assert "No earlier version" in call(box, "restore_file", path="notes/a.bin")["error"]
+    call(box, "write_file", path="notes/a.bin", content="two")
+    call(box, "restore_file", path="notes/a.bin")
+    assert (box.workspace / "notes/a.bin").read_bytes() == b"\xff\x00one"
+    call(box, "restore_file", path="notes/a.bin")  # And what the restore replaced was kept too.
+    assert (box.workspace / "notes/a.bin").read_text() == "two"
+    # Copies of another workspace are kept in the same place, and stay out of reach.
+    (tmp_path / "other").mkdir()
+    other = Toolbox(tmp_path / "other")
+    other.keep_replaced(box.replaced)
+    assert "No earlier version" in call(other, "restore_file", path="notes/a.bin")["error"]
+    assert "error" in call(box, "restore_file", path="../other/x") and "error" in call(box, "restore_file", path="notes")

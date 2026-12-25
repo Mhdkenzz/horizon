@@ -75,7 +75,8 @@ USAGE_UNREAD = "Waiting: Codex usage could not be read"
 CHAT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 900}
 STEP_PREFIX = "[Goal step] "
 CHECK_PREFIX = "[Goal check] "
-WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "move_file", "delete_file", "apply_patch", "run_verification",
+WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "move_file", "delete_file", "restore_file",
+              "apply_patch", "run_verification",
               "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact", *ROOM_TOOLS)
 WEB = ("web_search", "web_fetch", "browser_search", "browser_open")
 

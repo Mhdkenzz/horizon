@@ -39,6 +39,8 @@ FILE_MOVES = (
      {"path": {"type": "string"}, "to": {"type": "string", "description": "The new path"}}, ["path", "to"]),
     ("delete_file", "Delete one file. A copy is kept for 30 days, so this can be undone and needs no permission when "
      "the user asked for it", {"path": {"type": "string"}}, ["path"]),
+    ("restore_file", "Bring back a file that was deleted or overwritten in the last 30 days, as it was before. Give the "
+     "path it had then", {"path": {"type": "string"}}, ["path"]),
 )
 MAX_REPLACED_BYTES = 50_000_000
 REPLACED_DAYS = 30  # How long the copies of overwritten files are kept.
@@ -355,13 +357,17 @@ class Toolbox:
         for old in self.replaced.iterdir():
             if old.is_dir() and not old.is_symlink() and old.lstat().st_mtime < cutoff:
                 shutil.rmtree(old, ignore_errors=True)
-        folder = self.replaced / f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}"
+        folder = self.replaced / f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}{self._copy_mark()}"
         copy = folder / path.relative_to(self.workspace)
         copy.parent.mkdir(parents=True, mode=0o700)
         fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
         return str(copy)
+
+    def _copy_mark(self) -> str:
+        """Ends the folder name of this workspace's copies: every workspace and repository keeps them in one place."""
+        return "-" + hashlib.sha256(str(self.workspace).encode()).hexdigest()[:12]
 
     def protect(self, path: Path) -> None:
         """Reserve an owner-managed path from workspace file operations."""
@@ -573,12 +579,14 @@ class Toolbox:
                 return await asyncio.to_thread(self._search, arguments.get("query"), arguments.get("path", "."))
             if name == "write_file":
                 return await _run_edit(self._write_file, arguments.get("path"), arguments.get("content"))
-            if name in {"move_file", "delete_file"} and (self.replaced is None or not self.moves_files):
-                return {"error": "Files cannot be moved or deleted here"}
+            if name in {"move_file", "delete_file", "restore_file"} and (self.replaced is None or not self.moves_files):
+                return {"error": "Files cannot be moved, deleted or restored here"}
             if name == "move_file":
                 return await _run_edit(self._move_file, arguments.get("path"), arguments.get("to"))
             if name == "delete_file":
                 return await _run_edit(self._delete_file, arguments.get("path"))
+            if name == "restore_file":
+                return await _run_edit(self._restore_file, arguments.get("path"))
             if name == "replace_text":
                 return await _run_edit(self._replace, arguments.get("path"), arguments.get("before"), arguments.get("after"))
             if name in {"web_search", "web_fetch"} and not web_tools_enabled():
@@ -899,7 +907,8 @@ class Toolbox:
         if target == path:
             raise ValueError("The file already has that name")
         new = target.relative_to(self.workspace).as_posix()
-        taken = ValueError(f"{new} already exists. Pick another name, or delete that file first")
+        taken = ValueError(f"{new} already exists, so nothing was moved. Leave that file where it is unless the user "
+                           "asked otherwise, and ask which name to use")
         if os.path.lexists(target):
             raise taken
         parts, new_parts = PurePosixPath(name).parts, PurePosixPath(new).parts
@@ -934,6 +943,37 @@ class Toolbox:
         finally:
             os.close(directory)
         return {"deleted": name, "digests": {name: None}, "previous_version": kept}
+
+    def _restore_file(self, raw_path: str) -> dict[str, Any]:
+        """Bring back the newest kept copy that differs from what is there now, which is itself kept first."""
+        if self.workspace_guard:
+            self.workspace_guard()
+        name = self.relative_path(raw_path)
+        path = self._path(raw_path, allow_missing=True)
+        if path != self.workspace / name or path.exists() and not path.is_file():
+            raise ValueError("path must point to a regular file")
+        current = self._read_bytes(path, MAX_REPLACED_BYTES) if path.exists() else None
+        copies = [folder / name for folder in self.replaced.glob(f"*{self._copy_mark()}")] if self.replaced.is_dir() else []
+        copies = sorted((copy for copy in copies if copy.is_file()), key=lambda copy: copy.stat().st_mtime_ns, reverse=True)
+        content = next((data for copy in copies if (data := copy.read_bytes()) != current), None)
+        if content is None:
+            raise ValueError(f"No earlier version of {name} is kept")
+        kept = self._keep_copy(path, content)
+        parts = PurePosixPath(name).parts
+        directory = self._walk_dir(parts[:-1], make_dirs=True)
+        pending = f".{parts[-1][:64]}.{uuid.uuid4().hex}.tmp"
+        try:
+            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666, dir_fd=directory)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
+            os.rename(pending, parts[-1], src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            try:
+                os.unlink(pending, dir_fd=directory)
+            except OSError:
+                pass
+            os.close(directory)
+        return {"restored": name, "digests": {name: content_digest(content)}, **({"previous_version": kept} if kept else {})}
 
     def _replace(self, path, before, after):
         if self.workspace_guard:
