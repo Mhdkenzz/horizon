@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from horizon import coding, evaluation, testcheck, toolbridge
+from horizon import coding, evaluation, testcheck, toolbridge, tools
 from horizon.codex import Codex, _Session
 from horizon.helpers import Helpers
 from horizon.ledger import Ledger
@@ -242,3 +242,31 @@ def test_tested_sources_follow_exports_of_an_imported_subpackage(tmp_path):
         path.write_text(contents)
 
     assert testcheck.tested_sources(tmp_path, ["tests/test_quotes.py"])[0] == "market/pricing/quotes.py"
+
+
+def test_command_keeps_output_already_read_when_pipe_drain_times_out(tmp_path, monkeypatch):
+    class Output:
+        def __init__(self, *chunks):
+            self.chunks = iter(chunks)
+
+        async def read(self, _size):
+            chunk = next(self.chunks, None)
+            if chunk is not None:
+                return chunk
+            await asyncio.Event().wait()  # Another process still holds the pipe open.
+
+    async def start(*_args, **_kwargs):
+        return SimpleNamespace(stdout=Output(b"progress\n"), stderr=Output(b"diagnostic\n", b""),
+                               wait=wait, returncode=None)
+
+    async def wait():
+        await asyncio.Event().wait()
+
+    box = tools.Toolbox(tmp_path, allow_terminal=True)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    monkeypatch.setattr(box, "_terminate_group", lambda _proc: None)
+    monkeypatch.setattr(tools, "POST_KILL_DRAIN_SECONDS", 0.01)
+    result = asyncio.run(box._run_command(["check"], timeout=0.01))
+    assert result["timed_out"] is True
+    assert result["stdout"] == "progress\n"
+    assert result["stderr"] == "diagnostic\n"

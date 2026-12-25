@@ -938,20 +938,14 @@ class Toolbox:
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not start command: {exc}") from exc
-        tails = {}
+        heads, tails, sizes = {}, {}, {}  # By stream, kept up to date so that a read cut short loses nothing.
         async def drain(stream):
-            captured, tail = bytearray(), bytearray()
-            total = 0
-            while True:
-                chunk = await stream.read(8192)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if len(captured) < MAX_OUTPUT_BYTES:
-                    captured.extend(chunk[:MAX_OUTPUT_BYTES - len(captured)])
-                tail = (tail + chunk)[-OUTPUT_TAIL_BYTES:]
-            tails[stream] = bytes(tail)
-            return bytes(captured), total
+            heads[stream], tails[stream], sizes[stream] = b"", b"", 0
+            while chunk := await stream.read(8192):
+                sizes[stream] += len(chunk)
+                if len(heads[stream]) < MAX_OUTPUT_BYTES:
+                    heads[stream] += chunk[:MAX_OUTPUT_BYTES - len(heads[stream])]
+                tails[stream] = (tails[stream] + chunk)[-OUTPUT_TAIL_BYTES:]
 
         out_task, err_task = asyncio.create_task(drain(proc.stdout)), asyncio.create_task(drain(proc.stderr))
         wait_task = asyncio.create_task(proc.wait())
@@ -962,7 +956,7 @@ class Toolbox:
         async def stop_with_bounded_drain():
             self._terminate_group(proc)
             try:
-                return await asyncio.wait_for(asyncio.shield(completion), timeout=POST_KILL_DRAIN_SECONDS)
+                await asyncio.wait_for(asyncio.shield(completion), timeout=POST_KILL_DRAIN_SECONDS)
             except asyncio.TimeoutError:
                 # A detached descendant can retain inherited pipe descriptors after the process group dies.
                 for stream in (proc.stdout, proc.stderr):
@@ -974,22 +968,19 @@ class Toolbox:
                         pending.cancel()
                 await asyncio.gather(out_task, err_task, wait_task, return_exceptions=True)
                 await asyncio.gather(completion, return_exceptions=True)
-                return None
 
         try:
             try:
-                completed = await asyncio.wait_for(
+                await asyncio.wait_for(
                     asyncio.shield(completion), timeout=timeout if timeout is not None else MAX_COMMAND_SECONDS)
             except asyncio.TimeoutError:
                 timed_out = True
-                completed = await stop_with_bounded_drain()
-            if completed is None:
-                out, out_size, err, err_size = b"", 0, b"", 0
-            else:
-                ((out, out_size), (err, err_size)), _ = completed
+                await stop_with_bounded_drain()
         except asyncio.CancelledError:
             await stop_with_bounded_drain()
             raise
+        out, err = heads.get(proc.stdout, b""), heads.get(proc.stderr, b"")
+        out_size, err_size = sizes.get(proc.stdout, 0), sizes.get(proc.stderr, 0)
         return {"argv": argv, "returncode": proc.returncode, "stdout": out[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
                 "stderr": err[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"), "truncated": out_size > MAX_OUTPUT_BYTES or err_size > MAX_OUTPUT_BYTES,
                 "timed_out": timed_out,
