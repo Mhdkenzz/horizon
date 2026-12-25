@@ -111,7 +111,7 @@ def test_goal_is_planned_done_and_checked_without_prompting(tmp_path):
         assert {path.name for path in (tmp_path / "chat").iterdir()} >= {"a.txt", "b.txt"}
         thread = client.get(f"/api/conversations/{goal['conversation_id']}").json()
         assert [m["content"] for m in thread["messages"] if m["role"] == "user"] == [
-            "[Goal step] Write a.txt", "[Goal step] Write b.txt", "[Goal check] Make a.txt and b.txt"]
+            "Make a.txt and b.txt", "[Goal step] Write a.txt", "[Goal step] Write b.txt", "[Goal check] Make a.txt and b.txt"]
         assert thread["conversation"]["title"] == "Make a.txt and b.txt"
 
 

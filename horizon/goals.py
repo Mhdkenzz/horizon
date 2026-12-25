@@ -864,6 +864,7 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
                                 options=options, max_steps=steps)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+        goals.store.add_message(goal["conversation_id"], "user", goal["text"])  # So that the chat shows what was asked.
         goals.store.set_conversation_title_if_default(goal["conversation_id"], goal["text"].splitlines()[0][:80])
         return reply(goal)
 
