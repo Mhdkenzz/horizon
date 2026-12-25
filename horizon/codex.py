@@ -535,7 +535,14 @@ class Codex:
         self._login_error = self._login_url = None
         self._login_succeeded = False
         ready = asyncio.get_running_loop().create_future()
+
+        def finish(_task):
+            if not ready.done():
+                ready.set_exception(ProviderError("Codex sign-in ended before returning a URL."))
+            ready.exception()  # The HTTP caller may already have disconnected.
+
         self._login = asyncio.create_task(self._sign_in(ready))
+        self._login.add_done_callback(finish)
         return await asyncio.shield(ready)
 
     async def close(self):
@@ -581,8 +588,6 @@ class Codex:
             if not ready.done():
                 ready.set_exception(ProviderError(self._login_error))
         finally:
-            if not ready.done():
-                ready.set_exception(ProviderError("Codex sign-in ended before returning a URL."))
             self._login_url = None
 
     async def complete(self, messages, tools, model, timeout):
@@ -728,18 +733,22 @@ class Codex:
         extra = [item for item in new if item["role"] not in {"tool", "assistant"}]
         note = "\n\n".join(part for part in (
             update, extra and "New Horizon messages: " + json.dumps(extra, ensure_ascii=False)) if part)
-        pending, session.pending = session.pending, []
         await self._refuse_late_calls(server, session)
-        for index, request in enumerate(pending):
-            result = results.get(ids[index]) if index < len(ids) else None
-            if result is None:
-                items, success = [{"type": "inputText", "text": "Horizon did not run this tool call."}], False
-            else:
-                content = result.get("content") if isinstance(result.get("content"), str) else ""
-                items, success = [{"type": "inputText", "text": content}], not _failed(content)
-            if note and index == len(pending) - 1:
-                items.append({"type": "inputText", "text": note})
-            await server.respond(request["id"], {"contentItems": items, "success": success})
+        sent = 0
+        try:
+            for index, request in enumerate(session.pending):
+                result = results.get(ids[index]) if index < len(ids) else None
+                if result is None:
+                    items, success = [{"type": "inputText", "text": "Horizon did not run this tool call."}], False
+                else:
+                    content = result.get("content") if isinstance(result.get("content"), str) else ""
+                    items, success = [{"type": "inputText", "text": content}], not _failed(content)
+                if note and index == len(session.pending) - 1:
+                    items.append({"type": "inputText", "text": note})
+                await server.respond(request["id"], {"contentItems": items, "success": success})
+                sent += 1
+        finally:
+            del session.pending[:sent]  # Cleanup still needs any calls whose results were not sent.
 
     @staticmethod
     async def _refuse_late_calls(server, session):
