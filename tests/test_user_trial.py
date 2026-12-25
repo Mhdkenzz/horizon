@@ -20,10 +20,16 @@ def test_asking_returns_the_original_question(reply, expected):
 
 
 def test_asking_looks_only_at_the_end_of_a_long_reply():
-    code = "```text\n" + "x" * autonomy.ASK_CHARS + "\n```\n"
     question = "Should I update `version`?"
-    assert autonomy.asking(code + question) == question
-    assert autonomy.asking(question + "\n" + code + "Done.") is None
+    assert autonomy.asking("word " * autonomy.ASK_CHARS + "\n" + question) == question
+    assert autonomy.asking(question + "\n" + "word " * autonomy.ASK_CHARS) is None
+
+
+def test_asking_does_not_count_the_length_of_code_blocks():
+    code = "```diff\n" + "x" * autonomy.ASK_CHARS + "\n```"
+    question = "Should I apply this to `version.py`?"
+    assert autonomy.asking(f"{code}\n{question}") == question
+    assert autonomy.asking(f"{question}\n{code}") == question
 
 
 def test_asking_limits_the_returned_question(monkeypatch):
