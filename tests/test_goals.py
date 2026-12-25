@@ -63,7 +63,7 @@ class Worker(ScriptedProvider):
         turn = sum(item["role"] == "tool" for item in messages[start:])
         self.runs.append(message)
         if message.startswith(goal_work.CHECK_PREFIX) and self.check is not None:
-            return use("list_files") if turn == 0 else text(self.check() if callable(self.check) else self.check)
+            return use("search_code", query="x") if turn == 0 else text(self.check() if callable(self.check) else self.check)
         return self.act(message, turn, messages)
 
     @staticmethod

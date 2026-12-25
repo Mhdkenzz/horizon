@@ -356,9 +356,9 @@ async def _ask_hermes(path: str, job: Job, message: str) -> str:
     # Older versions print the session on standard output.
     if found := _SESSION.findall(errors) or _SESSION.findall("".join(output[-3:])):
         job.in_session(found[-1])
+    job.began = job.began or bool(_SESSION.sub("", "".join(output)).strip())
     # It prints the edits it made before its reply.
     text = _EDITS.sub("", _SESSION.sub("", "".join(output)).replace("\r\n", "\n").strip()).strip()
-    job.began = job.began or bool(text)
     if code == 0 and text:
         return text
     reason = (errors.strip() or text or f"it ended with status {code}")[-600:]
