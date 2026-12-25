@@ -519,7 +519,7 @@ class Store:
 
     def recent_auto_memory_messages(self, conversation_id: str, run_id: str, *,
                                     user_limit: int, assistant_limit: int) -> list[dict[str, str]] | None:
-        """Bounded plain-text history before the current user message; None for an overtaken run."""
+        """Bounded plain-text history before the current user message, each with its run; None for an overtaken run."""
         with self._connection() as c:
             c.execute("BEGIN")  # Keep the latest-run check and the history window in one read snapshot.
             latest = self.latest_run(conversation_id, connection=c)
@@ -532,7 +532,8 @@ class Store:
             # Steps of a goal, a thread's task, a lead's news and code work a chat started are Horizon's words, not the
             # owner's. Such a message is saved together with its run, at the same time.
             rows = [row for role, limit in (("user", user_limit), ("assistant", assistant_limit))
-                    for row in c.execute("SELECT rowid,role,content FROM messages m "
+                    for row in c.execute("SELECT rowid,role,content,(SELECT r.id FROM runs r WHERE r.conversation_id=m.conversation_id "
+                                         "AND r.created_at>=m.created_at ORDER BY r.created_at,r.rowid LIMIT 1) run_id FROM messages m "
                                          "WHERE conversation_id=? AND rowid<? AND role=? AND NOT (role='user' AND EXISTS ("
                                          "SELECT 1 FROM runs r JOIN run_inputs i ON i.run_id=r.id "
                                          "WHERE r.conversation_id=m.conversation_id AND r.created_at=m.created_at "
@@ -540,7 +541,7 @@ class Store:
                                          "OR json_extract(i.config,'$.goal_id') IS NOT NULL "
                                          "OR json_extract(i.config,'$.origin_conversation') IS NOT NULL))) "
                                          "ORDER BY rowid DESC LIMIT ?", (conversation_id, anchor[0], role, limit))]
-            return [{"role": row["role"], "content": row["content"]} for row in sorted(rows, key=lambda row: row[0])]
+            return [{"role": row["role"], "content": row["content"], "run_id": row["run_id"]} for row in sorted(rows, key=lambda row: row[0])]
 
     def history_summary(self, conversation_id, view):
         with self._connection() as conn:
@@ -761,8 +762,10 @@ class Store:
                    checked_at: str | None = None, expires_at: str | None = None,
                    repo_revision: str | None = None, supersedes_id: str | None = None,
                    embedding: list[float] | None = None, run_id: str | None = None,
-                   run_statuses: tuple[str, ...] = ("running",)) -> dict[str, Any]:
-        """Save a memory. With ``run_id`` the write happens only while that run is still in one of
+                   run_statuses: tuple[str, ...] = ("running",), supported_by: str | None = None,
+                   seen_in: str | None = None) -> dict[str, Any]:
+        """Save a memory. ``supported_by`` is the run whose message says it, when that is not ``run_id``, and
+        ``seen_in`` the conversation it was said in, recorded together with the memory. With ``run_id`` the write happens only while that run is still in one of
         ``run_statuses``. Automatic writes also require the run to still be latest in its conversation.
         The check and insert share one transaction, so a cancelled or overtaken extraction saves nothing."""
         now, ident = _now(), str(uuid.uuid4())
@@ -818,6 +821,10 @@ class Store:
                     raise ValueError("Repository verification facts are managed from verification receipts")
                 if (previous["scope"], previous["repository_id"]) != (scope, repository_id):
                     raise ValueError("Replacement must have the same scope and repository")
+                if source == "auto" and run_id is not None and conn.execute(
+                        "SELECT 1 FROM memory_sightings s JOIN runs seen ON seen.id=s.run_id JOIN runs mine ON mine.id=? "
+                        "WHERE s.memory_id=? AND seen.created_at>mine.created_at", (supported_by or run_id, supersedes_id)).fetchone():
+                    raise ValueError("The user said the remembered thing after this message, in another conversation")
             conn.execute("INSERT INTO memories (id,content,scope,source,created_at,updated_at,kind,memory_key,memory_key_norm,"
                          "checked_at,expires_at,repo_revision,supersedes_id,superseded_by,embedding,embedding_model) "
                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)",
@@ -828,6 +835,8 @@ class Store:
                 conn.execute("INSERT INTO memory_projects VALUES (?,?)", (ident, repository_id))
             if previous:
                 conn.execute("UPDATE memories SET superseded_by=? WHERE id=?", (ident, supersedes_id))
+            if seen_in:
+                conn.execute("INSERT INTO memory_sightings VALUES (?,?,?,?)", (ident, seen_in, supported_by or run_id, now))
         self._transaction(add)
         item["key"] = item.pop("memory_key")
         return item
@@ -943,7 +952,10 @@ class Store:
             if not vectors or len(vectors) != len(texts):
                 return None
             normalized = [normalize([float(x) for x in vector]) for vector in vectors]
-            return None if any(vector is None for vector in normalized) else normalized
+            if any(vector is None for vector in normalized):
+                return None
+            self._embed_dim = len(normalized[0])  # After a model changed its size, older vectors are made again for this one.
+            return normalized
         except Exception:
             return None
 
@@ -1030,6 +1042,7 @@ class Store:
             if not vectors:
                 return []
             vector = vectors[0]
+        self._embed_dim = len(vector)
         if backfill:
             self.backfill_embeddings(repository_id=repository_id, every_scope=every_scope)
         scope, params = self._scope_clause(repository_id, every_scope)
@@ -1099,8 +1112,11 @@ class Store:
                         + "(" + matches + ") ORDER BY m.created_at DESC LIMIT ?",
                         ((*scope_params, *needles, limit)))]
 
-    def record_memory_sighting(self, memory_id: str, conversation_id: str, run_id: str | None = None) -> int:
-        """Record the latest sighting per conversation and count distinct conversations in the last 90 days."""
+    def record_memory_sighting(self, memory_id: str, conversation_id: str, run_id: str | None = None,
+                               supported_by: str | None = None) -> int:
+        """Record the latest sighting per conversation and count distinct conversations in the last 90 days.
+
+        ``supported_by`` is the run whose message says it, when that is an earlier one than ``run_id``."""
 
         def record(conn):
             now = _now()
@@ -1113,7 +1129,7 @@ class Store:
             conn.execute("INSERT INTO memory_sightings VALUES (?,?,?,?) "
                          "ON CONFLICT(memory_id, conversation_id) DO UPDATE SET "
                          "seen_at=excluded.seen_at,run_id=excluded.run_id WHERE excluded.seen_at > memory_sightings.seen_at",
-                         (memory_id, conversation_id, run_id, now))
+                         (memory_id, conversation_id, supported_by or run_id, now))
             return conn.execute("SELECT COUNT(*) FROM memory_sightings WHERE memory_id=? AND seen_at>=?",
                                 (memory_id, _memory_cutoff(now))).fetchone()[0]
         return self._transaction(record)

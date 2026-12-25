@@ -170,6 +170,16 @@ class Recovery:
                                                 "limit": config["budgets"][kind], "extensions_left": state.left[kind]})
         return state.base[kind]
 
+    @staticmethod
+    def _give_back(config, seconds):
+        """Add the time a run spent waiting for another agent to its deadline."""
+        state = config.get("_recovery")
+        try:
+            state.timer.reschedule(config["_deadline"] + seconds)
+        except (AttributeError, RuntimeError):  # No timer, or it has just run out.
+            return
+        config["_deadline"] += seconds
+
     async def _keep_time(self, run_id, config):
         """Add time before the last half runs out, since one model reply can take minutes."""
         state = config.get("_recovery")

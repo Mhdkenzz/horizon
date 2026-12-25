@@ -31,6 +31,7 @@ MAX_REDIRECTS = 5
 TIMEOUT = httpx.Timeout(12.0, connect=6.0)
 TOTAL_DEADLINE = 25.0  # Wall-clock limit for one whole fetch/search, whatever the per-operation timeouts say.
 SEARCH_PRIMARY_LIMIT = 15.0  # The HTTP search stops here, leaving the rest of TOTAL_DEADLINE for the curl fallback.
+SEARCH_BROWSER_LIMIT = 15.0  # The browser comes last and has time of its own.
 CURL_REAP_TIMEOUT = 5.0  # How long to wait for a curl that finished or was killed.
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -473,7 +474,8 @@ async def web_search(query: Any, max_results: Any = 5, toolbox=None) -> dict[str
         return {"query": query, "results": results, "untrusted_web_content": True, "notice": NOTICE}
     if toolbox is not None:
         try:
-            fallback = await toolbox._browser_search(query, max_results)
+            async with asyncio.timeout(SEARCH_BROWSER_LIMIT):
+                fallback = await toolbox._browser_search(query, max_results)
             if fallback.get("results"):
                 return fallback
         except Exception:  # Playwright missing or blocked: report the original problem.

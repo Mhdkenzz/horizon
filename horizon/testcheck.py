@@ -32,33 +32,57 @@ def tested_sources(root: Path, tests: Iterable[str]) -> list[str]:
     """The workspace's own Python files that these test files import, those named like a test first."""
     found: dict[str, bool] = {}
     for test in tests:
-        try:
-            tree = ast.parse((root / test).read_bytes())
-        except (OSError, SyntaxError, ValueError, RecursionError):
+        for path, name, _ in _imported(root, test):
+            for file in _defining(root, path, name, set()):
+                if not is_test(file):
+                    found[file] = found.get(file, False) or PurePosixPath(file).stem in PurePosixPath(test).stem
+    # Those that only pass names on come last, because the caller looks at a few files only.
+    return sorted(found, key=lambda path: (not found[path], PurePosixPath(path).name == "__init__.py"))
+
+
+def _defining(root: Path, path: str, name: str | None, seen: set) -> Iterator[str]:
+    """This file, and when it is a package that only passes the name on, the modules it comes from."""
+    if (path, name) in seen:
+        return
+    seen.add((path, name))
+    yield path
+    if PurePosixPath(path).name != "__init__.py":
+        return
+    for inner, taken, passed in _imported(root, path):
+        if name in (None, "*") or passed == name:
+            yield from _defining(root, inner, taken, seen)
+        elif passed == "*":
+            yield from _defining(root, inner, name, seen)
+
+
+def _imported(root: Path, file: str) -> Iterator[tuple[str, str | None, str | None]]:
+    """The workspace files that this file imports, each with the name it takes from there and the name it gives that,
+    or None for the whole module."""
+    try:
+        tree = ast.parse((root / file).read_bytes())
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return
+    folder = PurePosixPath(file).parent
+    bases = [PurePosixPath("."), PurePosixPath("src"), folder]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [(bases, item.name, None, item.asname) for item in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            # "from package import module" can name a file too.
+            start = [folder.joinpath(*[".."] * (node.level - 1))] if node.level else bases
+            own = [node.module] if node.module else []
+            modules = [(start, ".".join([*own, item.name]), item.name, item.asname or item.name) for item in node.names]
+            modules += [(start, name, item.name, item.asname or item.name) for name in own for item in node.names]
+        else:
             continue
-        folder = PurePosixPath(test).parent
-        bases = [PurePosixPath("."), PurePosixPath("src"), folder]
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                modules = [(bases, item.name) for item in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                # "from package import module" can name a file too.
-                start = [folder.joinpath(*[".."] * (node.level - 1))] if node.level else bases
-                own = [node.module] if node.module else []
-                modules = [(start, ".".join([*own, item.name])) for item in node.names] + [(start, name) for name in own]
-            else:
-                continue
-            for places, module in modules:
-                for place in places:
-                    stem = place.joinpath(*module.split("."))
-                    options = [os.path.normpath(item) for item in (f"{stem}.py", stem / "__init__.py")]
-                    path = next((item for item in options if not item.startswith("..") and (root / item).is_file()), None)
-                    if path:
-                        if not is_test(path):
-                            named = PurePosixPath(path).stem in PurePosixPath(test).stem
-                            found[path] = found.get(path, False) or named
-                        break
-    return sorted(found, key=lambda path: not found[path])
+        for places, module, name, known_as in modules:
+            for place in places:
+                stem = place.joinpath(*module.split("."))
+                options = [os.path.normpath(item) for item in (f"{stem}.py", stem / "__init__.py")]
+                path = next((item for item in options if not item.startswith("..") and (root / item).is_file()), None)
+                if path:
+                    yield path, name, known_as
+                    break
 
 
 class Fault(NamedTuple):

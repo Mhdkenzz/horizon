@@ -9,6 +9,7 @@ import uuid
 from contextlib import nullcontext
 
 from .errors import RunBusyError
+from .leadtools import CLAUDE, HERMES
 from .coding import EDIT_TOOLS, worktree_digest
 from .run_policy import RunPolicy
 from .store import Store, _now
@@ -443,8 +444,8 @@ class Ledger:
             if choice is None:
                 choice = conn.execute(
                     "SELECT i.provider,r.model FROM runs r JOIN run_inputs i ON i.run_id=r.id "
-                    "WHERE r.conversation_id=? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
-                    (conversation_id,)).fetchone()
+                    "WHERE r.conversation_id=? AND i.provider NOT IN (?,?) ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
+                    (conversation_id, CLAUDE, HERMES)).fetchone()  # Those two are programs, not models.
         return dict(choice) if choice else {}
 
     def set_conversation_model(self, conversation_id, choice):
@@ -518,7 +519,9 @@ class Ledger:
                                (run_id, step_id, for_model)).fetchone()
         return json.loads(row["payload"]) if row else None
 
-    def criteria(self, run_id):
+    def criteria(self, run_id, digests=None):
+        """The run's checklist. ``digests`` keeps each worktree's digest between calls that read many runs at once."""
+        digests = {} if digests is None else digests
         with self.store._connection() as conn:
             rows = [dict(row) for row in conn.execute("SELECT * FROM criteria WHERE run_id=? ORDER BY rowid", (run_id,))]
             inputs = conn.execute("SELECT task_id FROM run_inputs WHERE run_id=?", (run_id,)).fetchone()
@@ -535,10 +538,12 @@ class Ledger:
                             receipts[row["evidence"]] = json.loads(evidence["result"])
         current_digest = None
         if task and verified:
-            try:
-                current_digest = worktree_digest(task["path"])
-            except OSError:
-                pass
+            if task["path"] not in digests:
+                try:
+                    digests[task["path"]] = worktree_digest(task["path"])
+                except OSError:
+                    digests[task["path"]] = None
+            current_digest = digests[task["path"]]
         for row in rows:
             if row["status"] == "verified" and task:
                 receipt = receipts.get(row.get("evidence")) or {}
@@ -651,9 +656,11 @@ class Ledger:
                 return None
         return None
 
-    def coverage(self, run_id):
-        """Report which command can prove each criterion and what the latest evidence shows."""
-        criteria = self.criteria(run_id)
+    def coverage(self, run_id, criteria=None):
+        """Report which command can prove each criterion and what the latest evidence shows.
+
+        ``criteria`` is a snapshot the caller has just read, since reading one hashes the worktree."""
+        criteria = self.criteria(run_id) if criteria is None else criteria
         steps = {step["id"]: step for step in self.steps(run_id)}
         commands = [self.criterion_command(run_id, item) for item in criteria]
         sharing = {}
@@ -769,5 +776,6 @@ class Ledger:
         run = self.store.get_run(run_id)
         if not run:
             return None
-        return {"run": run, "inputs": self.inputs(run_id), "criteria": self.criteria(run_id),
-                "coverage": self.coverage(run_id), "steps": self.steps(run_id)}
+        criteria = self.criteria(run_id)
+        return {"run": run, "inputs": self.inputs(run_id), "criteria": criteria,
+                "coverage": self.coverage(run_id, criteria), "steps": self.steps(run_id)}

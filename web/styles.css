@@ -699,3 +699,48 @@ html, body, #app { overflow-x: hidden; }
 .update-message { justify-content: center; }
 .update-message .message-content { padding: 3px 10px; border: 1px solid var(--line); border-radius: 99px; background: transparent; color: var(--muted); font-size: 11px; box-shadow: none; }
 .update-message .copy-button { display: none; }
+
+/* Team chat: one room for every working agent. It takes the place of the open chat. */
+.team-button { width: 100%; height: 36px; margin-top: 7px; padding: 0 10px; display: flex; align-items: center; gap: 10px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: #cfcac0; font-size: 12px; text-align: left; cursor: pointer; }
+.team-button[hidden] { display: none; }
+.team-button > span:nth-of-type(1) { flex: 1; }
+.team-button > svg { color: #8f8b83; }
+.team-button .tab-count { position: static; }
+.team-button:hover { background: var(--panel-hover); }
+.team-button.is-on { background: #26211d; border-color: #624632; color: #f0b186; }
+.team-button.is-on > svg { color: inherit; }
+[data-team="open"] .chat-column, [data-team="open"] .breadcrumb > *, [data-team="open"] .lead-toggle, [data-team="open"] .model-picker, [data-team="open"] .context-panel, [data-team="open"] .context-toggle { display: none; }
+[data-team="open"] .breadcrumb::before { content: "Team chat"; color: var(--text); }
+.team-page { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.team-page[hidden] { display: none; }
+.team-top { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 22px; border-bottom: 1px solid var(--line-soft); }
+.team-agents { flex: 1; min-width: 0; display: flex; gap: 7px; overflow-x: auto; scrollbar-width: thin; }
+.team-pause { flex: none; height: 31px; padding: 0 11px; border: 1px solid #32312e; border-radius: 6px; background: #1b1b19; color: #aaa79f; font-size: 11px; cursor: pointer; }
+.team-pause:hover:not(:disabled) { color: #e0ddd6; background: #232321; }
+.team-pause.is-on { color: #dcb069; border-color: #473a24; background: #231e16; }
+.team-agents[hidden] { display: none; }
+.team-agent { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 7px; width: 170px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); text-align: left; cursor: pointer; }
+.team-agent:hover { background: var(--panel-hover); }
+.team-agent-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: #dcd7ce; }
+.team-agent small { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8a867e; font-size: 10px; }
+.team-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 4px; }
+.team-messages > * { width: 100%; max-width: 760px; margin-inline: auto; }
+.team-message { padding: 8px 12px; border-radius: 9px; }
+.team-message > header { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 12px; }
+.team-message > header strong, .team-name { color: #e2ddd4; font-size: 12px; font-weight: 600; }
+.team-name { padding: 0; border: 0; background: none; cursor: pointer; }
+.team-name:hover { text-decoration: underline; text-underline-offset: 3px; }
+.team-to { color: #8a867e; font-size: 11px; }
+.team-message time { margin-left: auto; color: #7b776f; font-size: 10px; }
+.team-message > p { margin: 4px 0 0; color: #c3beb4; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.team-message.is-message { background: var(--panel); }
+.team-message.is-mine { background: #26211d; }
+.team-message .small-primary { margin-top: 8px; }
+.team-messages > .team-older { width: auto; margin: 0 auto 8px; }
+.team-empty { margin: auto; text-align: center; color: #8f8b83; font-size: 13px; }
+.team-empty h2 { margin: 12px 0 6px; color: #dcd7ce; font-size: 16px; font-weight: 560; }
+.team-names { display: grid; gap: 2px; }
+.team-names[hidden] { display: none; }
+.team-option { padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: #dcd7ce; font-size: 12px; text-align: left; cursor: pointer; }
+.team-option:hover, .team-option[aria-selected="true"] { background: #2b2521; }
+@media (max-width: 760px) { .team-top, .team-messages { padding-inline: 14px; } }

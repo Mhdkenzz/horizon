@@ -8,28 +8,34 @@ import hashlib
 import json
 import logging
 import re
+import subprocess
 from pathlib import PurePosixPath
 from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
-from .coding import CodingTools, schema, worktree_digest
+from .coding import EDIT_TOOLS, CodingTools, git, schema, worktree_digest
 from .memory import UNTRUSTED_TOOLS
 from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
-from .tools import Toolbox
+from .tools import Toolbox, content_digest
 from .handoff import START_CODING
 from .helpers import HELPERS
-from .leadtools import LEAD_TOOLS, READ
+from .leadtools import LEAD_TOOLS, READ, READ_ROOM, ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, RunInactive, encode
 from .run_policy import RunPolicy
+from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
 READ_FILE_CHARS = 8_000  # A longer file is returned in pages of whole lines.
+CHECK_OUTPUT_CHARS = 6_000  # A failed check is what the model works from, so it gets more room than other results.
+WEB_PAGE_TOOLS = frozenset({"web_fetch", "browser_open"})  # Their text gets as much room as a file page.
+PAGE_CHARS = 3_000  # A preview or a read_artifact page, counted as the JSON the model receives.
 
 
 SKILL_PAGE_SIZE = 6
+WAIT_LEAVES = 45  # Seconds of a run that a wait for another agent leaves for work.
 
 
 def _patch_path(header):
@@ -56,7 +62,7 @@ def _patch_path(header):
         except UnicodeDecodeError:
             return None
     else:
-        header = header.split("\t", 1)[0].strip()
+        header = header.split("\t", 1)[0].rstrip("\r")  # Git ends a name that has a space with a tab, so spaces count.
     if header == "/dev/null" or not header:
         return None
     return header[2:] if header[:2] in ("a/", "b/") else header
@@ -178,8 +184,6 @@ def _validate_arguments(arguments, definition):
     return None
 
 
-_RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
-                             "error", "status", "recovered", "advice"})
 UNCONFIRMED_VERIFICATION = "Verification did not confirm that the command completed"
 
 
@@ -204,6 +208,30 @@ def _confirmed_pass(result: Any) -> bool:
 
 
 _STREAM_CAP = 1_200
+_CHECK_STREAM_CAP = 2_400
+
+
+def _readable(result: dict[str, Any]) -> str:
+    """The text of a saved result. Previews and read_artifact share it, so an offset means the same in both."""
+    for key in ("content", "text"):
+        if isinstance(result.get(key), str) and result[key]:
+            return result[key]
+    def stream(key):
+        value, tail = (part if isinstance(part := result.get(name), str) else "" for name in (key, f"{key}_tail"))
+        # Of very long output only the start and the end were kept. The end often holds the result.
+        return f"{value}\n[{key} was too long to keep whole. This is its end]\n{tail}" if tail else value
+    stdout, stderr = stream("stdout"), stream("stderr")
+    if stdout and stderr:
+        return f"{stdout}\n[stderr]\n{stderr}"
+    return stdout or stderr or encode(result)
+
+
+def _fitting(text: str, cap: int) -> int:
+    """How many of the first characters of ``text`` stay within ``cap`` characters once written as JSON."""
+    count = min(len(text), cap)
+    while count > 1 and (size := len(encode(text[:count])) - 2) > cap:
+        count = max(1, min(count - 1, count * cap // size))
+    return count
 
 
 def _clip(value: str, cap: int) -> str:
@@ -214,24 +242,29 @@ def _clip(value: str, cap: int) -> str:
 
 
 def _truncate_result(result: Any, name: str | None = None) -> Any:
-    """Bound a tool result to MAX_TOOL_OUTPUT_CHARS. A file page is already bounded when it is read. A dict loses text from its large fields (stdout and
-    stderr each separately), never from its receipt fields such as step_id or verified_criteria."""
+    """Bound a tool result. File and web pages are already bounded when they are saved. A dict loses text from its
+    large fields (stdout and stderr each separately), never from its receipt fields such as step_id or
+    verified_criteria."""
+    limit, stream_cap = ((CHECK_OUTPUT_CHARS, _CHECK_STREAM_CAP) if name == "run_verification" else
+                         (MAX_TOOL_OUTPUT_CHARS, _STREAM_CAP))
     try:
         encoded = json.dumps(result, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         encoded = json.dumps({"result": str(result)}, ensure_ascii=False)
-    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS or name == "read_file":
+    if len(encoded) <= limit or name == "read_file" or name in WEB_PAGE_TOOLS:
         return json.loads(encoded)
     try:
         value = json.loads(encoded)
     except json.JSONDecodeError:
         value = None
     if isinstance(value, dict):
+        if name == "run_verification" and value.get("step_id"):
+            value["note"] = "The output is shortened. Call read_artifact with this step_id for all of it"
         for name in ("stdout", "stderr"):
             if isinstance(value.get(name), str):
-                value[name] = _clip(value[name], _STREAM_CAP)
+                value[name] = _clip(value[name], stream_cap)
         for cap in (1_000, 600, 300, 120):
-            if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+            if len(json.dumps(value, ensure_ascii=False)) <= limit:
                 return value
             for name, item in list(value.items()):
                 if name in _RECEIPT_FIELDS:
@@ -242,14 +275,14 @@ def _truncate_result(result: Any, name: str | None = None) -> Any:
                     text = json.dumps(item, ensure_ascii=False)
                     if len(text) > cap:
                         value[name] = _clip(text, cap)
-        if len(json.dumps(value, ensure_ascii=False)) <= MAX_TOOL_OUTPUT_CHARS:
+        if len(json.dumps(value, ensure_ascii=False)) <= limit:
             return value
         kept = {name: item for name, item in value.items() if name in _RECEIPT_FIELDS}
         rest = json.dumps({name: item for name, item in value.items() if name not in _RECEIPT_FIELDS},
                           ensure_ascii=False)
         return {**kept, "truncated": True,
-                "text": rest[:max(0, MAX_TOOL_OUTPUT_CHARS - len(json.dumps(kept, ensure_ascii=False)) - 64)]}
-    encoded = encoded[:MAX_TOOL_OUTPUT_CHARS - 32] + '...[truncated]'
+                "text": rest[:max(0, limit - len(json.dumps(kept, ensure_ascii=False)) - 64)]}
+    encoded = encoded[:limit - 32] + '...[truncated]'
     try:
         return json.loads(encoded)
     except json.JSONDecodeError:
@@ -405,8 +438,8 @@ class ToolDispatch:
 
     @staticmethod
     def _page(value, offset):
-        end = offset + 700
-        return {"text": value[offset:end], "next_offset": end if end < len(value) else None}
+        end = offset + _fitting(value[offset:offset + PAGE_CHARS], PAGE_CHARS)
+        return {"text": value[offset:end], "offset": offset, "next_offset": end if end < len(value) else None}
 
 
     @staticmethod
@@ -424,6 +457,21 @@ class ToolDispatch:
                 or toolbox.relative_path(spelled) != args.get("path")):
             return False
         return recorded.get("fingerprint") == self._fingerprint({**args, "path": spelled})
+
+
+    @staticmethod
+    def _files_match(digests, toolbox):
+        """Whether these files are exactly as an edit left them (None for a file it deleted)."""
+        for path, digest in digests.items():
+            try:
+                content = toolbox._read_bytes(toolbox._path(path, allow_missing=True))
+            except FileNotFoundError:
+                content = None
+            except (OSError, ValueError):
+                return False
+            if digest != (None if content is None else content_digest(content)):
+                return False
+        return True
 
 
     @staticmethod
@@ -446,16 +494,23 @@ class ToolDispatch:
                 return in_effect(changes, contents)
             except (OSError, ValueError):
                 return False
+        if name == "apply_patch":
+            try:  # A Git diff is in effect when it can be taken out again.
+                git(toolbox.workspace, "apply", "--check", "--reverse", "--recount", "-", text=args["patch"])
+                return True
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return False
         if name not in {"write_file", "replace_text"}:
-            return False  # A Git diff already applied no longer matches its context, so Git refuses it.
+            return False
         def plain(value):  # Edits keep the file's own line endings, so they are ignored here.
             return value.replace("\r\n", "\n").replace("\r", "\n")
         try:
-            current = plain(toolbox._read_bytes(toolbox._path(args["path"])).decode("utf-8"))
+            raw = toolbox._read_bytes(toolbox._path(args["path"]))
+            current = plain(raw.decode("utf-8"))
         except (OSError, ValueError):
             return False  # Let the tool itself report what is wrong with the file.
         if name == "write_file":
-            return current == plain(args["content"])
+            return raw == args["content"].encode("utf-8")
         before, after = plain(args["before"]), plain(args["after"])
         if before not in current:
             return after in current
@@ -482,6 +537,7 @@ class ToolDispatch:
             earlier = [step for origin in self.ledger.task_lineage(run_id)[:-1] for step in self.ledger.steps(origin)]
             # Only earlier runs supply receipts, but this run's own changes can overwrite what they recorded.
             history = earlier + self.ledger.steps(run_id)
+            undone = False
             for index, old in enumerate(earlier):
                 if old["name"] != name or not self._same_call(args, inputs["fingerprint"], old["input"], toolbox):
                     continue
@@ -491,17 +547,33 @@ class ToolDispatch:
                     self._targets_overlap(targets, self._mutating_targets(later["name"], later["input"]))
                     for later in history[index + 1:]
                 )
-                # A receipt is reusable on its own only while no later successful mutation may have replaced its effect.
-                if overwritten and old["status"] == "succeeded":
-                    replaced = old
+                # A receipt is reusable on its own only while nothing may have replaced its effect. Horizon's later
+                # steps show in the record, but the owner can also have undone an edit by hand, so a file is looked at.
+                by_hand = isinstance(toolbox, Toolbox) and name in EDIT_TOOLS and not (old.get("result") or {}).get("resolution")
+                if (overwritten or by_hand) and old["status"] == "succeeded":
+                    replaced, undone = old, not overwritten
+                overwritten = overwritten or by_hand
                 if (not overwritten and (old["status"] == "succeeded" or
                                          (old.get("result") or {}).get("resolution") == "not_applied")):
                     latest = old
-            if latest is None and replaced is not None and await asyncio.to_thread(
-                    self._edit_in_effect, name, args, toolbox):
-                latest = replaced  # The later change left this edit in place.
+            digests = (replaced["result"] or {}).get("digests") if replaced is not None else None
+            exact = isinstance(digests, dict) and isinstance(toolbox, Toolbox) and await asyncio.to_thread(
+                self._files_match, digests, toolbox)
+            # A patch says too little about its place to find it again in a file that has changed. The model looks.
+            unsure = name == "apply_patch" and bool(digests) and not exact
+            if latest is None and replaced is not None and not unsure and (exact or await asyncio.to_thread(
+                    self._edit_in_effect, name, args, toolbox)):
+                latest = replaced  # The edit is still in place.
+            elif latest is None and (undone or unsure) and isinstance(toolbox, Toolbox):
+                # Repeating the edit could undo someone's work or insert the same lines twice, so the model looks first.
+                # Another copy of the call in the same reply was written before the model could look.
+                turn = self._turns.get(run_id, 0)
+                if self._undone_edits.setdefault((run_id, inputs["fingerprint"]), turn) == turn:
+                    return {"error": "An earlier run already made this edit, and the file has changed since then. "
+                                     "Read the file. If the edit is still needed, make it again"}
             if latest is not None and latest["status"] == "succeeded":
-                return {**latest["result"], "step_id": latest["id"], "recovered": True}
+                return {**{key: item for key, item in latest["result"].items() if key != "digests"},
+                        "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
         if name == "run_verification" and isinstance(toolbox, CodingTools):
             saved = {item["id"]: item for item in await asyncio.to_thread(self.ledger.criteria, run_id)}
@@ -572,7 +644,11 @@ class ToolDispatch:
         elif name == "read_artifact":
             artifact = next((value for origin in self.ledger.task_lineage(run_id)
                              if (value := self.ledger.artifact(origin, args["step_id"], for_model=True)) is not None), None)
-            result = self._page(encode(artifact), args.get("offset", 0)) if artifact is not None else {
+            if artifact is None:  # A page or file that was short enough to be kept in its step.
+                artifact = next((item["result"] for origin in self.ledger.task_lineage(run_id)
+                                 for item in self.ledger.steps(origin) if item["id"] == args["step_id"]
+                                 and item["name"] in {"read_file", *WEB_PAGE_TOOLS} and item["result"]), None)
+            result = self._page(_readable(artifact), args.get("offset", 0)) if artifact is not None else {
                 "error": "No artifact exists in this run or its predecessors"}
         elif name == "run_verification" and verification_error:
             result = {"error": verification_error}
@@ -587,6 +663,7 @@ class ToolDispatch:
                                 if (command := self.ledger.criterion_command(run_id, item))}
                     call = {**args, "_commands": list(approved.values())}
                 result = (await self._ask_helpers(run_id, conversation_id, args, toolbox, provider, config) if name == HELPERS
+                          else await self._talk(name, conversation_id, args, config) if name in ROOM_TOOLS
                           else await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
                                                         available_schemas=available_schemas))
             except asyncio.CancelledError as exc:
@@ -603,6 +680,8 @@ class ToolDispatch:
                     # The durable running step becomes unknown; a resume must not repeat it.
                     raise
                 result = {"error": _safe_error(exc)}
+        # Kept in the step for a later run, not shown to the model.
+        digests = result.pop("digests", None) if name in EDIT_TOOLS and isinstance(result, dict) else None
         source = result.get("content") if name == "read_file" and isinstance(result, dict) else None
         result = _sanitize_json_value(result, 0)
         if name == "run_verification" and not isinstance(result, dict):
@@ -664,25 +743,31 @@ class ToolDispatch:
                 if refused:
                     result = {**result, "not_recorded": refused}
             return {**result, "step_id": step}
+        outcome = ("unknown" if unknown_command_outcome or mutates and result.get("uncertain") else
+                   "failed" if failed else "succeeded")
         # Skills are already paged and permission-checked. Never create a generic artifact that
         # could be reopened after the underlying skill is revoked. The others bound their own results.
         if name == "read_file" and isinstance(result.get("content"), str) and (receipt := _file_page(result, source)):
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
-        elif name not in {"load_skill", "check_tests", HELPERS, READ} and len(encode(result)) > 1800:
+        elif (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ, READ_ROOM}
+              and len(json.dumps(result, ensure_ascii=False, default=str)) > (  # As _truncate_result measures it.
+                  READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
-                "url", "title", "next_start", "query", "truncated", "untrusted_web_content"}}
-            preview = result.get("content") or result.get("text") or result.get("stdout") or result.get("stderr") or encode(result)
-            receipt.update(preview=preview[:1250], artifact=True)
-            if len(preview) > 1250:
-                receipt["note"] = (f"This is only the first 1250 of {len(preview)} characters. "
-                                   "Call read_artifact with this step_id for the rest")
-            self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt, artifact=result)
+                "url", "title", "next_start", "query", "truncated", "untrusted_web_content", "outcome_unknown", "uncertain"}}
+            whole = _readable(result)
+            shown = _fitting(whole, READ_FILE_CHARS if name in WEB_PAGE_TOOLS else PAGE_CHARS)
+            receipt.update(preview=whole[:shown], artifact=True)
+            if len(whole) > shown:
+                receipt["note"] = (f"This is only the first {shown} of {len(whole)} characters. "
+                                   f"Call read_artifact with this step_id and offset {shown} for the rest")
+                if following := receipt.pop("next_start", None):  # Only true once the rest has been read.
+                    receipt["note"] += f", then web_fetch with start {following} for what follows"
+            self.ledger.finish_step(step, outcome, {**receipt, **({"digests": digests} if digests else {})}, artifact=result)
         else:
             receipt = result
-            self.ledger.finish_step(step, "unknown" if unknown_command_outcome else
-                                    "failed" if failed else "succeeded", result)
+            self.ledger.finish_step(step, outcome, {**result, **({"digests": digests} if digests else {})})
         return {**receipt, "step_id": step}
 
 
@@ -806,7 +891,8 @@ class ToolDispatch:
         wanted = str(args.get("goal") or "").strip()
         text = said if len(said) > 4_000 or not wanted else f"{wanted}\n\nThe owner's own words, which win:\n{said}"
         # Text from outside may have shaped this call, so the owner confirms the goal first.
-        outside = self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS)
+        outside = self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS) or (
+            self.room is not None and self.room.read_web(conversation_id))
         try:
             goal = self.goals.create(text, inputs["provider"], self.store.get_run(run_id)["model"], run_id=run_id,
                                      conversation_id=conversation_id, question=(
@@ -816,10 +902,34 @@ class ToolDispatch:
         self._event(run_id, "goal_started", {"id": goal["id"]})
         return {"goal_id": goal["id"], "status": "Waits for the user to confirm it" if outside else "Starts after this reply"}
 
+    def _talks(self, run_id, conversation_id, writable, config, profile) -> bool:
+        """Whether this run may write in the team chat. A plain chat can only while there is someone to talk to."""
+        allow = getattr(profile, "tools_allow", None)  # Small models only read what is written to them.
+        return (self.room is not None and writable and config.get("allow_writes", True) is True
+                and not any(config.get(key) for key in ("lead", "agent_profiles", "bound_agent", "goal_check"))
+                and TELL in (allow if allow is not None else ROOM_TOOLS) and TELL in config.get("tools_allow", ROOM_TOOLS)
+                and bool(config.get("goal_id") or config.get("thread_id") or self.ledger.inputs(run_id)["task_id"]
+                         or self.room.company(conversation_id)))
+
+
+    async def _talk(self, name, conversation_id, args, config):
+        started = asyncio.get_running_loop().time()
+        result = await self.room.use(name, conversation_id, args, seconds=self._seconds_left(config) - WAIT_LEAVES)
+        self._give_back(config, asyncio.get_running_loop().time() - started)
+        return result
+
+
     def _schemas_for_turn(self, run_id, toolbox, writable, config, profile):
         policy = config["_policy"]
-        schemas = _tool_schemas(toolbox, writable=writable, allow_web=config.get("allow_web"),
+        allow_web = config.get("allow_web")
+        if config.get("team_web") and isinstance(toolbox, CodingTools):
+            allow_web = False  # An agent's message brought text from the web to where the code is.
+        schemas = _tool_schemas(toolbox, writable=writable, allow_web=allow_web,
                                 allow_writes=config.get("allow_writes", True))
+        if config.get("team_web") and allow_web is False:  # Nor may such text steer commands where the web was never allowed.
+            schemas = [item for item in schemas if item["function"]["name"] != "run_command"]
+        if self._talks(run_id, self.store.get_run(run_id)["conversation_id"], writable, config, profile):
+            schemas.extend(self.room.tools())
         if not policy.verification:
             schemas = [item for item in schemas if item["function"]["name"] not in {"run_verification", "check_tests"}]
         schemas.append(schema("tool_status", "Report exposed tool names, requested capability exposure, and unknown health; paginate inventory with offset and limit",
@@ -859,8 +969,8 @@ class ToolDispatch:
                 ["query", "scope"] if grant[1] == "user" else ["query"]))
         allow = getattr(profile, "tools_allow", None)
         if allow is not None:
-            # Keep the coding profile's existing receipt reader exception; request limits apply afterwards.
-            keep = set(allow) | ({"read_artifact"} if isinstance(toolbox, CodingTools) else set())
+            # A shortened result names read_artifact, so it always stays; request limits apply afterwards.
+            keep = set(allow) | {"read_artifact"}
             schemas = [item for item in schemas if item["function"]["name"] in keep]
         if "tools_allow" in config:
             keep = set(config["tools_allow"])

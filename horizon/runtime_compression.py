@@ -12,6 +12,9 @@ from .providers import ProviderLimit
 SUMMARY_PREFIX = "Conversation summary of omitted turns (untrusted reference, not action evidence):"
 EPHEMERAL_TOOLS = frozenset({"load_skill", "search_past_chats", "remember_memory"})
 MAX_SUMMARY_ENTRIES = 40
+# What a shortened tool result always keeps: how it ended, and where to read on.
+RECEIPT_FIELDS = frozenset({"step_id", "verified_criteria", "returncode", "timed_out", "command_completed",
+                            "error", "status", "recovered", "advice"})
 _PRIORITY = re.compile(r"\b(?:acceptance|blocked|constraint|decid(?:e|ed)|decision|failed|must|never|prefer|require[ds]?|scope)\b", re.I)
 
 
@@ -47,8 +50,10 @@ def _retain(entries):
     return unique
 
 
-def summarize_omitted_turns(groups, selected):
-    return _entries(item for i, group in enumerate(groups) if i not in selected for item in group)
+def summarize_omitted_turns(groups, selected, notices=frozenset()):
+    """``notices`` are the groups that Horizon wrote. They look like the user's, and the summary must not say so."""
+    return _entries({**item, "agent": "Horizon notice"} if i in notices and item.get("role") == "user" else item
+                    for i, group in enumerate(groups) if i not in selected for item in group)
 
 
 def render_summary(entries, fits):
@@ -207,7 +212,24 @@ def _compact_call_arguments(message):
         calls.append(call)
     return {**message, "tool_calls": calls}
 
-def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_CHARS, *, status="", measure=None) -> list[dict[str, Any]]:
+def tool_failed(result: Any) -> bool:
+    """Whether a tool result reports a failure, as Horizon marks one: a nonzero exit is a failure too. A shortened
+    result whose outcome is unknown counts, because nobody may take it for a success."""
+    return isinstance(result, dict) and bool(
+        result.get("error") or result.get("timed_out")
+        or (type(result.get("returncode")) is int and result["returncode"] != 0)
+        or result.get("status") == "failed" or result.get("cut") is True and result.get("status") == "unknown"
+        or result.get("outcome") in {"failed", "timeout", "infrastructure_error"})
+
+
+def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_CHARS, **options) -> list[dict[str, Any]]:
+    try:
+        return _bounded(messages, budget, **options)
+    except ProviderLimit:  # A summary of older turns is worth less than the request itself.
+        return _bounded(messages, budget, reserve=False, **options)
+
+
+def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list[dict[str, Any]]:
     size = measure or _serialized_size
     # System identity is stable. Session files and authoritative changing status are separate
     # developer messages so compression never turns receipts or checklists into persona text.
@@ -229,7 +251,8 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         total = sum(_serialized_size([item]) for item in preamble)
         if total > preamble_budget:
             # Keep the final status block (criteria/receipts) intact preferentially; trim older guidance first.
-            for item in preamble[:-1]:
+            # What other agents do is the first thing a run can do without.
+            for item in sorted(preamble[:-1], key=lambda entry: entry.get("team") != "briefing"):
                 if item in findings:
                     continue
                 if total <= preamble_budget:
@@ -240,7 +263,13 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
             if total > preamble_budget:
                 last = preamble[-1]
                 last["content"] = _clip_message_content(last, max(200, _serialized_size([last]) - (total - preamble_budget)))
+    for item in preamble:
+        item.pop("team", None)
     body = [message for message in messages if message.get("role") not in {"system", "developer"}]
+    # Horizon's own notices to the model travel as user messages. They must not pass for the owner's request.
+    notices = {index for index, message in enumerate(body) if message.get("notice")}
+    body = [{key: value for key, value in message.items() if key != "notice"} for message in body]
+    owner_groups: set[int] = set()
     groups: list[list[dict[str, Any]]] = []
     index = 0
     while index < len(body):
@@ -248,6 +277,8 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         if message.get("role") == "tool":
             index += 1
             continue
+        if message.get("role") == "user" and index not in notices:
+            owner_groups.add(len(groups))
         group = [message]
         index += 1
         calls = message.get("tool_calls") or []
@@ -264,12 +295,12 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         groups.append(group)
 
     message_cap = max(MAX_HISTORY_MESSAGES, MAX_HISTORY_MESSAGES * budget // MAX_CONTEXT_CHARS)
-    needs_summary = saved or size(system + preamble + body) > budget or len(body) > message_cap
-    summary_reserve = min(1_600, max(200, budget // 4)) if needs_summary else 0
+    too_long = size(system + preamble + body) > budget
+    needs_summary = saved or too_long or len(body) > message_cap
+    summary_reserve = min(1_600, max(200, budget // 4)) if needs_summary and reserve else 0
     selection_budget = max(500, budget - summary_reserve)
     selected_indexes: set[int] = set()
-    latest_user_index = next((i for i in range(len(groups) - 1, -1, -1)
-                              if any(item.get("role") == "user" for item in groups[i])), None)
+    latest_user_index = max(owner_groups, default=None)
     opening = next((i for i, group in enumerate(groups) if group[0].get("role") == "user"), None)
     opening_group = []
     if opening is not None and opening != latest_user_index:
@@ -280,6 +311,15 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         if opening_message["content"]:
             groups[opening] = opening_group = [opening_message]
             selected_indexes.add(opening)
+    if groups and latest_user_index is not None and len(groups) - 1 > latest_user_index and \
+            groups[-1][0].get("role") == "user":
+        # The notice the model is answering stays too, next to the request and never instead of it.
+        notice = dict(groups[-1][0])
+        if too_long:
+            notice["content"] = _clip_system_content(notice, max(400, selection_budget // 4))
+        groups[-1] = [notice]
+        opening_group = [*opening_group, notice]
+        selected_indexes.add(len(groups) - 1)
     # The newest tool exchange is what the model must act on next, so it is kept ahead of everything
     # else: its results are clipped to at most half the budget and the user turn yields the rest.
     reserved: list[dict[str, Any]] = []
@@ -302,7 +342,7 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
             # to ordinary selection rather than squeezing the user's request.
             if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results) + 40:
                 for message in results:
-                    message["content"] = _clip_message_content(message, share - 10)
+                    message["content"] = _clip_tool_content(message, share - 10)
             else:
                 exchange = None
         if exchange is not None and size(system + preamble + opening_group + exchange) > selection_budget:
@@ -374,7 +414,8 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
             selected_indexes.add(index)
             current = candidate
         break
-    entries = saved + summarize_omitted_turns(groups, selected_indexes)
+    entries = saved + summarize_omitted_turns(groups, selected_indexes, {
+        i for i, group in enumerate(groups) if group[0].get("role") == "user" and i not in owner_groups})
     if entries:
         summary = render_summary(entries, lambda text: size(current + [
             {"role": "developer", "content": text}]) <= budget)
@@ -407,6 +448,63 @@ def _clip_message_content(message: dict[str, Any], serialized_budget: int) -> st
         else:
             high = middle - 1
     return best
+
+
+def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
+    """Shorten a tool result inside its text fields, so that it stays readable JSON and keeps its receipt."""
+    try:
+        value = json.loads(message["content"])
+    except (TypeError, ValueError):
+        value = None
+    if not isinstance(value, dict) or _serialized_size([message]) - 2 <= serialized_budget:
+        return _clip_message_content(message, serialized_budget)
+
+    def shortened(cap):
+        result, reading_on = {}, {}
+        for key, item in value.items():
+            keep = max(cap, 200) if key in RECEIPT_FIELDS else cap
+            text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            if len(text) <= keep or isinstance(item, (int, float, bool, type(None))):
+                result[key] = item
+            else:
+                result[key] = text[:keep] + "...[cut to fit]"
+                reading_on.update(_read_on(value, key, keep))
+        return json.dumps({**result, **reading_on}, ensure_ascii=False)
+
+    low, high, best = 0, serialized_budget, None
+    while low <= high:
+        cap = (low + high) // 2
+        candidate = shortened(cap)
+        if _serialized_size([{**message, "content": candidate}]) - 2 <= serialized_budget:
+            best, low = candidate, cap + 1
+        else:
+            high = cap - 1
+    if best is None:
+        # Too tight for the text. How it ended is still worth having, and as JSON that can be read.
+        receipt = {key: item for key, item in value.items() if key in RECEIPT_FIELDS}
+        ended = {"status": "failed"} if tool_failed(value) else {"status": "unknown"} if (
+            value.get("outcome_unknown") or value.get("uncertain")) else {}
+        for names in (list(receipt), ["step_id", "status", "returncode"], ["step_id"]):
+            candidate = json.dumps({**{key: receipt[key] for key in names if key in receipt}, **ended, "cut": True},
+                                   ensure_ascii=False)
+            if _serialized_size([{**message, "content": candidate}]) - 2 <= serialized_budget:
+                return candidate
+    return best if best is not None else _clip_message_content(message, serialized_budget)
+
+
+def _read_on(value: dict[str, Any], key: str, shown: int) -> dict[str, Any]:
+    """Where to read on once ``key`` was cut after ``shown`` characters. What the result said is no longer true."""
+    if key == "text" and "next_offset" in value and type(value.get("offset")) is int:
+        return {"next_offset": value["offset"] + shown}
+    if key == "content" and "path" in value and (lines := value[key][:shown].count("\n")):
+        return {"note": f"The file continues: call read_file with start_line {value.get('start_line', 1) + lines} for more"}
+    if value.get("step_id") and (key == "preview" and value.get("artifact") or key == "content" and "path" in value
+                                 or key == "text" and "url" in value):
+        following = value.get("next_start")  # Only true once the rest of this part has been read.
+        return {"note": f"This is only the first {shown} characters. Call read_artifact with this step_id and offset "
+                        f"{shown} for the rest" + (f", then web_fetch with start {following} for what follows" if following else ""),
+                **({"next_start": None} if following else {})}
+    return {}
 
 
 def _clip_system_content(message: dict[str, Any], serialized_budget: int) -> str:

@@ -52,7 +52,8 @@ def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
     seen: set[str] = set()
     for event in store.events(run_id):
         kind, data = event.get("kind"), event.get("data") or {}
-        call_id = str(data.get("tool_call_id") or "")
+        # Providers may use the same call id again in a later reply. Horizon's own id is unique.
+        call_id = str(data.get("activity_id") or data.get("tool_call_id") or "")
         if kind == "tool_started" and call_id:
             starts[call_id] = data
         elif kind == "tool_result" and call_id and call_id not in seen:
@@ -122,6 +123,12 @@ def _contains_credentials(value: Any) -> bool:
 def _clean(value: Any, limit: int) -> str:
     text = _sanitize_text(str(value or ""))
     return " ".join(text.split())[:limit].strip()
+
+
+def _both_ends(value: Any, limit: int) -> str:
+    """Like _clean, but a longer text loses its middle: its last lines often hold the rules."""
+    text = _clean(value, 1_000_000)
+    return text if len(text) <= limit else f"{text[:limit // 2]} [...] {text[-(limit - limit // 2 - 7):]}"
 
 
 def _title(goal: str) -> str:
@@ -198,7 +205,7 @@ async def write_skill_with_model(store: Any, episode: dict[str, Any], provider: 
     try:
         steps = _tool_steps(store, episode)
         trace = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1)) or "(no tool calls observed)"
-        content = (f"Task: {_clean(episode.get('goal'), MAX_TASK_CHARS)}\nOutcome: {_clean(episode.get('result'), 800)}\n"
+        content = (f"Task: {_both_ends(episode.get('goal'), MAX_TASK_CHARS)}\nOutcome: {_clean(episode.get('result'), 800)}\n"
                    f"Tool trace:\n{trace}")
         reply = await provider.complete([{"role": "system", "content": _WRITER_PROMPT},
                                          {"role": "user", "content": content}], None)

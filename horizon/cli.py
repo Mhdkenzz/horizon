@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -222,6 +223,9 @@ def parser():
     actions["accept"].add_argument("--digest", required=True, help="Digest returned by code review")
     return root
 
+RUN_ENDS = {"run_completed", "run_incomplete", "run_failed", "run_cancelled", "run_interrupted"}
+WATCH_RETRIES = 10  # Connections in a row that brought no event.
+
 
 class Client:
     def __init__(self, url):
@@ -256,15 +260,40 @@ class Client:
         return response.json()
 
     def watch(self, run_id, after=0):
-        with self.http.stream("GET", f"runs/{quote(run_id, safe='')}/events", params={"after": after},
-                              timeout=httpx.Timeout(30, read=None)) as response:
-            if response.is_error:
-                response.read()
-                self.check(response)
-            for line in response.iter_lines():
-                if line.startswith("data: "):
-                    print(json.dumps(json.loads(line[6:]), ensure_ascii=_ascii_only()), flush=True)
-        return self.call("GET", f"runs/{quote(run_id, safe='')}")["run"]
+        """Print a run's events until it ends. A dropped connection goes on after the last event it showed."""
+        path, connected, misses = f"runs/{quote(run_id, safe='')}", False, 0
+        ended = looked_again = False
+        while True:
+            try:
+                with self.http.stream("GET", f"{path}/events", params={"after": after},
+                                      timeout=httpx.Timeout(30, read=None)) as response:
+                    if response.is_error:
+                        response.read()
+                        self.check(response)
+                    connected = True
+                    for line in response.iter_lines():
+                        if line.startswith("data: "):
+                            try:
+                                event = json.loads(line[6:])
+                            except ValueError:  # Cut off in the middle of an event, which the next connection sends again.
+                                raise httpx.ReadError("The event stream was cut off") from None
+                            print(json.dumps(event, ensure_ascii=_ascii_only()), flush=True)
+                            after, misses = event.get("id", after), 0
+                            ended = ended or event.get("kind") in RUN_ENDS
+                run = self.call("GET", path)["run"]
+                if run["status"] != "running":
+                    if ended or looked_again:
+                        return run
+                    looked_again = True  # The stream closed before the answer came, and the run has ended since.
+                    continue
+            except httpx.TransportError:
+                if not connected:
+                    raise
+            misses += 1
+            if misses > WATCH_RETRIES:
+                raise ValueError("Lost the connection to Horizon, and the run may still be going. Follow it with: "
+                                 f"horizon run watch {run_id} --after {after}")
+            time.sleep(min(misses, 5))
 
     def selected(self, requested=None):
         return requested or self.call("GET", "selection")["conversation_id"]

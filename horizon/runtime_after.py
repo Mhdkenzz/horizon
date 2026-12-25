@@ -118,6 +118,8 @@ class AfterRun:
         """Build a bounded prompt and return exactly the user text eligible as evidence. Blocking."""
         if self.store.conversation_used_tools(conversation_id, UNTRUSTED_TOOLS):
             return None
+        if self.room is not None and self.room.read_web(conversation_id):
+            return None
         inputs = self.ledger.inputs(run_id)
         parent = self.ledger.inputs(inputs["parent_id"]) if inputs and inputs["parent_id"] else None
         if parent and parent["goal"] == content:
@@ -145,6 +147,7 @@ class AfterRun:
                 remaining -= len(text)
         recent = [previous[index] for index in sorted(previous)]
         earlier = tuple(entry["content"] for entry in recent if entry["role"] == "user")
+        earlier_runs = tuple(history[index].get("run_id") for index in sorted(previous) if previous[index]["role"] == "user")
         known = []
         remaining = EXTRACTION_KNOWN_CHARS
         for memory in self.store.search_memories("\n".join((current, *reversed(earlier))),
@@ -158,7 +161,7 @@ class AfterRun:
             remaining -= len(text)
             if len(known) == EXTRACTION_KNOWN_LIMIT:
                 break
-        return {"recent_messages": recent, "current_user_message": current, "known_memories": known}, current, earlier
+        return {"recent_messages": recent, "current_user_message": current, "known_memories": known}, current, earlier, earlier_runs
 
     async def _auto_memory(self, run_id, conversation_id, provider, content, repository_id) -> list[dict[str, Any]]:
         """One extra model call over recent turns; each saved item must rest on the user's words."""
@@ -166,7 +169,7 @@ class AfterRun:
             context = await asyncio.to_thread(self._extraction_context, run_id, conversation_id, content, repository_id)
             if context is None:
                 return []
-            brief, user_text, earlier = context
+            brief, user_text, earlier, earlier_runs = context
             reply = await asyncio.wait_for(provider.complete(
                 [{"role": "system", "content": EXTRACTION_PROMPT},
                  {"role": "user", "content": json.dumps(brief, ensure_ascii=False)}], tools=None), AFTER_RUN_SECONDS)
@@ -176,7 +179,7 @@ class AfterRun:
             report: dict[str, list] = {}
             saved = await asyncio.to_thread(
                 store_auto_memories, self.store, items, repository_id=repository_id, sanitize=_sanitize_text,
-                user_text=user_text, earlier_user_texts=earlier, run_id=run_id, conversation_id=conversation_id,
+                user_text=user_text, earlier_user_texts=earlier, earlier_run_ids=earlier_runs, run_id=run_id, conversation_id=conversation_id,
                 report=report)
             if saved:
                 self._event(run_id, "memories_saved", {"ids": [item["id"] for item in saved],

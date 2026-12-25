@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self.tasks: dict[str, asyncio.Task] = {}
         self._active_conversations: dict[str, str] = {}
         self._cancelled: set[str] = set()
+        self._undone_edits: dict[tuple[str, str], int] = {}  # The turn in which a resumed run was told an edit may be undone.
         self._terminal_runs: set[str] = set()
         self._run_skills: dict[str, list[dict[str, str]]] = {}
         self._run_commitments: dict[str, list[dict[str, Any]]] = {}
@@ -78,6 +80,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self._chars_per_token: dict[str, float] = {}
         self.goals: Any = None  # Saved goals, when the server drives them (goals.py).
         self.leads: Any = None  # Lead chats and their threads, when the server runs them (leads.py).
+        self.room: Any = None  # The team chat, when the server keeps one (teamchat.py).
 
 
     def start(self, conversation_id: str, content: str, model: str | None = None,
@@ -189,7 +192,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 for run_id in active:
                     task = self.tasks.get(run_id)
                     if task is not None and not task.done() and (run_id not in held or run_id in cancel):
-                        self.cancel(run_id)
+                        self.cancel(run_id, requested=run_id in cancel)
             except Exception:  # A missed renewal is retried; the lease has slack for it.
                 pass
             await asyncio.sleep(LEASE_SECONDS / 3)
@@ -270,7 +273,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                           planned=planned, within=self.leads.taken_up(run_id) if self.leads else None)
 
 
-    def cancel(self, run_id: str) -> bool:
+    def cancel(self, run_id: str, *, requested: bool = True) -> bool:
+        """Stop a run. ``requested`` is false when nobody asked for it, only this worker no longer holds the run."""
         task = self.tasks.get(run_id)
         if task is None or task.done() or run_id in self._cancelled:
             return False
@@ -280,9 +284,14 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             here = None
         if here is not (home := task.get_loop()):  # From a tool's thread. A task may only be cancelled on its own loop.
             async def cancel():
-                return self.cancel(run_id)
+                return self.cancel(run_id, requested=requested)
             return asyncio.run_coroutine_threadsafe(cancel(), home).result(CANCEL_SECONDS)
         self._cancelled.add(run_id)
+        try:  # Saved first, so that a crash before the run ends cannot bring it back.
+            if requested:  # Otherwise the worker that recovered the run may have planned to go on with it.
+                self.ledger.stop(run_id)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not save a stop (%s)", type(exc).__name__)
         task.cancel()
         return True
 
@@ -354,6 +363,8 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                         bound_checks=any(item.get("check") for item in self.ledger.criteria(run_id)),
                         sandbox=config.get("sandbox"), private_roots=self._private_roots(),
                         workspace_guard=lambda: self._require_task_owned(task["id"]))
+                    if task and (kept := getattr(self.toolbox, "replaced", None)):
+                        toolbox.keep_replaced(kept)
                     result = await self._run_chat(run_id, conversation_id, content, provider, config, toolbox,
                                                  agent=config.get("bound_agent"))
                 # The loop settled the reply against one checklist snapshot, and nothing awaits between that
@@ -444,7 +455,11 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             events = self.store.events(run_id, kind="run_started")
             data = (events[0].get("data") or {}) if events else {}
             provider = self._resolve_provider(data.get("provider"), data.get("model"))
-            improved = await improve_draft(self.store, skill, self.store.get_episode_for_run(run_id), provider)
+            episode = self.store.get_episode_for_run(run_id)
+            if episode and (inputs := self.ledger.inputs(run_id) if self.ledger else None):
+                # The episode holds a short preview, and a rule worth learning is often at the end of a long request.
+                episode = {**episode, "goal": inputs["goal"]}
+            improved = await improve_draft(self.store, skill, episode, provider)
         except Exception:
             return skill
         if improved:
@@ -484,6 +499,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
         self._terminal_runs.discard(run_id)
         self.tasks.pop(run_id, None)
         self._cancelled.discard(run_id)
+        self._undone_edits = {item: turn for item, turn in self._undone_edits.items() if item[0] != run_id}
+        if codex := getattr(self.provider, "codex", None) or getattr(self.provider, "_codex", None):
+            codex.release_run(run_id)
         self._past_chat_search_authorized.pop(run_id, None)  # Also clear a task cancelled before entering _run.
         self._run_skills.pop(run_id, None)
         self._turns.pop(run_id, None)

@@ -81,6 +81,14 @@ def read_owner_document(root: Path, name: str) -> str:
     return _read_bounded(root / name, DOCUMENT_LIMIT) or ""
 
 
+def read_owner_document_to_change(root: Path, name: str) -> str:
+    """The whole document. Raises ValueError when it exists but was not read whole: writing would lose the rest."""
+    text = read_owner_document(root, name)
+    if os.path.lexists(root / name) and _read_bounded(root / name, 64_000) != text:
+        raise ValueError(f"{name} could not be read whole")
+    return text
+
+
 def write_owner_document(root: Path, name: str, content: str) -> None:
     if name not in DOCUMENTS:
         raise ValueError("Unknown owner memory document")

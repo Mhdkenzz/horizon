@@ -26,9 +26,12 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
+from .coding import EDIT_TOOLS
 from .common import first_json, switched_on
 from .errors import RunBusyError
+from .leadtools import ROOM_TOOLS
 from .ledger import encode
+from .memory import same_words
 from .providers import ProviderError, prepare_provider
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
@@ -73,7 +76,7 @@ CHAT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 900}
 STEP_PREFIX = "[Goal step] "
 CHECK_PREFIX = "[Goal check] "
 WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "apply_patch", "run_verification",
-              "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact")
+              "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact", *ROOM_TOOLS)
 WEB = ("web_search", "web_fetch", "browser_search", "browser_open")
 
 # Without this, models ask for permission, or for web access, to do things that no tool can do.
@@ -187,6 +190,12 @@ def says_met(report: str) -> bool:
     """Whether a check ended with its GOAL MET verdict, on a line of its own or after its last sentence."""
     last = report.strip().splitlines()[-1].strip(" *_`.") if report.strip() else ""
     return bool(MET.search(last)) and "NOT MET" not in last.upper()
+
+
+def says_open(report: str) -> str | None:
+    """What a check names after its last NOT MET verdict, however it is marked up. None without that verdict."""
+    said = re.split(r"\bNOT MET\b", re.sub(r"[*`#]|__", "", report), flags=re.I)
+    return said[-1].strip(" \t\r\n:.,;-\u2013\u2014") if len(said) > 1 else None
 
 
 class Goals:
@@ -599,20 +608,33 @@ class GoalDriver:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open."""
         def used(ident, names):
             return any(step["name"] in names and step["status"] == "succeeded" for step in self.runtime.ledger.steps(ident))
-        wrote = any(used(step["run_id"], ("write_file", "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
+        wrote = any(used(step["run_id"], ("write_file", "replace_text", "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
         return not wrote or used(run_id, ("read_file", "search_code", "list_files"))
+
+    def _unsure(self, run_id: str) -> str | None:
+        """What a cut-off step may or may not have done. An edit can be looked up in its file, so it does not count."""
+        for item in self.runtime.ledger.uncertain_steps(run_id):
+            if item["name"] not in EDIT_TOOLS:
+                command = item["input"].get("argv") if isinstance(item["input"], dict) else None
+                return f"`{_line(' '.join(map(str, command)), 200)}`" if isinstance(command, list) else item["name"]
+        return None
 
     async def _settle(self, goal, step, run) -> None:
         """Record how a step ended and decide what comes next."""
         status = run["status"]
-        if status == "cancelled":
+        unsure = await asyncio.to_thread(self._unsure, run["id"])
+        if status == "cancelled" and not unsure:
             self.goals.again(step, "stopped")
             self.goals.update(goal["id"], only=("active",), status="paused", note="You stopped the last step")
             return
-        if status == "interrupted":
-            return self.goals.again(step, "interrupted")
+        if status != "completed" and unsure:
+            # Asked first: a crash in between then leaves a goal that waits, not a step that is about to run again.
+            self._ask_unsure(goal, unsure)
+            return self.goals.again(step, {"incomplete": "unfinished", "cancelled": "stopped"}.get(status, status))
         if status not in ("completed", "incomplete"):
-            self.goals.again(step, "failed")
+            self.goals.again(step, status)
+            if status == "interrupted":
+                return
             return self._setback(goal, run["error"] or "The run failed")
         report = await asyncio.to_thread(self._report, run["id"])
         if step["kind"] == "check":
@@ -649,13 +671,19 @@ class GoalDriver:
         goal = self._left(goal, reply)
         if self._needs_owner(goal, reply):
             return
-        if checked and reply.get("next") == [] and goal["options"].get("left") and await asyncio.to_thread(
+        if work and not done and unsure:  # The step finished its reply, but it is about to be done again.
+            return self._ask_unsure(goal, unsure)
+        if checked and says_open(report) and reply.get("next") == [] and goal["options"].get("left") and await asyncio.to_thread(
                 self._looked, goal, run["id"]):
             # The check calls the goal unmet only for what the owner has to do. Checking again would change nothing.
             return await self._done(goal, step, report)
         if stalls >= MAX_STALLS:
             why = _line(reply.get("learned"), 400) or _line(run["error"], 400) or "The steps did not reach their result."
             self._ask(goal, "answer", f"I made no progress in {stalls} steps in a row. {why} How should I go on?")
+
+    def _ask_unsure(self, goal, unsure: str) -> None:
+        self._ask(goal, "answer", f"A step was cut off while it ran {unsure}, so I do not know whether that took effect, "
+                                  "and doing it twice could do harm. Please look, then tell me whether it is done.")
 
     def _suggest(self, goal, run_id, followups) -> dict[str, Any]:
         """Save work outside the goal as a suggestion the owner can start, a few per goal."""
@@ -672,6 +700,11 @@ class GoalDriver:
 
     async def _done(self, goal, step, report: str) -> None:
         left = goal["options"].get("left", [])
+        verdict = None if goal["task_id"] or says_met(report) else says_open(report)
+        if verdict and not same_words(missing := _line(verdict, 600), left):
+            # What is open is not one of the things left for the owner, so the goal is not met.
+            return self._ask(goal, "answer", f"The last check still found this open: {missing}\n\nI have no step left that "
+                                             "would change it. How should I go on?")
         reports = [{"step": item["text"][:300], "report": _sanitize_text(self._report(item["run_id"]))[-1_500:]}
                    for item in self.goals.steps(goal["id"]) if item["kind"] == "work" and item["status"] == "done"][-8:]
         try:
@@ -681,7 +714,7 @@ class GoalDriver:
             log.warning("Could not write a goal's report (%s)", type(exc).__name__)
             reply = {}
         result = _line(reply.get("report"), 2_000) or re.sub(
-            r"[\s*_`]*(?:GOAL MET[\s*_`.]*|\n[\s*_`]*NOT MET:.*)$", "", report, flags=re.I).strip()
+            r"[\s*_`]*(?:GOAL MET[\s*_`.]*|\n[\s*_`]*NOT MET\b.*)$", "", report, flags=re.I).strip()
         if left:
             result = f"{result}\n\nLeft for you: {' '.join(left)}"
         if self.goals.finish(goal["id"], step["id"], result):

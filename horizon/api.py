@@ -28,13 +28,14 @@ from .common import switched_on
 from .embeddings import default_embedder
 from . import goals as goal_work
 from . import leads as lead_work
+from . import teamchat, teamtalk
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
 from .errors import RunBusyError
 from .runtime_recovery import auto_resume_enabled
 from .skilltests import SkillTester
-from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, write_owner_document
+from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, read_owner_document_to_change, write_owner_document
 from .store import MemoryPromotionUnavailable, Store, skill_test_passed
 from .tools import Toolbox
 
@@ -79,6 +80,21 @@ def _run_request_fingerprint(body: dict[str, Any]) -> str:
     payload = {key: value for key, value in body.items() if key != "request_id"}
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _turned_off(body: dict[str, Any]) -> tuple[str, ...]:
+    """What this message turns off."""
+    for name in ("allow_writes", "allow_web"):
+        if type(body.get(name, True)) is not bool:
+            raise HTTPException(422, f"{name} must be a boolean")
+    return tuple(name for name in ("allow_writes", "allow_web") if body.get(name) is False)
+
+
+def _refuse_limits(body: dict[str, Any], where: str, *also: str) -> None:
+    """A limit that would not be kept is refused, so that nobody relies on it."""
+    if given := [name for name in ("tools_allow", "skills_deny", "budgets", *also) if body.get(name) is not None]:
+        raise HTTPException(422, f"{where} sets its own {', '.join(given)}, so this was not sent. Send it without that limit "
+                                 "or use a regular chat")
 
 
 async def _body(request: Request) -> dict[str, Any]:
@@ -222,6 +238,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leads = lead_work.Leads(store, runtime)
         supervisor = lead_work.Supervisor(leads, read_usage=getattr(codex, "usage", None))
         runtime.leads = leads
+    room = keeper = None
+    if getattr(runtime, "ledger", None) and teamchat.enabled():
+        room = teamtalk.TeamTalk(store, runtime)
+        keeper = teamchat.Keeper(room, teamtalk.Answers(room))
+        runtime.room = room
 
     def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
         """Rewrite a draft skill with the run's model in the background; failures are logged, never raised."""
@@ -273,9 +294,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         tester_task = asyncio.create_task(skill_tester.run()) if skill_tester and skill_tester.enabled() else None
         goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
         lead_task = asyncio.create_task(supervisor.run()) if supervisor else None
+        room_task = asyncio.create_task(keeper.run()) if keeper else None
         yield
         await stop(goal_task)  # Before the runs are stopped below, so their steps start again next time.
-        await stop(lead_task)
+        await stop(lead_task, room_task)
         await stop(tester_task)
         await stop(*background)
         await stop(monitor_task, memory_task, lease_task)
@@ -611,15 +633,38 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(503, "Runtime is unavailable")
         if leads and (thread := leads.thread_in(conversation_id)):
             # The owner writes to a thread directly: it goes to that thread's worker, whatever the page has selected.
+            _refuse_limits(body, "A thread", "agent")
             try:
-                return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True)}
+                return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True,
+                                            without=_turned_off(body))}
             except RunBusyError:
                 raise HTTPException(409, "A run is already active for this conversation") from None
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from None
-        leading = bool(leads and leads.lead(conversation_id))
+        lead = leads.lead(conversation_id) if leads else None
+        leading = lead is not None
         if leading:
             mode = "chat"
+            _refuse_limits(body, "A lead chat")
+            if _turned_off(body):
+                raise HTTPException(422, "A lead chat hands work to threads that can change files and read the web, so it "
+                                         "cannot take a message with those turned off. Use a regular chat for that")
+        if leading and lead["leader"] != lead_work.HORIZON:
+            try:
+                # The page's model is not the lead's here. It is what the lead's Horizon threads use.
+                ledger.set_conversation_model(conversation_id, await choose_model(conversation_id, provider_id, model))
+            except (HTTPException, ProviderError, ValueError):
+                pass  # Horizon has no usable model. The lead can still start the outside programs' threads.
+            try:
+                run = leads.turn(lead, content, leads.lead_turn(conversation_id, owner=True), **({
+                    "request_id": request_id, "request_fingerprint": request_fingerprint, "expected_run_id": expected_run_id}
+                    if request_id else {}))
+            except RunBusyError:
+                raise HTTPException(409, "A run is already active for this conversation") from None
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from None
+            store.set_conversation_title_if_default(conversation_id, content.strip().splitlines()[0][:80])
+            return {"run": run}
         turn = None
         try:
             if getattr(runtime, "ledger", None):
@@ -1053,7 +1098,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if root is None:
             raise HTTPException(409, "MEMORY.md is unavailable for this store")
         line = "- " + " ".join(text.split())
-        current = read_owner_document(root, "MEMORY.md")
+        try:
+            current = read_owner_document_to_change(root, "MEMORY.md")
+        except ValueError:
+            raise HTTPException(409, f"MEMORY.md is longer than {DOCUMENT_LIMIT} characters or cannot be read as text; "
+                                     "fix it first, then accept again") from None
         if line in current.splitlines():
             return  # An interrupted write may already have added the line; retry without duplicating it.
         updated = (current.rstrip("\n") + "\n" if current.strip() else "") + line + "\n"
@@ -1116,6 +1165,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goal_work.install(app, goals, goal_driver, runtime, workspaces, _write_guard, _body, _valid_id, choose_model)
     if leads:
         lead_work.install(app, leads, _write_guard, _body, _valid_id, choose_model)
+    if room:
+        teamchat.install(app, room, _write_guard, _body, _valid_id)
     web_dir = SOURCE_WEB if (SOURCE_WEB / "index.html").is_file() else Path(sys.prefix) / "share" / "horizon" / "web"
     if web_dir.is_dir():
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")

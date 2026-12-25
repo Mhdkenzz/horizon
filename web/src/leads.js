@@ -10,7 +10,7 @@ const ON_OWNER = ["needs_you", "review"];
 const OPEN = ["queued", "working", "needs_you"];
 
 /** Lead chats and their threads. The server runs the threads; this shows them and passes on what the owner decides. */
-export function createLeadPanel({ changed, notice, getConversationId, openConversation }) {
+export function createLeadPanel({ changed, notice, getConversationId, openConversation, isRunning }) {
   let board = null, shown = "", pending = false;
   const announced = new Set();
   // Forms are kept between drawings, so a sync never takes away what someone is typing.
@@ -20,6 +20,8 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
   const all = () => board?.leads.flatMap(lead => lead.threads.map(thread => ({ ...thread, lead_id: lead.conversation_id }))) ?? [];
   const thread = id => id ? all().find(item => item.conversation_id === id) ?? null : null;
   const leading = id => Boolean(leadOf(id)?.enabled);
+  /** The program that leads this chat, or null when Horizon does. */
+  const program = id => leading(id) && leadOf(id).leader !== "horizon" ? leadOf(id).leader_label : null;
   const waiting = lead => lead.threads.filter(item => ON_OWNER.includes(item.status)).length;
   const news = item => `${item.id}:${item.status}:${item.updated_at}`;
 
@@ -115,6 +117,15 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     return node;
   }
 
+  function leaderChoice(lead) {
+    const options = board.workers.filter(item => item.available || item.id === lead.leader).map(item => [item.id, item.label]);
+    if (options.length < 2) return null;
+    const choice = segmented("Who leads this chat", options, lead.leader, { disabled: pending || isRunning() });
+    choice.addEventListener("change", () => void act(() => api.setLead(lead.conversation_id, true, choice.value), "Could not change who leads"));
+    return el("div", { class: "ws-field" }, el("span", { class: "ws-label" }, "Who leads this chat"), choice,
+      lead.leader === "horizon" ? null : el("p", { class: "ws-note" }, `${lead.leader_label} answers here. The model in the menu above is for Horizon threads.`));
+  }
+
   function render(container) {
     const own = thread(getConversationId());
     if (own) { container.append(renderOwn(own)); return; }
@@ -123,6 +134,8 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     const waits = waiting(lead);
     const section = card("Threads", { count: lead.threads.length });
     section.classList.add("lead-card");
+    const choice = lead.enabled ? leaderChoice(lead) : null;
+    if (choice) section.append(choice);
     if (waits) section.append(el("p", { class: "goal-question" }, waits === 1 ? "1 thread waits for you." : `${waits} threads wait for you.`));
     if (!lead.threads.length) section.append(el("p", { class: "ws-note" }, "This chat only coordinates. Say what you want done, and it starts threads that do the work and report back here."));
     const sorted = [...lead.threads].sort((a, b) => ORDER.indexOf(a.status) - ORDER.indexOf(b.status) || b.number - a.number);
@@ -162,6 +175,6 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     if (waiting(lead)) node.append(el("span", { class: "tab-count", title: "Threads that wait for you" }, String(waiting(lead))));
   }
 
-  const key = () => JSON.stringify(board?.leads.map(lead => [lead.conversation_id, lead.enabled, lead.threads.map(item => [item.conversation_id, item.status])]) ?? null);
-  return { sync, render, thread, leading, expanded, decorate, key, ready: () => board !== null };
+  const key = () => JSON.stringify(board?.leads.map(lead => [lead.conversation_id, lead.enabled, lead.leader, lead.threads.map(item => [item.conversation_id, item.status])]) ?? null);
+  return { sync, render, thread, leading, program, expanded, decorate, key, ready: () => board !== null };
 }

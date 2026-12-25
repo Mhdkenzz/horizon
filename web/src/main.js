@@ -3,6 +3,7 @@ import { el, icon, segmented, emptyState, messageNode, conversationButton, norma
 import { createGoalPanel } from "./goals.js";
 import { createLeadPanel } from "./leads.js";
 import { createTaskPanel } from "./tasks.js";
+import { createTeamChat } from "./teamchat.js";
 import { createModelPicker, createProviderSettings } from "./models.js";
 import * as motion from "./motion.js";
 
@@ -10,7 +11,7 @@ motion.installSprings();
 
 const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
-const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, sharedSync: false, slashOpen: false };
+const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, unanswered: new Map(), sharedSync: false, slashOpen: false };
 let memoryQuery = "";
 let memoryRepositories = null;
 const memoryNames = ["MEMORY.md", "USER.md"];
@@ -60,11 +61,12 @@ function buildShell() {
   const modeTrack = el("span", { class: "mode-track", "aria-hidden": "true" }, el("span", { class: "mode-thumb" }));
   modeSwitch.append(modeTrack, homeMode, agentsMode);
   const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, "⌘ K"));
+  const teamButton = el("button", { class: "team-button", type: "button", id: "team-button", hidden: true, "aria-pressed": "false" }, icon("chat", 16), el("span", {}, "Team chat"));
   const sidebarHeading = el("div", { class: "sidebar-section-label", id: "sidebar-heading" }, "RECENT");
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
   const workspaceToggle = el("button", { class: "workspace-chip", type: "button", id: "workspace-label", "aria-label": "Toggle workspace context" }, el("span", { class: "online-dot" }), el("span", {}, "Workspace"));
   const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
-  sidebar.append(brand, modeSwitch, newChat, sidebarHeading, convList, sideBottom);
+  sidebar.append(brand, modeSwitch, newChat, teamButton, sidebarHeading, convList, sideBottom);
 
   const main = el("main", { class: "main-column" });
   const topbar = el("header", { class: "topbar" });
@@ -112,11 +114,12 @@ function buildShell() {
   const contextBody = el("div", { class: "context-body", id: "context-body", role: "tabpanel", tabindex: "0" });
   context.append(contextHead, tabs, contextBody);
 
-  content.append(chat, context);
+  const teamPage = el("section", { class: "team-page", "aria-label": "Team chat", hidden: true });
+  content.append(chat, teamPage, context);
   main.append(topbar, notice, content);
   shell.append(sidebar, main);
   root.replaceChildren(shell, settings.node);
-  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, leadToggle, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
+  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, teamButton, teamPage, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, leadToggle, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
 }
 
 const ui = buildShell();
@@ -142,6 +145,7 @@ const leads = createLeadPanel({
   notice: message => showNotice(message, "info"),
   getConversationId: () => state.currentId,
   openConversation: id => openConversation(id, true),
+  isRunning: () => state.running || state.busy || state.sending,
 });
 ui.leadToggle.addEventListener("click", () => void toggleLead());
 const tasks = createTaskPanel({
@@ -156,6 +160,12 @@ const tasks = createTaskPanel({
     try { reconnectRun((await api.resumeRun(id)).run); }
     finally { state.busy = false; renderActivity(); }
   },
+});
+const team = createTeamChat({
+  button: ui.teamButton, page: ui.teamPage,
+  notice: message => showNotice(message),
+  openConversation: id => { team.close(); if (id !== state.currentId) void openConversation(id, true); },
+  opened: on => { root.dataset.team = on ? "open" : ""; clearNotice(); if (on && window.innerWidth <= 760) setSidebarOpen(false); },
 });
 setContextOpen(window.innerWidth > 760);
 setSidebarOpen(false);
@@ -183,14 +193,14 @@ function renderLeadToggle() {
   ui.leadToggle.hidden = !leads.ready() || state.view !== "home" || (!thread && !leading && state.mode !== "chat");
   ui.leadToggle.disabled = state.running || state.busy || state.sending;
   ui.leadToggle.classList.toggle("is-on", leading);
-  ui.leadToggle.textContent = thread ? "Back to lead" : "Lead chat";
+  ui.leadToggle.textContent = thread ? "Back to lead" : ["Lead chat", leads.program(state.currentId)].filter(Boolean).join(" · ");
   ui.leadToggle.title = thread ? "Open the chat that coordinates this thread"
     : leading ? "This chat only coordinates. Click to make it a normal chat again" : "Let this chat only coordinate threads that do the work";
   if (thread) ui.leadToggle.removeAttribute("aria-pressed");
   else ui.leadToggle.setAttribute("aria-pressed", String(leading));
   picker.node.hidden = Boolean(thread);  // A thread keeps the worker and the model it was started with.
   if (state.view === "home") {
-    ui.textarea.placeholder = leading ? "Say what you want done, and the lead hands it out…"
+    ui.textarea.placeholder = leading ? `Say what you want done, and ${leads.program(state.currentId) ?? "the lead"} hands it out…`
       : thread ? `Write to this ${thread.worker_label} thread…` : "Ask anything, or bring an idea to explore…";
   }
 }
@@ -1384,7 +1394,7 @@ function handleRunEvent(event) {
       setRunActivity(null); break;
     }
     case "worker_activity":
-      upsertActivityStep(`worker:${event.id}`, { title: `${leads.thread(state.currentId)?.worker_label ?? "Worker"} · ${d.tool}`, detail: d.detail ?? "", status: "done" });
+      upsertActivityStep(`worker:${event.id}`, { title: `${leads.thread(state.currentId)?.worker_label ?? leads.program(state.currentId) ?? "Worker"} · ${d.tool}`, detail: d.detail ?? "", status: "done" });
       setRunActivity(null); break;
     case "agent_completed": {
       const name = d.agent ?? d.name; const agent = state.roomAgents.find(a => a.name === name); if (agent) agent.state = "Finished";
@@ -1487,7 +1497,7 @@ async function submitMessage(event) {
   if (activeAgents.length && (!state.agentsLoaded || activeAgents.some(name => !state.agents.some(agent => agent.name === name)))) {
     showNotice("A saved agent in this chat is unavailable. Recreate the profile before starting another run.", "info"); return;
   }
-  if (!inThread && !activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
+  if (!inThread && !leads.program(state.currentId) && !activeAgents.length && !tasks.profile() && (!currentProvider()?.configured || !state.model)) {
     showNotice("Select a configured provider and model, or a saved agent profile."); return;
   }
   // Optimistic send: clear the composer and show the message plus the thinking indicator right away.
@@ -1535,14 +1545,23 @@ async function submitMessage(event) {
     const model = activeAgents.length || setup.agent || inThread ? {} : { provider: state.provider, model: state.model };
     const runPayload = activeAgents.length ? { content: text, ...setup } : inThread ? { content: text } : { content: text, ...model, mode: state.mode, ...setup };
     if (memoryOverrides.length) runPayload.memory_overrides = memoryOverrides;
-    const run = await api.createRun(conversationId, runPayload);
+    // When the answer to a send got lost, the run may have started. The same message sent again then finds that run.
+    // The latest run may be that very one by now, so it does not make the message a new one, and what was sent is sent again.
+    const { parent_id: _parent, ...same } = runPayload;
+    const attempt = JSON.stringify([conversationId, same]);
+    const before = state.unanswered.get(conversationId);
+    const sent = before?.attempt === attempt && Date.now() - before.at < 600_000 ? before : { attempt, at: Date.now(), payload: { ...runPayload, request_id: crypto.randomUUID() } };
+    state.unanswered.set(conversationId, sent);
+    const run = await api.createRun(conversationId, sent.payload);
     const runId = run?.id ?? run?.run_id;
     if (!runId) throw new Error("The server did not return a run ID.");
+    state.unanswered.delete(conversationId);
     tasks.clearMemoryOverrides(overrideDraftKey, memoryOverrides);
     state.drafts.delete(draftKey());
     if (state.optimistic?.id === optimisticId) state.optimistic = null;
     reconnectRun(run);
   } catch (error) {
+    if (error.status >= 400 && error.status < 500) state.unanswered.delete(conversationId); // Refused, so nothing was started.
     restoreComposer();
     state.running = false; state.activity = { title: "Could not start run", detail: error.message, status: "failed" }; showNotice(`Could not send message: ${error.message}`); renderActivity();
   } finally {
@@ -1579,6 +1598,8 @@ function updateSlashMenu() {
   });
   ui.slashMenu.replaceChildren(goal);
 }
+// Whatever else is chosen in the sidebar takes the place of the team chat.
+for (const place of [ui.newChat, ui.modeSwitch, ui.convList]) place.addEventListener("click", () => team.close(), true);
 document.querySelector("#new-chat").addEventListener("click", createConversation);
 ui.homeMode.addEventListener("click", () => setView("home", true)); ui.agentsMode.addEventListener("click", () => setView("agents", true));
 let switchPointer = null;

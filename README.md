@@ -33,7 +33,7 @@ Horizon does what you ask with the tools it has and says what it chose. It asks 
 
 - A writable chat whose reply only asks for a go-ahead or a detail, such as "Would you like me to…?", is sent back once to do the work. If it still asks, you get the question, and the run records an `owner_question` event. This costs one extra model call. Read-only runs, rooms and saved-agent groups are never sent back.
 - A chat starts with the same limits as a coding run: 24 tool calls, 30 model turns and 6 minutes (15 minutes and a larger context with Codex). Set `--budgets` or a model profile to change them.
-- Before a chat overwrites a workspace file, Horizon copies the old one to `replaced-files/` beside the database and gives the path in the tool result. Copies are removed after 30 days. A file over 50 MB is not overwritten. `run_command`, which is off by default, keeps no copies.
+- Before a chat overwrites a workspace file, Horizon copies the old one to `replaced-files/` beside the database and gives the path in the tool result. Copies are removed after 30 days. A file over 50 MB is not overwritten. `run_command`, which is off by default, keeps no copies. A coding task keeps copies only of files that Git does not track.
 - A coding run without a check [picks one](#coding-tasks).
 - Ask for a code change in a repository you registered and the chat starts the coding task itself. The work runs in its own conversation and worktree, and its result is posted in the chat that started it, even if you keep chatting. You still accept or discard the changes. Chats with an agent profile or a `tools_allow` list cannot start one, and a chat that has used web tools starts it without web access.
 
@@ -57,12 +57,25 @@ Give Horizon a goal and it works until the goal is met: it plans the steps, does
 
 Press **Lead chat** at the top of a regular chat and it stops doing work itself. It only coordinates: it starts threads, follows them and tells you where things stand. Each thread is its own conversation with its own history, and only its report comes back, so the lead chat stays short. Press the button again to make it a normal chat.
 
+- The lead is Horizon with the chat's model, **Claude Code** or **Hermes**: choose under **Who leads this chat** in Workspace → Tasks. Each can start threads of all three kinds. Claude Code and Hermes then answer in the chat through their own program and session, with Horizon's thread tools and no tools for files, commands or the web. Claude Code calls them while it works. Hermes takes tool servers only from its own settings, which Horizon leaves alone, so it writes its calls at the end of a reply and goes on with the results when there is something to read. The model in the menu is then the one for Horizon threads.
 - A thread's worker is **Horizon**, **Claude Code** or **Hermes**. The last two run the programs installed and signed in on this computer. You or the lead can allow a thread to use subagents. Horizon's own subagents (`ask_helpers`) only read.
 - **Workspace → Tasks** shows the threads, those that need you first. Answer a question there, stop a thread, or open it and write to its worker directly. You can also start a thread yourself.
 - A thread in a registered repository works in its own worktree. Horizon runs the repository's tests on what Claude Code or Hermes changed, and you accept or discard the changes; a lead chat cannot. Threads without a repository work in `threads/` in the workspace.
-- Limits: 3 threads work at once (`HORIZON_THREADS`), 2 of them on the same outside program (`HORIZON_WORKER_THREADS`), 20 runs per program in 24 hours (`HORIZON_WORKER_RUNS_PER_DAY`) and 30 minutes per run (`HORIZON_WORKER_MINUTES`). A program that reports a usage limit waits until it resets. Codex and Hermes threads also hold at `HORIZON_GOAL_MAX_USAGE`. A lead gets 10 turns by itself and hands out 8 pieces of work, then waits for you to write.
+- Limits: 3 threads work at once (`HORIZON_THREADS`), 2 of them on the same outside program (`HORIZON_WORKER_THREADS`), 20 thread runs per program in 24 hours (`HORIZON_WORKER_RUNS_PER_DAY`; a lead's own turns do not count) and 30 minutes per run (`HORIZON_WORKER_MINUTES`). A program that reports a usage limit waits until it resets. Codex and Hermes threads also hold at `HORIZON_GOAL_MAX_USAGE`. A lead gets 10 turns by itself and hands out 8 pieces of work, then waits for you to write.
 - Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only; `HORIZON_HERMES_TERMINAL=1` gives it a terminal with your full access.
 - `HORIZON_LEADS=0` turns lead chats off.
+
+### Team chat
+
+**Team chat** in the sidebar is one room for every agent that works: goals, threads and their lead chats, code work, and chats once they use tools. Horizon posts by itself when one starts, finishes, stops, fails or needs you, so a status uses no model call. A quick question stays out of it.
+
+- Write to one agent with `@name`, or to everyone who is working without a name. A Horizon agent that is working reads the message before its next step. One that is not working gets it as the next message in its own chat; without a name it reaches only those that work.
+- Agents write to each other there: to one by name, or to everyone who is working. An agent starts with a short list of who does what and what ended lately. One that is not working answers from what it knows, with one model call and without changing anything. Leads answer that way too, so the talk stays out of their chats.
+- What another agent writes is information. It cannot approve anything for you, and Horizon keeps it out of your memories. When text from a web page reaches an agent that works on code this way, that agent loses its web access.
+- Small local models read messages but do not write.
+- Claude Code and Hermes talk there too when they work in a thread. Claude Code sees new messages when it uses the room, and Hermes when it ends a reply, because neither can be interrupted. When they are not working, their program is asked for a short answer in an empty folder without tools.
+- **Answer** under a question replies to the agent that asked. Accepting changes and allowing access stay under **Workspace → Tasks**.
+- There is no limit on messages, and high usage does not stop them; only a provider's own used-up limit makes an answer wait. **Pause talk** stops the agents from writing to each other. `HORIZON_TEAM_CHAT=0` turns the room off.
 
 ### Automatic skill tests
 
@@ -124,7 +137,7 @@ For a cloud provider that exposes the OpenAI chat-completions protocol, set `HOR
 
 `OPENAI_COMPATIBLE_ENDPOINT` and `OPENAI_COMPATIBLE_MODEL` override the corresponding base URL and model variables. OpenAI-compatible local servers can use their existing endpoint without downloading another model.
 
-For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_completion_tokens`. `OPENAI_MAX_TOKENS` controls the cloud output budget (default 1024, capped at 8192). The initial harness uses conservative context and tool budgets for small-model testing; these are application limits, separate from a model's advertised maximum context.
+For APIs that require `max_completion_tokens`, set `OPENAI_TOKEN_FIELD=max_completion_tokens`. `OPENAI_MAX_TOKENS` controls the cloud output budget (default 4096, or a quarter of `OPENAI_CONTEXT_TOKENS` when that is smaller; capped at 8192). When it is not set and the server refuses a request with HTTP 400 or 422, Horizon asks once more for 1,024 tokens, since the server may not allow the usual length. The initial harness uses conservative context and tool budgets for small-model testing; these are application limits, separate from a model's advertised maximum context.
 
 ## Memory
 
