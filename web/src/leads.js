@@ -58,7 +58,7 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
       form.addEventListener("submit", async event => {
         event.preventDefault();
         const text = input.value.trim();
-        if (text && await act(() => api.changeThread(item.id, "message", { text }), "Could not answer the thread")) answers.delete(key);
+        if (text && await act(() => api.changeThread(item.id, "message", { text, question: item.question ?? null }), "Could not answer the thread")) answers.delete(key);
       });
       answers.set(key, form);
     }

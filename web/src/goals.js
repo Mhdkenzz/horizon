@@ -30,7 +30,9 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
     }
   }
 
-  async function act(goal, action, payload) {
+  async function act(goal, action, payload = {}) {
+    // The answer is for the question on the screen, so the server can refuse it when another one came meanwhile.
+    if (["answer", "resume"].includes(action) && goal.revision !== undefined) payload = { ...payload, revision: goal.revision };
     if (pending) return;
     pending = true; changed();
     try {
