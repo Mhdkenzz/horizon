@@ -222,6 +222,42 @@ final class ArcDelivery {
         return true;
     }
 
+    /**
+     * Adds the source Boris gave when the reply retells his answer without it, so the reply can replace the raw result
+     * instead of saying it a second time.
+     */
+    static String withSources(String reply, List<Shown> shown) {
+        StringBuilder text = new StringBuilder(reply == null ? "" : reply.trim());
+        for (Shown result : shown) {
+            if (!result.fromBoris() || result.update.state != State.COMPLETED || !carriesOver(text.toString(), result.update.detail)) continue;
+            Matcher links = LINK.matcher(result.update.detail);
+            String first = null;
+            boolean kept = false;
+            while (links.find()) {
+                String link = links.group().replaceFirst("[/.,;:!?]+$", "");
+                if (first == null) first = link;
+                kept |= text.indexOf(link) >= 0;
+            }
+            if (first != null && !kept) text.append(" ([").append(first.replaceFirst("https?://(?:www\\.)?([^/?#]+).*", "$1")).append("](").append(first).append("))");
+        }
+        return text.toString();
+    }
+
+    /** Drops "(Boris confirms)" and the like when that agent wasn't asked this time and the user didn't mention them. */
+    static String withoutFalseCredit(String answer, String asked, List<ArcHarness.Result> results) {
+        String text = answer;
+        for (String agent : new String[]{"Boris", "Hermes"}) {
+            if (Pattern.compile("(?i)\\b" + agent + "\\b").matcher(asked).find()) continue;
+            boolean answered = false;
+            for (ArcHarness.Result result : results) answered |= result.tool != null && result.update.state == State.COMPLETED
+                    && (result.tool == ArcHarness.Tool.BORIS_LOOKUP) == agent.equals("Boris");
+            if (answered) continue;
+            text = text.replaceAll("[ \\t]*\\([^()\\n]*\\b" + agent + "\\b[^()\\n]*\\)", "")
+                    .replaceAll("(?:(?<=[.!?])[ \\t]+|^)" + agent + " (?:also |just |has )?(?:confirm|agree|verif|check|back)[^.!?\\n]*[.!?]?", "");
+        }
+        return text.trim().isEmpty() ? answer : text.trim();
+    }
+
     /** Whether a reply repeats enough of a result's own words and numbers to replace it; "Done." doesn't. */
     private static boolean carriesOver(String reply, String detail) {
         java.util.Set<String> facts = facts(detail), kept = facts(reply);

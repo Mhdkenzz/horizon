@@ -63,6 +63,8 @@ final class ArcAppControl {
             + "create, open, rename or delete channels, open or read out your settings, change my model, "
             + "turn Slack handoffs on or off, and copy my last reply. I'll check with you before I delete anything.";
 
+    static final String NOT_DONE = "I haven't done that. I didn't catch it as a command, so nothing in the app changed. Could you say it again?";
+
     private static final int MAX_NAME = 40, MAX_TOPIC = 200;
     private static final int I = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
     private static final Pattern LEAD = Pattern.compile("^(?:(?:hey|hi|ok|okay|yo|so|and|then|also|now|just|please|arc|"
@@ -294,6 +296,19 @@ final class ArcAppControl {
             // Who can read Arc's Slack tasks is changed only by asking for it outright.
             default: return false;
         }
+    }
+
+    private static final Pattern CLAIM = Pattern.compile("\\bI(?:'ve|'ll|'m| have| will| am)?(?: just| now| already)* (?:"
+            + "end|start|creat|ma[dk]e|making|open|switch|mov|renam|delet|remov|turn|chang|set|hung|hang|stop|clos|copy|copi)\\w*\\b[^.!?\\n]*", I);
+
+    /** Whether a reply says Arc did, or is about to do, something in this app. */
+    static boolean claimsAction(String reply) {
+        Matcher claim = CLAIM.matcher(reply.replace('’', '\''));
+        while (claim.find()) {
+            if (has(claim.group(), "channels?|calls?|voice chat|chat|conversation|wake word|settings?|model|hand[- ]?offs?|clipboard|listening")
+                    || matches(claim.group(), "I(?:'ve| have)?(?: just| now)* stopped")) return true;
+        }
+        return false;
     }
 
     private static boolean has(String text, String words) { return Pattern.compile("\\b(?:" + words + ")\\b", I).matcher(text).find(); }

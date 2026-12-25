@@ -22,13 +22,56 @@ final class ArcVoiceChat {
 
     private ArcVoiceChat() { }
 
+    private static final String GOODBYE = "(?:stop|stop listening|good ?bye|bye|bye bye|that's all|hang up(?: the (?:call|phone))?"
+            + "|(?:end|stop|close|leave|finish|exit|quit) (?:the |this |our |my )?(?:voice )?(?:chat|call|conversation))";
+    private static final String FILLER = "(?:(?:ok|okay|alright|well|yeah|yes|no|hey|arc|please|just|so|and|then|now|thanks|thank you"
+            + "|i said|i want to|can you|could you) )*";
+
     /** True when the whole utterance asks to end the conversation, so "stop the music" is still a request. */
     static boolean endsChat(String heard) {
         String text = heard.toLowerCase(Locale.ROOT).replace('’', '\'').replaceAll("[^a-z' ]", " ")
                 .trim().replaceAll(" +", " ");
-        return text.matches("(?:ok(?:ay)? |thanks |thank you )?"
-                + "(?:stop|stop listening|good ?bye|bye|bye bye|that's all|end (?:the |this )?(?:voice )?(?:chat|call|conversation))"
-                + "(?: arc| thanks| thank you| for now)?");
+        return (text + " ").matches("(?:" + FILLER + GOODBYE + " )+(?:(?:arc|thanks|thank you|for now|now|please|already) )*");
+    }
+
+    /**
+     * What the user most likely said. The recognizer lists its guesses best first, but knows nothing about Arc, so a
+     * later guess wins when it is a whole command of this app and the first is not. Nothing that needs a yes wins that way.
+     */
+    static String pick(List<String> guesses, List<String> channels) {
+        if (guesses == null || guesses.isEmpty()) return "";
+        for (String guess : guesses) {
+            String fixed = correct(guess);
+            int asHeard = commands(guess, channels), asFixed = commands(fixed, channels);
+            if (asFixed > asHeard) return fixed;
+            if (asHeard > 0) return guess.trim();
+        }
+        return guesses.get(0).trim();
+    }
+
+    /** Undoes mishearings and false starts seen in real calls. Used only where the result is a whole command. */
+    private static String correct(String heard) {
+        return heard.trim()
+                .replaceAll("(?i)\\b(?:hang|hung|hand) (?:of|off|up|op|app)\\b", "hang up")
+                .replaceFirst("(?i)^(?:(?:and|an|in) )+(?=(?:the |this )?(?:voice (?:chat|call)|call|conversation)[.!?]?$)", "end ")
+                .replaceFirst("(?i)^(?:(?:start|make|create|add|open|a|new|um|uh|and|yeah|no|so|okay|i said),? )+"
+                        + "(?=(?:create|make|add|start|open) (?:a |another )?(?:new )?channel\\b)", "");
+    }
+
+    /** How many commands of this app the words hold, or 0 when they are anything else. */
+    private static int commands(String text, List<String> channels) {
+        if (endsChat(text)) return 1;
+        List<ArcAppControl.Action> actions = ArcAppControl.parse(text, channels);
+        for (ArcAppControl.Action action : actions) if (action.kind.needsYes()) return 0;
+        return actions.size();
+    }
+
+    /** Words the recognizer should lean towards, because it would otherwise hear everyday words that sound like them. */
+    static ArrayList<String> vocabulary(List<String> channels) {
+        ArrayList<String> words = new ArrayList<>(List.of("Arc", "Boris", "Hermes", "Horizon", "hang up", "end the call",
+                "create a channel called", "switch to", "wake word", "laptop temperature", "maximize", "HDMI"));
+        for (String channel : channels) if (words.size() < 60) words.add(channel);
+        return words;
     }
 
     /**

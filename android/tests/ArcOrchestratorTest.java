@@ -263,6 +263,8 @@ public final class ArcOrchestratorTest {
         check(plan.jobs.isEmpty() && plan.reply != null && plan.reply.contains("laptop"), "Don't assume a device for an app launch");
         check(ArcOrchestrator.plan("Open Google Calendar on my laptop").jobs.get(0).capability == Capability.DESKTOP_APP,
                 "An explicit request to launch an app on the laptop is not a calendar lookup");
+        check(ArcOrchestrator.plan("startup calculator on my laptop").jobs.get(0).capability == Capability.DESKTOP_APP,
+                "As the recognizer writes \"start up\"");
         check(ArcOrchestrator.plan("Open the terminal on my laptop").jobs.get(0).capability == Capability.DESKTOP_OTHER,
                 "Do not treat a terminal request as an approved app launch");
     }
