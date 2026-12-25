@@ -8,7 +8,7 @@ const NEEDS = { start: "Start", steps: "Keep going", access: "Go on without it",
 
 /** The goals Horizon is working on. The server does the work; this shows it and passes on the owner's decisions. */
 export function createGoalPanel({ changed, notice, getConversationId, openConversation }) {
-  let goals = [], shown = "", pending = false;
+  let goals = [], shown = null, pending = false;
   const announced = new Set();
   const drafts = new Map();
   let root = null;
@@ -17,12 +17,11 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
 
   async function sync() {
     const next = await api.goals();
-    const key = JSON.stringify(next);
-    if (key === shown) return;
+    if (next === shown) return;
     const asking = next.filter(goal => goal.status === "waiting" && !announced.has(question(goal)));
     // Drawing the panel again would drop the cursor of someone who is typing in it.
     if (!root?.contains(document.activeElement) || !document.activeElement.matches("input")) {
-      goals = next; shown = key; changed();
+      goals = shown = next; changed();
     }
     for (const goal of asking) {
       announced.add(question(goal));
@@ -39,7 +38,7 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
       await api.changeGoal(goal.id, action, payload);
       drafts.delete(question(goal));
     } catch (error) { notice(`Could not update the goal: ${error.message}`); }
-    pending = false; shown = "";
+    pending = false; shown = null;
     document.activeElement?.blur?.();
     await sync().catch(() => changed());
   }

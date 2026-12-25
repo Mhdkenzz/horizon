@@ -8,7 +8,7 @@ const POLL = 1500;
 
 /** The room where agents show their status and write to each other, and the owner to them. The server posts and delivers. */
 export function createTeamChat({ button, page, notice, openConversation, opened }) {
-  let data = null, older = [], more = false, shown = "", isOpen = false, sending = false, choice = 0;
+  let data = null, older = [], more = false, shown = null, isOpen = false, sending = false, choice = 0;
   const count = el("span", { class: "tab-count", hidden: true });
   button.append(count);
 
@@ -112,13 +112,12 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
 
   async function sync() {
     const next = await api.teamChat();
-    const key = JSON.stringify(next);
-    if (key === shown) return;
+    if (next === shown) return;
     if (data && older.length) {  // What slid out of the latest page stays where it was.
       const kept = new Set([...older, ...next.messages].map(item => item.id));
       older = [...older, ...data.messages.filter(item => !kept.has(item.id))];
     } else more = next.more;
-    data = next; draw(); shown = key;
+    data = next; draw(); shown = next;
   }
 
   function suggest() {
@@ -157,7 +156,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     if (on === isOpen) return;
     isOpen = on; page.hidden = !on;
     button.classList.toggle("is-on", on); button.setAttribute("aria-pressed", String(on));
-    if (on) { shown = ""; draw(); void sync().catch(error => notice(`Could not load the team chat: ${error.message}`)); input.focus(); }
+    if (on) { shown = null; draw(); void sync().catch(error => notice(`Could not load the team chat: ${error.message}`)); input.focus(); }
     opened(on);
   }
 
@@ -176,7 +175,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
   button.addEventListener("click", () => open(!isOpen));
 
   const start = async () => {
-    try { await sync(); button.hidden = false; } catch (error) { if (error.status === 404) return; }  // Switched off on this server.
+    try { if (button.hidden || !document.hidden) await sync(); button.hidden = false; } catch (error) { if (error.status === 404) return; }  // Switched off on this server.
     window.setTimeout(start, isOpen && !document.hidden ? POLL : POLL * 4);
   };
   button.hidden = true;
