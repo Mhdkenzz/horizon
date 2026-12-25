@@ -88,13 +88,14 @@ def test_two_agents_with_one_title_get_two_names(tmp_path):
 
 
 def test_a_working_agent_reads_the_owner_before_its_next_step(tmp_path):
-    seen, client = [], None
+    seen = []
 
     def respond(turn, messages, tools):
         if turn == 1:
             return use("list_files")
         if turn == 2:
-            eventually(lambda: room_store.agents())
+            # Looked up here, because the server's own look waits for this very reply.
+            room_store.look(room_store._rows("SELECT conversation_id FROM runs")[0]["conversation_id"])
             agent, = room_store.agents()
             room_store.write("Keep the old file", agent["conversation_id"])
             room_store.write("Everybody: stop at five")
