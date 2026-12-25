@@ -161,13 +161,14 @@ class Ledger:
               planned=False, within=None):
         """Save a run that is about to work. ``planned`` starts it only while its parent's automatic resume still
         stands. ``within`` gets the connection and the new run's id, to write or refuse together with it."""
-        run_id, now = str(uuid.uuid4()), _now()
+        run_id = str(uuid.uuid4())
         fingerprint = request_fingerprint or hashlib.sha256(encode({
             "conversation_id": conversation_id, "provider": provider, "model": model, "mode": mode,
             "goal": goal, "config": config, "parent_id": parent_id, "task_id": task_id,
         }).encode("utf-8")).hexdigest()
         result = {"run_id": run_id, "created": True}
         def insert(conn):
+            now = _now()  # Once it is this start's turn to write, or a run that began and ended meanwhile would look newer.
             if request_id:
                 existing = conn.execute(
                     "SELECT conversation_id,run_id,fingerprint FROM run_requests WHERE request_id=?",

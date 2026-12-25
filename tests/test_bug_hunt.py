@@ -423,3 +423,83 @@ def test_a_helper_that_waited_asks_again_when_the_added_calls_are_gone(tmp_path)
         return [item["content"] for item in provider.requests[1] if item["role"] == "tool"]
     result, = asyncio.run(go())
     assert "limit reached" not in result and len(grown) == 2
+
+
+# Found by Hermes in storage and memory
+
+def test_a_run_that_waited_to_be_saved_is_still_the_latest(tmp_path, monkeypatch):
+    from horizon import ledger as module
+    store = Store(tmp_path / "s.sqlite")
+    ledger, conversation = Ledger(store), store.create_conversation()["id"]
+    times = iter(f"2026-01-01T00:00:{second:02}.000Z" for second in range(60))
+    monkeypatch.setattr(module, "_now", lambda: next(times))
+    save = store._transaction
+
+    def late(fn):
+        store._transaction = save
+        other = ledger.start(conversation, "ollama", "m", "chat", "First", {})["id"]
+        ledger.finish(other, "completed")
+        return save(fn)
+    store._transaction = late
+    run = ledger.start(conversation, "ollama", "m", "chat", "Second", {})["id"]
+    assert store.latest_run(conversation)["id"] == run
+
+
+def test_a_commitment_of_one_run_stays_with_it_and_what_continues_it(tmp_path):
+    async def go():
+        store = Store(tmp_path / "s.sqlite")
+        provider = ScriptedProvider(lambda turn, *_: text("Done") if turn != 1 else fail(ProviderError("HTTP 400")))
+        runtime = Runtime(store, Toolbox(tmp_path), provider, auto_memory=False)
+        conversation, seen = store.create_conversation()["id"], []
+
+        async def follow(run):
+            await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+            seen.append("Only for the first" in json.dumps(provider.requests[-1]))
+        first = runtime.start(conversation, "First")
+        runtime.ledger.add_commitment(conversation, "Only for the first", run_id=first["id"])
+        await follow(first)
+        await follow(runtime.resume(first["id"]))
+        await follow(runtime.start(conversation, "Something else"))
+        await runtime.close()
+        return seen
+    assert asyncio.run(go()) == [True, True, False]
+
+
+def test_vectors_of_two_servers_on_one_host_are_kept_apart(tmp_path):
+    class Embedder:
+        model = "m"
+
+        def __init__(self, endpoint):
+            self.endpoint = endpoint
+    store = Store(tmp_path / "s.sqlite")
+    seen = set()
+    for endpoint in ("http://h:1/a", "http://h:1/b", "https://h:1/a", "http://h:1"):
+        store.embedder = Embedder(endpoint)
+        seen.add(store._embedding_base())
+    assert len(seen) == 4 and "h:1|m" in seen  # The plain one as before, so that saved vectors stay valid.
+
+
+def test_a_memory_replaced_during_the_search_is_not_found_next_to_its_successor(tmp_path):
+    store = Store(tmp_path / "s.sqlite")
+
+    class Embedder:
+        model, endpoint, after = "m", "http://h:1", None
+
+        def embed(self, texts):
+            if self.after:
+                self.after, change = None, self.after
+                change()
+            return [[1.0, 0.0] for _ in texts]
+    store.embedder = Embedder()
+    old = store.add_memory("Indent with two spaces")
+    store.embedder.after = lambda: store.add_memory("Indent with four spaces", supersedes_id=old["id"])
+    assert [item["content"] for item in store.search_memories("indent spaces")] == ["Indent with four spaces"]
+
+
+def test_past_chats_are_found_whatever_the_case(tmp_path):
+    store = Store(tmp_path / "s.sqlite")
+    conversation = store.create_conversation()["id"]
+    Ledger(store).start(conversation, "ollama", "m", "chat", "Wo sind die \u00c4pfel? 100% sicher", {})
+    for query, found in (("\u00e4pfel", 1), ("SICHER", 1), ("birnen", 0), ("die_x", 0)):
+        assert len(store.search_past_chats(query, scope="conversation", conversation_id=conversation,
+                                           through_rowid=store.past_chat_boundary())) == found, query

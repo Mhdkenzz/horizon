@@ -612,9 +612,8 @@ class Store:
         terms = list(dict.fromkeys(term for term in re.findall(r"[\w]+", query) if len(term) > 1))[:12]
         if not terms:
             return []
-        clauses = " OR ".join("content LIKE ? ESCAPE '!'" for _ in terms)
-        params: list[Any] = ["%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
-                             for term in terms]
+        clauses = " OR ".join("instr(fold(m.content),?)" for _ in terms)
+        params: list[Any] = [term.casefold() for term in terms]
         sql = ("SELECT m.conversation_id,m.role,m.content,m.created_at "
                "FROM messages m JOIN conversations c ON c.id=m.conversation_id "
                "WHERE m.role IN ('user','assistant') AND m.rowid<=? "
@@ -625,6 +624,7 @@ class Store:
             sql += " AND m.conversation_id=?"
             params.append(conversation_id)
         with self._connection() as conn:
+            conn.create_function("fold", 1, str.casefold, deterministic=True)  # SQLite itself only knows A to Z.
             if scope == "user":
                 sql += " AND " + self._personal_chat(conn)
             rows = [dict(row) for row in conn.execute(
@@ -973,12 +973,14 @@ class Store:
             return None
 
     def _embedding_base(self) -> str:
-        """Endpoint host and model name; two servers or models never share vectors."""
+        """Endpoint address and model name; two servers or models never share vectors."""
         model = str(getattr(self.embedder, "model", None) or "default")
         endpoint = str(getattr(self.embedder, "endpoint", None) or "")
         try:
             parts = urlsplit(endpoint)
-            host = f"{parts.hostname or ''}:{parts.port or ''}" if endpoint else ""
+            host = f"{parts.hostname or ''}:{parts.port or ''}{parts.path.rstrip('/')}" if endpoint else ""
+            if parts.scheme == "https":
+                host = "https://" + host
         except ValueError:
             host = ""
         return f"{host}|{model}" if host else model
@@ -1083,9 +1085,13 @@ class Store:
         if not use_embeddings or self.embedder is None:
             return self._keyword_memories(query, limit, repository_id, every_scope)
         pool = max(limit * 3, 20)
-        keyword = self._keyword_memories(query, pool, repository_id, every_scope)
         semantic = [item for item, _ in self.semantic_memories(
             query, pool, repository_id, every_scope=every_scope)]  # Backfills once.
+        # Last, because embedding takes a while and a memory can be replaced meanwhile.
+        keyword = self._keyword_memories(query, pool, repository_id, every_scope)
+        if not every_scope:
+            replaced = {item["supersedes_id"] for item in keyword}
+            semantic = [item for item in semantic if item["id"] not in replaced]
         if not semantic:
             return keyword[:limit]
         scores: dict[str, float] = {}

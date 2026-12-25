@@ -337,8 +337,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._session_documents[run_id] = snapshot["documents"]
                 self._run_recall[run_id] = await asyncio.to_thread(
                     self._recall_for_run, run_id, content, task.get("repository_id") if task else None, config)
-                self._run_commitments[run_id] = self.ledger.commitments(
-                    conversation_id, task_id=task_id, open_only=True, applicable=True)
+                own = {None, *self.ledger.lineage(run_id)}  # One that belongs to a run holds for it and for what continues it.
+                self._run_commitments[run_id] = [item for item in self.ledger.commitments(
+                    conversation_id, task_id=task_id, open_only=True, applicable=True) if item["run_id"] in own]
                 if task:
                     config = await self._choose_check(run_id, task, config)
                     digest = await asyncio.to_thread(worktree_digest, task["path"])
