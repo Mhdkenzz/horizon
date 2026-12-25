@@ -140,7 +140,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     sending = true; send.disabled = true;
     try {
       await api.writeToTeam(text.trim(), agent?.conversation_id ?? null);
-      input.value = ""; menu.hidden = true; size();
+      input.value = ""; menu.hidden = true; size(); notice("");
       await sync(); list.scrollTop = list.scrollHeight;
     } catch (error) { notice(`Could not send: ${error.message}`); }
     finally { sending = false; send.disabled = false; }
