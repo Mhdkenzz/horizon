@@ -8,7 +8,7 @@ const POLL = 1500;
 
 /** The room where agents show their status and write to each other, and the owner to them. The server posts and delivers. */
 export function createTeamChat({ button, page, notice, openConversation, opened }) {
-  let data = null, older = [], more = false, shown = null, isOpen = false, sending = false, choice = 0;
+  let data = null, older = [], more = false, shown = "", isOpen = false, sending = false, choice = 0;
   const count = el("span", { class: "tab-count", hidden: true });
   button.append(count);
 
@@ -156,7 +156,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     if (on === isOpen) return;
     isOpen = on; page.hidden = !on;
     button.classList.toggle("is-on", on); button.setAttribute("aria-pressed", String(on));
-    if (on) { shown = null; draw(); void sync().catch(error => notice(`Could not load the team chat: ${error.message}`)); input.focus(); }
+    if (on) { shown = ""; draw(); void sync().catch(error => notice(`Could not load the team chat: ${error.message}`)); input.focus(); }
     opened(on);
   }
 

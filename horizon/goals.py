@@ -275,7 +275,7 @@ class Goals:
         """Whether the latest run of a chat belongs to a goal that the owner stopped, as one of its steps or as the run
         that began it, or came before a goal that was stopped without any run."""
         with self.store._connection() as conn:
-            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=? OR conversation_id=? AND created_at>?)",
+            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=? OR conversation_id=? AND created_at>=?)",
                                 (goal_id, run["id"], run["conversation_id"], run["created_at"])).fetchone() is not None
 
     def cut_off(self) -> list[dict[str, Any]]:

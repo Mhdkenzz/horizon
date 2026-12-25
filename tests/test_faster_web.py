@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon.api import _stream_run_events, create_app
+from horizon.goals import Goals
 from horizon.store import MAX_IDLE_CONNECTIONS, Store
 
 
@@ -142,3 +143,13 @@ async def test_events_that_wait_are_sent_together(store):
     last = store.add_event(run, "note", {})["id"]
     store.update_run(run, "completed")
     assert [f"id: {last}\n" in part for part in [part async for part in stream]] == [True]
+
+
+def test_a_goal_made_in_the_same_millisecond_as_the_run_before_it_counts_as_later(store):
+    goals = Goals(store)
+    conversation = store.create_conversation()["id"]
+    run = store.create_run(conversation, "m")
+    goal = goals.create("Do it", "ollama", "m", conversation_id=conversation)
+    store._transaction(lambda conn: conn.execute("UPDATE goals SET created_at=? WHERE id=?", (run["created_at"], goal["id"])))
+    goals.update(goal["id"], status="stopped", decided=True)
+    assert goals.was_stopped(run, None)
