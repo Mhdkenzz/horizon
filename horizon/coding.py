@@ -78,7 +78,10 @@ def git(path, *args, text=None, allowed=(0,), index=None, binary=False, object_d
     if object_directory:
         env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
     if alternate_object_directories:
-        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(map(str, alternate_object_directories))
+        # Git accepts C-style quoted entries, so a separator within a path stays part of that path.
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(
+            '"' + str(directory).replace("\\", "\\\\").replace('"', '\\"') + '"'
+            for directory in alternate_object_directories)
     with subprocess.Popen(argv, env=env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           stdin=subprocess.PIPE if text is not None else None,
                           encoding=None if binary else "utf-8", errors=None if binary else "replace") as proc:
@@ -611,6 +614,14 @@ class Workspaces:
         if any(Toolbox._private_part(os.fsdecode(part)) for entry in changed for part in entry[3:].split(b"/") if part):
             report["skipped"].append({"task_id": task["id"], "reason": "has private files the archive cannot hold"})
             return
+        # A patch can record a Gitlink but cannot recover the nested checkout or its Git metadata.
+        def fail(error):
+            raise error
+
+        for directory, subdirectories, files in os.walk(owned, onerror=fail):
+            if directory != str(owned) and (".git" in subdirectories or ".git" in files):
+                report["skipped"].append({"task_id": task["id"], "reason": "has a nested Git checkout the archive cannot hold"})
+                return
         force = False
         if lines:
             diff, _ = self._snapshot(task, binary=True)
@@ -659,7 +670,7 @@ class Workspaces:
             allowed = [entry for entry in candidates if entry and not any(
                 Toolbox._private_part(os.fsdecode(part)) for part in entry.split(b"/"))]
             if allowed:
-                git(path, "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul",
+                git(path, "--literal-pathspecs", "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul",
                     text=b"\0".join(allowed) + b"\0", index=index, binary=True, object_directory=objects,
                     alternate_object_directories=alternates)
             tree = git(path, "write-tree", index=index, object_directory=objects,
@@ -866,7 +877,7 @@ class CodingTools(Toolbox):
         target = self._path(path, allow_missing=True)
         if target != self.workspace / path or (target.exists() and not target.is_file()):
             raise ValueError("Edit path must point to a regular file")
-        if git(self.workspace, "check-ignore", "--", path, allowed=(0, 1)).strip():
+        if git(self.workspace, "check-ignore", "--", f"./{path}", allowed=(0, 1)).strip():
             raise ValueError("Cannot write to an ignored path")
         self._check_chain(path)
         try:
@@ -1134,7 +1145,7 @@ class CodingTools(Toolbox):
             target = self._path(path, allow_missing=True)
             if target != self.workspace / path or (target.exists() and not target.is_file()):
                 raise ValueError("Patch paths must point to regular files")
-            if git(self.workspace, "check-ignore", "--", path, allowed=(0, 1)).strip():
+            if git(self.workspace, "check-ignore", "--", f"./{path}", allowed=(0, 1)).strip():
                 raise ValueError("Patch cannot target ignored paths")
             self._check_chain(path)
             paths.append(path)

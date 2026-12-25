@@ -1,17 +1,20 @@
-"""Regressions for the bugs Hermes found in the tool link, helpers, Codex adapter and evaluation."""
+"""Regressions for the bugs Hermes found in the tool link, helpers, Codex adapter, evaluation, workspaces and test checks."""
 
 import asyncio
 import errno
 import socket
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from horizon import evaluation, toolbridge
+from horizon import coding, evaluation, testcheck, toolbridge
 from horizon.codex import Codex, _Session
 from horizon.helpers import Helpers
+from horizon.ledger import Ledger
 from horizon.providers import ProviderError
+from horizon.store import Store
 from test_ade import bubblewrap  # noqa: F401  (fixture)
 from test_evaluation import Registry
 
@@ -151,3 +154,91 @@ async def test_suite_check_rejects_a_grade_that_could_not_launch(tmp_path, bubbl
     [result] = await evaluation.check_suite({"tasks": [task]}, workdir=tmp_path)
 
     assert not result["ok"] and result["problems"] == ["Grading did not run"]
+
+
+@pytest.fixture
+def workspaces(tmp_path):
+    store = Store(":memory:")
+    Ledger(store)
+    return coding.Workspaces(store, tmp_path / "worktrees")
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked-repository", "tracked-gitlink"])
+def test_cleanup_keeps_nested_repository_that_a_patch_cannot_restore(tmp_path, repo, workspaces, tracked):
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    coding.git(nested, "init", "-q", "--template=")
+    (nested / "notes.txt").write_text("nested commit\n")
+    coding.git(nested, "add", "notes.txt")
+    coding.git(nested, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "nested")
+    if tracked:
+        head = coding.git(nested, "rev-parse", "HEAD").strip()
+        coding.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},nested")
+        coding.git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "gitlink")
+
+    task = workspaces.create(workspaces.register(repo)["id"])
+    tree = Path(task["path"])
+    nested = nested.rename(tree / "nested")
+    (nested / "notes.txt").write_text("not saved in either Git repository\n")
+    (tree / "calc.py").write_text("some other unstaged edit\n")
+    workspaces.decide(task["id"], "discarded")
+
+    report = workspaces.cleanup(0)
+    assert report["removed"] == [] and report["archived"] == [], report
+    assert [item["task_id"] for item in report["skipped"]] == [task["id"]]
+    assert (nested / "notes.txt").read_text() == "not saved in either Git repository\n"
+    assert (nested / ".git").is_dir()
+
+
+def test_snapshot_includes_a_literal_path_with_a_leading_colon(repo, workspaces):
+    task = workspaces.create(workspaces.register(repo)["id"])
+    (Path(task["path"]) / ":notes.txt").write_text("review this file\n")
+
+    review = workspaces.review(task["id"])
+    assert "+++ b/:notes.txt\n" in review["diff"]
+    assert "+review this file\n" in review["diff"]
+
+
+@pytest.mark.parametrize("tool", ["write_file", "apply_patch"])
+async def test_ignore_rules_apply_to_literal_filenames(repo, tool):
+    (repo / ".gitignore").write_text(":notes.txt\n")
+    args = ({"path": ":notes.txt", "content": "notes\n"} if tool == "write_file" else
+            {"patch": "*** Begin Patch\n*** Add File: :notes.txt\n+notes\n*** End Patch"})
+
+    result = await coding.CodingTools(repo, []).execute(tool, args)
+    assert "ignored" in result.get("error", ""), result
+    assert not (repo / ":notes.txt").exists()
+
+
+def test_snapshot_can_read_objects_under_a_repository_path_with_a_colon(repo, workspaces):
+    repo = repo.rename(repo.with_name('repo: "notes"'))
+    task = workspaces.create(workspaces.register(repo)["id"])
+    (Path(task["path"]) / "calc.py").write_text("updated\n")
+
+    assert "+updated\n" in workspaces.review(task["id"])["diff"]
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r"], ids=["lf", "cr"])
+def test_faults_refuse_non_utf8_python_even_if_the_bytes_decode_as_utf8(newline):
+    raw = newline.join([b"#!/usr/bin/env python3", b"# coding: latin-1", b"values = ('caf\xc3\xa9', 10)", b""])
+
+    with pytest.raises(ValueError, match="declares non-UTF-8"):
+        testcheck.faults(raw)
+
+
+def test_faults_accept_another_declared_encoding_when_the_file_is_plain_ascii():
+    assert testcheck.faults(b"# coding: latin-1\nvalue = 10\n")
+
+
+def test_tested_sources_follow_exports_of_an_imported_subpackage(tmp_path):
+    for name, contents in {
+        "market/__init__.py": "",
+        "market/pricing/__init__.py": "from .quotes import quote\n",
+        "market/pricing/quotes.py": "def quote():\n    return 1\n",
+        "tests/test_quotes.py": "from market import pricing as costs\nassert costs.quote() == 1\n",
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+
+    assert testcheck.tested_sources(tmp_path, ["tests/test_quotes.py"])[0] == "market/pricing/quotes.py"
