@@ -6,8 +6,10 @@ mistake. A fault that no test notices points at behaviour nobody tests, or at a 
 from __future__ import annotations
 
 import ast
+import codecs
 import copy
 import os
+import tokenize
 from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -71,7 +73,7 @@ def _imported(root: Path, file: str) -> Iterator[tuple[str, str | None, str | No
             # "from package import module" can name a file too.
             start = [folder.joinpath(*[".."] * (node.level - 1))] if node.level else bases
             own = [node.module] if node.module else []
-            modules = [(start, ".".join([*own, item.name]), item.name, item.asname or item.name) for item in node.names]
+            modules = [(start, ".".join([*own, item.name]), None, item.asname or item.name) for item in node.names]
             modules += [(start, name, item.name, item.asname or item.name) for name in own for item in node.names]
         else:
             continue
@@ -194,8 +196,14 @@ def _candidates(tree: ast.Module, start_line: int, limit: int) -> Iterator[tuple
 def faults(raw: bytes, start_line: int = 1, limit: int = MAX_FOUND) -> list[Fault]:
     """The faults to try in a UTF-8 Python file from ``start_line`` on, in line order. ``limit`` stops the search soon
     after that many. ValueError if the file is not Python."""
+    lines = raw.splitlines(keepends=True)
     try:
         raw.decode("utf-8")
+        source_lines = iter(lines)
+        encoding, _ = tokenize.detect_encoding(lambda: next(source_lines, b""))
+        # Python counts columns in the decoded text, which only matches these bytes when they mean the same in both.
+        if not raw.isascii() and codecs.lookup(encoding).name not in ("utf-8", "utf-8-sig"):
+            raise ValueError(f"source declares non-UTF-8 encoding {encoding!r}")
         tree = ast.parse(raw)
         candidates = list(_candidates(tree, start_line, limit))
     except RecursionError:
@@ -203,7 +211,7 @@ def faults(raw: bytes, start_line: int = 1, limit: int = MAX_FOUND) -> list[Faul
     except (SyntaxError, ValueError) as exc:
         raise ValueError(f"The file is not valid UTF-8 Python: {exc}") from None
     starts = [0]
-    for line in raw.splitlines(keepends=True):
+    for line in lines:
         starts.append(starts[-1] + len(line))
     if raw.startswith(b"\xef\xbb\xbf"):
         starts[0] = 3  # Python counts columns after a byte order mark.

@@ -148,8 +148,8 @@ def run(kind, rest):
         sys.stdout = sys.__stderr__
         traceback.print_exc()
         os._exit(1)
-    lines = capture.text.strip().splitlines()
-    os.write(1, ("\n" + (lines[-1] if lines else "") + "\n").encode())
+    last = capture.text.strip().rsplit("\n", 1)[-1]
+    os.write(1, ("\n" + last + "\n").encode())
     os._exit(0)
 def main():
     # The program to grade arrives on an inherited pipe (argv holds only the descriptor number), so it is
@@ -237,8 +237,9 @@ def main():
         os.write(2, tails[proc.stderr])
     if code != 0:
         os._exit(1)
-    lines = tails[proc.stdout].decode("utf-8", "replace").strip().splitlines()
-    last = lines[-1] if lines and len(lines[-1].encode("utf-8", "replace")) <= LINE_CAP else ""
+    last = tails[proc.stdout].decode("utf-8", "replace").strip().rsplit("\n", 1)[-1]
+    if len(last.encode("utf-8", "replace")) > LINE_CAP:
+        last = ""
     data = ("\n" + nonce + " " + last + "\n").encode()
     while data:
         data = data[os.write(1, data):]
@@ -277,7 +278,7 @@ def _plan(command, nonce) -> bytes:
 def _verdict(grading, nonce):
     """The JSON value on the nonce-tagged line of a grade's output; (value, found)."""
     output = grading.get("stdout_tail") if grading.get("truncated") and "stdout_tail" in grading else grading.get("stdout")
-    for line in reversed((output or "").splitlines()):
+    for line in reversed((output or "").split("\n")):  # Unicode line separators can be literal JSON text.
         if line.startswith(nonce + " "):
             try:
                 return json.loads(line[len(nonce) + 1:]), True
@@ -577,7 +578,10 @@ async def _attempt(task, provider_id, model, registry, root: Path, memories=True
         return {**record, "status": "not_started", "error": str(exc)[:300], "graded": False,
                 "grade_error": "The run could not start", "infra_failure": True,
                 **({"candidate_exposed": False} if extra_skills else {})}
-    await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+    else:
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+    finally:
+        await runtime.close()
     detail = ledger.detail(run["id"])
     grading, reported, parsed = await _run_grader(task, workspace["path"])
     # A grade that ran out of time ran: the patch under test hung it, which is a failure, not a harness error.
@@ -1000,8 +1004,8 @@ async def _grade(task, files, root: Path):
     git(repository, "worktree", "add", "--detach", str(directory), "HEAD")
     sandbox = sandbox_profile(task.get("sandbox"))
     grading, value, found = await _run_grader(task, directory)
-    if grading.get("error"):
-        raise RuntimeError(grading["error"])
+    if grading.get("error") or (grading.get("command_completed") is not True and not grading.get("timed_out")):
+        raise RuntimeError(grading.get("error") or "Grading did not run")
     limits = budgets_for("coding", task.get("budgets", {}))
     checks = [task["verification"]]
     checks.extend(item["check"] for item in task.get("criteria", [])

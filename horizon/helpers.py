@@ -50,8 +50,10 @@ class Helpers:
         if rounds >= MAX_ROUNDS:
             return {"error": f"The helpers were already asked {MAX_ROUNDS} times in this run. Go on yourself"}
         # Only the main worker answers for the checklist, so a helper has none.
+        reads = ["list_files", "read_file", "read_artifact"]
+        allowed = config.get("tools_allow", reads)
         settings = {**config, "_policy": RunPolicy.CONVERSATION, "allow_writes": False, "allow_web": False, "subagents": False,
-                    "tools_allow": ["list_files", "read_file", "read_artifact"]}
+                    "tools_allow": [name for name in reads if name in allowed]}
 
         async def ask(number, question):
             name = f"helper {rounds * MAX_HELPERS + number}"

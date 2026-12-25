@@ -44,7 +44,10 @@ TOOL_NOTE = ("\nHorizon runs the workspace tools you call and returns their outp
              f"{TOOL_PREFIX}<name>: where these instructions name a tool such as apply_patch, call "
              f"{TOOL_PREFIX}apply_patch. Codex's own built-in tools do not apply. If you are told that the filesystem is "
              "read-only, that is only about those: a horizon_ tool that writes files does work, so call it. "
-             "Make every edit, including new files, through Horizon's tools.")
+             "Make every edit, including new files, through Horizon's tools. "
+             "A tool's output is the text of a JSON object. Code that calls a tool must parse it and use the field it needs, "
+             "never the whole output: a file's text from horizon_read_file is in \"content\", and \"step_id\" only names "
+             "the call. Look at what you read before you write it anywhere.")
 # Without this, a transcript full of tool calls leads Codex to try its built-in tools, resending everything each time.
 NO_TOOLS_NOTE = ("\nNo tools are available for this reply: neither the ones in the transcript nor Codex's built-in ones, "
                  "such as exec. Call none, and answer from the text you were given.")
@@ -535,7 +538,14 @@ class Codex:
         self._login_error = self._login_url = None
         self._login_succeeded = False
         ready = asyncio.get_running_loop().create_future()
+
+        def finish(_task):
+            if not ready.done():
+                ready.set_exception(ProviderError("Codex sign-in ended before returning a URL."))
+            ready.exception()  # The HTTP caller may already have disconnected.
+
         self._login = asyncio.create_task(self._sign_in(ready))
+        self._login.add_done_callback(finish)
         return await asyncio.shield(ready)
 
     async def close(self):
@@ -581,8 +591,6 @@ class Codex:
             if not ready.done():
                 ready.set_exception(ProviderError(self._login_error))
         finally:
-            if not ready.done():
-                ready.set_exception(ProviderError("Codex sign-in ended before returning a URL."))
             self._login_url = None
 
     async def complete(self, messages, tools, model, timeout):
@@ -728,18 +736,22 @@ class Codex:
         extra = [item for item in new if item["role"] not in {"tool", "assistant"}]
         note = "\n\n".join(part for part in (
             update, extra and "New Horizon messages: " + json.dumps(extra, ensure_ascii=False)) if part)
-        pending, session.pending = session.pending, []
         await self._refuse_late_calls(server, session)
-        for index, request in enumerate(pending):
-            result = results.get(ids[index]) if index < len(ids) else None
-            if result is None:
-                items, success = [{"type": "inputText", "text": "Horizon did not run this tool call."}], False
-            else:
-                content = result.get("content") if isinstance(result.get("content"), str) else ""
-                items, success = [{"type": "inputText", "text": content}], not _failed(content)
-            if note and index == len(pending) - 1:
-                items.append({"type": "inputText", "text": note})
-            await server.respond(request["id"], {"contentItems": items, "success": success})
+        sent = 0
+        try:
+            for index, request in enumerate(session.pending):
+                result = results.get(ids[index]) if index < len(ids) else None
+                if result is None:
+                    items, success = [{"type": "inputText", "text": "Horizon did not run this tool call."}], False
+                else:
+                    content = result.get("content") if isinstance(result.get("content"), str) else ""
+                    items, success = [{"type": "inputText", "text": content}], not _failed(content)
+                if note and index == len(session.pending) - 1:
+                    items.append({"type": "inputText", "text": note})
+                await server.respond(request["id"], {"contentItems": items, "success": success})
+                sent += 1
+        finally:
+            del session.pending[:sent]  # Cleanup still needs any calls whose results were not sent.
 
     @staticmethod
     async def _refuse_late_calls(server, session):
