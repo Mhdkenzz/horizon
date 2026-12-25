@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS goal_driver (
 );
 """
 
+# Takes a driver's name, or None for anyone else, and the time now.
+MAY_DRIVE = "NOT EXISTS (SELECT 1 FROM goal_driver d WHERE d.owner!=? AND d.expires_at>?)"
 OPEN = ("active", "waiting", "paused")
 ACCESS = {"web": "read public web pages", "commands": "run terminal commands in the workspace"}
 MAX_GOAL_CHARS = 20_000
@@ -267,10 +269,18 @@ class Goals:
                                (conversation_id,)).fetchone()
         return self._load(row) if row else None
 
-    def was_stopped(self, run_id: str, goal_id: str | None) -> bool:
-        """Whether a run belongs to a goal that the owner stopped, as one of its steps or as the run that began it."""
+    def was_stopped(self, run: dict[str, Any], goal_id: str | None) -> bool:
+        """Whether the latest run of a chat belongs to a goal that the owner stopped, as one of its steps or as the run
+        that began it, or came before a goal that was stopped without any run."""
         with self.store._connection() as conn:
-            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=?)", (goal_id, run_id)).fetchone() is not None
+            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=? OR conversation_id=? AND created_at>?)",
+                                (goal_id, run["id"], run["conversation_id"], run["created_at"])).fetchone() is not None
+
+    def cut_off(self) -> list[dict[str, Any]]:
+        """Steps that still run although their goal was stopped."""
+        with self.store._connection() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT s.* FROM goal_steps s JOIN goals g ON g.id=s.goal_id WHERE g.status='stopped' AND s.status='running'")]
 
     def next_due(self) -> dict[str, Any] | None:
         with self.store._connection() as conn:
@@ -284,12 +294,13 @@ class Goals:
 
     def update(self, goal_id: str, *, only: tuple[str, ...] = OPEN, options: dict[str, Any] | None = None,
                revision: int | None = None, decided: bool = False, ended: tuple[str, str, str | None] | None = None,
-               plan: list[str] | None = None, **changes) -> dict[str, Any] | None:
+               plan: list[str] | None = None, driver: str | None = None, **changes) -> dict[str, Any] | None:
         """Change a goal whose status is still one of ``only``, and which nobody decided on since ``revision``. None when
         it changed meanwhile. ``options`` names only those that change. ``decided`` marks a question or a decision.
 
         ``ended`` closes a step, given as its id, status and what it learned, and ``plan`` replaces the steps that have
-        not started. All of it is one write, so a crash leaves either the old state or the new one."""
+        not started. All of it is one write, so a crash leaves either the old state or the new one. ``driver`` is who
+        writes, when that is a driver: one that lost its place to another changes nothing."""
         if "answers" in changes:
             changes["answers"] = encode(changes["answers"])
         changes["updated_at"] = _now()
@@ -298,9 +309,9 @@ class Goals:
 
         def write(conn):
             if not conn.execute(f"UPDATE goals SET {names},revision=revision+? WHERE id=? AND status IN ({marks}) "
-                                "AND revision=coalesce(?,revision)",
-                                (*changes.values(), int(decided), goal_id, *only, revision)).rowcount:
-                return False
+                                f"AND revision=coalesce(?,revision) AND {MAY_DRIVE}",
+                                (*changes.values(), int(decided), goal_id, *only, revision, driver, time.time())).rowcount:
+                return None
             if options:
                 saved = json.loads(conn.execute("SELECT options FROM goals WHERE id=?", (goal_id,)).fetchone()["options"])
                 conn.execute("UPDATE goals SET options=? WHERE id=?", (encode({**saved, **options}), goal_id))
@@ -309,8 +320,8 @@ class Goals:
                 conn.execute("UPDATE goal_steps SET status=?,learned=coalesce(?,learned) WHERE id=?", (status, learned, ident))
             if plan is not None:
                 self._replace_plan(conn, goal_id, plan)
-            return True
-        return self.get(goal_id) if self.store._transaction(write) else None
+            return self._load(conn.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone())
+        return self.store._transaction(write)
 
     @staticmethod
     def _replace_plan(conn, goal_id: str, texts: list[str]) -> None:
@@ -383,7 +394,7 @@ class Goals:
     def describe(self, goal: dict[str, Any]) -> dict[str, Any]:
         return {key: goal[key] for key in (
             "id", "conversation_id", "text", "status", "waiting_for", "question", "note", "result", "provider", "model",
-            "task_id", "answers", "max_steps", "created_at", "updated_at")} | {
+            "task_id", "answers", "max_steps", "created_at", "updated_at", "revision")} | {
             "access": goal["options"].get("access", []), "wants": goal["options"].get("wants", []),
             "steps": [{key: step[key] for key in ("id", "kind", "text", "status", "run_id", "learned")}
                       for step in self.steps(goal["id"])]}
@@ -417,6 +428,7 @@ class GoalDriver:
             while True:
                 self._wake.clear()
                 try:
+                    await self._stop_steps()
                     moved = (await asyncio.to_thread(self.goals.next_due) is not None
                              and await asyncio.to_thread(self._claim))
                     if moved:
@@ -452,6 +464,11 @@ class GoalDriver:
                 self.goals.release(self.owner)
         except Exception as exc:
             log.warning("Could not put goals away (%s)", type(exc).__name__)
+
+    async def _stop_steps(self) -> None:
+        """Stop the runs of stopped goals. Usually the stop has done that, but a busy database can have cut it short."""
+        for step in await asyncio.to_thread(self.goals.cut_off):
+            stop_step(self.goals, self.runtime, step)
 
     async def advance(self) -> bool:
         """Do the next thing for the oldest goal that is ready. False when no goal is."""
@@ -512,7 +529,7 @@ class GoalDriver:
         if failures > len(RETRY_SECONDS):
             return self._ask(goal, "answer", f"The model failed {failures} times in a row: {error}. "
                                              "Should I try again?")
-        self.goals.update(goal["id"], only=("active",), failures=failures,
+        self.goals.update(goal["id"], only=("active",), revision=goal["revision"], failures=failures,
                           hold_until=time.time() + RETRY_SECONDS[failures - 1], note="Trying again soon: " + error)
 
     @staticmethod
@@ -528,7 +545,7 @@ class GoalDriver:
     def _commit(self, goal, ask: dict[str, Any] | None = None, *, options: dict[str, Any] | None = None, **changes):
         """Save what the driver decided about ``goal``, with the question it stops for. None when the owner decided
         something since the goal was read: the driver then looks at it again."""
-        saved = self.goals.update(goal["id"], only=("active",), revision=goal["revision"], **{
+        saved = self.goals.update(goal["id"], only=("active",), revision=goal["revision"], driver=self.owner, **{
             **changes, **(ask or {}), "options": {**(options or {}), **(ask or {}).get("options", {})}})
         if saved and ask:
             self.store.add_message(goal["conversation_id"], "assistant", ask["question"])
@@ -618,7 +635,7 @@ class GoalDriver:
                   "allow_web": "web" in access, "allow_writes": coding or not check,
                   "budgets": {} if coding else dict(CHAT_BUDGETS),
                   "fixed_budgets": [],  # The user chose none, so they grow while the work moves.
-                  "goal_answers": len(goal["answers"])}
+                  "goal_answers": len(goal["answers"]), "goal_revision": goal["revision"]}
         if coding:
             config["criteria"] = options["criteria"] if check else [step["text"][:350]]
             config["goal_check"] = check
@@ -630,10 +647,12 @@ class GoalDriver:
         content = CHECK_PREFIX + goal["text"] if check else STEP_PREFIX + step["text"]
 
         def attach(conn, run_id):
-            if not conn.execute("UPDATE goals SET note=NULL,updated_at=? WHERE id=? AND status='active' AND revision=?",
-                                (_now(), goal["id"], goal["revision"])).rowcount:
+            if not conn.execute("UPDATE goals SET note=NULL,updated_at=? WHERE id=? AND status='active' AND revision=? "
+                                f"AND {MAY_DRIVE}", (_now(), goal["id"], goal["revision"], self.owner, time.time())).rowcount:
                 raise RunBusyError("The owner decided something about the goal meanwhile")
-            conn.execute("UPDATE goal_steps SET status='running',run_id=? WHERE id=?", (run_id, step["id"]))
+            if not conn.execute("UPDATE goal_steps SET status='running',run_id=? WHERE id=? AND status='pending'",
+                                (run_id, step["id"])).rowcount:
+                raise RunBusyError("The plan of the goal changed meanwhile")
         self.runtime.start(goal["conversation_id"], content, model=goal["model"], provider_id=goal["provider"],
                            mode="coding" if coding else "chat", config=self._config(goal, step),
                            task_id=goal["task_id"], request_id=step["id"], request_fingerprint=step["id"],
@@ -654,11 +673,23 @@ class GoalDriver:
         return final["content"] if final else ""
 
     def _looked(self, goal, run_id: str) -> bool:
-        """Whether a check opened something, when the goal changed files. An answer alone has nothing to open."""
-        def used(ident, names):
-            return any(step["name"] in names and step["status"] == "succeeded" for step in self.runtime.ledger.steps(ident))
-        wrote = any(used(step["run_id"], (*EDIT_TOOLS, "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
-        return not wrote or used(run_id, ("read_file", "search_code", "list_files"))
+        """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. A list of
+        files shows what exists, so it is enough only where a command or a patch may have moved or deleted something."""
+        def used(ident):
+            return {step["name"] for step in self.runtime.ledger.steps(ident) if step["status"] == "succeeded"}
+        done = set().union(*(used(step["run_id"]) for step in self.goals.steps(goal["id"])
+                             if step["run_id"] and step["run_id"] != run_id))
+        looked = used(run_id)
+        if not done & {*EDIT_TOOLS, "run_command"} or looked & {"read_file", "search_code"}:
+            return True
+        return "list_files" in looked and ("run_command" in done or self._removed(goal))
+
+    def _removed(self, goal) -> bool:
+        """Whether a patch of the goal deleted a file, so that there is nothing left of it to read."""
+        return any("*** Delete File:" in json.dumps(item["input"]) or "+++ /dev/null" in json.dumps(item["input"])
+                   for step in self.goals.steps(goal["id"]) if step["run_id"]
+                   for item in self.runtime.ledger.steps(step["run_id"])
+                   if item["name"] == "apply_patch" and item["status"] == "succeeded")
 
     def _unsure(self, run_id: str) -> str | None:
         """What a cut-off step may or may not have done. An edit can be looked up in its file, so it does not count."""
@@ -670,26 +701,28 @@ class GoalDriver:
 
     async def _settle(self, goal, step, run) -> None:
         """Record how a step ended and decide what comes next."""
-        status = run["status"]
+        status, started = run["status"], (self.runtime.ledger.inputs(run["id"]) or {}).get("config") or {}
+        still = {"revision": goal["revision"], "driver": self.owner}
         unsure = await asyncio.to_thread(self._unsure, run["id"])
         if status == "cancelled" and not unsure:
-            self.goals.again(step, "stopped", status="paused", note="You stopped the last step", decided=True)
+            # An owner who has decided something since the step began has already said that the goal goes on.
+            pause = started.get("goal_revision", goal["revision"]) == goal["revision"]
+            self.goals.again(step, "stopped", **still, **(
+                {"status": "paused", "note": "You stopped the last step", "decided": True} if pause else {}))
             return
         if status != "completed" and unsure:
             ask = self._unsure_question(unsure)
-            if self.goals.again(step, {"incomplete": "unfinished", "cancelled": "stopped"}.get(status, status), **ask):
+            if self.goals.again(step, {"incomplete": "unfinished", "cancelled": "stopped"}.get(status, status), **still, **ask):
                 self.store.add_message(goal["conversation_id"], "assistant", ask["question"])
             return
         if status not in ("completed", "incomplete"):
-            self.goals.again(step, status)
-            if status == "interrupted":
+            if not self.goals.again(step, status, **still) or status == "interrupted":
                 return
             return self._setback(goal, run["error"] or "The run failed")
         report = await asyncio.to_thread(self._report, run["id"])
         outdated = False
         if step["kind"] == "check":
-            before = ((self.runtime.ledger.inputs(run["id"]) or {}).get("config") or {}).get("goal_answers", len(goal["answers"]))
-            if outdated := before != len(goal["answers"]):
+            if outdated := started.get("goal_answers", 0) != len(goal["answers"]):
                 report += "\n\nThe owner has written since this check began (the last of owner_answers), so it does not settle the goal."
             elif status == "completed" and (goal["task_id"] or says_met(report)):
                 if goal["task_id"] or await asyncio.to_thread(self._looked, goal, run["id"]):
@@ -775,6 +808,13 @@ class GoalDriver:
         if self.goals.finish(goal["id"], step["id"], result, goal["revision"]):
             self.store.add_message(goal["conversation_id"], "assistant", " ".join(filter(None, (
                 "I did everything I can for this goal." if left else "The goal is met.", result, goal["task_id"] and "Review and accept the changes under Workspace > Tasks."))))
+
+
+def stop_step(goals: Goals, runtime: Any, step: dict[str, Any]) -> None:
+    """Stop the run of a step whose goal was stopped. The step closes last, so that a failure in between is made good later."""
+    if not runtime.cancel(step["run_id"]):
+        runtime.ledger.stop(step["run_id"])
+    goals.set_step(step["id"], status="stopped")
 
 
 def suggested_goal(text: str) -> str:
@@ -874,11 +914,15 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
         goal = found(goal_id)
         if action not in {"pause", "resume", "stop", "answer"}:
             raise HTTPException(404, "Unknown action")
-        if action == "answer":
+        data: dict[str, Any] = {}
+        if action == "answer" or action == "resume" and request.headers.get("content-type"):
             data = await body(request)
             goal = found(goal_id)
+            if data.get("revision", goal["revision"]) != goal["revision"]:  # What the page showed when the owner decided.
+                raise HTTPException(409, "This goal has moved on meanwhile, so nothing was sent. Look at it again")
+        if action == "answer":
             text, allow = data.get("text", ""), access(data.get("access", []))
-            if data.keys() - {"text", "access"} or not isinstance(text, str) or len(text) > MAX_ANSWER_CHARS:
+            if data.keys() - {"text", "access", "revision"} or not isinstance(text, str) or len(text) > MAX_ANSWER_CHARS:
                 raise HTTPException(422, "Answer with text, access or both")
             if not text.strip() and not allow:
                 raise HTTPException(422, "Give an answer or allow access")
@@ -889,13 +933,13 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
             changed = goals.update(goal["id"], only=("active",), status="paused", note=None, decided=True)
         else:
             changed = goals.update(goal["id"], status="stopped", waiting_for=None, question=None, note=None, decided=True)
-            if changed and runtime.leads is not None:
-                runtime.leads.goal_stopped(goal["conversation_id"])
+            if changed is None and (now := found(goal_id))["status"] == "stopped":
+                changed = now  # Asked again, perhaps because the first time was cut short.
             for step in goals.steps(goal["id"]) if changed else []:
                 if step["status"] == "running":
-                    goals.set_step(step["id"], status="stopped")
-                    if not runtime.cancel(step["run_id"]):
-                        runtime.ledger.stop(step["run_id"])
+                    stop_step(goals, runtime, step)
+            if changed and runtime.leads is not None:
+                runtime.leads.goal_stopped(goal["conversation_id"])
         if changed is None:
             raise HTTPException(409, f"This goal is {goals.get(goal['id'])['status']}")
         return reply(changed)

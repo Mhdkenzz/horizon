@@ -7,10 +7,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from horizon.errors import RunBusyError
 from horizon.goals import Goals
 from horizon.leads import RAN_OUT
 from horizon.leadtools import CLAUDE as CLAUDE_CODE
 from horizon.providers import ProviderError
+from horizon.run_policy import RunPolicy
 from horizon.workers import _SESSION, without_check
 
 from test_ade import ScriptedProvider, application, text, use
@@ -444,3 +446,180 @@ def test_a_helper_that_used_its_calls_does_not_fail_the_thread(tmp_path, agent, 
     leads.runtime._event(run, "tool_budget_exhausted", {"agent": agent, "limit": 10})
     supervisor._settle(leads.thread(thread["id"]))
     assert leads.thread(thread["id"])["status"] == status
+
+
+# What Hermes found in the fixes above
+
+def cancelled(store, run):
+    with store._connection() as conn:
+        return conn.execute("SELECT 1 FROM run_cancellations WHERE run_id=?", (run,)).fetchone() is not None
+
+
+@pytest.mark.parametrize("patch, enough", (("*** Update File: a.txt", False), ("*** Delete File: a.txt", True)))
+def test_a_list_of_files_does_not_prove_an_edit(tmp_path, patch, enough):
+    goals, driver, goal = driven(tmp_path, "")
+    ledger, step = driver.runtime.ledger, goals.steps(goal["id"])[0]
+
+    def used(run, name, **args):
+        ledger.finish_step(ledger.begin_step(run, "tool", name, None, args, mutates=False), "succeeded", {})
+    work = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {})["id"]
+    used(work, "apply_patch", patch=patch)
+    ledger.finish(work, "completed")
+    goals.set_step(step["id"], run_id=work, status="done")
+    check = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Check", {})["id"]
+    used(check, "list_files")
+    assert driver._looked(goal, check) is enough
+
+
+def test_an_answer_names_the_question_it_was_written_under(tmp_path):
+    it = goal_thread(tmp_path, waiting_for="answer")
+    with pytest.raises(ValueError, match="moved on"):
+        it.leads.send(it.leads.thread(it.thread["id"]), "Blue", shown="How many?")
+    assert it.goals.get(it.goal["id"])["status"] == "waiting"
+    it.leads.send(it.leads.thread(it.thread["id"]), "Blue", shown="Which colour?")
+    assert it.goals.get(it.goal["id"])["answers"][0]["answer"] == "Blue"
+
+
+def test_an_answer_to_a_stopped_goal_starts_no_new_work(tmp_path):
+    it = goal_thread(tmp_path, waiting_for="answer")
+    it.goals.update(it.goal["id"], status="stopped", question=None, decided=True)
+    it.leads.goal_stopped(it.thread["conversation_id"])
+    with pytest.raises(ValueError, match="moved on"):
+        it.leads.send(it.leads.thread(it.thread["id"]), "Blue", shown="Which colour?")
+    assert it.leads.thread(it.thread["id"])["message"] is None
+
+
+def test_the_goal_api_refuses_a_decision_about_an_older_question(tmp_path):
+    with serve(tmp_path, ScriptedProvider(lambda *_: text("ok"))) as client:
+        goals = client.app.state.runtime.goals
+        goal = goals.create("Do it", "ollama", "test-model")
+        goals.update(goal["id"], status="waiting", waiting_for="answer", question="Which colour?", decided=True)
+        shown = next(item for item in client.get("/api/goals").json()["goals"] if item["id"] == goal["id"])["revision"]
+        goals.update(goal["id"], question="How many?", decided=True)
+        for action, sent in (("answer", {"text": "Blue"}), ("resume", {})):
+            assert client.post(f"/api/goals/{goal['id']}/{action}", json={**sent, "revision": shown}).status_code == 409
+        assert goals.get(goal["id"])["answers"] == []
+        assert client.post(f"/api/goals/{goal['id']}/answer", json={"text": "Two", "revision": shown + 1}).status_code == 200
+
+
+def test_a_driver_that_lost_its_place_writes_nothing(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    with goals.store._connection() as conn:
+        conn.execute("DELETE FROM goal_driver")
+        conn.execute("INSERT INTO goal_driver VALUES(1,'other',?)", (9e12,))
+    assert goals.update(goal["id"], driver=driver.owner, note="old") is None
+    assert goals.update(goal["id"], driver="other", note="new")["note"] == "new"
+    with pytest.raises(RunBusyError):
+        asyncio.run(driver._start(goals.get(goal["id"]), goals.steps(goal["id"])[0]))
+    assert not goals.store.runs(goal["conversation_id"])
+
+
+def test_a_step_that_another_plan_replaced_does_not_start(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    step = goals.steps(goal["id"])[0]
+    goals.plan(goal["id"], ["Something else"])
+    with pytest.raises(RunBusyError):
+        asyncio.run(driver._start(goals.get(goal["id"]), step))
+    assert not goals.store.runs(goal["conversation_id"])
+
+
+def test_a_stopped_step_does_not_pause_a_goal_that_the_owner_resumed(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    ledger, step = driver.runtime.ledger, goals.steps(goal["id"])[0]
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {"goal_revision": 0})["id"]
+    ledger.finish(run, "cancelled")
+    goals.set_step(step["id"], status="running", run_id=run)
+    goals.update(goal["id"], status="active", decided=True)
+
+    async def plan(*_):
+        return {"next": ["Write a.txt"]}
+    driver._call = plan
+    asyncio.run(driver._settle(goals.get(goal["id"]), goals.steps(goal["id"])[0], ledger.store.get_run(run)))
+    assert goals.get(goal["id"])["status"] == "active"
+    assert next(item for item in goals.steps(goal["id"]) if item["run_id"] == run)["status"] == "stopped"
+
+
+def test_a_stop_that_was_cut_short_is_made_good(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    ledger, step = driver.runtime.ledger, goals.steps(goal["id"])[0]
+    run = ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {})["id"]
+    goals.set_step(step["id"], status="running", run_id=run)
+    goals.update(goal["id"], status="stopped", decided=True)
+    asyncio.run(driver._stop_steps())
+    assert goals.steps(goal["id"])[0]["status"] == "stopped" and not goals.cut_off()
+    assert cancelled(goals.store, run)
+
+
+def test_stopping_a_thread_spares_the_work_that_replaced_it(tmp_path):
+    leads, _, _, thread = offline(tmp_path)
+    ran(leads, thread, "completed")
+    update, new = leads._update, []
+
+    def then_new_work(*args, **changes):
+        done = update(*args, **changes)
+        if changes.get("status") == "stopped" and not new:
+            new.append(leads.runtime.ledger.start(thread["conversation_id"], "ollama", "test-model", "chat", "New", {})["id"])
+        return done
+    leads._update = then_new_work
+    leads.stop(leads.thread(thread["id"]))
+    assert not cancelled(leads.store, new[0])
+
+
+def test_a_second_question_reaches_the_board(tmp_path):
+    it = goal_thread(tmp_path, waiting_for="answer")
+    it.goals.update(it.goal["id"], question="How many?", decided=True)
+    asyncio.run(it.supervisor.advance())
+    assert it.leads.thread(it.thread["id"])["question"] == "How many?"
+
+
+def test_a_goal_stopped_before_its_first_step_leaves_no_question(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path)
+    goals = leads.runtime.goals = Goals(leads.store)
+    run = ran(leads, thread, "completed")
+    goal = goals.create("Do it", "ollama", "test-model", conversation_id=thread["conversation_id"])
+    leads.runtime._event(run, "message", {"role": "assistant", "content": "Which colour?"})
+    goals.update(goal["id"], status="stopped", decided=True)
+    supervisor._settle(leads.thread(thread["id"]))
+    assert leads.thread(thread["id"])["status"] == "stopped"
+
+
+def test_a_message_with_a_limit_does_not_take_waiting_work_along(tmp_path):
+    leads, _, _, thread = offline(tmp_path)
+    with pytest.raises(ValueError, match="still waits to start"):
+        leads.launch(thread, "How far are you?", request_id="r", owner=True, without=("allow_writes",))
+    assert leads.thread(thread["id"])["message"] == "Do it"
+
+
+def test_a_step_of_a_goal_is_not_resumed_beside_the_goal(tmp_path):
+    with serve(tmp_path, ScriptedProvider(lambda *_: text("ok"))) as client:
+        runtime = client.app.state.runtime
+        goal = runtime.goals.create("Do it", "ollama", "test-model")
+        runtime.goals.update(goal["id"], status="paused", decided=True)
+        run = runtime.ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {"goal_id": goal["id"]})["id"]
+        runtime.ledger.finish(run, "interrupted")
+        reply = client.post(f"/api/runs/{run}/resume")
+        assert reply.status_code == 409 and "step of a goal" in reply.text
+
+
+def test_an_automatic_run_cannot_answer_for_the_owner(tmp_path):
+    it = goal_thread(tmp_path, waiting_for="steps")
+    runtime = it.leads.runtime
+    run = runtime.ledger.start(it.thread["conversation_id"], "ollama", "test-model", "chat", "Go on", {})["id"]
+    config = {"_policy": RunPolicy.CONVERSATION}
+    assert runtime._goal_schema(run, config, True)
+    assert runtime._goal_schema(run, {**config, "automatic": True}, True) is None
+
+
+def test_the_goal_comes_before_what_a_small_model_can_lose(tmp_path):
+    goals, driver, goal = driven(tmp_path, "")
+    seen = {}
+
+    async def loop(run_id, conversation_id, provider, context, **_):
+        seen["text"] = next(item["content"] for item in context if item["role"] == "developer")
+        return "ok"
+    driver.runtime._agent_loop = loop
+    run = driver.runtime.ledger.start(goal["conversation_id"], "ollama", "test-model", "chat", "Work", {})["id"]
+    asyncio.run(driver.runtime._run_chat(run, goal["conversation_id"], "Work", None, {
+        "goal_context": "THE GOAL", "instructions": "THE PROFILE", "budgets": {"tool_calls": 1, "context_chars": 20_000},
+        "_policy": RunPolicy.CONVERSATION}, None))
+    assert seen["text"].index("THE GOAL") < seen["text"].index("THE PROFILE")
