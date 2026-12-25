@@ -228,6 +228,20 @@ def tidy(u):
     u.shot("archived"); u.note("notice", u.notice()); u.note("chats", u.p.locator(".conversation-row").all_inner_texts()[:4])
 
 
+def again(u):
+    """What the second round got wrong."""
+    u.new(); u.say("I'm allergic to peanuts and I live in Porto."); u.p.wait_for_timeout(25000)
+    u.new(); u.say("Forget that I'm allergic to peanuts, it was a wrong diagnosis.", shot="forget"); u.p.wait_for_timeout(25000)
+    u.note("live", [m["content"] for m in get("/memories")["memories"] if not m["superseded_by"]])
+    u.tab("memory", "memory-tab")
+    u.new(); u.say("Rename menu.txt to expenses.csv", shot="taken"); u.note("files", {k: v[:40] for k, v in u.files().items()})
+    u.say("Delete old-notes.txt"); u.say("I need old-notes.txt after all, can you get it back?", shot="undelete"); u.note("files", list(u.files()))
+    u.say("Replace everything in trip.txt with the word TODO"); u.say("oops, undo that please", shot="undo"); u.note("trip", u.files().get("trip.txt"))
+    u.new(); u.p.fill("#composer-input", "What is 3 times 14?"); u.p.keyboard.press("Enter"); u.p.wait_for_timeout(150)
+    u.p.click("#new-chat"); u.p.keyboard.type("And 5 times 5?"); u.p.wait_for_timeout(3000); u.note("typed text kept", u.p.input_value("#composer-input")); u.shot("quick-new")
+    u.p.click("#composer-input"); u.p.keyboard.press("Enter"); u.wait(); u.note("second chat", u.last())
+
+
 def agents(u):
     u.p.click('[data-view="agents"]'); u.p.wait_for_timeout(1200); u.shot("empty")
     u.p.click(".agent-create summary"); u.p.fill('[name="name"]', "My Editor"); u.p.fill('.agent-form [name="instructions"]', "You are a strict editor. You shorten text.")
@@ -258,7 +272,7 @@ def wrong(u):
     u.say("x " * 30000 + "\nHow many x are above, roughly?", shot="long")
 
 
-SCENARIOS = {f.__name__: f for f in (basics, interrupt, files, goal, lead, team, memory, memory2, tidy, agents, phone, wrong)}
+SCENARIOS = {f.__name__: f for f in (basics, interrupt, files, goal, lead, team, memory, memory2, tidy, again, agents, phone, wrong)}
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get("CHROME") or None)
     for name in sys.argv[2:]:
