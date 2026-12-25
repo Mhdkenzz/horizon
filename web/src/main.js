@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { el, icon, segmented, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
+import { markdown } from "./markdown.js";
 import { createGoalPanel } from "./goals.js";
 import { createLeadPanel } from "./leads.js";
 import { createTaskPanel } from "./tasks.js";
@@ -914,10 +915,10 @@ function renderSuggestions() {
   ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SUGGESTIONS · NEED YOUR OK"));
   for (const suggestion of memorySuggestions) {
     const card = el("article", { class: "memory-card suggestion-card" });
-    const label = suggestion.kind === "memory_md" ? "Add to MEMORY.md (came up in several chats)" : "Post-task check";
-    const accept = el("button", { class: "text-action", type: "button" }, suggestion.kind === "memory_md" ? "Add to MEMORY.md" : "Got it");
+    const label = suggestion.kind === "memory_md" ? "Add to MEMORY.md (came up in several chats)" : "Idea after a run";
+    const accept = suggestion.kind === "memory_md" ? el("button", { class: "text-action", type: "button" }, "Add to MEMORY.md") : null;
     const dismiss = el("button", { class: "text-action", type: "button" }, "Dismiss");
-    const start = suggestion.kind === "improvement" ? el("button", { class: "small-primary", type: "button" }, "Do it") : null;
+    const start = suggestion.kind === "improvement" ? el("button", { class: "small-primary", type: "button" }, "Have Horizon do it") : null;
     const sync = () => { for (const control of [accept, dismiss, start]) if (control) control.disabled = suggestionPending.has(suggestion.id); };
     const decide = async decision => {
       if (suggestionPending.has(suggestion.id)) return;
@@ -940,10 +941,10 @@ function renderSuggestions() {
         if (state.contextTab === "memory") renderContext();
       }
     };
-    accept.addEventListener("click", () => void decide("accept"));
+    accept?.addEventListener("click", () => void decide("accept"));
     dismiss.addEventListener("click", () => void decide("dismiss"));
     start?.addEventListener("click", () => void decide("start"));
-    card.append(el("p", { class: "memory-content" }, suggestion.text || ""),
+    card.append(el("div", { class: "memory-content is-rich" }, markdown(suggestion.text || "")),
       el("div", { class: "memory-meta" }, el("span", {}, label), suggestion.created_at ? el("time", {}, formatDate(suggestion.created_at)) : null),
       el("div", { class: "memory-form-actions" }, start, accept, dismiss));
     sync(); ui.contextBody.append(card);
@@ -1242,6 +1243,8 @@ function runAfterSending() {
   if (action) void action();
 }
 async function createConversation() {
+  ui.textarea.focus();  // Typing goes on at once, not into the button.
+  if (window.innerWidth <= 760) setSidebarOpen(false);
   if (state.sending && state.busy) {
     afterSending(async () => {
       const typed = ui.textarea.value;
@@ -1255,7 +1258,7 @@ async function createConversation() {
   const active = state.conversations.find(item => item.id === state.currentId);
   if (state.view === "home" && active && (active.title || active.name) === "New conversation"
       && !isAgentConversation(active) && !state.messages.length && !state.latestRun) {
-    ui.textarea.focus(); return;
+    return;
   }
   const starterDraftKey = state.currentId ? null : draftKey();
   const starterDraft = starterDraftKey ? ui.textarea.value : "";
