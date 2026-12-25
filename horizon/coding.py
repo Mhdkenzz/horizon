@@ -26,7 +26,7 @@ from .tools import MAX_FILE_BYTES, MAX_REPLACED_BYTES, Toolbox, _run_edit, conte
 ENV = {"PATH": os.defpath, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_ATTR_NOSYSTEM": "1"}
 MAX_DIFF = 1_000_000
-EDIT_TOOLS = frozenset({"replace_text", "write_file", "apply_patch"})
+EDIT_TOOLS = frozenset({"replace_text", "write_file", "apply_patch", "move_file", "delete_file", "restore_file"})
 MAX_FAULTS = 250  # Deliberate faults check_tests tries in one call, a few at a time, for at most this long.
 FAULT_WORKERS = 4
 FAULT_SECONDS = 90
@@ -786,6 +786,8 @@ SYNTAX_CHECK_BYTES = 200_000
 
 
 class CodingTools(Toolbox):
+    moves_files = False
+
     def __init__(self, path, verification, verification_seconds=60, *, bound_checks=False, sandbox=None,
                  private_roots=(), readonly_binds=(), workspace_guard=None):
         super().__init__(path, protected=private_roots)
@@ -842,8 +844,10 @@ class CodingTools(Toolbox):
             result = self._replace(arguments["path"], arguments["before"], arguments["after"])
         elif name == "write_file":
             result = self._write_whole(arguments["path"], arguments["content"])
-        else:
+        elif name == "apply_patch":
             result = self._apply(arguments["patch"])
+        else:
+            raise ValueError("Move, delete and restore files with apply_patch")
         self._written.update(result.get("digests") or {})
         if not result.get("error"):
             broken = self._broken_python(result.get("paths") or [arguments["path"]])

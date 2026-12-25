@@ -382,6 +382,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             inputs = ledger.inputs(run["id"]) or {}
             criteria = ledger.criteria(run["id"], digests)
             history.append({**run, "provider": inputs.get("provider"), "parent_id": inputs.get("parent_id"),
+                            "goal": next((line.strip()[:120] for line in (inputs.get("goal") or "").splitlines() if line.strip()), None),
                             "task_id": inputs.get("task_id"), "criteria": len(criteria),
                             "criteria_verified": sum(item["status"] == "verified" for item in criteria)})
         return {"runs": history, "total": len(everything)}
