@@ -1,4 +1,5 @@
 """What a run sends to the model again on each step: as little as possible, and never less than it needs."""
+import asyncio
 import json
 import os
 
@@ -116,3 +117,62 @@ def test_a_local_server_gets_the_task_line_once_ahead_of_the_results():
     assert prompt[-1]["content"] == ("Horizon status (not a new user request):\n"
                                      f"{STATUS_HEADING}; rules.\nOpen commitments: []\n{TASK_LINE}quoted")
     assert live["content"].count(TASK_LINE) == 2  # The caller's messages stay as they were.
+
+
+def test_a_new_message_brings_the_whole_context_and_a_tool_result_only_the_changes():
+    from horizon.codex import RUN_ID, THREAD_BINDING, Codex, _instructions_hash
+
+    class Server:
+        closed = False
+
+        def __init__(self):
+            self.queue, self.told = asyncio.Queue(), []
+
+        def subscribe(self, thread_id):
+            return self.queue
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def respond(self, ident, result):
+            self.told.append(result["contentItems"][-1]["text"])
+            self.answer("Done")
+
+        async def request(self, method, params=None):
+            if method == "thread/start":
+                return {"thread": {"id": "t"}}
+            self.told.append(params["input"][0]["text"])
+            if len(self.told) == 1:
+                self.queue.put_nowait({"id": 1, "method": "item/tool/call", "params": {
+                    "turnId": "turn", "callId": "c", "tool": "read_file", "arguments": "{}"}})
+            else:
+                self.answer("Fixed")
+            return {"turn": {"id": "turn"}}
+
+        def answer(self, text):
+            self.queue.put_nowait({"method": "item/completed", "params": {
+                "turnId": "turn", "item": {"type": "agentMessage", "text": text}}})
+            self.queue.put_nowait({"method": "turn/completed", "params": {
+                "turnId": "turn", "turn": {"id": "turn", "status": "completed"}}})
+
+    async def talk():
+        RUN_ID.set("run")
+        THREAD_BINDING.set(("conversation", "default", None, _instructions_hash("S")))
+        codex, server = Codex({}), Server()
+        history = [{"role": "user", "content": "Go"}]
+
+        async def step(*receipts):
+            live = [{"role": "system", "content": "S"}, {"role": "developer", "content": GUIDE},
+                    {"role": "developer", "content": status(*receipts)}]
+            reply = await asyncio.wait_for(codex._native_turn(server, [*live, *history], [], "m"), 5)
+            history.append({"role": "assistant", **{key: reply[key] for key in ("content", "tool_calls") if reply.get(key)}})
+            return reply
+        call = (await step())["tool_calls"][0]
+        history.append({"role": "tool", "tool_call_id": call["id"], "content": "x"})
+        await step("one")
+        history.append({"role": "user", "content": "A review found a problem"})
+        await step("two", "one")
+        return server.told
+    first, result, review = asyncio.run(talk())
+    assert GUIDE.strip() in first and GUIDE.strip() in review and RECEIPT + "one" in review
+    assert GUIDE.strip() not in result and RECEIPT + "one" in result

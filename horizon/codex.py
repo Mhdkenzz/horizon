@@ -655,7 +655,10 @@ class Codex:
             self._sessions.append(session)
             new, anchor = history, None
         try:
-            update = _live_context(session.context if anchor is not None else (), context)
+            # A message to the model, such as a review of its work, starts a new turn and gets the whole context once more.
+            # Only tool results come with just the changes.
+            told = session.context if anchor is not None and (session.pending or session.context == context) else ()
+            update = _live_context(told, context)
             if anchor is None:
                 await self._start_turn(server, session, history, replay=True, update=update)
             else:
