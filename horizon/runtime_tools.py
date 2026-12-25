@@ -504,11 +504,12 @@ class ToolDispatch:
         def plain(value):  # Edits keep the file's own line endings, so they are ignored here.
             return value.replace("\r\n", "\n").replace("\r", "\n")
         try:
-            current = plain(toolbox._read_bytes(toolbox._path(args["path"])).decode("utf-8"))
+            raw = toolbox._read_bytes(toolbox._path(args["path"]))
+            current = plain(raw.decode("utf-8"))
         except (OSError, ValueError):
             return False  # Let the tool itself report what is wrong with the file.
         if name == "write_file":
-            return current == plain(args["content"])
+            return raw == args["content"].encode("utf-8")
         before, after = plain(args["before"]), plain(args["after"])
         if before not in current:
             return after in current
@@ -642,6 +643,10 @@ class ToolDispatch:
         elif name == "read_artifact":
             artifact = next((value for origin in self.ledger.task_lineage(run_id)
                              if (value := self.ledger.artifact(origin, args["step_id"], for_model=True)) is not None), None)
+            if artifact is None:  # A page or file that was short enough to be kept in its step.
+                artifact = next((item["result"] for origin in self.ledger.task_lineage(run_id)
+                                 for item in self.ledger.steps(origin) if item["id"] == args["step_id"]
+                                 and item["name"] in {"read_file", *WEB_PAGE_TOOLS} and item["result"]), None)
             result = self._page(_readable(artifact), args.get("offset", 0)) if artifact is not None else {
                 "error": "No artifact exists in this run or its predecessors"}
         elif name == "run_verification" and verification_error:

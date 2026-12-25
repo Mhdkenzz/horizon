@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from .providers import (MAX_CONTENT_CHARS, MAX_RESPONSE_BYTES, ProviderAllowance, ProviderError, ProviderUnavailable,
                         _normalize_openai_call, _usage)
+from .runtime_compression import tool_failed
 
 DEFAULT_MODEL = "default"
 STATUS_TTL = 30
@@ -979,12 +980,7 @@ def _failed(content):
         result = json.loads(content)
     except ValueError:
         return content.lstrip().startswith("{")  # A result that was cut. Its outcome is not known.
-    # Match how Horizon itself marks a tool step failed: a nonzero exit is a failure, not a success.
-    return isinstance(result, dict) and bool(
-        result.get("error") or result.get("timed_out")
-        or (type(result.get("returncode")) is int and result["returncode"] != 0)
-        or result.get("status") == "failed"
-        or result.get("outcome") in {"failed", "timeout", "infrastructure_error"})
+    return tool_failed(result)
 
 
 def _context_update(before, after):

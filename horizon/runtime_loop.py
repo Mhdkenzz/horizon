@@ -97,7 +97,7 @@ class IncompleteRun(Exception):
     pass
 
 
-def _rejection_notice(rejected: list[tuple[str, str]]) -> dict[str, Any]:
+def _rejection_notice(rejected: list[tuple[str, str]], *, more: bool = True) -> dict[str, Any]:
     """Runtime metadata saying which text-form calls were not run. It is a developer message, not a user turn,
     so context trimming keeps the user's request and the tool results where they are."""
     listing = "; ".join(f"{name[:100]} ({reason})" for name, reason in rejected)
@@ -106,7 +106,8 @@ def _rejection_notice(rejected: list[tuple[str, str]]) -> dict[str, Any]:
     if UNREADABLE_CALL in reasons:
         advice.append("Send an unreadable call again as one valid call, or answer in text.")
     if OVER_LIMIT in reasons:
-        advice.append("Send the ones over the limit again in your next reply if you still need them.")
+        advice.append("Send the ones over the limit again in your next reply if you still need them." if more else
+                      "No more calls are allowed, so say what is left to do.")
     if reasons - {UNREADABLE_CALL, OVER_LIMIT}:
         advice.append("Do not wait for the results of the refused ones; go on without repeating them." if advice else
                       "Do not wait for their results; answer in text without repeating them.")
@@ -149,7 +150,7 @@ def _check_groups(ledger, run_id, unverified):
 # Only the opening words count: later on, "incomplete" may describe what the model found and fixed.
 _SAID_INCOMPLETE = re.compile(
     r"[\s*_#]*(?:(?:the|this) (?:work|task|run|change) is )?(?:still )?(?:incomplete|not (?:yet )?(?:complete|done|finished)(?: yet)?)"
-    r"[\s*_]*[:.;,][\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
+    r"[\s*_]*(?:[:.;,]|\n|\Z)[\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
 
 
 def _review_reason(findings):
@@ -724,7 +725,7 @@ class ConversationLoop:
                     "still need them.")
             if rejected_text:
                 # The model is told which text-form calls were not run, so it does not wait for their results.
-                messages.append(_rejection_notice(rejected_text))
+                messages.append(rejection := _rejection_notice(rejected_text))
             if not spare_calls and (calls_used >= max_calls or
                     (self._tool_uses.get(run_id, 0) >= config.get("run_budget_caps", config["budgets"])["tool_calls"]
                      or self._member_tool_uses.get(member_key, 0) >= config["budgets"]["tool_calls"])):
@@ -735,6 +736,9 @@ class ConversationLoop:
                         "Finish what is left of the request; do not redo what is done.")})
                     continue
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
+                if any(reason == OVER_LIMIT for _, reason in rejected_text):
+                    limit_refused = True
+                    rejection.update(_rejection_notice(rejected_text, more=False))
                 if dropped_calls:  # They cannot be asked for again, so the work was cut short.
                     limit_refused = True
                     messages.append({"role": "developer", "content": (
