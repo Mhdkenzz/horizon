@@ -21,6 +21,7 @@ from .handoff import START_CODING
 from .helpers import HELPERS
 from .leadtools import LEAD_TOOLS, READ, READ_ROOM, ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, RunInactive, encode
+from .redaction import MARK
 from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -475,6 +476,38 @@ class ToolDispatch:
 
 
     @staticmethod
+    def _writes_mark(name, args, toolbox):
+        """Why an edit is refused that would put Horizon's mark for a hidden secret into a file, where the secret is.
+
+        The model sees the mark in place of the secret, so writing back what it read would destroy the real value."""
+        if name == "apply_patch":
+            old, new = ("\n".join(line for line in args["patch"].splitlines() if line.startswith(sign)) for sign in "-+")
+        else:
+            old, new = args.get("before", ""), args.get("content", args.get("after", ""))
+        if new.count(MARK) <= old.count(MARK):
+            return None
+        if name != "apply_patch":
+            paths = {args["path"]}
+        elif is_codex_patch(args["patch"]):
+            try:
+                paths = patch_paths(parse_patch(args["patch"]))
+            except ValueError:
+                return None  # The tool itself reports what is wrong with the patch.
+        else:
+            paths = {path for line in args["patch"].splitlines()
+                     if line.startswith(("+++ ", "--- ")) and (path := _patch_path(line[4:]))}
+        for path in sorted(paths):
+            try:
+                current = toolbox._read_bytes(toolbox._path(path, allow_missing=True)).decode("utf-8")
+            except (OSError, ValueError):
+                continue
+            if new.count(MARK) > current.count(MARK) and _sanitize_text(current).count(MARK) > current.count(MARK):
+                return (f"{path} holds a secret that Horizon shows as {MARK}. This edit would write {MARK} over it. Leave "
+                        "that line out of the edit: change the other lines with replace_text")
+        return None
+
+
+    @staticmethod
     def _edit_in_effect(name, args, toolbox):
         """Whether the file already shows this edit, so running it again would change nothing or insert it twice.
 
@@ -524,6 +557,9 @@ class ToolDispatch:
         if "path" in args and isinstance(toolbox, Toolbox):
             # One spelling per file, so receipts and recovery checks match however the model wrote the path.
             args = {**args, "path": toolbox.relative_path(args["path"])}
+        if name in EDIT_TOOLS and isinstance(toolbox, Toolbox) and (
+                hidden := await asyncio.to_thread(self._writes_mark, name, args, toolbox)):
+            return {"error": hidden}
         inputs = self._logged_arguments(name, args)
         if name == "apply_patch" and isinstance(toolbox, Toolbox):
             inputs["paths"] = sorted({toolbox.relative_path(path) for path in inputs["paths"]})

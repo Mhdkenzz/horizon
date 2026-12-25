@@ -1423,7 +1423,10 @@ class Store:
                 return None
             merged = {**dict(row), **{key: value for key, value in (changes or {}).items()
                                        if key in ("title", "description", "instructions")}}
-            previous = json.loads(row["gate"]) if row["gate"] else None
+            try:
+                previous = json.loads(row["gate"]) if row["gate"] else None
+            except ValueError:
+                previous = None
             gate = {"decision": "forced", "forced_at": now, "skill_hash": skill_hash(merged),
                     "previous_status": row["status"], "previous_gate": previous,
                     "reason": "activated by the user without a passing eval gate"}
