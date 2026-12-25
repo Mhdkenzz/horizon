@@ -66,6 +66,14 @@ final class ArcRoutingLearning {
         return answers;
     }
 
+    // Facts that change from day to day. "Today" alone is not one: "what should I cook today" needs no source.
+    private static final Pattern CHANGING = Pattern.compile("(?i)\\b(?:latest|weather|forecast|(?<!(?:good|bad|great|some|have|is|was) )news|headlines|(?:stock|share|gold|oil|petrol|fuel|bitcoin) prices?"
+            + "|price of|exchange rate|who won|(?:final |live )?scores? (?:of|in|for|today|tonight)|current (?:version|price|president|prime minister|ceo|champions?|record|rate)"
+            + "|recent (?:news|events|releases?|studies|research)|sunrise|sunset)\\b");
+
+    /** Whether a question is about facts a model can't know by itself, so that Arc looks before it answers. */
+    static boolean needsLookup(String text) { return CHANGING.matcher(text).find(); }
+
     static boolean isCurrentResearch(String text) { return CURRENT.matcher(text).find(); }
 
     // Wording that, anywhere in a prompt, asks for present facts; unlike "yesterday" or "as of", it is rarely incidental.

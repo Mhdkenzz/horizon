@@ -35,7 +35,9 @@ import java.util.concurrent.FutureTask;
 public final class ArcChatFlowTest extends InstrumentationTestCase {
     private static final String CHANNEL = "C12345678", ARC = "UARC00000", HERMES = "UHERMES00", BORIS = "UBORIS000";
     private static volatile long modelMs, agentMs;
-    private static volatile boolean slackDown, askBoris;
+    private static volatile boolean slackDown, askBoris, webDown;
+    /** What the model was sent, oldest first. */
+    private static final List<String> sentToModel = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static volatile String task = "", appCommand = "";
     private static boolean faked;
 
@@ -47,6 +49,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
         modelMs = 300;
         agentMs = 300;
         slackDown = false;
+        webDown = false;
         askBoris = false;
         appCommand = "";
         if (!faked) URL.setURLStreamHandlerFactory(protocol -> "https".equals(protocol) ? new FakeHttps() : null);
@@ -136,6 +139,25 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
         assertTrue("Stayed " + stayed + " ms", stayed > 4_000 && stayed < 7_000);
         assertTrue("Left while Boris was still working", onMain(() -> ArcTaskService.step().startsWith("Boris")));
         waitFor("typing dots", 2_000, () -> onMain(() -> activity.findViewById(R.id.thinking_indicator).isShown()));
+    }
+
+    public void testArcLooksUpWhatItCannotKnow() throws Exception {
+        sentToModel.clear();
+        String reply = ask("what's the weather in Chicago");
+        assertTrue(reply, reply.contains("Got it."));
+        assertEquals("Asked, looked, and asked again with the weather", 2, sentToModel.size());
+        assertFalse(sentToModel.get(0).contains("Open-Meteo"));
+        assertTrue(sentToModel.get(1), sentToModel.get(1).contains("Weather in Chicago, United States") && sentToModel.get(1).contains("arc-looks-first"));
+        try (ChatMemoryStore memory = new ChatMemoryStore(activity)) {
+            for (ChatMemoryStore.Message saved : memory.getArcMessages(ArcChannels.MAIN)) {
+                assertFalse("What Arc read isn't put in the chat", saved.getContent().contains("feels like"));
+            }
+        }
+        webDown = true;
+        assertEquals(ArcDelivery.NOT_LOOKED_UP, ask("what's the weather in Oslo"));
+        sentToModel.clear();
+        assertTrue(ask("what should I cook today").contains("Got it."));
+        assertEquals("No lookup for what Arc knows", 1, sentToModel.size());
     }
 
     public void testErrorsStayInTheChat() throws Exception {
@@ -290,6 +312,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
 
     private static String answer(URL url, String body) throws Exception {
         if (url.getHost().equals("openrouter.ai")) {
+            sentToModel.add(body);
             SystemClock.sleep(modelMs);
             JSONArray messages = new JSONObject(body).getJSONArray("messages");
             boolean asked = messages.toString().contains("tool_call_id");
@@ -304,6 +327,11 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
                                 .put("arguments", "{\"request\":\"weather in Chicago\"}"))));
             } else message.put("content", askBoris ? "I couldn't get that from Boris." : "Got it.");
             return new JSONObject().put("choices", new JSONArray().put(new JSONObject().put("message", message))).toString();
+        }
+        if (url.getHost().endsWith("open-meteo.com")) {
+            return url.getHost().startsWith("geocoding") ? "{\"results\":[{\"name\":\"Chicago\",\"latitude\":41.85,\"longitude\":-87.65,\"country\":\"United States\"}]}"
+                    : "{\"current\":{\"time\":\"2026-01-02T09:15\",\"temperature_2m\":-3.1,\"apparent_temperature\":-8.0,\"relative_humidity_2m\":70,\"weather_code\":3,"
+                            + "\"wind_speed_10m\":20.1},\"daily\":{\"time\":[\"2026-01-02\"],\"weather_code\":[3]}}";
         }
         if (slackDown) return "{\"ok\":false,\"error\":\"channel_not_found\"}";
         String path = url.getPath();
@@ -331,7 +359,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
 
     private static final class FakeHttps extends URLStreamHandler {
         @Override protected URLConnection openConnection(URL url) throws IOException {
-            if (!url.getHost().equals("openrouter.ai") && !url.getHost().equals("slack.com")) {
+            if (!url.getHost().equals("openrouter.ai") && !url.getHost().equals("slack.com") && (webDown || !url.getHost().endsWith("open-meteo.com"))) {
                 throw new IOException("No network in this test: " + url.getHost());
             }
             return new HttpURLConnection(url) {
@@ -342,6 +370,7 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
                 @Override public void disconnect() { }
                 @Override public boolean usingProxy() { return false; }
                 @Override public OutputStream getOutputStream() { return sent; }
+                @Override public String getContentType() { return "application/json"; }
                 @Override public int getResponseCode() throws IOException {
                     if (response == null) {
                         try { response = answer(url, sent.toString("UTF-8")).getBytes(StandardCharsets.UTF_8); }

@@ -31,6 +31,8 @@ final class ArcDelivery {
             "This is what Hermes sees, but it doesn't match what you asked for. Check the laptop:\n";
     static final String UNSUPPORTED_CURRENT =
             "Boris didn't find a solid enough source for that, so I'd rather not guess.";
+    /** Nobody was asked, or the web couldn't be read. */
+    static final String NOT_LOOKED_UP = "I couldn't look that up just now, so I'd rather not guess.";
     static final String UNVERIFIED_NOTE =
             "Heads up, Boris's sources don't really back up that answer, so don't count on it yet.";
     static final String SHOWN_RECALL = "(Arc showed the agents' results on the device.)";
@@ -250,7 +252,7 @@ final class ArcDelivery {
             if (Pattern.compile("(?i)\\b" + agent + "\\b").matcher(asked).find()) continue;
             boolean answered = false;
             for (ArcHarness.Result result : results) answered |= result.tool != null && result.update.state == State.COMPLETED
-                    && (result.tool == ArcHarness.Tool.BORIS_LOOKUP) == agent.equals("Boris");
+                    && result.tool != ArcHarness.Tool.WEB_LOOKUP && (result.tool == ArcHarness.Tool.BORIS_LOOKUP) == agent.equals("Boris");
             if (answered) continue;
             text = text.replaceAll("[ \\t]*\\([^()\\n]*\\b" + agent + "\\b[^()\\n]*\\)", "")
                     .replaceAll("(?:(?<=[.!?])[ \\t]+|^)" + agent + " (?:also |just |has )?(?:confirm|agree|verif|check|back)[^.!?\\n]*[.!?]?", "");

@@ -101,6 +101,67 @@ public final class ArcPlannerTest extends AndroidTestCase {
         }
     }
 
+    public void testTheModelKnowsTheDate() throws Exception {
+        OpenRouterClient.planner(body -> {
+            String policy = body.getJSONArray("messages").getJSONObject(0).getString("content");
+            String year = String.valueOf(java.time.LocalDate.now().getYear());
+            assertTrue(policy, policy.startsWith("You are Arc. It is ") && policy.substring(0, 100).contains(year));
+            return new JSONObject().put("content", "Hi.");
+        }, "test-model", "Hello", null, Collections.emptySet(), "").decide(Collections.emptyList());
+    }
+
+    public void testALookupArcMadeItselfComesWithItsCall() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        ArcHarness.Planner planner = OpenRouterClient.planner(body -> {
+            if (requests.getAndIncrement() == 0) return new JSONObject().put("content", "Sunny, I guess.");
+            JSONArray messages = body.getJSONArray("messages");
+            JSONObject asked = messages.getJSONObject(messages.length() - 2).getJSONArray("tool_calls").getJSONObject(0);
+            JSONObject found = messages.getJSONObject(messages.length() - 1);
+            assertEquals("web_lookup", asked.getJSONObject("function").getString("name"));
+            assertEquals("weather in Chicago", new JSONObject(asked.getJSONObject("function").getString("arguments")).getString("request"));
+            assertEquals(asked.getString("id"), found.getString("tool_call_id"));
+            assertTrue(found.getString("content").contains("12 degrees"));
+            return new JSONObject().put("content", "It's 12 degrees.");
+        }, "test-model", "weather in Chicago", null, EnumSet.of(ArcHarness.Tool.WEB_LOOKUP), "");
+        assertEquals("Sunny, I guess.", planner.decide(Collections.emptyList()).answer);
+        ArcHarness.Result looked = new ArcHarness.Result(new ArcHarness.Call("arc-looks-first", "web_lookup", "weather in Chicago"),
+                ArcHarness.Tool.WEB_LOOKUP, Update.of(State.COMPLETED, "12 degrees"));
+        assertEquals("It's 12 degrees.", planner.decide(Collections.singletonList(looked)).answer);
+    }
+
+    public void testOnlyFreeModelsFallBackToFreeModels() throws Exception {
+        JSONArray models = OpenRouterClient.withFallback(new JSONObject(), "maker/model:free").getJSONArray("models");
+        assertEquals("[\"maker/model:free\",\"openrouter/free\"]", models.toString().replace("\\/", "/"));
+        assertFalse(OpenRouterClient.withFallback(new JSONObject(), "maker/model").has("models"));
+    }
+
+    public void testABusyModelIsAskedOnceMore() throws Exception {
+        for (Exception busy : new Exception[]{new OpenRouterClient.Rejected(429), new OpenRouterClient.Rejected(503), new java.net.SocketException("reset")}) {
+            AtomicInteger asked = new AtomicInteger();
+            JSONObject reply = OpenRouterClient.patiently(body -> {
+                if (asked.getAndIncrement() == 0) throw busy;
+                return new JSONObject().put("content", "Hi.");
+            }, new JSONObject(), 1);
+            assertEquals("Hi.", reply.getString("content"));
+            asked.set(0);
+            try {
+                OpenRouterClient.patiently(body -> { asked.incrementAndGet(); throw busy; }, new JSONObject(), 1);
+                fail("The second failure is reported");
+            } catch (Exception failed) { assertSame(busy, failed); }
+            assertEquals(2, asked.get());
+        }
+        AtomicInteger asked = new AtomicInteger();
+        try {
+            OpenRouterClient.patiently(body -> { asked.incrementAndGet(); throw new OpenRouterClient.Rejected(401); }, new JSONObject(), 1);
+            fail("A wrong key is reported at once");
+        } catch (OpenRouterClient.Rejected refused) { assertEquals(1, asked.get()); }
+        // Some models can't answer without reasoning first.
+        assertEquals("Hi.", OpenRouterClient.patiently(body -> {
+            if (body.has("reasoning")) throw new OpenRouterClient.Rejected(400);
+            return new JSONObject().put("content", "Hi.");
+        }, new JSONObject().put("reasoning", new JSONObject()), 1).getString("content"));
+    }
+
     public void testHardwareReplyRequiresTypedEvidence() {
         String observed = "{\"status\":\"laptop_health\",\"reachable\":true,\"cpu_c\":75}";
         Update valid = DesktopResult.laptop("42.01", observed, ArcOrchestrator.Capability.LAPTOP_HEALTH);

@@ -21,7 +21,8 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 /** The model chooses each next step; only the app can authorize and execute it. */
 final class ArcHarness {
     enum Tool {
-        BORIS_LOOKUP("boris_lookup", "Ask Boris for public research; request a short query using the user's words. It is slow, so only for facts that are recent or may have changed, or when the user asks for a lookup."),
+        WEB_LOOKUP("web_lookup", "Look something up on the web, in seconds. Use it for anything recent or that may have changed, such as weather, news, prices, results, opening hours and new versions, for facts you aren't sure of, and when the user asks for a lookup. The request is a short search query that makes sense on its own, with the place or name it is about."),
+        BORIS_LOOKUP("boris_lookup", "Ask Boris for public research; request a short query using the user's words. It is slow, so only when the user names Boris or web_lookup just failed."),
         HERMES_SPECS("hermes_specs", "Read laptop CPU, RAM and GPU for compatibility; no request argument. Prefer recent saved specs."),
         HERMES_HEALTH("hermes_health", "Check whether Hermes can reach the laptop and read current temperature; no request argument. Never use cached health."),
         HERMES_REQUEST("hermes_request", "Check/open a named laptop app or move explicitly specified windows. Use the exact relevant clause from the user."),
@@ -32,7 +33,7 @@ final class ArcHarness {
         boolean takesRequest() { return this != HERMES_SPECS && this != HERMES_HEALTH; }
         /** Puts the name of whoever did the work on an outcome. What Arc did in its own app needs none. */
         String outcome(String detail) {
-            return this == ARC_APP ? detail : ArcOrchestrator.outcome(this == BORIS_LOOKUP ? "Boris" : "Hermes", detail);
+            return this == ARC_APP || this == WEB_LOOKUP ? detail : ArcOrchestrator.outcome(this == BORIS_LOOKUP ? "Boris" : "Hermes", detail);
         }
         static Tool named(String id) {
             for (Tool tool : values()) if (tool.id.equals(id)) return tool;
@@ -180,7 +181,9 @@ final class ArcHarness {
                 Tool tool = Tool.named(call.tool);
                 Update update;
                 String input = approvedInput(tool, call.input, asked);
-                if (tool == null || !available.contains(tool) || input == null) {
+                if (tool == Tool.BORIS_LOOKUP && available.contains(Tool.WEB_LOOKUP) && !borisNeeded(asked, results)) {
+                    update = Update.problem(State.BLOCKED, "", "Boris wasn't asked, because the user didn't name him. Use web_lookup.", Cause.TOOL_POLICY);
+                } else if (tool == null || !available.contains(tool) || input == null) {
                     update = Update.problem(State.BLOCKED, "", "This tool or its input was not authorized. Nothing was sent.", Cause.TOOL_POLICY);
                 } else if (uncertain.contains(tool) || !attempted.add(tool.id + '\n' + normalize(input))) {
                     update = Update.problem(State.BLOCKED, "", "This call was already attempted or its delivery is uncertain. Don't retry it automatically.", Cause.TOOL_POLICY);
@@ -204,6 +207,21 @@ final class ArcHarness {
         observer.result(new Result(null, null, Update.problem(State.FAILED, "", "Arc reached its tool limit.", Cause.TOOL_POLICY)));
         return withResults(results, "I went around in circles on that one and didn't get to an answer.");
     }
+
+    private static final Pattern BORIS = Pattern.compile("(?i)\\bboris\\b");
+
+    /** Boris is for the user's own accounts. Public questions reach him only by name, or when the web didn't answer. */
+    private static boolean borisNeeded(List<String> asked, List<Result> results) {
+        if (BORIS.matcher(String.join("\n", asked)).find()) return true;
+        for (Result result : results) {
+            if (result.tool == Tool.WEB_LOOKUP && result.update.state != State.COMPLETED && result.update.cause != Cause.TOOL_POLICY) return true;
+        }
+        return false;
+    }
+
+    private static final Pattern LONG_NUMBER = Pattern.compile("(?:\\d[ .()+-]*){7,}");
+    // Not one that could end a phone number, such as 312 555 2010.
+    private static final Pattern YEAR = Pattern.compile("(?<![\\d.])(?<!(?<!\\d)\\d{3}[ .)-]{1,2})(?:19|20)\\d\\d(?!\\d)");
 
     private static String approvedInput(Tool tool, String input, List<String> messages) {
         String prompt = String.join("\n", messages);
@@ -231,6 +249,11 @@ final class ArcHarness {
             case ARC_APP:
                 ArcAppControl.Action action = ArcAppControl.command(input);
                 return action != null && ArcAppControl.authorized(action, messages) ? action.text() : null;
+            case WEB_LOOKUP:
+                // Goes to a search page that nobody reads, so unlike Boris's it may add words: "and tomorrow?" needs the
+                // place from before. Nothing private, secret or like a phone number is ever searched for.
+                String search = QUERY_SPACE.matcher(input).replaceAll(" ").trim();
+                return search.isEmpty() || search.length() > 200 || credentialLike(search) || LONG_NUMBER.matcher(YEAR.matcher(search).replaceAll("year")).find() ? null : search;
             case BORIS_LOOKUP:
                 // Strip planner-added wording rather than rejecting a user-authorized lookup. Never
                 // forward arbitrary model/agent text: every term sent must still come from this turn.
@@ -269,6 +292,18 @@ final class ArcHarness {
         }
     }
 
+    /** Whether the web was read for this turn, so an answer about current facts has something behind it. */
+    static boolean readTheWeb(List<Result> results) {
+        for (Result result : results) if (result.tool == Tool.WEB_LOOKUP && result.update.state == State.COMPLETED) return true;
+        return false;
+    }
+
+    /** Now, as the model reads it: the day for "tomorrow" and "how long until", the zone for times elsewhere. */
+    static String clock(java.time.ZonedDateTime now) {
+        return now.format(java.time.format.DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm", Locale.ENGLISH))
+                + " in " + now.getZone().getId() + " (UTC" + (now.getOffset().getTotalSeconds() == 0 ? "" : now.getOffset().getId()) + ")";
+    }
+
     static boolean credentialLike(String text) {
         return ArcRoutingLearning.sensitiveText(text) || CREDENTIAL_LIKE.matcher(text).find();
     }
@@ -305,7 +340,8 @@ final class ArcHarness {
 
     private static String withResults(List<Result> results, String message) {
         StringBuilder answer = new StringBuilder(message);
-        for (Result result : results) if (result.tool != null && result.update.cause != Cause.TOOL_POLICY) {
+        for (Result result : results) if (result.tool != null && result.update.cause != Cause.TOOL_POLICY
+                && !(result.tool == Tool.WEB_LOOKUP && result.update.state == State.COMPLETED)) {
             answer.append("\n\n").append(result.update.state == State.COMPLETED
                     ? (result.tool == Tool.ARC_APP ? "" : result.tool == Tool.BORIS_LOOKUP ? "Boris: " : "Hermes: ") + result.update.detail
                     : result.tool.outcome(result.update.detail));

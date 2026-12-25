@@ -268,6 +268,8 @@ public final class ArcDeliveryTest {
         check("Tokyo.".equals(ArcDelivery.withoutFalseCredit(claimed, "capital of Japan", List.of())), "false credit goes");
         check("Tokyo.".equals(ArcDelivery.withoutFalseCredit("Tokyo. Boris confirmed it.", "capital of Japan", List.of())), "as a sentence too");
         check(claimed.equals(ArcDelivery.withoutFalseCredit(claimed, "capital of Japan", List.of(boris))), "earned credit stays");
+        ArcHarness.Result web = new ArcHarness.Result(null, ArcHarness.Tool.WEB_LOOKUP, DONE);
+        check("Tokyo.".equals(ArcDelivery.withoutFalseCredit(claimed, "capital of Japan", List.of(web))), "Arc's own search isn't Boris's word");
         check(claimed.equals(ArcDelivery.withoutFalseCredit(claimed, "what did boris say", List.of())), "so does an answer about Boris");
     }
 

@@ -534,7 +534,7 @@ public final class ArcTaskService extends Service {
             record("HARNESS", Update.problem(State.BLOCKED, "", "", Cause.MODEL_UNAVAILABLE));
             return "I need an OpenRouter key and a tool-capable model first. You can add both in Settings.";
         }
-        EnumSet<ArcHarness.Tool> tools = EnumSet.noneOf(ArcHarness.Tool.class);
+        EnumSet<ArcHarness.Tool> tools = EnumSet.of(ArcHarness.Tool.WEB_LOOKUP);
         SlackClient slack = new SlackClient(this, new SecretStore(this));
         if (slack.isConnectedAsArc()) {
             if (SlackTaskClient.configured(settings, false)) tools.add(ArcHarness.Tool.BORIS_LOOKUP);
@@ -586,6 +586,13 @@ public final class ArcTaskService extends Service {
                     // The model sometimes says it ended the call or made a channel without calling the tool.
                     if (ArcAppControl.mentionsApp(said) && !app.used() && ArcAppControl.claimsAction(next.answer)) {
                         next = ArcHarness.Step.answer(ArcAppControl.NOT_DONE);
+                    } else if (results.isEmpty() && ArcRoutingLearning.needsLookup(said)
+                            && !ArcHarness.liveLaptopRequest(said) && !ArcHarness.privateRequest(said)) {
+                        // The model answered from memory what only the web can know, so Arc looks first and asks it again.
+                        String query = said.replaceAll("\\s+", " ").trim();
+                        suggestion = "";
+                        next = ArcHarness.Step.call(new ArcHarness.Call("arc-looks-first", ArcHarness.Tool.WEB_LOOKUP.id,
+                                query.substring(0, Math.min(query.length(), 200))));
                     }
                 }
                 finishedAnswer[0] = next.answer != null && !next.answer.trim().isEmpty();
@@ -594,6 +601,7 @@ public final class ArcTaskService extends Service {
         }, (tool, input) -> {
             started[0] = SystemClock.elapsedRealtime();
             switch (tool) {
+                case WEB_LOOKUP: return lookUp(input);
                 case BORIS_LOOKUP:
                     String publicQuery = input.replaceFirst("(?i)^(?:please )?(?:look up|search (?:the web|online)(?: for)?) +", "");
                     // The approved query, as sent to Boris, is what evidence decisions check for time wording.
@@ -627,7 +635,13 @@ public final class ArcTaskService extends Service {
         }, () -> absorb(memory, turn));
         // Judged on everything the turn ended up answering, not only what it began with.
         String question = ArcInbox.research(asked);
-        boolean currentResearch = ArcRoutingLearning.isCurrentResearch(question)
+        // What Arc read itself is behind its answer. Boris's word is checked as before, and with neither, facts that
+        // change are not guessed.
+        boolean web = ArcHarness.readTheWeb(steps);
+        if (web && outcomes.stream().noneMatch(result -> result.update.state == State.COMPLETED)) lookups.clear();
+        boolean askedBoris = !lookups.isEmpty();
+        boolean currentResearch = !(web && !askedBoris)
+                && (askedBoris ? ArcRoutingLearning.isCurrentResearch(question) : ArcRoutingLearning.needsLookup(question))
                 && !ArcHarness.privateRequest(question) && !ArcHarness.liveLaptopRequest(question);
         // Grading scores the first eligible answer, so time-sensitive lookups go first: a background answer such as
         // "who wrote Hamlet" must not take the only grade from "the time in Paris". The sort is stable.
@@ -686,7 +700,8 @@ public final class ArcTaskService extends Service {
                     || ArcDelivery.timeSensitiveLookupShown(delivered));
             // Withholding the synthesis must not drop another step's final status, such as a Hermes or Boris timeout,
             // which is only reported in the reply.
-            reply = ArcDelivery.afterEvidenceCheck(withhold ? unfinishedSteps(steps) : reply, sourceSupported, delivered);
+            reply = !askedBoris && withhold ? ArcDelivery.NOT_LOOKED_UP
+                    : ArcDelivery.afterEvidenceCheck(withhold ? unfinishedSteps(steps) : reply, sourceSupported, delivered);
         }
         if (repair[0] != null) reply = offerRepair(reply, repair[0].tool, repair[0].update, binding, settings);
         if (app.unconfirmed().isEmpty()) return reply;
@@ -697,6 +712,18 @@ public final class ArcTaskService extends Service {
             if (result.update.state == State.COMPLETED) done.append(result.update.detail).append(' ');
         }
         return done + app.questions();
+    }
+
+    private Update lookUp(String query) {
+        step("Looking that up");
+        try {
+            return Update.of(State.COMPLETED, thinking(() -> ArcWebLookup.find(query, java.time.ZoneId.systemDefault().getId(), ArcWebLookup::fetch)));
+        } catch (Exception failed) {
+            // Nothing was changed anywhere, so a second try with other words is safe.
+            return Update.problem(cancelled.get() ? State.CANCELLED : State.BLOCKED, "", "I couldn't look that up on the web.", Cause.CONNECTION);
+        } finally {
+            step("");
+        }
     }
 
     private static boolean timeMarked(ArcHarness.Result result) {
