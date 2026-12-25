@@ -310,8 +310,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 if hasattr(runtime, "close"):
                     await runtime.close()
         finally:
-            if codex:
-                await codex.close()
+            try:
+                if codex:
+                    await codex.close()
+            finally:
+                store.close()
 
     app = FastAPI(title="Horizon", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.toolbox = store, toolbox
@@ -513,7 +516,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             item = store.get_conversation(conversation_id)
             if item is None:
                 raise HTTPException(404, "Conversation not found")
-            return {"conversation": item, "model_selection": ledger.conversation_model(conversation_id),
+            with store._connection() as conn:
+                archived = is_archived(conn, conversation_id)
+            return {"conversation": item, "archived": archived, "model_selection": ledger.conversation_model(conversation_id),
                     "messages": store.messages(conversation_id), "runs": store.runs(conversation_id)}
         before_message = _valid_id(before_message) if before_message is not None else None
         with store._connection() as conn:
@@ -523,6 +528,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             if item is None:
                 raise HTTPException(404, "Conversation not found")
             return paged_conversation(conn, item, message_limit, before_message)
+
+    def is_archived(conn, conversation_id):
+        return conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
+                            (conversation_id,)).fetchone() is not None
 
     def paged_conversation(conn, item, message_limit, before_message=None):
         conversation_id = item["id"]
@@ -538,8 +547,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                                (latest["id"],)).fetchone()
             if row:
                 event_cursor = row["id"]
-        return {"conversation": item, "model_selection": model_selection, "messages": messages,
-                "runs": [latest] if latest else [], "history": {"has_more": has_more,
+        return {"conversation": item, "archived": is_archived(conn, conversation_id), "model_selection": model_selection,
+                "messages": messages, "runs": [latest] if latest else [], "history": {"has_more": has_more,
                 "before": messages[0]["id"] if has_more else None, "event_cursor": event_cursor}}
 
     @app.put("/api/conversations/{conversation_id}/model")
