@@ -925,7 +925,7 @@ function renderSuggestions() {
         memorySuggestions = memorySuggestions.filter(item => item.id !== suggestion.id);
         if (decision === "accept" && suggestion.kind === "memory_md") {
           memoryDocuments = await Promise.all(memoryNames.map(name => api.memoryDocument(name)));
-          showNotice("Added to MEMORY.md. Start a new conversation to use it.");
+          showNotice("Added to MEMORY.md. Start a new conversation to use it.", "info");
         }
         if (decision === "start") {
           void goals.sync().catch(() => {});
@@ -974,7 +974,7 @@ function renderMemories() {
         const updated = await api.saveMemoryDocument(name, content);
         memoryDocuments = memoryDocuments.map(doc => doc.name === name ? updated : doc);
         if (memoryDrafts.get(name) === content) memoryDrafts.delete(name);
-        showNotice(`Saved ${name}. Start a new conversation to use it.`);
+        showNotice(`Saved ${name}. Start a new conversation to use it.`, "info");
       } catch (error) { showNotice(`Could not save ${name}: ${error.message}`); }
       finally {
         memorySaving.delete(name);
@@ -985,22 +985,39 @@ function renderMemories() {
     sync(); ui.contextBody.append(form);
   }
   const search = el("form", { class: "memory-search" });
-  const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search read-only memory history", "aria-label": "Search memory history" });
+  const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search what Horizon remembers", "aria-label": "Search memory history" });
   search.append(searchInput, el("button", { class: "text-action", type: "submit" }, "Search"));
   search.addEventListener("submit", event => { event.preventDefault(); void loadMemories(searchInput.value, { focusSearch: true }); });
-  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SQLITE HISTORY · READ-ONLY"), search);
-  if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, "No matching history.")));
+  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SAVED FROM YOUR CHATS"), search);
+  if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, memoryQuery ? "Nothing matches." : "Nothing saved yet.")));
   state.memories.forEach(memory => {
     const card = el("article", { class: "memory-card" });
     const content = el("p", { class: "memory-content" }, memory.content || "");
-    const status = memory.effective_status || memory.status || (memory.superseded_by || memory.superseded ? "replaced" : memory.stale ? "stale" : "current");
+    const status = memory.effective_status || memory.status || (memory.superseded_by === "forgotten" ? "forgotten" : memory.superseded_by || memory.superseded ? "replaced" : memory.stale ? "stale" : "current");
     const repositoryName = memory.repository_id ? memory.repository_name || memoryRepositories?.find(repo => repo.id === memory.repository_id)?.path || "Registered repository" : null;
     const automatic = memory.source === "repository_verification";
     const source = automatic ? "Automatic verification" : memory.source ? `Source: ${memory.source}` : "";
     const checked = automatic ? "Check ran" : "User check recorded";
-    const meta = el("div", { class: "memory-meta" }, el("span", {}, memory.kind || "note"), el("span", {}, memory.scope || "project"), repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null, memory.superseded_by ? el("span", {}, `Replaced by ${String(memory.superseded_by).slice(0, 8)}`) : null);
-    card.append(content, meta); ui.contextBody.append(card);
+    const meta = el("div", { class: "memory-meta" }, el("span", {}, memory.kind || "note"), el("span", {}, memory.scope || "project"), repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null, memory.superseded_by && memory.superseded_by !== "forgotten" ? el("span", {}, `Replaced by ${String(memory.superseded_by).slice(0, 8)}`) : null);
+    card.append(content, meta);
+    if (memory.source === "auto" && !memory.superseded_by) card.append(el("div", { class: "memory-form-actions" }, forgetButton(memory)));
+    ui.contextBody.append(card);
   });
+}
+function forgetButton(memory) {
+  const button = el("button", { class: "text-action", type: "button", "aria-label": `Forget: ${memory.content}` }, "Forget");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await api.forgetMemory(memory.id);
+      state.memories = state.memories.map(item => item.id === memory.id ? { ...item, superseded_by: "forgotten", superseded: true } : item);
+      memorySuggestions = memorySuggestions.filter(item => item.memory_id !== memory.id);
+      const kept = memoryDocuments.find(doc => doc.content?.includes(memory.content));
+      showNotice(kept ? `Forgotten here, but ${kept.name} still says it. Remove it there too.` : "Forgotten. New replies won't use it.", "info");
+      if (state.contextTab === "memory") renderContext();
+    } catch (error) { button.disabled = false; showNotice(`Could not forget this: ${error.message}`); }
+  });
+  return button;
 }
 async function submitOutcome(outcome) {
   const run = state.completedRun;

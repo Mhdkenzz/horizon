@@ -556,13 +556,13 @@ def test_signs_and_labels_belong_to_their_numbers():
 def test_memories_are_saved_one_chat_at_a_time(monkeypatch):
     inside, most = [], []
 
-    def slow():
+    def slow(store, items):
         inside.append(1)
         most.append(len(inside))
         time.sleep(0.03)
         inside.pop()
     monkeypatch.setattr(memories, "_store_auto_memories", slow)
-    workers = [threading.Thread(target=store_auto_memories) for _ in range(3)]
+    workers = [threading.Thread(target=store_auto_memories, args=(None, [])) for _ in range(3)]
     for worker in workers:
         worker.start()
     for worker in workers:

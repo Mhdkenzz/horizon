@@ -100,6 +100,7 @@ export const api = {
     const suffix = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
     return listFrom(await request(`/memories${suffix}`), "memories");
   },
+  forgetMemory(id) { return request(`/memories/${encodeURIComponent(id)}`, { method: "DELETE" }); },
   async suggestions(status = "pending") {
     return listFrom(await request(`/suggestions?status=${encodeURIComponent(status)}`), "suggestions");
   },

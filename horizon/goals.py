@@ -608,7 +608,7 @@ class GoalDriver:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open."""
         def used(ident, names):
             return any(step["name"] in names and step["status"] == "succeeded" for step in self.runtime.ledger.steps(ident))
-        wrote = any(used(step["run_id"], ("write_file", "replace_text", "move_file", "delete_file", "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
+        wrote = any(used(step["run_id"], (*EDIT_TOOLS, "run_command")) for step in self.goals.steps(goal["id"]) if step["run_id"])
         return not wrote or used(run_id, ("read_file", "search_code", "list_files"))
 
     def _unsure(self, run_id: str) -> str | None:
