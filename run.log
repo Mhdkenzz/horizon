@@ -1,0 +1,239 @@
+Performing Streamed Install
+Success
+old start ms 3377
+old cpu ms in first 1.5 s 3660
+old start ms 2762
+old cpu ms in first 1.5 s 4000
+old start ms 3340
+old cpu ms in first 1.5 s 4550
+old start ms 2942
+old cpu ms in first 1.5 s 4350
+old start ms 2324
+old cpu ms in first 1.5 s 4230
+old start ms 2495
+old cpu ms in first 1.5 s 4110
+old start ms 3034
+old cpu ms in first 1.5 s 4610
+old start ms 2252
+old cpu ms in first 1.5 s 4040
+old memory MB 54.6
+old java heap MB 11.9
+old scroll cpu ms 3240
+old scroll frames 99
+old scroll p50 97
+old scroll p90 150
+old scroll p99 300
+old 4 messages cpu ms 8090
+old wake word running True
+old wake word background cpu % of a core 31.1
+old main thread wakeups in 20 s 12
+Performing Streamed Install
+Success
+new debug start ms 2312
+new debug cpu ms in first 1.5 s 4430
+new debug start ms 2016
+new debug cpu ms in first 1.5 s 4200
+new debug start ms 2283
+new debug cpu ms in first 1.5 s 4170
+new debug start ms 2472
+new debug cpu ms in first 1.5 s 4160
+new debug start ms 2216
+new debug cpu ms in first 1.5 s 4050
+new debug start ms 2285
+new debug cpu ms in first 1.5 s 4250
+new debug start ms 2533
+new debug cpu ms in first 1.5 s 4330
+new debug start ms 2326
+new debug cpu ms in first 1.5 s 4130
+new debug memory MB 54.5
+new debug java heap MB 11.9
+new debug scroll cpu ms 3010
+new debug scroll frames 89
+new debug scroll p50 101
+new debug scroll p90 150
+new debug scroll p99 300
+new debug 4 messages cpu ms 8030
+new debug wake word running True
+new debug wake word background cpu % of a core 5.0
+new debug main thread wakeups in 20 s 0
+Performing Streamed Install
+Success
+new release start ms 1620
+new release cpu ms in first 1.5 s 1740
+new release start ms 1597
+new release cpu ms in first 1.5 s 1840
+new release start ms 1713
+new release cpu ms in first 1.5 s 1930
+new release start ms 1502
+new release cpu ms in first 1.5 s 1620
+new release start ms 1743
+new release cpu ms in first 1.5 s 1940
+new release start ms 1679
+new release cpu ms in first 1.5 s 1920
+new release start ms 1759
+new release cpu ms in first 1.5 s 2000
+new release start ms 1549
+new release cpu ms in first 1.5 s 1980
+new release memory MB 34.9
+new release java heap MB 4.4
+new release scroll cpu ms 3250
+new release scroll frames 114
+new release scroll p50 97
+new release scroll p90 125
+new release scroll p99 250
+new release 4 messages cpu ms 7350
+new release wake word running True
+new release wake word background cpu % of a core 4.6
+new release main thread wakeups in 20 s 0
+Performing Streamed Install
+Success
+Success
+
+new release compiled start ms 1837
+new release compiled cpu ms in first 1.5 s 1980
+new release compiled start ms 1578
+new release compiled cpu ms in first 1.5 s 1790
+new release compiled start ms 1498
+new release compiled cpu ms in first 1.5 s 1760
+new release compiled start ms 1375
+new release compiled cpu ms in first 1.5 s 1750
+new release compiled start ms 1525
+new release compiled cpu ms in first 1.5 s 1900
+new release compiled start ms 1571
+new release compiled cpu ms in first 1.5 s 1860
+new release compiled start ms 1632
+new release compiled cpu ms in first 1.5 s 1870
+new release compiled start ms 1560
+new release compiled cpu ms in first 1.5 s 1810
+new release compiled memory MB 36.2
+new release compiled java heap MB 4.3
+new release compiled scroll cpu ms 2910
+new release compiled scroll frames 108
+new release compiled scroll p50 97
+new release compiled scroll p90 129
+new release compiled scroll p99 300
+new release compiled 4 messages cpu ms 6990
+new release compiled wake word running True
+new release compiled wake word background cpu % of a core 4.8
+new release compiled main thread wakeups in 20 s 0
+Performing Streamed Install
+Success
+old start ms 2405
+old cpu ms in first 1.5 s 4340
+old start ms 2301
+old cpu ms in first 1.5 s 4210
+old start ms 2820
+old cpu ms in first 1.5 s 4410
+old start ms 2668
+old cpu ms in first 1.5 s 4070
+old start ms 2212
+old cpu ms in first 1.5 s 4170
+old start ms 2290
+old cpu ms in first 1.5 s 3940
+old start ms 2380
+old cpu ms in first 1.5 s 4280
+old start ms 2339
+old cpu ms in first 1.5 s 4400
+old memory MB 54.4
+old java heap MB 11.9
+old scroll cpu ms 2870
+old scroll frames 98
+old scroll p50 93
+old scroll p90 125
+old scroll p99 300
+old 4 messages cpu ms 7760
+old wake word running True
+old wake word background cpu % of a core 31.9
+old main thread wakeups in 20 s 13
+Performing Streamed Install
+Success
+new debug start ms 2506
+new debug cpu ms in first 1.5 s 4460
+new debug start ms 2079
+new debug cpu ms in first 1.5 s 4240
+new debug start ms 2077
+new debug cpu ms in first 1.5 s 4070
+new debug start ms 2144
+new debug cpu ms in first 1.5 s 4080
+new debug start ms 2254
+new debug cpu ms in first 1.5 s 4160
+new debug start ms 2160
+new debug cpu ms in first 1.5 s 4230
+new debug start ms 1794
+new debug cpu ms in first 1.5 s 3900
+new debug start ms 1859
+new debug cpu ms in first 1.5 s 3940
+new debug memory MB 55.5
+new debug java heap MB 11.9
+new debug scroll cpu ms 2990
+new debug scroll frames 92
+new debug scroll p50 97
+new debug scroll p90 150
+new debug scroll p99 300
+new debug 4 messages cpu ms 8390
+new debug wake word running True
+new debug wake word background cpu % of a core 5.0
+new debug main thread wakeups in 20 s 0
+Performing Streamed Install
+Success
+new release start ms 1720
+new release cpu ms in first 1.5 s 1870
+new release start ms 1539
+new release cpu ms in first 1.5 s 1740
+new release start ms 1545
+new release cpu ms in first 1.5 s 1920
+new release start ms 1508
+new release cpu ms in first 1.5 s 1840
+new release start ms 1497
+new release cpu ms in first 1.5 s 1800
+new release start ms 1500
+new release cpu ms in first 1.5 s 1910
+new release start ms 1531
+new release cpu ms in first 1.5 s 1850
+new release start ms 1587
+new release cpu ms in first 1.5 s 1890
+new release memory MB 36.6
+new release java heap MB 4.4
+new release scroll cpu ms 2850
+new release scroll frames 114
+new release scroll p50 89
+new release scroll p90 117
+new release scroll p99 250
+new release 4 messages cpu ms 7450
+new release wake word running True
+new release wake word background cpu % of a core 4.5
+new release main thread wakeups in 20 s 0
+Performing Streamed Install
+Success
+Success
+
+new release compiled start ms 1535
+new release compiled cpu ms in first 1.5 s 1700
+new release compiled start ms 1540
+new release compiled cpu ms in first 1.5 s 1740
+new release compiled start ms 1710
+new release compiled cpu ms in first 1.5 s 1950
+new release compiled start ms 1734
+new release compiled cpu ms in first 1.5 s 1960
+new release compiled start ms 1528
+new release compiled cpu ms in first 1.5 s 1860
+new release compiled start ms 1621
+new release compiled cpu ms in first 1.5 s 1890
+new release compiled start ms 1497
+new release compiled cpu ms in first 1.5 s 1710
+new release compiled start ms 1480
+new release compiled cpu ms in first 1.5 s 1870
+new release compiled memory MB 37.5
+new release compiled java heap MB 4.3
+new release compiled scroll cpu ms 3150
+new release compiled scroll frames 116
+new release compiled scroll p50 97
+new release compiled scroll p90 133
+new release compiled scroll p99 250
+new release compiled 4 messages cpu ms 7410
+new release compiled wake word running True
+new release compiled wake word background cpu % of a core 4.8
+new release compiled main thread wakeups in 20 s 0
+Performing Streamed Install
+Success
+
