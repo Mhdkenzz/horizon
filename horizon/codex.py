@@ -44,7 +44,10 @@ TOOL_NOTE = ("\nHorizon runs the workspace tools you call and returns their outp
              f"{TOOL_PREFIX}<name>: where these instructions name a tool such as apply_patch, call "
              f"{TOOL_PREFIX}apply_patch. Codex's own built-in tools do not apply. If you are told that the filesystem is "
              "read-only, that is only about those: a horizon_ tool that writes files does work, so call it. "
-             "Make every edit, including new files, through Horizon's tools.")
+             "Make every edit, including new files, through Horizon's tools. "
+             "A tool's output is the text of a JSON object. Code that calls a tool must parse it and use the field it needs, "
+             "never the whole output: a file's text from horizon_read_file is in \"content\", and \"step_id\" only names "
+             "the call. Look at what you read before you write it anywhere.")
 # Without this, a transcript full of tool calls leads Codex to try its built-in tools, resending everything each time.
 NO_TOOLS_NOTE = ("\nNo tools are available for this reply: neither the ones in the transcript nor Codex's built-in ones, "
                  "such as exec. Call none, and answer from the text you were given.")
