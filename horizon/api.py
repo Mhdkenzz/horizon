@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -330,6 +331,13 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             return _security_headers(JSONResponse({"detail": "Host must be loopback"}, status_code=400))
         response = await call_next(request)
         return _security_headers(response)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def database_busy(request: Request, exc: sqlite3.OperationalError):
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise exc
+        return JSONResponse({"detail": "Horizon's database is busy. Try again in a moment"}, status_code=503,
+                            headers={"Retry-After": "1"})
 
     def _security_headers(response):
         response.headers["X-Frame-Options"] = "DENY"

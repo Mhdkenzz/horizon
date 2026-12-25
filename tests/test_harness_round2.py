@@ -5,12 +5,13 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from horizon.leadtools import CLAUDE as CLAUDE_CODE
 from horizon.providers import ProviderError
 from horizon.workers import _SESSION, without_check
 
-from test_ade import text, use
+from test_ade import ScriptedProvider, application, text, use
 from test_goals import driven
 from test_goals import _quick as _quick_goals  # noqa: F401  (fixture)
 from test_leads import CLAUDE as CLAUDE_START
@@ -223,3 +224,16 @@ def test_a_thread_keeps_to_the_run_the_page_continues(tmp_path):
         response = client.post(f"/api/conversations/{ident}/runs", json=request)
         assert response.status_code == 422 and "newer run" in response.json()["detail"]
         assert words(client, ident, "user") == ["Do it", "More"]
+
+
+@pytest.mark.parametrize("error, status", (("database is locked", 503), ("no such table: runs", 500)))
+def test_a_busy_database_asks_to_try_again(tmp_path, monkeypatch, error, status):
+    with TestClient(application(tmp_path, ScriptedProvider(lambda *_: text())), base_url="http://127.0.0.1",
+                    raise_server_exceptions=False) as client:
+        def fail(*_):
+            raise sqlite3.OperationalError(error)
+        monkeypatch.setattr(client.app.state.ledger, "detail", fail)
+        response = client.get("/api/runs/0b0e9c1e-1f1d-4c5e-9a51-1c7a3c7f0a11")
+        assert response.status_code == status
+        if status == 503:
+            assert "Try again" in response.json()["detail"] and response.headers["retry-after"] == "1"
