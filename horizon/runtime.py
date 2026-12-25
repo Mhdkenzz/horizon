@@ -16,7 +16,7 @@ from .handoff import CodeHandoff
 from .helpers import Helpers
 from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools, worktree_digest
-from .ledger import Ledger, RunInactive, budgets_for
+from .ledger import Ledger, RunInactive, StopRequested, budgets_for
 from .learning import improve_draft, propose_skill
 from .memory import auto_memory_enabled, post_task_check_enabled
 from .profiles import KNOWN_TOOLS
@@ -369,15 +369,17 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                                                  agent=config.get("bound_agent"))
                 # The loop settled the reply against one checklist snapshot, and nothing awaits between that
                 # publish and finishing the run, so the run ends on the same decision the reply was published under.
-            self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
-                                                       _safe_episode_text(result, 1_000)))
+            ended = self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
+                                                               _safe_episode_text(result, 1_000)))
             # A goal's step, a thread's task and a lead's news are not the owner's words, and whoever sent them reviews the result.
-            if not config.get("goal_id") and not config.get("automatic"):
+            if ended == "completed" and not config.get("goal_id") and not config.get("automatic"):
                 self._schedule_after_run(run_id, conversation_id, provider, content, result,
                                          task.get("repository_id") if task else None, "completed")
         except asyncio.CancelledError:
             self._finish_cancelled(run_id)
             raise
+        except StopRequested:
+            self._finish(run_id, "cancelled")
         except RunInactive:
             pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
@@ -409,6 +411,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             resume_at is not None or ended == "interrupted")
         if ended and not continues:
             self._report_back(run_id, ended, error)
+        return ended
 
 
     def _finish_cancelled(self, run_id):

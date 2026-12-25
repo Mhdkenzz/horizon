@@ -157,6 +157,11 @@ class TeamTalk(TeamChat):
             oldest = talk.pop(0)
             messages[:] = [item for item in messages if item is not oldest]
 
+    def from_owner(self, ids: list[int]) -> list[dict[str, Any]]:
+        """Those of these messages that the owner wrote."""
+        return self._rows(f"SELECT * FROM team_messages WHERE sender_name=? AND id IN ({','.join('?' * len(ids))}) ORDER BY id",
+                          (OWNER, *ids))
+
     # The tools
 
     tools = staticmethod(schemas)

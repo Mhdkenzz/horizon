@@ -7,12 +7,17 @@ import pytest
 from horizon.providers import ProviderAllowance, ProviderError, ProviderUnavailable
 from horizon.redaction import sanitize_json_value, sanitize_text
 from horizon.runtime import Runtime
+from horizon.autonomy import DECIDE_NUDGE
+from horizon.ledger import Ledger
+from horizon.runtime_compression import _bound_protocol_messages, transcript_messages
 from horizon.runtime_recovery import FAILED_CALLS, STUCK_FAILED_CALLS
 from horizon.session_context import read_guidance_document
 from horizon.store import Store
+from horizon.teamchat import OWNER
 from horizon.tools import Toolbox
 
-from test_ade import ScriptedProvider, text, use
+from test_ade import PATCH, ScriptedProvider, bubblewrap, text, use  # noqa: F401  (fixture)
+from test_completion_review import Reviewed, run as review_run, verdict
 from test_harness_review import chat as open_chat
 from test_keep_going import chat, fail, kinds, no_waiting, recovery  # noqa: F401  (fixture)
 
@@ -65,6 +70,16 @@ def test_a_guidance_file_is_cleaned_before_it_is_cut(tmp_path):
     "password=$DB_PASSWORD"])
 def test_code_that_holds_no_secret_reads_as_it_is(code):
     assert sanitize_text(code) == code
+
+
+@pytest.mark.parametrize("words", ["**Auth:**", "**Password:** see the vault", "**Auth:**\n- the login", "__Secret:__ none yet"])
+def test_a_bold_heading_with_such_a_word_stays(words):
+    assert sanitize_text(words) == words
+
+
+@pytest.mark.parametrize("words", ["**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
+def test_a_value_after_a_heading_is_hidden(words):
+    assert "hunter" not in sanitize_text(words) and VALUE not in sanitize_text(words)
 
 
 def test_empty_values_keep_their_meaning():
@@ -167,3 +182,158 @@ def test_many_unfinished_keys_do_not_hold_everything_up():
     started = time.monotonic()
     sanitize_text("-----BEGIN PRIVATE KEY-----" * 8_000)
     assert time.monotonic() - started < 3
+
+
+# Found by Hermes
+
+def test_a_masked_address_is_never_written_over_the_real_one(tmp_path):
+    runtime, conversation, run = open_chat(tmp_path)
+    before = "DB = 'postgres://bob:hunter2@db/x'\nDEBUG = True\n"
+    (tmp_path / "settings.py").write_text(before)
+    shown = asyncio.run(runtime._tool(run, "read_file", {"path": "settings.py"}, conversation, None, runtime.toolbox))
+    assert "hunter2" not in shown["content"]
+    copied = "DB = 'postgres://***@db/x'\nDEBUG = False\n"
+    result = asyncio.run(runtime._tool(run, "write_file", {"path": "settings.py", "content": copied}, conversation, None, runtime.toolbox))
+    assert "holds a secret" in result["error"] and (tmp_path / "settings.py").read_text() == before
+
+
+def test_files_changed_during_the_review_are_checked_again(tmp_path, repo, bubblewrap):  # noqa: F811
+    paths = []
+
+    class Meddled(Reviewed):
+        async def complete(self, messages, tools=None):
+            if messages[0]["content"].startswith("You review finished work") and not self.reviews:
+                path, = (path for path in tmp_path.rglob("calc.py") if path.parent != repo)
+                path.write_text(path.read_text() + "# The owner's note\n")
+                paths.append(path)
+            return await super().complete(messages, tools)
+    provider = Meddled(lambda turn, *_: use("apply_patch", patch=PATCH) if turn == 1 else text(f"Answer {turn}."), verdict(), verdict())
+    detail = review_run(tmp_path, repo, provider)
+    assert detail["run"]["status"] == "completed" and "owner's note" in paths[0].read_text()
+    assert any("changed while your finished work" in str(item["content"]) for item in provider.requests[-1])
+    assert [item["status"] for item in detail["criteria"]] == ["verified"]
+    assert len([step for step in detail["steps"] if step["name"] == "run_verification"]) == 2
+
+
+def stopped_elsewhere(tmp_path, reply):
+    """A chat whose stop another server saves while the model writes its second reply."""
+    def respond(turn, *_):
+        if turn == 1:
+            return use("list_files")
+        other = Store(tmp_path / "chat.sqlite")
+        with other._connection() as conn:
+            ident = conn.execute("SELECT id FROM runs").fetchone()["id"]
+        assert Ledger(other).stop(ident) == "requested"
+        return reply
+    (tmp_path / "files").mkdir()
+    return chat(tmp_path, respond)
+
+
+def test_a_stop_saved_by_another_server_prevents_the_next_action(tmp_path):
+    store, _, run = stopped_elsewhere(tmp_path, use("write_file", path="a.txt", content="x"))
+    assert run["status"] == "cancelled" and not (tmp_path / "files" / "a.txt").exists()
+
+
+def test_a_stop_saved_by_another_server_is_not_lost_to_a_finished_answer(tmp_path):
+    store, _, run = stopped_elsewhere(tmp_path, text("All done"))
+    assert run["status"] == "cancelled"
+
+
+def test_helpers_that_reach_a_limit_together_share_what_is_added(tmp_path):
+    from horizon.ledger import DEFAULT_BUDGETS
+    from horizon.runtime_loop import IncompleteRun
+
+    async def go():
+        runtime, conversation, run = open_chat(tmp_path, lambda *_: text("ok"))
+        config = {"budgets": {**DEFAULT_BUDGETS, "model_turns": 2}, "fixed_budgets": []}
+        config["_recovery"] = runtime._run_recovery("chat", config, runtime.provider)
+        config["_recovery"].left["model_turns"] = 1
+        config["_deadline"] = asyncio.get_running_loop().time() + 300
+        step = runtime.ledger.begin_step(run, "tool", "list_files", None, {})
+        runtime.ledger.finish_step(step, "succeeded", {})
+        ask = [runtime._complete(run, runtime.provider, [{"role": "user", "content": "x"}], None, config, "act") for _ in range(5)]
+        done = await asyncio.gather(*ask, return_exceptions=True)
+        assert sum(isinstance(item, dict) for item in done) == 4 and sum(isinstance(item, IncompleteRun) for item in done) == 1
+        assert runtime._turns[run] == 4
+    asyncio.run(go())
+
+
+def test_the_owner_is_heard_again_after_a_nudge(tmp_path):
+    (tmp_path / "files").mkdir()
+    looks = []
+
+    class Room:
+        def news(self, conversation):
+            looks.append(conversation)
+            return []
+
+        def briefing(self, *_, **__):
+            return None
+
+        def read_web(self, *_):
+            return False
+
+        def company(self, *_):
+            return False
+
+    async def go():
+        store = Store(tmp_path / "s.sqlite")
+        provider = ScriptedProvider(lambda turn, *_: text("Should I look at the files?") if turn == 1 else
+                                    use("list_files") if turn == 2 else text("Looked."))
+        runtime = Runtime(store, Toolbox(tmp_path / "files"), provider, auto_memory=False)
+        runtime.room = Room()
+        run = runtime.start(store.create_conversation()["id"], "Look into it")
+        await asyncio.gather(runtime.tasks[run["id"]], return_exceptions=True)
+        await runtime.close()
+        return provider, store.get_run(run["id"])
+    provider, run = asyncio.run(go())
+    assert run["status"] == "completed" and provider.requests[1][-1]["content"] == DECIDE_NUDGE
+    assert len(looks) == 2  # Before the first and the third turn, not between the held reply and its second try.
+
+
+def test_a_continued_run_still_knows_what_the_owner_wrote_to_it(tmp_path):
+    from test_leads import serve
+    with serve(tmp_path, ScriptedProvider(lambda *_: text("ok"))) as client:
+        runtime = client.app.state.runtime
+        room = runtime.room
+        conversation = runtime.store.create_conversation()["id"]
+        run = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {})["id"]
+        ident = room.store._transaction(lambda conn: room._insert(conn, "message", None, OWNER, "Keep the old file"))
+        other = room.store._transaction(lambda conn: room._insert(conn, "message", None, "Bert", "Hello"))
+        runtime._event(run, "team_news", {"agent": None, "count": 2, "ids": [ident, other]})
+        assert runtime._earlier_news(run) == []  # It is in this run's own prompt.
+        runtime.ledger.finish(run, "incomplete")
+        again = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {}, parent_id=run)["id"]
+        assert [item["text"] for item in runtime._earlier_news(again)] == ["Keep the old file"]
+
+
+def test_a_finished_call_is_remembered_when_the_next_one_was_stopped():
+    calls = [{"id": ident, "function": {"name": "read_file", "arguments": "{}"}} for ident in ("a", "b")]
+    messages = transcript_messages([
+        {"role": "user", "content": "Go"},
+        {"role": "assistant_tool_call", "content": json.dumps({"role": "assistant", "content": "", "tool_calls": calls})},
+        {"role": "tool", "content": json.dumps({"role": "tool", "tool_call_id": "a", "content": "First result"})}])
+    assert [item.get("tool_call_id") for item in messages] == [None, None, "a", "b"]
+    assert messages[2]["content"] == "First result" and "stopped before" in messages[3]["content"]
+
+
+def test_a_number_too_long_to_read_is_only_that_calls_error(tmp_path):
+    (tmp_path / "files").mkdir()
+
+    def respond(turn, messages, *_):
+        if turn > 1:
+            return text("Done")
+        bad = {"function": {"name": "read_file", "arguments": '{"path": "a", "start_line": ' + "9" * 5_000 + "}"}}
+        return text("", tool_calls=[bad, *use("list_files")["tool_calls"]])
+    store, provider, run = chat(tmp_path, respond)
+    results = [item["content"] for item in provider.requests[-1] if item["role"] == "tool"]
+    assert run["status"] == "completed" and "JSON object" in results[0] and "error" not in results[1]
+
+
+def test_a_long_remark_gives_way_to_the_results(tmp_path):
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "Look"},
+                {"role": "assistant", "content": "I think " * 1_000,
+                 "tool_calls": [{"id": "a", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "a", "content": "found.txt"}]
+    bounded = _bound_protocol_messages(messages, 8_000)
+    assert bounded[-1]["content"] == "found.txt" and "context trimmed" in bounded[-2]["content"]
