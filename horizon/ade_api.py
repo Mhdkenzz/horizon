@@ -14,6 +14,7 @@ from .coding import command_args, sandbox_profile
 from .ledger import budgets_for, encode
 from .runtime import _sanitize_json_value
 from .monitoring import validate_monitor_config
+from .replies import json_reply
 
 
 CLEARABLE = ("instructions", "provider", "model", "sources", "scan_interval_minutes", "allow_web")
@@ -337,7 +338,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
                       and isinstance(event["data"].get("content"), str)), None)
         detail["final_result"] = ({"role": "assistant", "content": final["content"],
                                    "has_tool_calls": bool(final.get("tool_calls"))} if final else None)
-        return detail
+        return json_reply(detail)
 
     @app.get("/api/runs/{run_id}/artifacts/{step_id}")
     async def artifact(run_id: str, step_id: str):
@@ -390,7 +391,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
                             "goal": next((line.strip()[:120] for line in (inputs.get("goal") or "").splitlines() if line.strip()), None),
                             "task_id": inputs.get("task_id"), "criteria": len(criteria),
                             "criteria_verified": sum(item["status"] == "verified" for item in criteria)})
-        return {"runs": history, "total": len(everything)}
+        return json_reply({"runs": history, "total": len(everything)})
 
     @app.get("/api/runs/{run_id}/export")
     async def export_run(run_id: str):

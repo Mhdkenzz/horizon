@@ -78,6 +78,7 @@ def memory_embedding_text(content: str, key: str | None) -> str:
 
 
 MEMORY_RETENTION = timedelta(days=90)
+MAX_IDLE_CONNECTIONS = 8
 
 
 def _now() -> str:
@@ -99,8 +100,62 @@ class MemoryPromotionUnavailable(Exception):
     """The memory behind a suggestion is no longer eligible for promotion."""
 
 
+class _Connection(sqlite3.Connection):
+    """A connection that several operations use one after the other."""
+
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        self._cursors: list[weakref.ref] = []
+
+    def execute(self, *args):
+        cursor = super().execute(*args)
+        self._cursors.append(weakref.ref(cursor))
+        return cursor
+
+    def reset(self) -> None:
+        """End what the last operation left open, as closing would. A half-read result would hold on to old data."""
+        for reference in self._cursors:
+            if (cursor := reference()) is not None:
+                cursor.close()
+        self._cursors.clear()
+        if self.in_transaction:
+            self.rollback()
+
+
+class _Idle:
+    """Connections that wait for their next use. Opening one takes longer than most reads do."""
+
+    def __init__(self, keeper: sqlite3.Connection):
+        self.keeper, self.waiting, self.closed = keeper, [], False
+
+    def take(self) -> _Connection | None:
+        try:
+            return self.waiting.pop()
+        except IndexError:
+            return None
+
+    def give(self, conn: _Connection) -> None:
+        try:
+            conn.reset()
+        except sqlite3.Error:
+            conn.close()
+            return
+        if self.closed or len(self.waiting) >= MAX_IDLE_CONNECTIONS:
+            conn.close()
+            return
+        self.waiting.append(conn)
+        if self.closed:  # Closed just now, by another thread.
+            self.close()
+
+    def close(self) -> None:
+        self.closed = True
+        while conn := self.take():
+            conn.close()
+        self.keeper.close()
+
+
 class Store:
-    """Small thread-safe SQLite store; each operation owns its connection."""
+    """Small thread-safe SQLite store; each operation has a connection to itself while it runs."""
 
     def __init__(self, path: str | Path, embedder: Any = None):
         # Optional object with embed(list[str]) -> list[vector] | None; failures degrade to keyword search.
@@ -114,6 +169,7 @@ class Store:
         if self.path != ":memory:" and not self.path.startswith("file:"):
             self._secure_storage()
         self._fts = self._write_ahead = False
+        self._idle: _Idle | None = None
         self._release: Callable[[], Any] | None = None
         self._run_waiters_lock = threading.Lock()
         self._run_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
@@ -141,7 +197,8 @@ class Store:
             pass  # Best effort on filesystems without POSIX modes.
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, uri=self._uri)
+        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, uri=self._uri, check_same_thread=False,
+                               factory=_Connection)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 10000")
@@ -166,10 +223,17 @@ class Store:
 
     @contextmanager
     def _connection(self):
-        conn = self._connect()
+        """A connection nobody else uses meanwhile. One inside another is a connection of its own."""
+        idle = self._idle
+        conn = idle and idle.take() or self._connect()
         try:
             yield conn
-        finally:
+        except BaseException:
+            conn.close()
+            raise
+        if idle:
+            idle.give(conn)
+        else:
             conn.close()
 
     def _initialize(self) -> None:
@@ -186,11 +250,12 @@ class Store:
         try:
             self._use_write_ahead_log(conn)
             if self._write_ahead and self._keeper is None:
-                # When the last connection closes, SQLite empties the log and waits for the disk. Every operation here
-                # opens its own connection, so one idle connection stays open to keep that from happening each time.
+                # When the last connection closes, SQLite empties the log and waits for the disk. This one stays open to
+                # keep that from happening.
                 self._keeper = sqlite3.connect(self.path, uri=self._uri, isolation_level=None, check_same_thread=False)
                 self._keeper.execute("SELECT 1 FROM sqlite_master").fetchall()  # Opens the log; leaves nothing open to read.
-                self._release = weakref.finalize(self, self._keeper.close)
+                self._idle = _Idle(self._keeper)
+                self._release = weakref.finalize(self, self._idle.close)
             conn.executescript(f"""
                 CREATE TABLE IF NOT EXISTS conversations (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL,
@@ -412,18 +477,15 @@ class Store:
             conn.close()
 
     def _transaction(self, fn):
-        with (self._memory_write_lock or nullcontext()):
-            conn = self._connect()
+        with (self._memory_write_lock or nullcontext()), self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("BEGIN IMMEDIATE")
                 result = fn(conn)
                 conn.commit()
                 return result
             except BaseException:
                 conn.rollback()
                 raise
-            finally:
-                conn.close()
 
     @staticmethod
     def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -515,10 +577,17 @@ class Store:
             item["agents"] = self.conversation_agents(item["id"], connection=connection)
         return item
 
-    def list_conversations(self) -> list[dict[str, Any]]:
-        with self._connection() as c:
-            return [self._conversation_dict(r, c) for r in c.execute(
-                "SELECT * FROM conversations ORDER BY updated_at DESC, id")]
+    def list_conversations(self, *, archived: bool = True, connection=None) -> list[dict[str, Any]]:
+        """All conversations, the latest first. Without ``archived`` only those still in the list."""
+        where = "" if archived else (
+            "WHERE NOT EXISTS (SELECT 1 FROM archived_conversations a WHERE a.conversation_id=conversations.id) ")
+        with (nullcontext(connection) if connection is not None else self._connection()) as c:
+            agents: dict[str, list[str]] = {}
+            for ident, name in c.execute(
+                    "SELECT conversation_id,profile_name FROM conversation_agents ORDER BY conversation_id,position"):
+                agents.setdefault(ident, []).append(name)
+            return [{**dict(row), "agents": agents.get(row["id"], [])} for row in c.execute(
+                f"SELECT * FROM conversations {where}ORDER BY updated_at DESC, id")]
 
     def get_conversation(self, id: str, *, connection=None) -> dict[str, Any] | None:
         with (nullcontext(connection) if connection is not None else self._connection()) as c:
