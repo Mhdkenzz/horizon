@@ -405,15 +405,23 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None, resume_at=None):
-        report = self._report_for(run_id)
+        report, unsaved = self._report_for(run_id), []
 
         def tell(conn, ended, reason):  # In the same step, or a crash in between would leave the other chat waiting.
             # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
             continues = self.auto_resume is not None and ended != "cancelled" and (
                 resume_at is not None or ended == "interrupted")
             if not continues:
-                report(ended, reason, conn)
+                conn.execute("SAVEPOINT report")
+                try:
+                    report(ended, reason, conn)
+                except Exception:  # A report that cannot be saved does not change how the work ended.
+                    conn.execute("ROLLBACK TO report")
+                    unsaved.append((ended, reason))
+                conn.execute("RELEASE report")
         ended = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at, within=report and tell)
+        for ending in unsaved:  # Once more, now by itself. This notes a second failure.
+            self._report_back(run_id, *ending)
         self._terminal_runs.add(run_id)
         return ended
 
@@ -483,7 +491,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _persist_message(self, conversation_id: str, message: dict[str, Any],
-                         agent: str | None) -> dict[str, Any] | None:
+                         agent: str | None, connection=None) -> dict[str, Any] | None:
         content = message.get("content", "")
         role = message.get("role", "assistant")
         if message.get("tool_calls"):
@@ -493,7 +501,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             content = json.dumps(message, ensure_ascii=False)
         if role in ("assistant", "assistant_tool_call") and isinstance(content, str):
             content = _sanitize_text(content)
-        return self.store.add_message(conversation_id, role, content, agent=agent)
+        return self.store.add_message(conversation_id, role, content, agent=agent, connection=connection)
 
 
     def _event(self, run_id: str, kind: str, data: dict[str, Any]) -> None:

@@ -12,6 +12,7 @@ import threading
 import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -630,11 +631,14 @@ class Store:
                 sql += " AND " + self._personal_chat(conn)
             rows = [dict(row) for row in conn.execute(
                 sql + " ORDER BY m.created_at DESC,m.rowid DESC LIMIT ?", (*params, limit))]
-        pattern = re.compile("|".join(map(re.escape, terms)), re.I)
+        folded = [term.casefold() for term in terms]
         for row in rows:
             text = row["content"]
-            match = pattern.search(text)
-            start = max(0, match.start() - 100) if match else 0
+            whole = text.casefold()
+            match = min(at for term in folded if (at := whole.find(term)) >= 0)
+            # Folding can make a letter longer, so the place is counted in letters of the text itself.
+            ends = accumulate(len(letter.casefold()) for letter in text)
+            start = max(0, next(index for index, end in enumerate(ends) if end > match) - 100)
             row["content"] = ("…" if start else "") + text[start:start + 498] + ("…" if len(text) > start + 498 else "")
         return rows
 

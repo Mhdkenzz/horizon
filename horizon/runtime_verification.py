@@ -220,6 +220,8 @@ class TaskVerification:
         argv, result, before = config["verification"], config.pop("_check_result", None), config.pop("_check_before", None)
         command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
         revision, clean = await self._verification_snapshot(task)
+        if before not in (None, (revision, clean)):
+            result = None  # It says nothing about the files as they are now.
         if result is None and clean and not (config.get("sandbox") or {}).get("mounts"):
             if saved := self._fresh_fact(task["repository_id"], command_id, revision):
                 return saved
@@ -243,7 +245,7 @@ class TaskVerification:
                       {"timed_out": bool(result.get("timed_out")), "error": "Verification infrastructure unavailable"})}
         self.ledger.finish_step(step, status, summary)
         after_revision, after_clean = await self._verification_snapshot(task)
-        stable = clean and after_clean and revision == after_revision and before in (None, (revision, clean))
+        stable = clean and after_clean and revision == after_revision
         if stable:
             self._save_check_fact(task["repository_id"], command_id, key, revision, step, observed_at,
                                   passed if completed else None)

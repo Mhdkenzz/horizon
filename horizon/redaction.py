@@ -44,6 +44,10 @@ _CODE_VALUE = re.compile(
     r"|\$[A-Z_][A-Z0-9_]*")
 _TYPE_NAME = re.compile(r"(?:str|bytes|int|bool|string|String|SecretStr|Any)[)|]*")  # After a colon, not after "=".
 
+# How a remark under a heading such as "**Password:**" starts.
+_REMARK = re.compile(r"(?i)a|an|as|ask|at|by|can|for|from|get|how|if|in|is|it|kept|must|never|no|none|not|on|only|please|see|set|"
+                     r"stored|the|there|these|this|to|use|used|we|when|where|you|your")
+
 
 def is_secret_key(value: str) -> bool:
     normalized = value.strip("\"'").lower()
@@ -102,8 +106,8 @@ def sanitize_text(value: str, depth: int = 0) -> str:
             quoted = raw_value[0] in "\"'"
             if _holds_secret(key, raw_value[1:-1] if quoted else raw_value.split("&")[0]):
                 # In "**Password:** see the vault" a remark follows the heading, and in "**Password:**" nothing does.
-                # A single word is taken for the password.
-                remark = raw_value in ("**", "__") or (match.group("bold") and not re.search(r"[0-9]", raw_value)
+                # Any other word is taken for the password.
+                remark = raw_value in ("**", "__") or (match.group("bold") and _REMARK.fullmatch(raw_value)
                                                        and re.compile(r"[ \t]+[^\s*_]").match(match.string, match.end()))
                 typed = prefix.rstrip().endswith(":") and _TYPE_NAME.fullmatch(raw_value)
                 if not quoted and (remark or typed or _CODE_VALUE.fullmatch(raw_value)):

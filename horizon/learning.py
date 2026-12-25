@@ -59,13 +59,20 @@ def _same_task(store: Any, run_id: str) -> list[str]:
 
 
 def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
+    """Up to eight steps, first those of the run that succeeded and then the last ones from before it."""
     run_id = episode.get("run_id")
     if not run_id or not callable(getattr(store, "events", None)):
         return []
+    *earlier, own = (_run_steps(store, origin) for origin in _same_task(store, run_id))
+    own, before = own[:8], [step for steps in earlier for step in steps]
+    return before[max(0, len(before) - 8 + len(own)):] + own
+
+
+def _run_steps(store: Any, run_id: str) -> list[str]:
     starts: dict[str, dict[str, Any]] = {}
     steps: list[str] = []
     seen: set[str] = set()
-    for event in (event for origin in _same_task(store, run_id) for event in store.events(origin)):
+    for event in store.events(run_id):
         kind, data = event.get("kind"), event.get("data") or {}
         # Providers may use the same call id again in a later reply. Horizon's own id is unique.
         call_id = str(data.get("activity_id") or data.get("tool_call_id") or "")
@@ -91,8 +98,6 @@ def _tool_steps(store: Any, episode: dict[str, Any]) -> list[str]:
             if unique:
                 step += " with relevant path(s): " + ", ".join(unique)
             steps.append(step + ".")
-            if len(steps) >= 8:
-                break
     return steps
 
 

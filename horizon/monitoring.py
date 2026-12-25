@@ -233,10 +233,10 @@ class AgentMonitor:
                         summary = self._gmail_summary(detail.json())
                     except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:  # Also an answer that is no message.
                         code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                        refused = refused + 1 if (code or 0) >= 500 else 0
                         if code == 404:
                             partial_failures += 1
                             continue
-                        refused += (code or 0) >= 500
                         # This one alone, and it is tried again with the next scan. Several in a row are Gmail's own trouble.
                         if not isinstance(exc, httpx.HTTPError) or ((code or 0) >= 500 and refused < MAX_REFUSED):
                             unreadable += 1

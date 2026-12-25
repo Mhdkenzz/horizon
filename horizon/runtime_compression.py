@@ -366,7 +366,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
             groups[newest] = exchange
             selected_indexes.add(newest)
             reserved = exchange
-        elif not noticed:  # With a notice the model has something to go on.
+        elif summary_reserve or not noticed:  # Tried again without the reserve. With a notice the model still has something to go on.
             raise ProviderLimit("The model's context window cannot fit the newest tool exchange")
     if latest_user_index is not None:
         latest = groups[latest_user_index]

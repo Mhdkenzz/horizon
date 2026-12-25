@@ -390,10 +390,6 @@ class Ledger:
             return "unplanned" if conn.execute("DELETE FROM run_resumes WHERE run_id=?", (run_id,)).rowcount else None
         return self.store._transaction(stop)
 
-    def stop_requested(self, run_id) -> bool:
-        with self.store._connection() as conn:
-            return conn.execute("SELECT 1 FROM run_cancellations WHERE run_id=?", (run_id,)).fetchone() is not None
-
     def renew(self, owner, seconds=LEASE_SECONDS, run_ids=None):
         """Extend this worker's leases on running runs (only ``run_ids`` when given, so a run whose task
         ended without recording a result is left to expire and be recovered). Returns the run ids still held

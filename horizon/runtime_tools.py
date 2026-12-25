@@ -9,13 +9,14 @@ import json
 import logging
 import re
 import subprocess
+from difflib import SequenceMatcher
 from pathlib import PurePosixPath
 from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import EDIT_TOOLS, CodingTools, git, schema, worktree_digest
 from .memory import UNTRUSTED_TOOLS
-from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
+from .codexpatch import apply_changes, in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox, content_digest
 from .handoff import START_CODING
 from .helpers import HELPERS
@@ -146,6 +147,53 @@ def _normalize_tool_call(call: Any, index: int, run_id: str, offset: int) -> dic
 
 def _marked(text: str) -> bool:
     return MARK in text or URL_MARK in text
+
+
+def _lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")  # Edits keep a file's own line endings.
+
+
+def _edited_lines(name, args, toolbox) -> list[tuple[str, str, list[str], list[str]]]:
+    """What an edit does to each file: its path, its text now, and the lines that go and come. Empty when the edit
+    cannot be made; the tool itself says why."""
+    def read(path):
+        try:
+            return toolbox._read_bytes(toolbox._path(path, allow_missing=True)).decode("utf-8")
+        except (OSError, ValueError):
+            return None
+
+    def compared(path, before, after):
+        old, new = _lines(before or ""), _lines(after or "")
+        gone, added = [], []
+        for kind, start, end, new_start, new_end in SequenceMatcher(None, old, new).get_opcodes():
+            if kind != "equal":
+                gone += old[start:end]
+                added += new[new_start:new_end]
+        return path, before or "", gone, added
+
+    if name == "write_file":
+        return [compared(args["path"], read(args["path"]), args["content"])]
+    if name == "replace_text":
+        current = read(args["path"])
+        text, excerpt, after = ("\n".join(_lines(item or "")) for item in (current, args["before"], args["after"]))
+        return [compared(args["path"], current, text.replace(excerpt, after))] if excerpt and text.count(excerpt) == 1 else []
+    if is_codex_patch(args["patch"]):
+        try:
+            changes = parse_patch(args["patch"])
+            contents = {path: read(path) for path in patch_paths(changes)}
+            files = apply_changes(changes, contents)
+        except ValueError:
+            return []
+        return [compared(change.path, contents[change.path], files[change.move_to or change.path]) for change in changes]
+    edits, lines = [], _lines(args["patch"])
+    for index, line in enumerate(lines):
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        if line.startswith("--- ") and following.startswith("+++ "):
+            path = _patch_path(line[4:]) or _patch_path(following[4:]) or ""
+            edits.append((path, read(path) or "", [], []))
+        elif edits and line[:1] in ("+", "-") and not (line.startswith("+++ ") and lines[index - 1].startswith("--- ")):
+            edits[-1][2 if line[0] == "-" else 3].append(line[1:])
+    return edits
 
 
 def _until_mark(line: str) -> str:
@@ -489,42 +537,16 @@ class ToolDispatch:
         """Why an edit is refused that would put Horizon's mark for a hidden secret into a file, where the secret is.
 
         The model sees the mark in place of the secret, so writing back what it read would destroy the real value."""
-        if name == "apply_patch":
-            written = args["patch"]
-        else:
-            written = args.get("content", args.get("after", ""))
+        written = args["patch"] if name == "apply_patch" else args.get("content", args.get("after", ""))
         if not _marked(written):
             return None
-        if name != "apply_patch":
-            paths = {args["path"]}
-        elif is_codex_patch(written):
-            try:
-                paths = patch_paths(parse_patch(written))
-            except ValueError:
-                return None  # The tool itself reports what is wrong with the patch.
-        else:
-            paths = {path for line in written.splitlines()
-                     if line.startswith(("+++ ", "--- ")) and (path := _patch_path(line[4:]))}
-        for path in sorted(paths):
-            try:
-                current = toolbox._read_bytes(toolbox._path(path, allow_missing=True)).decode("utf-8")
-            except (OSError, ValueError):
-                continue
-            shown = _sanitize_text(current)
-            if shown == current:
-                continue
-            before = set(current.splitlines())
-            if name == "apply_patch":
-                added, gone = ({line[1:] for line in written.splitlines() if line.startswith(sign)} for sign in "+-")
-            else:
-                after = set((written if name == "write_file" else current.replace(args.get("before", ""), written)
-                             if args.get("before") else current).splitlines())
-                added, gone = after - before, before - after
-            marked = [line for line in added - before if _marked(line)]
-            hidden = set(shown.splitlines()) - before  # As the model sees the lines that hold a secret.
+        edits = _edited_lines(name, args, toolbox)
+        marked = [line for _, _, _, added in edits for line in added if _marked(line)]
+        for path, current, gone, _ in edits if marked else ():
+            before, shown = set(_lines(current)), set(_lines(_sanitize_text(current)))
             # Either a line that hides a secret is written as it was shown, or such a line goes and a mark comes.
-            if marked and (gone & (before - set(shown.splitlines())) or {_until_mark(line) for line in marked}
-                           & {_until_mark(line) for line in hidden if _marked(line)}):
+            if (before - shown).intersection(gone) or {_until_mark(line) for line in marked} & {
+                    _until_mark(line) for line in shown - before if _marked(line)}:
                 return (f"{path} holds a secret that Horizon shows as {MARK} or {URL_MARK}. This edit would write that over it. Leave "
                         "that line out of the edit: change the other lines with replace_text")
         return None

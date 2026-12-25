@@ -301,10 +301,11 @@ class SkillTester:
             except asyncio.CancelledError:
                 await self._stop(process)
                 raise
-            try:
-                os.killpg(process.pid, signal.SIGKILL)  # Whatever is left of the test.
-            except (ProcessLookupError, PermissionError):
-                pass
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)  # Whatever is left of the test.
+                except (ProcessLookupError, PermissionError):
+                    pass
             output.seek(0)
             return code, output.read().decode("utf-8", "replace").strip()
 
@@ -316,7 +317,4 @@ class SkillTester:
         try:
             await asyncio.wait_for(process.wait(), STOP_SECONDS)
         except (TimeoutError, asyncio.CancelledError):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            pass  # The caller kills it.

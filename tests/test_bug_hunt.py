@@ -1,6 +1,7 @@
 """Faults found in a second search of the harness on 2026-12-25, each with the case that showed it."""
 import asyncio
 import json
+import sqlite3
 
 import pytest
 
@@ -8,8 +9,9 @@ from horizon.providers import ProviderAllowance, ProviderError, ProviderUnavaila
 from horizon.redaction import sanitize_json_value, sanitize_text
 from horizon.runtime import Runtime
 from horizon.autonomy import DECIDE_NUDGE
+from horizon.coding import CodingTools
 from horizon.ledger import Ledger
-from horizon.runtime_compression import _bound_protocol_messages, transcript_messages
+from horizon.runtime_compression import _bounded, _bound_protocol_messages, transcript_messages
 from horizon.runtime_recovery import FAILED_CALLS, STUCK_FAILED_CALLS
 from horizon.session_context import read_guidance_document
 from horizon.store import Store
@@ -77,7 +79,7 @@ def test_a_bold_heading_with_such_a_word_stays(words):
     assert sanitize_text(words) == words
 
 
-@pytest.mark.parametrize("words", ["**Password:** hunter", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
+@pytest.mark.parametrize("words", ["**Password:** hunter", "**Password:** hunter (temporary)", "**Password:** hunter for now", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
 def test_a_value_after_a_heading_is_hidden(words):
     assert "hunter" not in sanitize_text(words) and "String" not in sanitize_text(words) and VALUE not in sanitize_text(words)
 
@@ -610,6 +612,10 @@ def test_a_scan_gives_up_when_gmail_itself_is_down(tmp_path):
     assert gmail(tmp_path, [200, 500, 500, 500, 200]) == ({"m0"}, "gmail scan stopped early (HTTP 500)")
 
 
+def test_only_server_errors_in_a_row_end_a_scan(tmp_path):
+    assert gmail(tmp_path, [200, 500, 404, 500, 404, 500, 200])[0] == {"m0", "m6"}
+
+
 def test_a_draft_skill_knows_the_work_from_before_an_interruption(tmp_path):
     from horizon.learning import _tool_steps
     runtime, conversation, run = open_chat(tmp_path)
@@ -655,8 +661,8 @@ def test_the_report_of_code_work_is_saved_together_with_its_end(tmp_path):
                             {"origin_conversation": origin, "origin_repository": "shop"})["id"]
     first, second = code_run(), code_run()
     save = store.add_message
-    store.add_message = lambda *_, **__: (_ for _ in ()).throw(OSError("crash"))
-    with pytest.raises(OSError):
+    store.add_message = lambda *_, **__: (_ for _ in ()).throw(KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
         runtime._finish(first, "completed")
     assert store.get_run(first)["status"] == "running"  # Neither is saved, so a restart recovers and reports it.
     store.add_message = save
@@ -715,3 +721,184 @@ def test_a_text_about_binary_patches_is_reviewed(tmp_path):
     git(tmp_path, "init", "-q")
     diff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Old\n+See GIT binary patch\n"
     assert review_prompt(tmp_path, lambda _: diff, "Goal", ["Done"], 20_000)
+
+
+# Found by Hermes in the last review
+
+@pytest.mark.parametrize("name, args", [
+    ("replace_text", {"before": "A = 1\nPASSWORD = \"hunter2hunter2\"", "after": "A = 1\nPASSWORD = \"[redacted]\""}),
+    ("write_file", {"content": "PASSWORD = \"[redacted]\"\nA = 1\nPASSWORD = \"[redacted]\"\n"})])
+def test_a_mark_elsewhere_in_the_file_or_its_line_endings_do_not_let_one_through(tmp_path, name, args):
+    runtime, conversation, run = open_chat(tmp_path)
+    before = b"PASSWORD = \"[redacted]\"\r\nA = 1\r\nPASSWORD = \"hunter2hunter2\"\r\n"
+    (tmp_path / "settings.py").write_bytes(before)
+    result = asyncio.run(runtime._tool(run, name, {"path": "settings.py", **args}, conversation, None, runtime.toolbox))
+    assert "holds a secret" in result["error"] and (tmp_path / "settings.py").read_bytes() == before
+
+
+@pytest.mark.parametrize("patch", [
+    "--- a/settings.py\n+++ b/settings.py\n@@ -2,2 +2,2 @@\n A = 1\n-PASSWORD = \"hunter2hunter2\"\n+PASSWORD = \"[redacted]\"\n",
+    "*** Begin Patch\n*** Update File: settings.py\n@@\n A = 1\n-PASSWORD = \"hunter2hunter2\"\n+PASSWORD = \"[redacted]\"\n*** End Patch"])
+def test_a_mark_elsewhere_in_the_file_does_not_let_a_patch_through(tmp_path, patch):
+    runtime, _, _ = open_chat(tmp_path)
+    (tmp_path / "settings.py").write_text("PASSWORD = \"[redacted]\"\nA = 1\nPASSWORD = \"hunter2hunter2\"\n")
+    assert "holds a secret" in runtime._writes_mark("apply_patch", {"patch": patch}, runtime.toolbox)
+    other = patch.replace("-PASSWORD = \"hunter2hunter2\"", " PASSWORD = \"hunter2hunter2\"").replace("PASSWORD = \"[redacted]\"", "# Not [redacted]")
+    assert runtime._writes_mark("apply_patch", {"patch": other}, runtime.toolbox) is None
+
+
+def test_a_report_that_cannot_be_saved_at_first_leaves_the_work_completed(tmp_path):
+    runtime, origin, _ = open_chat(tmp_path)
+    store = runtime.store
+    run = runtime.ledger.start(store.create_conversation()["id"], "ollama", "m", "chat", "Fix it",
+                               {"origin_conversation": origin, "origin_repository": "shop"})["id"]
+    save, failed = store.add_message, []
+
+    def once(*args, **options):
+        if failed:
+            return save(*args, **options)
+        failed.append(save(*args, **options))
+        raise OSError("disk")
+    store.add_message = once
+    assert runtime._finish(run, "completed") == "completed" and store.get_run(run)["status"] == "completed"
+    assert len([item for item in store.messages(origin) if "code work in shop is done" in item["content"]]) == 1
+
+
+def test_no_answer_is_published_once_a_stop_is_saved(tmp_path):
+    from horizon.ledger import StopRequested
+    runtime, conversation, run = open_chat(tmp_path)
+    save = runtime._persist_message
+
+    def meanwhile(*args):  # The other server cannot save its stop while the answer is being published.
+        with Store(runtime.store.path)._connection() as conn, pytest.raises(sqlite3.OperationalError):
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("BEGIN IMMEDIATE")
+        return save(*args)
+    runtime._persist_message = meanwhile
+    runtime._settle_reply(run, conversation, None, {"role": "assistant", "content": "First"}, None)
+    runtime._persist_message = save
+    assert runtime.ledger.stop(run) == "requested"
+    with pytest.raises(StopRequested):
+        runtime._settle_reply(run, conversation, None, {"role": "assistant", "content": "All done"}, None)
+    assert [item["content"] for item in runtime.store.messages(conversation) if item["role"] == "assistant"] == ["First"]
+
+
+def test_a_reader_left_over_from_an_ended_run_takes_no_news(tmp_path):
+    from horizon.ledger import RunInactive
+    from test_leads import serve
+    with serve(tmp_path, ScriptedProvider(lambda *_: text("ok"))) as client:
+        runtime = client.app.state.runtime
+        room, conversation = runtime.room, runtime.store.create_conversation()["id"]
+        run = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {})["id"]
+        room.store._transaction(lambda conn: room._add(conn, conversation, "Anna", {
+            "kind": "chat", "status": "working", "detail": "g", "mark": "m", "worker": "horizon"}))
+        room.write("Keep the old file", conversation)
+        runtime.ledger.finish(run, "interrupted")
+        with pytest.raises(RunInactive):
+            asyncio.run(runtime._room_news(run, conversation, None, [], can_write=True))
+        assert [item["text"] for item in room.news(conversation)] == ["Keep the old file"]
+
+
+def test_every_open_check_is_run_once_more(tmp_path):
+    runtime, conversation, run = open_chat(tmp_path)
+    items = [{"id": name, "command": name[0]} for name in ("a1", "a2", "b1")]
+    done, ran = set(), []
+
+    async def gap(*_):
+        left = [item for item in items if item["id"] not in done]
+        return ("open" if left else None), left
+
+    async def verify(run_id, conversation_id, agent, toolbox, group, **_):
+        ran.append([item["id"] for item in group])
+        done.update(ran[-1])
+        return "Ran."
+    runtime._criteria_gap, runtime._verify_on_stop = gap, verify
+    runtime.ledger.criterion_command = lambda _, item: [item["command"]]
+    toolbox = object.__new__(CodingTools)
+    assert asyncio.run(runtime._recheck(run, conversation, None, toolbox, None, False)) == (None, [], "Ran. Ran.")
+    assert ran == [["a1", "a2"], ["b1"]]
+
+
+def test_a_trial_on_other_files_is_no_result(tmp_path, monkeypatch):
+    runtime, _, run = open_chat(tmp_path)
+    task, ran = {"repository_id": "r", "path": str(tmp_path), "id": "t"}, []
+
+    async def snapshot(_):
+        return "new", False
+
+    async def execute(self, *_):
+        ran.append(1)
+        return {"command_completed": True, "returncode": 1, "stdout": ""}
+    monkeypatch.setattr(runtime, "_verification_snapshot", snapshot)
+    monkeypatch.setattr(CodingTools, "execute", execute)
+    config = {"verification": ["make", "test"], "budgets": {"verification_seconds": 5}, "_check_before": ("old", True),
+              "_check_result": {"command_completed": True, "returncode": 0, "stdout": ""}}
+    asyncio.run(runtime._auto_repository_check(run, task, config))
+    assert ran and [item["outcome"] for item in kinds(runtime.store, run, "repository_verification")] == ["failed"]
+
+
+def test_the_newest_results_get_the_room_kept_for_a_summary(tmp_path):
+    calls = [{"id": str(index), "type": "function", "function": {"name": "read_file", "arguments": "{}"}} for index in range(12)]
+    messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "Look"},
+                {"role": "assistant", "content": "", "tool_calls": calls},
+                *({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({"content": "found " + "x" * 2_000})} for call in calls),
+                {"role": "user", "notice": True, "content": "One call was not run."}]
+    kept = [budget for budget in range(3_000, 7_000, 100)
+            if any(item["role"] == "tool" for item in _bound_protocol_messages(messages, budget))]
+    alone = [budget for budget in range(3_000, 7_000, 100)
+             if any(item["role"] == "tool" for item in _bounded(messages, budget, reserve=False))]
+    assert kept == alone
+
+
+def test_a_cancelled_skill_test_leaves_no_program_behind(tmp_path, monkeypatch):
+    import sys
+    from horizon import skilltests
+    tester = skilltests.SkillTester(Store(tmp_path / "s.sqlite"), tmp_path / "s.sqlite")
+    real, child = asyncio.create_subprocess_exec, tmp_path / "child"
+
+    async def starts_one(*_, **options):
+        return await real(sys.executable, "-c", "import pathlib, subprocess, sys, time\nchild = subprocess.Popen(['sleep', '30'])\n"
+                          "pathlib.Path(sys.argv[1]).write_text(str(child.pid) + '.')\ntime.sleep(30)", str(child), **options)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", starts_one)
+
+    def alive(pid):
+        try:
+            return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    async def scenario():
+        task = asyncio.create_task(tester._test("s"))
+        while not (child.exists() and child.read_text().endswith(".")):
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        for _ in range(100):
+            if not alive(child.read_text()[:-1]):
+                return True
+            await asyncio.sleep(0.02)
+    assert asyncio.run(scenario())
+
+
+def test_the_found_words_are_in_what_a_search_shows(tmp_path):
+    runtime, conversation, _ = open_chat(tmp_path)
+    runtime.store.add_message(conversation, "user", "\u00df" * 700 + " We live in the Lange Stra\u00dfe now")
+    found, = runtime.store.search_past_chats("STRASSE", scope="conversation", conversation_id=conversation, through_rowid=10_000)
+    assert "Lange Stra\u00dfe" in found["content"]
+
+
+def test_a_draft_skill_shows_the_run_that_succeeded_first(tmp_path):
+    from horizon.learning import _tool_steps
+    runtime, conversation, run = open_chat(tmp_path)
+
+    def used(run_id, number, tool):
+        runtime._event(run_id, "tool_started", {"activity_id": f"{number}", "tool": tool, "arguments": {}})
+        runtime._event(run_id, "tool_result", {"activity_id": f"{number}", "tool": tool, "status": "done", "result": {"ok": True}})
+    for number in range(8):
+        used(run, number, "read_file")
+    runtime.ledger.finish(run, "interrupted")
+    again = runtime.ledger.start(conversation, "ollama", "m", "chat", "g", {}, parent_id=run)["id"]
+    used(again, 8, "apply_patch")
+    used(again, 9, "run_verification")
+    steps = _tool_steps(runtime.store, {"run_id": again})
+    assert len(steps) == 8 and "apply_patch" in steps[-2] and "run_verification" in steps[-1]
