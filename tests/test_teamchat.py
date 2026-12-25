@@ -130,7 +130,7 @@ def test_a_message_to_everyone_is_not_for_those_who_start_later(tmp_path):
         room_store = client.app.state.runtime.room
         ident, _ = chat(client, "Tidy up")
         posted(client, "done")
-        write(client, "Stop at five")
+        room_store.store._transaction(lambda conn: room_store._insert(conn, "message", None, teamchat.OWNER, "Stop at five"))
         assert tell(client, ident, "Go on")["run"]["status"] == "completed"
         assert len(seen) == 6 and statuses_seen[-1] == "working"
         assert not any("Stop at five" in item for item in seen)
@@ -146,6 +146,53 @@ def test_a_message_to_a_finished_chat_is_its_next_turn(tmp_path):
         assert words(client, ident, "user") == ["Tidy up", "Sort them by date"]
         config = client.app.state.ledger.inputs(run["id"])["config"]
         assert config["allow_web"] is False and config["automatic"] is True
+
+
+def test_the_answer_to_the_owner_shows_in_the_room(tmp_path):
+    def respond(turn, messages, tools):
+        if "What did you do?" in said(messages):
+            return text("I tidied up.")
+        if "Fail" in said(messages):
+            raise ValueError("No such model")
+        return worker()(turn, messages, tools)
+
+    def answers():
+        return [(item["sender_name"], item["text"]) for item in room(client)["messages"] if item["target_name"] == "You"]
+    with serve(tmp_path, ScriptedProvider(respond)) as client:
+        ident, _ = chat(client, "Tidy up")
+        posted(client, "done")
+        write(client, "What did you do?", ident)  # Answered without any tool, which is no work of its own.
+        assert eventually(answers) == [("Tidy up", "I tidied up.")]
+        write(client, "Sort them", ident)  # Answered after work: once as a message, not again as a status.
+        eventually(lambda: len(answers()) == 2)
+        write(client, "Fail", ident)
+        assert "Did not answer" in posted(client, "failed")
+        time.sleep(0.3)
+        ends = [status for status, _ in statuses(client) if status != "working"]
+        assert ends == ["done", "failed"]
+        store = client.app.state.runtime.room
+        assert {item["to"] for item in store.read(ident)["messages"] if "I tidied" in item["text"]} == {"the user"}
+
+
+def test_a_lead_answers_the_owner_in_the_room(tmp_path):
+    with serve(tmp_path, Team(starter(), lambda *_: text("Built."))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "done")
+        posted(client, "done", next(item["name"] for item in room(client)["agents"] if item["kind"] == "lead"))
+        before = len(client.app.state.store.runs(lead))
+        write(client, "How is it going?", lead)
+        eventually(lambda: any(item["target_name"] == "You" and item["sender"] == lead for item in room(client)["messages"]))
+        assert len(client.app.state.store.runs(lead)) > before
+
+
+def test_a_message_to_everyone_needs_someone_who_works(tmp_path):
+    with serve(tmp_path, ScriptedProvider(worker())) as client:
+        chat(client, "Tidy up")
+        posted(client, "done")
+        response = client.post("/api/team-chat/messages", json={"text": "Is anyone working?"})
+        assert response.status_code == 422 and "Nobody is working right now" in response.text
+        assert not any(item["kind"] == "message" for item in room(client)["messages"])
 
 
 def test_a_message_that_cannot_be_delivered_says_why(tmp_path):

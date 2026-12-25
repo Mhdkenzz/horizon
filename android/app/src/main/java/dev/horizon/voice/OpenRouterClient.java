@@ -96,9 +96,11 @@ final class OpenRouterClient {
                         + "Never make an extra research call just to collect learning data. "
                         + "Never repeat a task whose delivery is uncertain. The app handles repair approval. "
                         + "Never claim unverified actions. " + VOICE + style));
+        // Ahead of the conversation, so a short follow-up ("which of those is biggest") refers to the chat, not to this.
+        messages.put(new JSONObject().put("role", "user").put("content", "App notes, not from the user. Use them only to choose tools, "
+                + "and never answer about them:\n" + memory));
         appendContext(messages, context);
-        messages.put(new JSONObject().put("role", "user").put("content", "Local context, reference only:\n" + memory
-                + "\n\nCurrent user request:\n" + prompt));
+        messages.put(new JSONObject().put("role", "user").put("content", prompt));
         JSONArray tools = new JSONArray();
         for (ArcHarness.Tool tool : available) {
             boolean withRequest = tool.takesRequest();

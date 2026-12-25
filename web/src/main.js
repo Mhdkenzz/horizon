@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { el, icon, segmented, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
+import { markdown } from "./markdown.js";
 import { createGoalPanel } from "./goals.js";
 import { createLeadPanel } from "./leads.js";
 import { createTaskPanel } from "./tasks.js";
@@ -60,7 +61,7 @@ function buildShell() {
   const agentsMode = el("button", { class: "mode-option", type: "button", role: "radio", "aria-checked": "false", tabindex: "-1", "data-view": "agents" }, el("span", { class: "duet-mark", "aria-hidden": "true" }, ...Array.from({ length: 7 }, (_, index) => el("i", { style: `--dot:${index}` }))), "Agents");
   const modeTrack = el("span", { class: "mode-track", "aria-hidden": "true" }, el("span", { class: "mode-thumb" }));
   modeSwitch.append(modeTrack, homeMode, agentsMode);
-  const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, "⌘ K"));
+  const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, /mac|iphone|ipad/i.test(navigator.platform) ? "⌘ K" : "Ctrl K"));
   const teamButton = el("button", { class: "team-button", type: "button", id: "team-button", hidden: true, "aria-pressed": "false" }, icon("chat", 16), el("span", {}, "Team chat"));
   const sidebarHeading = el("div", { class: "sidebar-section-label", id: "sidebar-heading" }, "RECENT");
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
@@ -135,14 +136,14 @@ function draftKey(id = state.currentId, view = state.view) { return id ? `thread
 function rememberDraft() { state.drafts.set(draftKey(), ui.textarea.value); }
 function restoreDraft() { ui.textarea.value = state.drafts.get(draftKey()) ?? ""; autoSize(); }
 const goals = createGoalPanel({
-  changed: () => { if (state.contextTab === "tasks") renderContext(); },
-  notice: message => showNotice(message, "info"),
+  changed: () => { if (state.contextTab === "tasks") renderContext(); if (!state.messages.length) renderMessages(); },
+  notice: message => showNotice(message, "info", { stays: true }),
   getConversationId: () => state.currentId,
   openConversation: id => openConversation(id, true),
 });
 const leads = createLeadPanel({
   changed: () => { renderLeadToggle(); renderConversations(); if (state.contextTab === "tasks") renderContext(); },
-  notice: message => showNotice(message, "info"),
+  notice: message => showNotice(message, "info", { stays: true }),
   getConversationId: () => state.currentId,
   openConversation: id => openConversation(id, true),
   isRunning: () => state.running || state.busy || state.sending,
@@ -169,8 +170,13 @@ const team = createTeamChat({
 });
 setContextOpen(window.innerWidth > 760);
 setSidebarOpen(false);
-function showNotice(message, kind = "error") { ui.notice.className = `notice ${kind}`; ui.notice.textContent = message; ui.notice.hidden = !message; }
-function clearNotice() { ui.notice.hidden = true; ui.notice.textContent = ""; }
+let noticeTimer = null;
+/** News goes away by itself. An error, or something that waits for an answer, stays until the next notice. */
+function showNotice(message, kind = "error", { stays = kind !== "info" } = {}) {
+  clearTimeout(noticeTimer);
+  if (!stays && message) noticeTimer = setTimeout(clearNotice, 10_000);
+  ui.notice.className = `notice ${kind}`; ui.notice.textContent = message; ui.notice.hidden = !message; }
+function clearNotice() { clearTimeout(noticeTimer); ui.notice.hidden = true; ui.notice.textContent = ""; }
 function currentProvider() { return state.config?.providers?.find(p => p.id === state.provider); }
 function restoreModel(choice = {}) {
   if (!state.config) {
@@ -242,7 +248,7 @@ async function selectModel(provider, model) {
 }
 function renderConversations() {
   const key = `${state.view}|${state.currentId ?? ""}|${leads.key()}|${[...state.selectedAgents].sort().join(",")}|${state.expandedAgent}|${state.agentsLoading}|${state.agentsError}|${JSON.stringify([state.agents, state.agentSources])}|${state.conversations.map(c => `${c.id}:${c.title ?? c.name ?? ""}:${c.updated_at ?? ""}`).join("|")}`;
-  if (key === state.conversationRenderKey) return;
+  if (key === state.conversationRenderKey || state.renaming && state.view === "home") return;
   state.conversationRenderKey = key;
   const listKey = node => node.dataset?.key;
   const before = motion.measure(ui.convList.querySelectorAll("[data-key]"), listKey);
@@ -255,9 +261,10 @@ function renderConversations() {
   if (!homeConversations.length) ui.convList.append(el("p", { class: "sidebar-empty" }, "Your conversations will appear here."));
   const add = (conversation, thread = null) => {
     const item = conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true));
-    item.dataset.key = String(conversation.id);
     leads.decorate(item, conversation.id, thread);
-    ui.convList.append(item);
+    const row = el("div", { class: "conversation-row", "data-key": String(conversation.id) }, item);
+    if (!thread) row.append(conversationActions(conversation, row));  // A thread keeps the name its lead gave it.
+    ui.convList.append(row);
   };
   for (const conversation of homeConversations) {
     if (leads.thread(conversation.id)) continue;  // Listed under its lead chat.
@@ -267,6 +274,56 @@ function renderConversations() {
       if (own) add(own, thread);
     }
   }
+}
+function conversationActions(conversation, row) {
+  const rename = el("button", { class: "conversation-action", type: "button", title: "Rename", "aria-label": `Rename ${conversation.title}` }, icon("pencil", 13));
+  rename.addEventListener("click", () => renameConversation(conversation, row));
+  const archive = el("button", { class: "conversation-action", type: "button", title: "Archive", "aria-label": `Archive ${conversation.title}` }, icon("archive", 13));
+  archive.addEventListener("click", () => void archiveConversation(conversation));
+  return el("div", { class: "conversation-actions" }, rename, leads.leads(conversation.id) ? null : archive);
+}
+function renameConversation(conversation, row) {
+  const input = el("input", { class: "conversation-rename", value: conversation.title, maxlength: "300", "aria-label": "Conversation name" });
+  state.renaming = true;  // The list is not redrawn under someone who types in it.
+  const close = async save => {
+    if (!state.renaming) return;
+    state.renaming = false;
+    const title = input.value.trim();
+    if (save && title && title !== conversation.title) {
+      try {
+        await api.changeConversation(conversation.id, { title });
+        state.conversations = state.conversations.map(item => item.id === conversation.id ? { ...item, title } : item);
+        if (state.currentId === conversation.id) ui.currentTitle.textContent = title;
+      } catch (error) { showNotice(`Could not rename the conversation: ${error.message}`); }
+    }
+    state.conversationRenderKey = ""; renderConversations();
+  };
+  input.addEventListener("keydown", event => {
+    if (event.isComposing) return;
+    if (event.key === "Enter") void close(true);
+    else if (event.key === "Escape") void close(false);
+  });
+  input.addEventListener("blur", () => void close(true));
+  row.replaceChildren(input); input.focus(); input.select();
+}
+async function archiveConversation(conversation) {
+  if (goals.open(conversation.id)) { showNotice("A goal in this conversation is still open. Stop it first.", "info"); return; }
+  const isCurrent = state.currentId === conversation.id;
+  if (isCurrent && (state.busy || state.sending)) return;
+  try {
+    await api.changeConversation(conversation.id, { archived: true });
+    state.conversations = state.conversations.filter(item => item.id !== conversation.id);
+    renderConversations();
+    if (isCurrent) await createConversation();
+    showNotice(`Archived "${conversation.title}".`, "info");
+    const undo = el("button", { class: "text-action", type: "button" }, "Undo");
+    undo.addEventListener("click", async () => {
+      clearNotice();
+      try { await api.changeConversation(conversation.id, { archived: false }); await openConversation(conversation.id, true); await syncWorkspace(true); }
+      catch (error) { showNotice(`Could not bring the conversation back: ${error.message}`); }
+    });
+    ui.notice.append(" ", undo);
+  } catch (error) { showNotice(`Could not archive the conversation: ${error.message}`); }
 }
 function conversationAgents(conversation) { return Array.isArray(conversation?.agents) ? conversation.agents : []; }
 function isAgentConversation(conversation) { return conversationAgents(conversation).length > 0 || ["room", "agent_room"].includes(conversation?.mode); }
@@ -291,6 +348,8 @@ function renderAgentSidebar() {
   sourceRow.append(el("label", {}, gmail, " Gmail"), el("label", {}, github, " GitHub"));
   const interval = el("input", { name: "scan_interval_minutes", type: "number", min: "0", max: "1440", step: "1", value: "0", "aria-label": "Scan interval in minutes; zero pauses scanning" });
   const readOnly = el("input", { type: "checkbox", name: "read_only" });
+  name.title = "Letters, numbers, _ or -";
+  name.addEventListener("input", () => { if (/\s/.test(name.value.trimEnd())) name.value = name.value.replace(/\s+/g, "-"); });
   name.value = formState.name; name.disabled = Boolean(formState.editingName);
   instructions.value = formState.instructions; provider.value = formState.provider; model.value = formState.model;
   gmail.checked = formState.gmail; github.checked = formState.github; interval.value = formState.interval || "0";
@@ -347,6 +406,7 @@ function renderAgentSidebar() {
       state.agentFormBusy = false;
       state.agentForm = { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" };
       state.agentsLoaded = false; state.agentsError = ""; await loadAgents();
+      if (!formState.editingName && !state.currentId) { state.selectedAgents.add(saveName); state.conversationRenderKey = ""; renderConversations(); renderMessages(); }
       showNotice(`Agent ${saveName} saved.`, "info");
     } catch (error) { feedback.textContent = `Could not save agent: ${error.message}`; formState.feedback = feedback.textContent; }
     finally {
@@ -371,9 +431,10 @@ function renderAgentSidebar() {
     if (saved) {
       const sources = state.agentSources;
       const monitor = agent.monitor;
+      const watches = Boolean(agent.config?.sources?.length);  // Says nothing about mail and GitHub to someone who uses neither.
       const monitorFallback = Number(agent.config?.scan_interval_minutes ?? 0) === 0 ? "Scanning paused." : "Monitoring status unavailable from this server.";
-      section.append(el("p", { class: "agent-monitor" }, monitor ? `${monitor.status || "Monitor"}${monitor.last_checked_at ? ` · checked ${formatDate(monitor.last_checked_at)}` : ""}${monitor.error ? ` · ${monitor.error}` : ""}` : monitorFallback));
-      section.append(el("p", { class: "agent-connections" }, `Gmail ${typeof sources.gmail === "boolean" ? sources.gmail ? "available" : "unavailable" : "availability unknown"} · GitHub ${typeof sources.github === "boolean" ? sources.github ? "available" : "unavailable" : "availability unknown"}`));
+      if (watches) section.append(el("p", { class: "agent-monitor" }, monitor ? `${monitor.status || "Monitor"}${monitor.last_checked_at ? ` · checked ${formatDate(monitor.last_checked_at)}` : ""}${monitor.error ? ` · ${monitor.error}` : ""}` : monitorFallback));
+      if (watches) section.append(el("p", { class: "agent-connections" }, `Gmail ${typeof sources.gmail === "boolean" ? sources.gmail ? "available" : "unavailable" : "availability unknown"} · GitHub ${typeof sources.github === "boolean" ? sources.github ? "available" : "unavailable" : "availability unknown"}`));
       head.querySelector(".agent-edit").addEventListener("click", () => {
         const configuredSources = Array.isArray(agent.config?.sources) ? agent.config.sources : [];
         state.agentForm = { open: true, editingName: agentName, name: agentName, instructions: agent.config?.instructions ?? "", provider: agent.config?.provider ?? "", model: agent.config?.model ?? "", gmail: configuredSources.includes("gmail"), github: configuredSources.includes("github"), interval: String(agent.config?.scan_interval_minutes ?? 0), readOnly: agent.config?.allow_writes === false, config: { ...agent.config }, feedback: "" };
@@ -477,6 +538,9 @@ function renderMessages({ scrollToBottom = false } = {}) {
         choose.addEventListener("click", () => { state.selectedAgents.add(agent.name); renderConversations(); renderMessages(); }); choices.append(choose);
       });
       intro.append(choices); desired.push(intro);
+    } else if (goals.open(state.currentId)) {
+      if (!state.messageNodeCache.has("__goal__")) state.messageNodeCache.set("__goal__", activityCard("Planning your goal", "The first step shows up here in a moment."));
+      desired.push(state.messageNodeCache.get("__goal__"));
     } else desired.push(state.messageNodeCache.get("__empty__"));
   } else {
     const start = state.messageWindowStart;
@@ -632,7 +696,7 @@ function upsertActivityStep(id, changes) {
 }
 function finishActiveActivitySteps(status, suffix = "") {
   state.activityHistory = state.activityHistory.map(item => item.status === "working" ? {
-    ...item, status, detail: [item.detail, suffix].filter(Boolean).join(" · "),
+    ...item, status, title: item.title.replace(/ · in progress$/, ""), detail: [item.detail, suffix].filter(Boolean).join(" · "),
   } : item);
 }
 function finishRoomAgents(status) {
@@ -677,9 +741,16 @@ function resetRunActivityFor(runId, conversationId = state.currentId) {
   state.activityRunId = runId;
   state.activityConversationId = conversationId;
 }
+/** Whether the newest request took enough work to learn from. Asking how a run went after "thanks" or one renamed file only
+ * gets in the way, and a lead chat's work is done in its threads. */
+function wasWork() {
+  if (leads.leads(state.currentId)) return false;
+  const asked = state.messages.findLastIndex(message => message.role === "user");
+  return normalizeMessages(state.messages.slice(asked + 1)).filter(message => message.role === "tool_activity").length >= 3;
+}
 function renderActivity() {
   const keepActivityInView = (state.running || state.sending || state.busy) && nearMessageBottom();
-  const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun]);
+  const activityKey = JSON.stringify([state.roomAgents, state.activityHistory, state.activity, state.completedRun, Boolean(state.completedRun) && wasWork()]);
   if (activityKey !== state.activityRenderKey) {
     state.activityRenderKey = activityKey;
     const previousStatus = activityMotion.status;
@@ -705,7 +776,6 @@ function renderActivity() {
       const history = el("div", { class: "activity-history", "aria-label": "Recent run activity" });
       state.activityHistory.forEach(item => {
         const card = activityCard(item.title, item.detail, item.status);
-        if (item.output) card.append(el("pre", { class: "tool-output" }, item.output));
         history.append(track(card, `step:${item.id}`, item.status));
       });
       ui.activity.append(history);
@@ -715,7 +785,7 @@ function renderActivity() {
       if (state.activity.output) card.append(el("pre", { class: "tool-output" }, state.activity.output));
       ui.activity.append(track(card, "current", `${state.activity.title}:${state.activity.status}`));
     }
-    if (state.completedRun) {
+    if (state.completedRun && wasWork()) {
       const feedback = el("section", { class: "run-feedback" });
       feedback.append(el("p", {}, "Did this run solve your task? Marking it succeeded creates an editable skill draft. You decide separately whether to activate it."));
       if (state.completedRun.outcome) feedback.append(el("span", { class: "feedback-status" }, `Marked ${state.completedRun.outcome}${state.completedRun.outcome === "succeeded" ? " · skill draft created" : ""}`));
@@ -845,10 +915,10 @@ function renderSuggestions() {
   ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SUGGESTIONS · NEED YOUR OK"));
   for (const suggestion of memorySuggestions) {
     const card = el("article", { class: "memory-card suggestion-card" });
-    const label = suggestion.kind === "memory_md" ? "Add to MEMORY.md (came up in several chats)" : "Post-task check";
-    const accept = el("button", { class: "text-action", type: "button" }, suggestion.kind === "memory_md" ? "Add to MEMORY.md" : "Got it");
+    const label = suggestion.kind === "memory_md" ? "Add to MEMORY.md (came up in several chats)" : "Idea after a run";
+    const accept = suggestion.kind === "memory_md" ? el("button", { class: "text-action", type: "button" }, "Add to MEMORY.md") : null;
     const dismiss = el("button", { class: "text-action", type: "button" }, "Dismiss");
-    const start = suggestion.kind === "improvement" ? el("button", { class: "small-primary", type: "button" }, "Do it") : null;
+    const start = suggestion.kind === "improvement" ? el("button", { class: "small-primary", type: "button" }, "Have Horizon do it") : null;
     const sync = () => { for (const control of [accept, dismiss, start]) if (control) control.disabled = suggestionPending.has(suggestion.id); };
     const decide = async decision => {
       if (suggestionPending.has(suggestion.id)) return;
@@ -858,7 +928,7 @@ function renderSuggestions() {
         memorySuggestions = memorySuggestions.filter(item => item.id !== suggestion.id);
         if (decision === "accept" && suggestion.kind === "memory_md") {
           memoryDocuments = await Promise.all(memoryNames.map(name => api.memoryDocument(name)));
-          showNotice("Added to MEMORY.md. Start a new conversation to use it.");
+          showNotice("Added to MEMORY.md. Start a new conversation to use it.", "info");
         }
         if (decision === "start") {
           void goals.sync().catch(() => {});
@@ -871,10 +941,10 @@ function renderSuggestions() {
         if (state.contextTab === "memory") renderContext();
       }
     };
-    accept.addEventListener("click", () => void decide("accept"));
+    accept?.addEventListener("click", () => void decide("accept"));
     dismiss.addEventListener("click", () => void decide("dismiss"));
     start?.addEventListener("click", () => void decide("start"));
-    card.append(el("p", { class: "memory-content" }, suggestion.text || ""),
+    card.append(el("div", { class: "memory-content is-rich" }, markdown(suggestion.text || "")),
       el("div", { class: "memory-meta" }, el("span", {}, label), suggestion.created_at ? el("time", {}, formatDate(suggestion.created_at)) : null),
       el("div", { class: "memory-form-actions" }, start, accept, dismiss));
     sync(); ui.contextBody.append(card);
@@ -907,7 +977,7 @@ function renderMemories() {
         const updated = await api.saveMemoryDocument(name, content);
         memoryDocuments = memoryDocuments.map(doc => doc.name === name ? updated : doc);
         if (memoryDrafts.get(name) === content) memoryDrafts.delete(name);
-        showNotice(`Saved ${name}. Start a new conversation to use it.`);
+        showNotice(`Saved ${name}. Start a new conversation to use it.`, "info");
       } catch (error) { showNotice(`Could not save ${name}: ${error.message}`); }
       finally {
         memorySaving.delete(name);
@@ -918,22 +988,45 @@ function renderMemories() {
     sync(); ui.contextBody.append(form);
   }
   const search = el("form", { class: "memory-search" });
-  const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search read-only memory history", "aria-label": "Search memory history" });
+  const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search what Horizon remembers", "aria-label": "Search memory history" });
   search.append(searchInput, el("button", { class: "text-action", type: "submit" }, "Search"));
   search.addEventListener("submit", event => { event.preventDefault(); void loadMemories(searchInput.value, { focusSearch: true }); });
-  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SQLITE HISTORY · READ-ONLY"), search);
-  if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, "No matching history.")));
+  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SAVED FROM YOUR CHATS"), search);
+  if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, memoryQuery ? "Nothing matches." : "Nothing saved yet.")));
+  const old = el("details", { class: "memory-old" });
   state.memories.forEach(memory => {
     const card = el("article", { class: "memory-card" });
     const content = el("p", { class: "memory-content" }, memory.content || "");
-    const status = memory.effective_status || memory.status || (memory.superseded_by || memory.superseded ? "replaced" : memory.stale ? "stale" : "current");
+    const status = memory.effective_status || memory.status || (memory.superseded_by === "forgotten" ? "forgotten" : memory.superseded_by || memory.superseded ? "replaced" : memory.stale ? "stale" : "current");
     const repositoryName = memory.repository_id ? memory.repository_name || memoryRepositories?.find(repo => repo.id === memory.repository_id)?.path || "Registered repository" : null;
     const automatic = memory.source === "repository_verification";
-    const source = automatic ? "Automatic verification" : memory.source ? `Source: ${memory.source}` : "";
+    const source = automatic ? "Automatic verification" : "";
     const checked = automatic ? "Check ran" : "User check recorded";
-    const meta = el("div", { class: "memory-meta" }, el("span", {}, memory.kind || "note"), el("span", {}, memory.scope || "project"), repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null, memory.superseded_by ? el("span", {}, `Replaced by ${String(memory.superseded_by).slice(0, 8)}`) : null);
-    card.append(content, meta); ui.contextBody.append(card);
+    const meta = el("div", { class: "memory-meta" }, memory.kind && memory.kind !== "note" ? el("span", {}, memory.kind) : null, repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null);
+    card.append(content, meta);
+    if (memory.source === "auto" && !memory.superseded_by) card.append(el("div", { class: "memory-form-actions" }, forgetButton(memory)));
+    (memory.superseded_by || memory.superseded ? old : ui.contextBody).append(card);
   });
+  if (old.childElementCount) {
+    old.prepend(el("summary", {}, `No longer used (${old.childElementCount})`));
+    old.open = Boolean(memoryQuery);
+    ui.contextBody.append(old);
+  }
+}
+function forgetButton(memory) {
+  const button = el("button", { class: "text-action", type: "button", "aria-label": `Forget: ${memory.content}` }, "Forget");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await api.forgetMemory(memory.id);
+      state.memories = state.memories.map(item => item.id === memory.id ? { ...item, superseded_by: "forgotten", superseded: true } : item);
+      memorySuggestions = memorySuggestions.filter(item => item.memory_id !== memory.id);
+      const kept = memoryDocuments.find(doc => doc.content?.includes(memory.content));
+      showNotice(kept ? `Forgotten here, but ${kept.name} still says it. Remove it there too.` : "Forgotten. New replies won't use it.", "info");
+      if (state.contextTab === "memory") renderContext();
+    } catch (error) { button.disabled = false; showNotice(`Could not forget this: ${error.message}`); }
+  });
+  return button;
 }
 async function submitOutcome(outcome) {
   const run = state.completedRun;
@@ -1140,12 +1233,32 @@ function leaveRun() {
   state.runGeneration += 1;
   state.sharedUpdated = null;
 }
+/** Chosen while a message is on its way: done as soon as that has started, with what was typed meanwhile. */
+function afterSending(action) {
+  state.afterSending = action;
+}
+function runAfterSending() {
+  const action = state.afterSending;
+  state.afterSending = null;
+  if (action) void action();
+}
 async function createConversation() {
+  ui.textarea.focus();  // Typing goes on at once, not into the button.
+  if (window.innerWidth <= 760) setSidebarOpen(false);
+  if (state.sending && state.busy) {
+    afterSending(async () => {
+      const typed = ui.textarea.value;
+      ui.textarea.value = "";
+      await createConversation();
+      if (typed && !ui.textarea.value) { ui.textarea.value = typed; autoSize(); rememberDraft(); }
+    });
+    return;
+  }
   if (state.busy) return;
   const active = state.conversations.find(item => item.id === state.currentId);
   if (state.view === "home" && active && (active.title || active.name) === "New conversation"
       && !isAgentConversation(active) && !state.messages.length && !state.latestRun) {
-    ui.textarea.focus(); return;
+    return;
   }
   const starterDraftKey = state.currentId ? null : draftKey();
   const starterDraft = starterDraftKey ? ui.textarea.value : "";
@@ -1159,6 +1272,7 @@ async function createConversation() {
   const conversationMode = agentNames.length > 1 ? "agent_room" : "chat";
   state.completedRun = null;
   clearNotice(); state.busy = true; renderActivity();
+  if (state.currentId) { ui.textarea.value = ""; autoSize(); }  // What is typed from here on is for the new chat.
   try {
     const conversation = await api.createConversation("New conversation", conversationMode, { agents: agentNames, reuseEmpty: true });
     if (navigationToken !== state.navigationToken) return;
@@ -1169,7 +1283,11 @@ async function createConversation() {
     if (navigationToken !== state.navigationToken) return;
     state.conversations = [conversation, ...state.conversations.filter(item => item.id !== conversation.id)];
     state.currentId = conversation.id; state.currentAgents = conversationAgents(conversation).length ? conversationAgents(conversation) : agentNames; state.currentByView[state.view] = conversation.id; state.sharedUpdated = conversation.updated_at; state.messages = state.optimistic ? [state.optimistic] : []; state.messageNodeCache.clear(); state.messageWindowStart = 0; state.historyHasMore = false; state.historyBefore = null; state.loadedOlderPages = 0; if (!state.sending) state.activity = null; state.activityHistory = []; state.activityRunId = null; state.activityConversationId = conversation.id; state.runEventCursor = 0; state.roomAgents = []; state.mode = normalizeRunMode(conversation.mode ?? conversationMode);
-    if (!starterDraft) restoreDraft();
+    if (!starterDraft) {
+      const typed = ui.textarea.value;
+      restoreDraft();
+      if (typed) { ui.textarea.value = typed; autoSize(); rememberDraft(); }
+    }
     else { state.drafts.set(draftKey(), starterDraft); ui.textarea.value = starterDraft; autoSize(); }
     if (starterDraftKey) tasks.moveMemoryOverrides(starterDraftKey, draftKey());
     state.drafts.delete(`view:${state.view}`);
@@ -1178,12 +1296,15 @@ async function createConversation() {
     ui.currentTitle.textContent = conversation.title || "New conversation"; renderConversations(); renderMessages({ scrollToBottom: true }); renderActivity();
     void writeSelection(conversation.id, navigationToken).catch(error => { if (navigationToken === state.navigationToken) showNotice(`Could not select conversation: ${error.message}`); });
     if (window.innerWidth <= 760) setSidebarOpen(false);
-  } catch (error) { showNotice(`Could not start a conversation: ${error.message}`); }
+  } catch (error) {
+    if (!ui.textarea.value) restoreDraft();
+    showNotice(`Could not start a conversation: ${error.message}`);
+  }
   finally { if (navigationToken === state.navigationToken) { state.busy = false; renderActivity(); } }
 }
 async function openConversation(id, publishSelection = false, preloadedData = null) {
+  if (state.sending) { afterSending(() => openConversation(id, publishSelection)); return; }
   if (state.busy) return;
-  if (state.sending) { showNotice("Wait for the current message to start before switching conversations."); return; }
   leaveRun();
   rememberDraft();
   const navigationToken = ++state.navigationToken;
@@ -1376,7 +1497,6 @@ function handleRunEvent(event) {
       const tool = d.tool ?? d.name;
       const result = d.result ?? d.output ?? d.content ?? d;
       const cleanResult = sanitizedToolResult(result);
-      const output = typeof cleanResult === "string" ? cleanResult : JSON.stringify(cleanResult, null, 2);
       const legacyFailure = cleanResult && typeof cleanResult === "object" && (
         cleanResult.error || cleanResult.timed_out || Object.hasOwn(cleanResult, "returncode") && cleanResult.returncode !== 0
       );
@@ -1387,8 +1507,8 @@ function handleRunEvent(event) {
       const title = status === "skipped" ? `${tool || "Tool"} skipped` : status === "failed" ? `${tool || "Tool"} failed` :
         status === "unknown" ? `${tool || "Tool"} outcome unknown` : `${tool || "Tool"} complete`;
       const detail = status === "skipped" ? "Tool was not started" : status === "failed" ? "Tool finished with an error" :
-        status === "unknown" ? "The saved output does not show whether the command succeeded" : "Tool output";
-      upsertActivityStep(activityId, { title, detail, output, status });
+        status === "unknown" ? "The saved output does not show whether the command succeeded" : "";
+      upsertActivityStep(activityId, { title, detail, status });
       const stepId = d.step_id ?? cleanResult?.step_id;
       if (commandTool && status === "unknown") void recoverToolOutcome(state.runId, state.currentId, stepId, activityId, tool);
       setRunActivity(null); break;
@@ -1401,10 +1521,11 @@ function handleRunEvent(event) {
       upsertActivityStep(`agent:${name}`, { title: `${name || "Agent"} finished`, detail: "Perspective added to the discussion", status: "done" });
       setRunActivity(null); break;
     }
-    case "run_completed": finishActiveActivitySteps("failed", "Final activity event was not received"); finishRoomAgents("Stopped · Agent completion event was not received"); setRunActivity(null); state.completedRun = { id: state.runId }; finishRun(true); return;
+    case "run_completed": state.activityHistory = [];  // The conversation has the steps and the answer.
+      finishRoomAgents("Stopped · Agent completion event was not received"); setRunActivity(null); state.completedRun = { id: state.runId }; finishRun(true); return;
     case "run_failed": state.completedRun = null; finishActiveActivitySteps("failed", "Run failed before this step finished"); finishRoomAgents("Stopped · Run failed"); setRunActivity({ title: "Run failed", detail: d.error ?? d.message ?? "The run could not be completed.", status: "failed" }); showNotice(`Run failed: ${d.error ?? d.message ?? "The server could not complete the request."}`); finishRun(false); return;
     case "run_incomplete": state.completedRun = null; finishActiveActivitySteps("failed", "Run ended before this step finished"); finishRoomAgents("Stopped · Run incomplete"); setRunActivity({ title: "Run incomplete", detail: d.error ?? "Review the acceptance criteria.", status: "failed" }); finishRun(false); return;
-    case "run_cancelled": state.completedRun = null; finishActiveActivitySteps("failed", "Run cancelled before this step finished"); finishRoomAgents("Stopped · Run cancelled"); setRunActivity({ title: "Run stopped", detail: "The run was cancelled.", status: "done" }); finishRun(false); return;
+    case "run_cancelled": state.completedRun = null; state.activityHistory = []; finishRoomAgents("Stopped · Run cancelled"); setRunActivity({ title: "You stopped this", detail: "Write again to go on.", status: "skipped" }); finishRun(false); return;
     case "run_interrupted": {
       state.completedRun = null;
       const reason = d.error ?? d.message ?? "The run ended before it completed.";
@@ -1530,7 +1651,7 @@ async function submitMessage(event) {
   if (!conversationId) {
     await createConversation(); conversationId = state.currentId;
     if (!conversationId) {
-      state.sending = false; state.activity = null; restoreComposer(); renderActivity();
+      state.sending = false; state.afterSending = null; state.activity = null; restoreComposer(); renderActivity();
       return;
     }
     if (!state.messages.some(item => item.id === optimisticId)) state.messages.push(optimistic);
@@ -1567,6 +1688,7 @@ async function submitMessage(event) {
   } finally {
     state.busy = false; state.sending = false; renderActivity();
     if (state.contextTab === "tasks") renderContext();
+    runAfterSending();
   }
 }
 async function stopRun() {
@@ -1586,7 +1708,7 @@ async function stopRun() {
 function autoSize() { ui.textarea.style.height = "auto"; ui.textarea.style.height = `${Math.min(ui.textarea.scrollHeight, 180)}px`; }
 function updateSlashMenu() {
   const value = ui.textarea.value.trimStart();
-  const show = /^\/[a-z-]*$/i.test(value) && !state.running && !state.busy;
+  const show = value.length > 0 && "/goal".startsWith(value.toLowerCase()) && !state.running && !state.busy;
   state.slashOpen = show;
   ui.slashMenu.hidden = !show;
   if (!show) return;
@@ -1721,8 +1843,8 @@ const RUN_STATUS_KINDS = {
 function runStatusKind(status) { return RUN_STATUS_KINDS[String(status ?? "").toLowerCase()] ?? "unknown"; }
 function terminalActivity(run, kind) {
   if (kind === "failed") return { title: "Run did not complete", detail: run.error || "The previous run ended before it completed.", status: "failed" };
-  if (kind === "stopped") return { title: "Run stopped", detail: "The previous run was cancelled.", status: "done" };
-  return { title: "Last run completed", detail: "The previous run completed.", status: "done" };
+  if (kind === "stopped") return { title: "You stopped this", detail: "Write again to go on.", status: "skipped" };
+  return null;  // The answer says it.
 }
 function loadRunFeedback(runId, stillCurrent) {
   api.runEpisode(runId).then(episode => {

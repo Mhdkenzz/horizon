@@ -35,6 +35,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
   let history = [], historyTotal = 0, historyConversationId = null, historyRequest = 0;
   let uncertain = [], uncertainRun = null, uncertainKnown = false;
   const draft = { agent: "" };
+  let toolsOpen = { run: null, steps: new Set() }, advancedOpen = false;
   const commitmentDrafts = new Map();
   const overrideDrafts = new Map();
 
@@ -150,6 +151,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       const label = `${run.provider ? `${run.provider}:` : ""}${run.model}`;
       const open = el("button", { class: `run-history-item${run.id === id ? " is-current" : ""}`, type: "button",
         "aria-current": run.id === id ? "true" : "false" },
+        run.goal ? el("span", { class: "run-history-goal", title: run.goal }, run.goal) : null,
         el("span", { class: "run-history-top" }, pill(run.status), el("span", { class: "run-history-model" }, label)),
         el("small", {}, `${Number.isNaN(when.valueOf()) ? "" : when.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`
           + (run.criteria ? ` · ${run.criteria_verified}/${run.criteria} verified` : "")
@@ -278,7 +280,8 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     const conversationId = getConversationId();
     renderHistory(container);
     const criteria = checklist ?? detail?.criteria ?? [];
-    if (id || criteria.length) {
+    // An ordinary chat has no criteria, so there is nothing to say about them.
+    if (id && (criteria.length || detail?.run?.mode === "coding")) {
       const heading = el("div", { class: "task-heading" },
         el("h3", {}, "Acceptance criteria"),
         detail?.run ? el("span", {}, detail.run.status) : null);
@@ -291,9 +294,12 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
             el("span", {}, item.description),
             item.note ? el("small", {}, item.note) : null,
             item.evidence ? el("a", { href: `#step-${item.evidence}` }, "View evidence") : null));
+          list.lastChild.querySelector("a")?.addEventListener("click", () => document.getElementById(`step-${item.evidence}`)?.setAttribute("open", ""));
         }
         container.append(list);
       } else container.append(el("p", { class: "context-intro" }, busy ? "Identifying acceptance criteria…" : "No acceptance criteria were saved."));
+    }
+    if (id || criteria.length) {
       for (const warning of detail?.coverage?.warnings ?? []) {
         container.append(el("p", { class: "coverage-warning" }, warning.message));
       }
@@ -301,9 +307,11 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
       const steps = (detail?.steps ?? []).filter(item => item.kind === "tool");
       if (steps.length) {
         const results = card("Tool results", { count: steps.length });
+        const kept = toolsOpen.run === id ? toolsOpen.steps : new Set();
+        toolsOpen = { run: id, steps: kept };
         for (const step of steps) {
-          const result = el("article", { class: "ws-tool", id: `step-${step.id}` },
-            el("header", {}, el("strong", {}, step.name), pill(step.status)),
+          const result = el("details", { class: "ws-tool", id: `step-${step.id}`, open: kept.has(step.id) },
+            el("summary", {}, el("strong", {}, step.name), pill(step.status)),
             el("pre", { class: "tool-output" }, pretty(step.result ?? step.input)));
           if (step.result?.artifact) {
             result.append(button("Load full output", async event => {
@@ -314,6 +322,7 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
               finally { control.disabled = false; }
             }));
           }
+          result.addEventListener("toggle", () => { if (result.open) kept.add(step.id); else kept.delete(step.id); });
           results.append(result);
         }
         container.append(results);
@@ -363,8 +372,11 @@ export function createTaskPanel({ changed, notice, resume, getConversationId = (
     const key = getDraftKey();
     const overrides = el("input", { type: "text", value: overrideDrafts.get(key) ?? "", placeholder: "e.g. preferred_editor, deploy_target", "aria-label": "Memory keys to override for the next run", disabled: busy });
     overrides.addEventListener("input", () => overrideDrafts.set(key, overrides.value));
-    setup.append(el("label", { class: "ws-field" }, el("span", { class: "ws-label" }, "Ignore memory keys (comma separated)"), overrides),
-      el("p", { class: "task-memory-override-help" }, "Use canonical memory keys. To resolve a conflict, replace the entry in Memory or list its key here and state the intended value in your message."));
+    const advanced = el("details", { class: "task-advanced", open: advancedOpen || Boolean(overrides.value) }, el("summary", {}, "Leave out some memories"),
+      el("label", { class: "ws-field" }, el("span", { class: "ws-label" }, "Memory keys, separated by commas"), overrides),
+      el("p", { class: "task-memory-override-help" }, "Your next message is answered without these memories. The Memory tab shows each memory's key."));
+    advanced.addEventListener("toggle", () => { advancedOpen = advanced.open; });
+    setup.append(advanced);
     container.append(setup);
   }
 

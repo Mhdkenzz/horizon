@@ -30,7 +30,9 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
     }
   }
 
-  async function act(goal, action, payload) {
+  async function act(goal, action, payload = {}) {
+    // The answer is for the question on the screen, so the server can refuse it when another one came meanwhile.
+    if (["answer", "resume"].includes(action) && goal.revision !== undefined) payload = { ...payload, revision: goal.revision };
     if (pending) return;
     pending = true; changed();
     try {
@@ -51,7 +53,7 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
       for (const step of goal.steps) {
         list.append(el("li", { class: `goal-step is-${step.status}`, title: step.learned || step.status },
           el("span", { "aria-hidden": "true" }, MARKS[step.status] ?? "✕"),
-          el("span", {}, step.kind === "check" ? "Check that the goal is met" : step.text)));
+          el("span", {}, step.kind === "check" ? "Check that the goal is met" : step.text === goal.text ? "Do all of it in one go" : step.text)));
       }
       section.append(list);
     }
@@ -92,5 +94,6 @@ export function createGoalPanel({ changed, notice, getConversationId, openConver
     for (const goal of here.length && ENDED.includes(here[0].status) ? [here[0], ...open] : open) container.append(renderGoal(goal));
   }
 
-  return { sync, render };
+  const open = id => goals.some(goal => goal.conversation_id === id && !ENDED.includes(goal.status));
+  return { sync, render, open };
 }

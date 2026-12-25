@@ -21,7 +21,15 @@ public final class ArcAppControlTest {
         aLookupCantRunTheApp();
         keysHaveNoCommand();
         answersToAQuestion();
+        noticesClaimedActions();
         System.out.println("Arc app control tests passed");
+    }
+
+    private static void noticesClaimedActions() {
+        for (String text : List.of("I’ve ended the call.", "Okay, I started a call.", "Okay, I stopped.", "I've now switched to the Gym channel.",
+                "Got it. I'll create the channel \"test\" and then open it.")) check(ArcAppControl.claimsAction(text), "claims: " + text);
+        for (String text : List.of("I can create a channel for you.", "Say hang up to end the call.", "I think the call went well.",
+                "You could rename the channel.", "I started with the easy part.")) check(!ArcAppControl.claimsAction(text), "no claim: " + text);
     }
 
     private static void plainRequestsNeedNoModel() {

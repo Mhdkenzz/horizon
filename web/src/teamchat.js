@@ -56,7 +56,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     const mine = !item.sender && item.sender_name === "You";
     const head = el("header", {}, name(item.sender_name, item.sender, "Open this agent's chat"));
     if (item.status) head.append(pill(WORDS[item.status] ?? item.status, item.status === "refused" ? "failed" : item.status));
-    if (item.kind === "message") head.append(el("span", { class: "team-to" }, "to"), item.target_name ? name(item.target_name, item.target, "Open this agent's chat") : el("strong", {}, "everyone"));
+    if (item.kind === "message") head.append(el("span", { class: "team-to" }, "to"), item.target_name ? name(item.target_name === "You" ? "you" : item.target_name, item.target, "Open this agent's chat") : el("strong", {}, "everyone"));
     if (item.waiting) head.append(el("span", { class: "team-to" }, "· not read yet"));
     head.append(el("time", { datetime: item.created_at }, time(item.created_at)));
     const node = el("article", { class: `team-message is-${item.kind}${mine ? " is-mine" : ""}` }, head, el("p", {}, item.text));
@@ -140,7 +140,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     sending = true; send.disabled = true;
     try {
       await api.writeToTeam(text.trim(), agent?.conversation_id ?? null);
-      input.value = ""; menu.hidden = true; size();
+      input.value = ""; menu.hidden = true; size(); notice("");
       await sync(); list.scrollTop = list.scrollHeight;
     } catch (error) { notice(`Could not send: ${error.message}`); }
     finally { sending = false; send.disabled = false; }

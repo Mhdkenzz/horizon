@@ -44,12 +44,16 @@ DECIDE_NUDGE = (
 
 def asking(reply: str) -> str | None:
     """The part of a reply that asks the owner for a go-ahead or a detail, or None when it asks nothing."""
-    closing = _CODE.sub(" ", reply.replace("\u2019", "'")).strip()[-ASK_CHARS:]
+    # Code blocks go. Inline names stay in the question, but nothing in them may count as asking, so the search
+    # uses a copy with those blanked out at the same length.
+    reply = _CODE.sub(lambda code: " " if code[0].startswith("```") else code[0], reply).strip()
+    masked = _CODE.sub(lambda code: " " * len(code[0]), reply.replace("\u2019", "'"))
+    closing = masked[-ASK_CHARS:]
     match = _ASKS.search(closing)
     if not match:
         return None
     start = max(closing.rfind(mark, 0, match.start()) for mark in ("\n", ". ", "! ", "? ")) + 1
-    return closing[start:].strip()[:QUESTION_CHARS]
+    return reply[-ASK_CHARS:][start:].strip()[:QUESTION_CHARS]
 
 
 def _has_python_tests(root: Path) -> bool:

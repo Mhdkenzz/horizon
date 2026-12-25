@@ -186,8 +186,10 @@ def parser():
     actions["start"].add_argument("--thread", help="Work in this thread (default: a new one)")
     actions["start"].add_argument("--repo", dest="repository_id", help="Work in this registered repository; needs --verify")
     actions["start"].add_argument("--verify", dest="verification", type=json.loads,
-                                  help='Approved check, e.g. \'["python3","-m","unittest"]\'')
-    actions["start"].add_argument("--criteria", action="append", help="One acceptance criterion. Repeat as needed.")
+                                  help='Approved check, e.g. \'["python3","-m","unittest"]\'. '
+                                       'Needs --repo (or an existing coding --thread).')
+    actions["start"].add_argument("--criteria", action="append",
+                                  help="One acceptance criterion. Repeat as needed. Needs --repo (or an existing coding --thread).")
     actions["start"].add_argument("--max-steps", type=int, help="Steps before Horizon asks to go on (default 12)")
     options(actions["start"], "--provider --model")
     for action in ("start", "answer"):

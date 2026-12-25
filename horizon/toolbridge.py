@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 import threading
+from contextlib import suppress
 
 
 def main(path: str) -> None:
@@ -17,9 +18,11 @@ def main(path: str) -> None:
         try:
             while data := os.read(0, 65_536):  # Not sys.stdin, whose lock would crash the exit below.
                 link.sendall(data)
-            link.shutdown(socket.SHUT_WR)
         except OSError:
             pass
+        finally:
+            with suppress(OSError):
+                link.shutdown(socket.SHUT_WR)
 
     threading.Thread(target=send, daemon=True).start()
     while data := link.recv(65_536):

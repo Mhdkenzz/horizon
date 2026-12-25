@@ -343,7 +343,8 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
     async def artifact(run_id: str, step_id: str):
         result = ledger.artifact(valid_id(run_id), valid_id(step_id))
         if result is None:
-            raise HTTPException(404, "Artifact not found")
+            raise HTTPException(404, "No separate output is stored for this step. A short result is in the "
+                                     "run's own details: horizon run show RUN")
         return {"artifact": result}
 
     @app.post("/api/runs/{run_id}/resume")
@@ -364,6 +365,10 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             run_id = valid_id(run_id)
             if store.get_run(run_id) is None:
                 raise HTTPException(404, "Run not found")
+            goal_id = ((ledger.inputs(run_id) or {}).get("config") or {}).get("goal_id")
+            goals = getattr(runtime, "goals", None)
+            if goal_id and goals is not None and (goal := goals.get(goal_id)) and goal["status"] in ("active", "waiting", "paused"):
+                raise ValueError("This run is a step of a goal, which does it again by itself. Go on with the goal instead")
             return {"run": resume_run(store, ledger, runtime, run_id, **search_options)}
         except HTTPException:
             raise
@@ -382,6 +387,7 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             inputs = ledger.inputs(run["id"]) or {}
             criteria = ledger.criteria(run["id"], digests)
             history.append({**run, "provider": inputs.get("provider"), "parent_id": inputs.get("parent_id"),
+                            "goal": next((line.strip()[:120] for line in (inputs.get("goal") or "").splitlines() if line.strip()), None),
                             "task_id": inputs.get("task_id"), "criteria": len(criteria),
                             "criteria_verified": sum(item["status"] == "verified" for item in criteria)})
         return {"runs": history, "total": len(everything)}

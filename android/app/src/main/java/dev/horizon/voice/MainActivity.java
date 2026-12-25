@@ -1671,7 +1671,7 @@ public final class MainActivity extends Activity {
                     releaseSpeechAudioRoute();
                     List<String> values = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (voiceChat) {
-                        heard(values == null || values.isEmpty() ? "" : values.get(0).trim());
+                        heard(ArcVoiceChat.pick(values, ArcAppActions.channelNames(MainActivity.this)));
                     } else if (values != null && !values.isEmpty()) {
                         questionField.setText(values.get(0));
                         submitQuestion();
@@ -1688,7 +1688,12 @@ public final class MainActivity extends Activity {
             });
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault());
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+            if (Build.VERSION.SDK_INT >= 33) {
+                intent.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS,
+                        ArcVoiceChat.vocabulary(ArcAppActions.channelNames(this)));
+            }
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, voiceChat);
             speech.startListening(intent);
         } catch (Exception error) {

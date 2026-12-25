@@ -88,7 +88,7 @@ class _Player:
                 raise
             self.tokens += int((reply.get("usage") or {}).get("total_tokens") or 0)
         if extracting:
-            self.proposed += parse_memory_items(reply.get("content"))
+            self.proposed += [item for item in parse_memory_items(reply.get("content")) if "text" in item]
         return reply
 
 

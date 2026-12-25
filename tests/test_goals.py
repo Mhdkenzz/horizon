@@ -63,7 +63,7 @@ class Worker(ScriptedProvider):
         turn = sum(item["role"] == "tool" for item in messages[start:])
         self.runs.append(message)
         if message.startswith(goal_work.CHECK_PREFIX) and self.check is not None:
-            return use("list_files") if turn == 0 else text(self.check() if callable(self.check) else self.check)
+            return use("search_code", query="x") if turn == 0 else text(self.check() if callable(self.check) else self.check)
         return self.act(message, turn, messages)
 
     @staticmethod
@@ -111,7 +111,7 @@ def test_goal_is_planned_done_and_checked_without_prompting(tmp_path):
         assert {path.name for path in (tmp_path / "chat").iterdir()} >= {"a.txt", "b.txt"}
         thread = client.get(f"/api/conversations/{goal['conversation_id']}").json()
         assert [m["content"] for m in thread["messages"] if m["role"] == "user"] == [
-            "[Goal step] Write a.txt", "[Goal step] Write b.txt", "[Goal check] Make a.txt and b.txt"]
+            "Make a.txt and b.txt", "[Goal step] Write a.txt", "[Goal step] Write b.txt", "[Goal check] Make a.txt and b.txt"]
         assert thread["conversation"]["title"] == "Make a.txt and b.txt"
 
 

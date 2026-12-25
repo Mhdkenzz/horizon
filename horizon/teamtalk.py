@@ -77,9 +77,14 @@ def schemas() -> list[dict[str, Any]]:
                 "before": {"type": "integer", "minimum": 1, "description": "Messages older than this id"}}, [])]
 
 
+def _to(item: dict[str, Any]) -> str:
+    """Whom a message is for, as agents read it. "You" would mean the agent that reads."""
+    return THE_USER if item["target_name"] == OWNER else item["target_name"] or EVERYONE
+
+
 def _line(item: dict[str, Any], limit: int = MAX_MESSAGE_CHARS) -> str:
     """One message as data. JSON keeps a text from posing as another message or as Horizon."""
-    return encode({"from": item["sender_name"], "to": item["target_name"] or EVERYONE, "text": _brief(item["text"], limit)
+    return encode({"from": item["sender_name"], "to": _to(item), "text": _brief(item["text"], limit)
                    if limit < MAX_MESSAGE_CHARS else item["text"]})
 
 
@@ -230,7 +235,7 @@ class TeamTalk(TeamChat):
         taken: list[dict[str, Any]] = []
         for item in rows[:READ_MESSAGES]:
             entry = {"id": item["id"], "time": item["created_at"][:16], "from": item["sender_name"],
-                     **({"status": item["status"].replace("_", " ")} if item["kind"] == "status" else {"to": item["target_name"] or EVERYONE}),
+                     **({"status": item["status"].replace("_", " ")} if item["kind"] == "status" else {"to": _to(item)}),
                      "text": item["text"]}
             if shown and len(encode([*shown, entry])) > READ_CHARS:
                 break

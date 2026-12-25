@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -238,6 +239,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         leads = lead_work.Leads(store, runtime)
         supervisor = lead_work.Supervisor(leads, read_usage=getattr(codex, "usage", None))
         runtime.leads = leads
+        if goal_driver:
+            leads.goal_answered = goal_driver.wake
     room = keeper = None
     if getattr(runtime, "ledger", None) and teamchat.enabled():
         room = teamtalk.TeamTalk(store, runtime)
@@ -307,8 +310,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 if hasattr(runtime, "close"):
                     await runtime.close()
         finally:
-            if codex:
-                await codex.close()
+            try:
+                if codex:
+                    await codex.close()
+            finally:
+                store.close()
 
     app = FastAPI(title="Horizon", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.toolbox = store, toolbox
@@ -328,6 +334,13 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             return _security_headers(JSONResponse({"detail": "Host must be loopback"}, status_code=400))
         response = await call_next(request)
         return _security_headers(response)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def database_busy(request: Request, exc: sqlite3.OperationalError):
+        if "locked" not in str(exc) and "busy" not in str(exc):
+            raise exc
+        return JSONResponse({"detail": "Horizon's database is busy. Try again in a moment"}, status_code=503,
+                            headers={"Retry-After": "1"})
 
     def _security_headers(response):
         response.headers["X-Frame-Options"] = "DENY"
@@ -503,7 +516,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             item = store.get_conversation(conversation_id)
             if item is None:
                 raise HTTPException(404, "Conversation not found")
-            return {"conversation": item, "model_selection": ledger.conversation_model(conversation_id),
+            with store._connection() as conn:
+                archived = is_archived(conn, conversation_id)
+            return {"conversation": item, "archived": archived, "model_selection": ledger.conversation_model(conversation_id),
                     "messages": store.messages(conversation_id), "runs": store.runs(conversation_id)}
         before_message = _valid_id(before_message) if before_message is not None else None
         with store._connection() as conn:
@@ -513,6 +528,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             if item is None:
                 raise HTTPException(404, "Conversation not found")
             return paged_conversation(conn, item, message_limit, before_message)
+
+    def is_archived(conn, conversation_id):
+        return conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
+                            (conversation_id,)).fetchone() is not None
 
     def paged_conversation(conn, item, message_limit, before_message=None):
         conversation_id = item["id"]
@@ -528,8 +547,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                                (latest["id"],)).fetchone()
             if row:
                 event_cursor = row["id"]
-        return {"conversation": item, "model_selection": model_selection, "messages": messages,
-                "runs": [latest] if latest else [], "history": {"has_more": has_more,
+        return {"conversation": item, "archived": is_archived(conn, conversation_id), "model_selection": model_selection,
+                "messages": messages, "runs": [latest] if latest else [], "history": {"has_more": has_more,
                 "before": messages[0]["id"] if has_more else None, "event_cursor": event_cursor}}
 
     @app.put("/api/conversations/{conversation_id}/model")
@@ -636,9 +655,11 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             _refuse_limits(body, "A thread", "agent")
             try:
                 return {"run": leads.launch(thread, content, request_id=request_id, fingerprint=request_fingerprint, owner=True,
-                                            without=_turned_off(body))}
+                                            without=_turned_off(body), expected_run_id=expected_run_id)}
             except RunBusyError:
                 raise HTTPException(409, "A run is already active for this conversation") from None
+            except ProviderError as exc:
+                raise HTTPException(503, str(exc)) from None
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from None
         lead = leads.lead(conversation_id) if leads else None
@@ -661,6 +682,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     if request_id else {}))
             except RunBusyError:
                 raise HTTPException(409, "A run is already active for this conversation") from None
+            except ProviderError as exc:
+                raise HTTPException(503, str(exc)) from None
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from None
             store.set_conversation_title_if_default(conversation_id, content.strip().splitlines()[0][:80])
@@ -1058,10 +1081,18 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
 
     @app.post("/api/memories")
     @app.patch("/api/memories/{memory_id}")
-    @app.delete("/api/memories/{memory_id}")
     async def historical_memory_is_read_only(request: Request):
         _write_guard(request)
         raise HTTPException(410, "SQLite memory is read-only; edit MEMORY.md or USER.md instead")
+
+    @app.delete("/api/memories/{memory_id}")
+    def forget_memory(memory_id: str, request: Request):
+        """Stop using a memory Horizon saved by itself. It stays in the history as forgotten."""
+        _write_guard(request)
+        if not store.forget_memory(_valid_id(memory_id)):
+            raise HTTPException(410, "Only a memory that Horizon saved by itself, and still uses, can be forgotten. "
+                                     "Edit MEMORY.md or USER.md instead.")
+        return {"forgotten": memory_id}
 
     @app.get("/api/memory/documents/{name}")
     def get_memory_document(name: str):

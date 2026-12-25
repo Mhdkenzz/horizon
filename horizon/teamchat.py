@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS team_pause (id INTEGER PRIMARY KEY CHECK(id=1), since
 CREATE TABLE IF NOT EXISTS team_web (  -- Conversations that read a message a web page may have shaped.
     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS team_asked (  -- Runs that answer the owner's message here. Their reply goes to the room as well.
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, posted INTEGER NOT NULL DEFAULT 0
+);
 CREATE INDEX IF NOT EXISTS team_messages_waiting ON team_messages(target) WHERE waiting=1;
 """
 
@@ -237,7 +240,10 @@ class TeamChat:
             conn.execute("UPDATE team_agents SET worker=?,kind=?,status=?,detail=?,mark=?,updated_at=? WHERE conversation_id=?",
                          (state["worker"], state["kind"], state["status"], state["detail"], state["mark"],
                           _now() if news else agent["updated_at"], conversation_id))
-            if news and state["status"] != "queued":  # Waiting for a place shows on the agent and is no news.
+            # What a chat replies to the owner's message here is posted as a message, so its end is not posted again.
+            replied = state["kind"] == "chat" and state["status"] in ("done", "failed") and conn.execute(
+                "SELECT 1 FROM team_asked WHERE run_id=?", (state["mark"],)).fetchone()
+            if news and state["status"] != "queued" and not replied:  # Waiting for a place shows on the agent and is no news.
                 self._insert(conn, "status", conversation_id, agent["name"], state["detail"], status=state["status"], web=web)
         self.store._transaction(write)
 
@@ -288,6 +294,9 @@ class TeamChat:
         target = self.agent(to) if to else None
         if to and target is None:
             raise ValueError("This agent is not in the team chat")
+        # A lead does not read along, so it does not count.
+        if target is None and not self._rows("SELECT 1 FROM team_agents WHERE status IN ('working','queued') AND kind!='lead' LIMIT 1"):
+            raise ValueError("Nobody is working right now, so nobody would read this. Pick an agent with @")
         ident = self.store._transaction(lambda conn: self._insert(conn, "message", None, OWNER, text, target=target))
         self.wake()
         return self._rows("SELECT * FROM team_messages WHERE id=?", (ident,))[0]
@@ -373,6 +382,7 @@ class TeamChat:
             def write(conn, run_id):
                 for other in others:
                     other(conn, run_id)
+                conn.execute("INSERT INTO team_asked(run_id) VALUES (?)", (run_id,))
                 self._delivered(conn, items)
             return write
         conversation = self.store.get_conversation(conversation_id) or {}
@@ -404,6 +414,35 @@ class TeamChat:
                           parent_id=runtime.ledger.latest_task_run(task_id) if task_id else None, within=within())
             return
         self.store._transaction(lambda conn: self._delivered(conn, items))
+
+    def reply(self) -> None:
+        """Post what agents answered to the owner's messages. The rest of their work shows as their status."""
+        for row in self._rows("SELECT a.run_id,r.conversation_id FROM team_asked a JOIN runs r ON r.id=a.run_id "
+                              "WHERE a.posted=0 AND r.status!='running'"):
+            asked, conversation_id = row["run_id"], row["conversation_id"]
+            if self.runtime.auto_resume is not None and self.runtime.ledger.resume_planned(asked):
+                continue
+            agent, run = self.agent(conversation_id), self.store.get_run(asked)
+            if run["status"] != "completed":  # It may have been continued in another run.
+                run = self.store.latest_run(conversation_id)
+                if run["status"] == "running":
+                    continue
+            text = _sanitize_text(self._report(run["id"])).strip() if run["status"] == "completed" else ""
+            question = bool(self.store.events(run["id"], kind="owner_question"))  # Its status shows the question already.
+            web = int(self.from_web(conversation_id))
+
+            def write(conn):
+                # Several servers can come here; one of them posts.
+                if not conn.execute("UPDATE team_asked SET posted=1 WHERE run_id=? AND posted=0", (asked,)).rowcount or agent is None or question:
+                    return
+                if text:
+                    short = text if len(text) <= MAX_MESSAGE_CHARS else text[:MAX_MESSAGE_CHARS - 1] + "…"
+                    conn.execute("INSERT INTO team_messages(kind,sender,sender_name,target_name,text,web,created_at) VALUES ('message',?,?,?,?,?,?)",
+                                 (conversation_id, agent["name"], OWNER, short, web, _now()))
+                else:
+                    self._insert(conn, "status", conversation_id, agent["name"], _brief(
+                        f"Did not answer your message: {run['error'] or 'open its chat to see why'}"), status="failed", web=web)
+            self.store._transaction(write)
 
     def describe(self) -> dict[str, Any]:
         agents = self.agents()
@@ -453,6 +492,7 @@ class Keeper:
             except Exception as exc:  # One agent that cannot be read must not hide the others.
                 log.warning("Could not read how an agent stands (%s)", type(exc).__name__)
         self._stamp = stamp
+        self.room.reply()
 
     async def advance(self) -> None:
         await asyncio.to_thread(self._look)
