@@ -192,6 +192,42 @@ def memory(u):
     u.tab("memory", "memory-tab")
 
 
+def memory2(u):
+    """The four memory faults of the first trial, in other words too."""
+    def live(label):
+        u.note(label, [m["content"] for m in get("/memories")["memories"] if not m["superseded_by"]])
+    u.new(); u.say("By the way I'm allergic to peanuts, my daughter Mia turns 6 on March 14, and I prefer short answers."); u.p.wait_for_timeout(25000); live("saved")
+    u.new(); u.say("How old will Mia be on her next birthday and when is it?")
+    u.new(); u.say("Small update: Mia's birthday is actually March 15, I mixed it up."); u.p.wait_for_timeout(25000); live("after correction")
+    u.new(); u.say("When is Mia's birthday, and how old will she be then?", shot="corrected")
+    u.new(); u.say("When is Mia's birthday?"); u.say("No, it's March 16."); u.p.wait_for_timeout(25000); live("after short correction")
+    u.new(); u.say("What do you know about me?", shot="about-me")
+    u.say("Forget that I'm allergic to peanuts, it was a wrong diagnosis."); u.p.wait_for_timeout(25000); live("after forget")
+    u.say("thanks"); u.p.wait_for_timeout(20000); live("after thanks")
+    u.new(); u.say("Do I have any food allergies?", shot="forgotten")
+    u.new(); u.say("I live in Porto and I drive a red Fiat."); u.p.wait_for_timeout(25000); live("two more")
+    u.new(); u.say("Don't forget that I live in Porto!"); u.p.wait_for_timeout(25000); live("after don't forget")
+    u.tab("memory", "memory-tab")
+    button = u.p.locator('button[aria-label^="Forget:"]').first; u.note("forgetting", button.get_attribute("aria-label")); button.click()
+    u.p.wait_for_timeout(1500); u.note("notice", u.notice()); u.shot("forget-button"); live("after button")
+    u.new(); u.say("What do you remember about me?", shot="about-me-again")
+
+
+def tidy(u):
+    """Files by chat, then renaming and archiving chats."""
+    u.new()
+    u.say("Rename trip.txt to japan-trip.txt and delete old-notes.txt", shot="renamed"); u.note("files", list(u.files()))
+    u.say("Put shopping.txt in a folder called lists"); u.note("files", list(u.files()))
+    u.say("Rename menu.txt to expenses.csv", shot="taken"); u.note("files", {k: v[:60] for k, v in u.files().items()})
+    u.say("I need old-notes.txt after all, can you get it back?", shot="undelete"); u.note("files", list(u.files()))
+    u.say("Compare tea and coffee in a small table, then 3 bullets with one bold word each", shot="table")
+    row = u.p.locator(".conversation-row").first
+    row.hover(); u.shot("row"); row.locator('.conversation-action[title="Rename"]').click(); u.p.wait_for_timeout(500)
+    u.p.keyboard.press("Control+A"); u.p.keyboard.type("My files"); u.p.keyboard.press("Enter"); u.p.wait_for_timeout(1500); u.shot("chat-renamed")
+    row = u.p.locator(".conversation-row").first; row.hover(); row.locator('.conversation-action[title="Archive"]').click(); u.p.wait_for_timeout(1500)
+    u.shot("archived"); u.note("notice", u.notice()); u.note("chats", u.p.locator(".conversation-row").all_inner_texts()[:4])
+
+
 def agents(u):
     u.p.click('[data-view="agents"]'); u.p.wait_for_timeout(1200); u.shot("empty")
     u.p.click(".agent-create summary"); u.p.fill('[name="name"]', "My Editor"); u.p.fill('.agent-form [name="instructions"]', "You are a strict editor. You shorten text.")
@@ -222,7 +258,7 @@ def wrong(u):
     u.say("x " * 30000 + "\nHow many x are above, roughly?", shot="long")
 
 
-SCENARIOS = {f.__name__: f for f in (basics, interrupt, files, goal, lead, team, memory, agents, phone, wrong)}
+SCENARIOS = {f.__name__: f for f in (basics, interrupt, files, goal, lead, team, memory, memory2, tidy, agents, phone, wrong)}
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get("CHROME") or None)
     for name in sys.argv[2:]:
