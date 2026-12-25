@@ -349,10 +349,12 @@ class Leads:
     def stop(self, thread: dict[str, Any]) -> dict[str, Any]:
         changes = {"status": "stopped", "message": None, "note": None, "question": None}
         # By the status it has now: a report that has just come in stays.
+        before = self.store.latest_run(thread["conversation_id"])
         stopped = (self._update(thread["id"], only=OPEN, report=STOPPED, **changes)
                    or self._update(thread["id"], only=("needs_you",), **changes))
         now, latest = self.thread(thread["id"]), self.store.latest_run(thread["conversation_id"])
-        if latest and latest["created_at"] > now["updated_at"]:
+        if latest and (latest["created_at"] > now["updated_at"] or  # Both times can fall in the same millisecond.
+                       latest["created_at"] == now["updated_at"] and latest["id"] != (before or {}).get("id")):
             latest = None  # The owner has already started something new, which this stop does not mean.
         if not stopped and not (now["status"] == "stopped" and latest and latest["status"] == "running"):
             raise ValueError("This thread is not working")  # Unless the last stop was cut short.
