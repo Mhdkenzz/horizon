@@ -204,6 +204,8 @@ def resolve_profile(provider: str, model: str, env: Mapping[str, str] | None = N
     for entry in load_overrides(env or {}):
         if entry["provider"] == provider and fnmatch.fnmatchcase(model or "", entry.get("model", "*")):
             settings = {key: entry[key] for key in FIELDS if key in entry}
+            if isinstance(settings.get("keep_alive"), str):
+                settings["keep_alive"] = settings["keep_alive"].strip()
             if isinstance(settings.get("tools_allow"), list):
                 settings["tools_allow"] = tuple(settings["tools_allow"])
             if "budgets" in entry:  # Merged by mode and budget, so one override keeps the other defaults.
