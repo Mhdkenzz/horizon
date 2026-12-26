@@ -338,8 +338,8 @@ def test_a_lead_answers_without_a_turn_in_its_chat(tmp_path):
 
     def job(message, turn, messages):
         if turn == 0:
-            lead_name = next(item["name"] for item in room.agents() if item["kind"] == "lead") if any(
-                item["kind"] == "lead" for item in room.agents()) else "?"
+            room.look(lead)  # As the server does a moment later. This model writes faster than that.
+            lead_name = next(item["name"] for item in room.agents() if item["kind"] == "lead")
             return use(TELL, to=lead_name, message="When is it due?", wait_for_answer=True)
         return text("Due Friday." if "Friday" in guidance(messages) else "?" + str(results(messages, TELL)))
     with serve(tmp_path, Leading(starter(), job)) as client:

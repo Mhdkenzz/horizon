@@ -12,14 +12,14 @@ const OPEN = ["queued", "working", "needs_you"];
 
 /** Lead chats and their threads. The server runs the threads; this shows them and passes on what the owner decides. */
 export function createLeadPanel({ changed, notice, getConversationId, openConversation, isRunning }) {
-  let board = null, shown = "", pending = false;
+  let board = null, shown = null, pending = false;
+  let threads = new Map();  // By conversation, each with the lead chat it belongs to.
   const announced = new Set();
   // Forms are kept between drawings, so a sync never takes away what someone is typing.
   const starters = new Map(), answers = new Map();
 
   const leadOf = id => board?.leads.find(lead => lead.conversation_id === id && (lead.enabled || lead.threads.length));
-  const all = () => board?.leads.flatMap(lead => lead.threads.map(thread => ({ ...thread, lead_id: lead.conversation_id }))) ?? [];
-  const thread = id => id ? all().find(item => item.conversation_id === id) ?? null : null;
+  const thread = id => threads.get(id) ?? null;
   const leading = id => Boolean(leadOf(id)?.enabled);
   /** The program that leads this chat, or null when Horizon does. */
   const program = id => leading(id) && leadOf(id).leader !== "horizon" ? leadOf(id).leader_label : null;
@@ -28,11 +28,12 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
 
   async function sync() {
     const next = await api.leads();
-    const key = JSON.stringify(next);
-    if (key === shown) return;
+    if (next === shown) return;
     const first = board === null;
-    board = next; shown = key; changed();
-    for (const item of all()) {
+    board = shown = next;
+    threads = new Map(board.leads.flatMap(lead => lead.threads.map(item => [item.conversation_id, { ...item, lead_id: lead.conversation_id }])));
+    changed();
+    for (const item of threads.values()) {
       if (!ON_OWNER.includes(item.status) || announced.has(news(item))) continue;
       announced.add(news(item));
       if (first || [item.conversation_id, item.lead_id].includes(getConversationId())) continue;
@@ -45,7 +46,7 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     pending = true; changed();
     let ok = true;
     try { await action(); } catch (error) { ok = false; notice(`${failure}: ${error.message}`); }
-    pending = false; shown = "";
+    pending = false; shown = null;
     await sync().catch(() => changed());
     return ok;
   }
@@ -182,6 +183,9 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     if (waiting(lead)) node.append(el("span", { class: "tab-count", title: "Threads that wait for you" }, String(waiting(lead))));
   }
 
+  /** What `decorate` shows for a chat, to tell whether its row has to be drawn again. */
+  const mark = (id, item) => item ? item.status : leadOf(id) ? waiting(leadOf(id)) : null;
+
   const key = () => JSON.stringify(board?.leads.map(lead => [lead.conversation_id, lead.enabled, lead.leader, lead.threads.map(item => [item.conversation_id, item.status])]) ?? null);
-  return { sync, render, thread, leading, program, leads: id => Boolean(leadOf(id)), expanded, decorate, key, ready: () => board !== null };
+  return { sync, render, thread, leading, program, leads: id => Boolean(leadOf(id)), expanded, decorate, mark, key, ready: () => board !== null };
 }

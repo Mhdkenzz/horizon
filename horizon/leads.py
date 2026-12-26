@@ -39,6 +39,7 @@ from .goals import CHAT_BUDGETS, MAX_ANSWER_CHARS, USAGE_UNREAD, codex_wait, ran
 from .leadtools import CLAUDE, HERMES, LEAD_TOOLS, MESSAGE, READ, START, STOP
 from .ledger import encode
 from .memory import UNTRUSTED_TOOLS
+from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 from .toollink import Tools
@@ -862,9 +863,9 @@ def install(app, leads: Leads, guard, body, valid_id, choose_model) -> None:
         return thread
 
     @app.get("/api/leads")
-    def list_leads():
-        return {"leads": leads.board(), "workers": leads.workers(), "limits": limits(),
-                "repositories": sorted(leads.runtime._repository_names())}
+    def list_leads(request: Request):
+        return json_reply({"leads": leads.board(), "workers": leads.workers(), "limits": limits(),
+                           "repositories": sorted(leads.runtime._repository_names())}, request)
 
     @app.put("/api/conversations/{conversation_id}/lead")
     async def switch_lead(conversation_id: str, request: Request):
