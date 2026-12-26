@@ -16,6 +16,7 @@ public final class ArcRoutingLearningTest {
         scoresBorisAnswersRatherThanDelivery();
         keepsCurrentResearchSeparateFromTechnicalTopics();
         currentAnswerNeedsSupportedEvidence();
+        onlyChangingFactsNeedALookup();
         citedDatedAnswerIsNotFailedForUnopenableLinks();
         persistsBoundedBorisQualityGrades();
         rejectsBadGradesAndSensitiveText();
@@ -49,6 +50,17 @@ public final class ArcRoutingLearningTest {
         String summary = memory.summary(NOW + 2);
         require(summary.contains("- current:") && summary.contains("- technical:"),
                 "Current research must retain a separate topic bucket");
+    }
+
+    private static void onlyChangingFactsNeedALookup() {
+        for (String changing : List.of("what's the weather in Chicago", "latest Python release", "who won the match", "any news today",
+                "bitcoin price", "who is the current president of France")) {
+            require(ArcRoutingLearning.needsLookup(changing), "Look first: " + changing);
+        }
+        for (String known : List.of("what should I cook today", "I'm tired today", "how do I boil an egg", "explain recent history of Rome",
+                "what's 12 times 9", "thanks, that's good news", "I have news for you")) {
+            require(!ArcRoutingLearning.needsLookup(known), "Just answer: " + known);
+        }
     }
 
     private static void currentAnswerNeedsSupportedEvidence() {

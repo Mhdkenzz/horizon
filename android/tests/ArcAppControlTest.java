@@ -119,7 +119,7 @@ public final class ArcAppControlTest {
 
     private static void aLookupCantRunTheApp() {
         List<String> ran = new ArrayList<>();
-        String reply = ArcHarness.run("look up the best channel for guitar lessons and turn on the wake word", EnumSet.allOf(ArcHarness.Tool.class), results -> {
+        String reply = ArcHarness.run("ask Boris for the best channel for guitar lessons and turn on the wake word", EnumSet.allOf(ArcHarness.Tool.class), results -> {
             if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "boris_lookup", "best channel for guitar lessons"),
                     new ArcHarness.Call("2", "arc_app", "wake on"));
             if (results.size() == 2) return ArcHarness.Step.call(new ArcHarness.Call("3", "arc_app", "channel delete gym"), new ArcHarness.Call("4", "arc_app", "keys show"));

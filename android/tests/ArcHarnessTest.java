@@ -17,6 +17,10 @@ public final class ArcHarnessTest {
         researchQueriesRejectCredentials();
         researchQueriesNormalizeApostrophesForCityLookups();
         removedArcWebRouteIsRejected();
+        arcSearchesTheWebItself();
+        borisIsAskedOnlyByNameOrAfterAFailedSearch();
+        searchPagesNeverBecomeTheReply();
+        theClockNamesTheDayAndZone();
         answersWithoutToolsAndReusesSpecs();
         rejectsInventedToolsAndUnsafeForwarding();
         doesNotActOnQuotedOrNegatedRequests();
@@ -30,7 +34,7 @@ public final class ArcHarnessTest {
     }
 
     private static void modelCanCombineResearchAndSpecs() {
-        String prompt = "What's the best 1B model and can I make one on my laptop?";
+        String prompt = "Ask Boris what's the best 1B model, and can I make one on my laptop?";
         List<ArcHarness.Tool> calls = new ArrayList<>();
         String answer = ArcHarness.run(prompt, EnumSet.allOf(ArcHarness.Tool.class), results -> {
             if (results.isEmpty()) return ArcHarness.Step.call(
@@ -184,6 +188,65 @@ public final class ArcHarnessTest {
                 "Arc Web must no longer be an available research route");
     }
 
+    private static void arcSearchesTheWebItself() {
+        check(searchesFor("and tomorrow?", "weather in Chicago tomorrow").equals(List.of("weather in Chicago tomorrow")),
+                "A follow-up may name what the earlier messages were about");
+        check(searchesFor("Python news", " latest \n Python  release ").equals(List.of("latest Python release")), "Spaces are tidied");
+        String key = "sk" + "-" + "fake".repeat(4);
+        for (String unsafe : List.of("", "who owns " + key, "who called from +1 (312) 555-0100", "312 555 2010", "4111 1111 1111 1111", "a ".repeat(120))) {
+            check(searchesFor("look this up: " + unsafe, unsafe).isEmpty(), "Must not be searched for: " + unsafe);
+        }
+        for (String safe : List.of("RTX 4090 vs 5090 2026", "football results 2026-01-02")) {
+            check(searchesFor(safe, safe).size() == 1, "Model numbers and years stay searchable: " + safe);
+        }
+    }
+
+    private static List<String> searchesFor(String prompt, String input) {
+        List<String> searches = new ArrayList<>();
+        ArcHarness.run(prompt, Set.of(ArcHarness.Tool.WEB_LOOKUP), results -> results.isEmpty()
+                ? ArcHarness.Step.call(new ArcHarness.Call("1", "web_lookup", input)) : ArcHarness.Step.answer("Done."), (tool, approved) -> {
+            searches.add(approved);
+            return Update.of(State.COMPLETED, "Results");
+        }, () -> false);
+        return searches;
+    }
+
+    private static void borisIsAskedOnlyByNameOrAfterAFailedSearch() {
+        check(lookupsFor("best 1B model", false).equals(List.of(ArcHarness.Tool.WEB_LOOKUP)), "Arc's own search is enough");
+        check(lookupsFor("best 1B model", true).equals(List.of(ArcHarness.Tool.WEB_LOOKUP, ArcHarness.Tool.BORIS_LOOKUP)), "Boris is there when the web isn't");
+        check(lookupsFor("ask Boris for the best 1B model", false).equals(List.of(ArcHarness.Tool.WEB_LOOKUP, ArcHarness.Tool.BORIS_LOOKUP)), "and whenever the user names him");
+    }
+
+    private static List<ArcHarness.Tool> lookupsFor(String prompt, boolean offline) {
+        List<ArcHarness.Tool> ran = new ArrayList<>();
+        ArcHarness.run(prompt, EnumSet.of(ArcHarness.Tool.WEB_LOOKUP, ArcHarness.Tool.BORIS_LOOKUP), results -> {
+            if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "web_lookup", "best 1B model"));
+            if (results.size() == 1) return ArcHarness.Step.call(new ArcHarness.Call("2", "boris_lookup", "best 1B model"));
+            return ArcHarness.Step.answer("Done.");
+        }, (tool, input) -> {
+            ran.add(tool);
+            return offline && tool == ArcHarness.Tool.WEB_LOOKUP ? Update.problem(State.BLOCKED, "", "Offline.", ArcOrchestrator.Cause.CONNECTION)
+                    : Update.of(State.COMPLETED, "Found.");
+        }, () -> false);
+        return ran;
+    }
+
+    private static void searchPagesNeverBecomeTheReply() {
+        List<ArcHarness.Result> seen = new ArrayList<>();
+        String reply = ArcHarness.run("best 1B model", Set.of(ArcHarness.Tool.WEB_LOOKUP), results -> {
+            if (results.isEmpty()) return ArcHarness.Step.call(new ArcHarness.Call("1", "web_lookup", "best 1B model"));
+            throw new java.io.IOException("The model is busy");
+        }, (tool, input) -> Update.of(State.COMPLETED, "RAW PAGE TEXT"), () -> false, seen::add);
+        check(!reply.contains("RAW PAGE"), "A failed answer must not show search pages as Arc's own words: " + reply);
+        check(ArcHarness.readTheWeb(seen) && !ArcHarness.readTheWeb(List.of()), "Arc knows whether it read the web");
+    }
+
+    private static void theClockNamesTheDayAndZone() {
+        check(ArcHarness.clock(java.time.ZonedDateTime.of(2026, 1, 2, 9, 5, 0, 0, java.time.ZoneId.of("Europe/Paris")))
+                .equals("Friday 2 January 2026, 09:05 in Europe/Paris (UTC+01:00)"), "Date, time and zone");
+        check(ArcHarness.clock(java.time.ZonedDateTime.of(2026, 1, 2, 9, 5, 0, 0, java.time.ZoneId.of("Europe/London"))).endsWith("(UTC)"), "No offset");
+    }
+
     private static void answersWithoutToolsAndReusesSpecs() {
         String answer = ArcHarness.run("Can my laptop run a model?", Set.of(ArcHarness.Tool.BORIS_LOOKUP),
                 history -> ArcHarness.Step.answer("Based on the saved specs, yes."),
@@ -273,7 +336,7 @@ public final class ArcHarnessTest {
     private static void cancellationBlocksRemainingCalls() {
         AtomicBoolean cancel = new AtomicBoolean();
         List<ArcHarness.Tool> calls = new ArrayList<>();
-        String reply = ArcHarness.run("What's the best 1B model and can I make one on my laptop?",
+        String reply = ArcHarness.run("Ask Boris what's the best 1B model, and can I make one on my laptop?",
                 EnumSet.allOf(ArcHarness.Tool.class), results -> ArcHarness.Step.call(
                         new ArcHarness.Call("1", "boris_lookup", "the best 1B model"),
                         new ArcHarness.Call("2", "hermes_specs", "")),
@@ -299,7 +362,7 @@ public final class ArcHarnessTest {
             }
             @Override public void heard(List<String> messages) { heard.addAll(messages); }
         };
-        String reply = ArcHarness.run(List.of("What's the best 1B model and can I make one on my laptop?"),
+        String reply = ArcHarness.run(List.of("Ask Boris what's the best 1B model, and can I make one on my laptop?"),
                 EnumSet.allOf(ArcHarness.Tool.class), planner, (tool, input) -> {
                     calls.add(tool);
                     waiting.add("don't check the laptop");
