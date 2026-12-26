@@ -185,6 +185,8 @@ async def _json_request(url: str, *, method: str = "GET", body: dict | None = No
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False,
                                          transport=transport, trust_env=trust_env) as client:
                 async with client.stream(method, url, json=body, headers=headers or {}) as response:
+                    if response.status_code >= 400:
+                        raise _http_error(response.status_code)
                     chunks = []
                     size = 0
                     async for chunk in response.aiter_bytes():
@@ -193,9 +195,6 @@ async def _json_request(url: str, *, method: str = "GET", body: dict | None = No
                             raise ProviderError("Provider response exceeded the configured size limit")
                         chunks.append(chunk)
                     payload = b"".join(chunks)
-                    status_code = response.status_code
-        if status_code >= 400:
-            raise _http_error(status_code)
         try:
             return json.loads(payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -922,9 +921,11 @@ def _ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 normalized = _normalize_openai_call(call, len(calls))
                 args = normalized["function"]["arguments"]
                 try:
-                    normalized["function"]["arguments"] = json.loads(args)
-                except (json.JSONDecodeError, TypeError):
-                    normalized["function"]["arguments"] = {}
+                    arguments = json.loads(args)
+                except (ValueError, RecursionError):
+                    arguments = None
+                # Native Ollama expects an object even for a call the runtime already rejected.
+                normalized["function"]["arguments"] = arguments if isinstance(arguments, dict) else {}
                 calls.append(normalized)
             item["tool_calls"] = calls
         elif item.get("role") == "tool" and item.get("name"):

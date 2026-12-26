@@ -76,6 +76,9 @@ class ModelUnavailable(ProviderError):
     """The account cannot use the model a request named."""
 
 
+INVALID_PARAMS = (-32600, -32602)  # JSON-RPC: the server does not accept a request of this shape.
+
+
 def _rpc_error(error):
     # Provider errors can contain backend URLs, paths, and account details.
     message = str(error.get("message", "")).lower() if isinstance(error, dict) else ""
@@ -153,7 +156,9 @@ class AppServer:
             future = self._pending.pop(message["id"], None)
             if future is not None and not future.done():
                 if "error" in message:
-                    future.set_exception(_rpc_error(message["error"]))
+                    error = _rpc_error(message["error"])
+                    error.rpc_code = message["error"].get("code") if isinstance(message["error"], dict) else None
+                    future.set_exception(error)
                 else:
                     future.set_result(message.get("result") or {})
         elif queue is not None:
@@ -485,11 +490,15 @@ class Codex:
                 await server.request("thread/start", probe)
         except ProviderError as exc:
             message = str(exc)
-            if "disconnected" in message:
-                raise TimeoutError from exc
+            if message == CODEX_UPGRADE_DETAIL:
+                return False
             if message == MODEL_UNAVAILABLE_DETAIL:
                 raise ModelUnavailable(message) from exc
-            return message.startswith(("Codex usage limit", "Codex needs a valid ChatGPT sign-in"))
+            if message.startswith(("Codex usage limit", "Codex needs a valid ChatGPT sign-in")):
+                return True
+            if getattr(exc, "rpc_code", None) in INVALID_PARAMS:
+                return False
+            raise
         return True
 
     def _profile(self, *, connected=False, upgrade_required=False):
@@ -607,9 +616,10 @@ class Codex:
                 await self._retire_unhealthy_after_timeout(server)
             raise ProviderUnavailable("Codex request timed out", retries=1) from None
         except ProviderError as exc:
-            if "ChatGPT" in str(exc):
+            if server is not None and "ChatGPT" in str(exc):
                 async with self._server_lock:
-                    await self._discard_server()
+                    if self._server is server:  # Another caller may have started a new one meanwhile.
+                        await self._discard_server()
             raise
         except (KeyError, TypeError):
             raise ProviderError("Codex returned an invalid protocol response") from None
