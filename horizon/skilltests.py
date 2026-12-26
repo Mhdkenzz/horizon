@@ -13,6 +13,7 @@ import logging
 import os
 import signal
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -212,9 +213,11 @@ async def run_tests(store: Any, skills=(), *, target=None, suite=None, when_idle
 
     async def ready():
         await idle()
-        if codex:
+        while codex:
             await wait_for_usage(read_usage, limit, report)
-            await idle()  # the owner may have come back during a long wait
+            if not when_idle or not await asyncio.to_thread(user_active, store):
+                break
+            await idle()  # The owner came back during the wait and may have used Codex, so its usage is read again.
         await same_model()
 
     # A plain kill skips cleanup and leaves temporary repositories behind; unwind as Ctrl+C does.
@@ -277,27 +280,34 @@ class SkillTester:
         ident = await asyncio.to_thread(self._next)
         if not ident:
             return
+        before = await asyncio.to_thread(self.store.get_skill, ident)
         self.testing = ident
         try:
             code, output = await self._test(ident)
         finally:
             self.testing = None
-        skill = await asyncio.to_thread(self.store.get_skill, ident)
-        if code and skill:
-            self.held[(ident, skill_hash(skill))] = time.monotonic() + RETRY_HOURS * 3600
+        if code and before:  # A draft edited meanwhile is another one and need not wait.
+            self.held[(ident, skill_hash(before))] = time.monotonic() + RETRY_HOURS * 3600
             log.warning("Skill test for %s stopped with code %s: %s", ident, code, output[-500:])
 
     async def _test(self, ident: str) -> tuple[int, str]:
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "horizon", "skills", "test", ident, "--when-idle", "--db", self.database,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True)
-        try:
-            output, _ = await process.communicate()
-            return process.returncode, output.decode("utf-8", "replace").strip()
-        except asyncio.CancelledError:
-            await self._stop(process)
-            raise
+        # Into a file: a program that the test left running would keep a pipe open, and the wait would never end.
+        with tempfile.TemporaryFile() as output:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "horizon", "skills", "test", ident, "--when-idle", "--db", self.database,
+                stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+            try:
+                code = await process.wait()
+            except asyncio.CancelledError:
+                await self._stop(process)
+                raise
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)  # Whatever is left of the test.
+                except (ProcessLookupError, PermissionError):
+                    pass
+            output.seek(0)
+            return code, output.read().decode("utf-8", "replace").strip()
 
     @staticmethod
     async def _stop(process) -> None:
@@ -307,7 +317,4 @@ class SkillTester:
         try:
             await asyncio.wait_for(process.wait(), STOP_SECONDS)
         except (TimeoutError, asyncio.CancelledError):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            pass  # The caller kills it.

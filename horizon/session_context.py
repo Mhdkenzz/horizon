@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 DOCUMENT_LIMIT = 2_000
+READ_LIMIT = 64_000
 DOCUMENTS = ("MEMORY.md", "USER.md")
 
 
@@ -71,7 +72,7 @@ def read_session_documents(workspace: str | os.PathLike[str] | None,
 
 
 def read_guidance_document(path: Path, *, sanitize: Callable[[str], str], limit: int = DOCUMENT_LIMIT) -> str:
-    text = _read_bounded(path, limit)
+    text = _read_bounded(path, READ_LIMIT)  # Cleaned whole: a secret that the limit cuts in two is no longer recognized.
     return sanitize(text).strip()[:limit] if text and text.strip() else ""
 
 

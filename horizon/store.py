@@ -13,6 +13,7 @@ import uuid
 import weakref
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -531,7 +532,8 @@ class Store:
             return self._dict(c.execute("SELECT * FROM conversations WHERE id = ?", (id,)).fetchone())
         return self._transaction(update)
 
-    def add_message(self, conversation_id: str, role: str, content: str, agent: str | None = None) -> dict[str, Any] | None:
+    def add_message(self, conversation_id: str, role: str, content: str, agent: str | None = None, *,
+                    connection=None) -> dict[str, Any] | None:
         now, ident = _now(), str(uuid.uuid4())
         item = {"id": ident, "conversation_id": conversation_id, "role": role, "content": content, "agent": agent, "created_at": now}
         def insert(c):
@@ -540,7 +542,7 @@ class Store:
             c.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)", tuple(item.values()))
             c.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
             return item
-        return self._transaction(insert)
+        return insert(connection) if connection is not None else self._transaction(insert)
 
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         with self._connection() as c:
@@ -628,9 +630,8 @@ class Store:
         terms = list(dict.fromkeys(term for term in re.findall(r"[\w]+", query) if len(term) > 1))[:12]
         if not terms:
             return []
-        clauses = " OR ".join("content LIKE ? ESCAPE '!'" for _ in terms)
-        params: list[Any] = ["%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
-                             for term in terms]
+        clauses = " OR ".join("instr(fold(m.content),?)" for _ in terms)
+        params: list[Any] = [term.casefold() for term in terms]
         sql = ("SELECT m.conversation_id,m.role,m.content,m.created_at "
                "FROM messages m JOIN conversations c ON c.id=m.conversation_id "
                "WHERE m.role IN ('user','assistant') AND m.rowid<=? "
@@ -641,15 +642,19 @@ class Store:
             sql += " AND m.conversation_id=?"
             params.append(conversation_id)
         with self._connection() as conn:
+            conn.create_function("fold", 1, str.casefold, deterministic=True)  # SQLite itself only knows A to Z.
             if scope == "user":
                 sql += " AND " + self._personal_chat(conn)
             rows = [dict(row) for row in conn.execute(
                 sql + " ORDER BY m.created_at DESC,m.rowid DESC LIMIT ?", (*params, limit))]
-        pattern = re.compile("|".join(map(re.escape, terms)), re.I)
+        folded = [term.casefold() for term in terms]
         for row in rows:
             text = row["content"]
-            match = pattern.search(text)
-            start = max(0, match.start() - 100) if match else 0
+            whole = text.casefold()
+            match = min(at for term in folded if (at := whole.find(term)) >= 0)
+            # Folding can make a letter longer, so the place is counted in letters of the text itself.
+            ends = accumulate(len(letter.casefold()) for letter in text)
+            start = max(0, next(index for index, end in enumerate(ends) if end > match) - 100)
             row["content"] = ("…" if start else "") + text[start:start + 498] + ("…" if len(text) > start + 498 else "")
         return rows
 
@@ -1007,12 +1012,14 @@ class Store:
             return None
 
     def _embedding_base(self) -> str:
-        """Endpoint host and model name; two servers or models never share vectors."""
+        """Endpoint address and model name; two servers or models never share vectors."""
         model = str(getattr(self.embedder, "model", None) or "default")
         endpoint = str(getattr(self.embedder, "endpoint", None) or "")
         try:
             parts = urlsplit(endpoint)
-            host = f"{parts.hostname or ''}:{parts.port or ''}" if endpoint else ""
+            host = f"{parts.hostname or ''}:{parts.port or ''}{parts.path.rstrip('/')}" if endpoint else ""
+            if parts.scheme == "https":
+                host = "https://" + host
         except ValueError:
             host = ""
         return f"{host}|{model}" if host else model
@@ -1117,9 +1124,13 @@ class Store:
         if not use_embeddings or self.embedder is None:
             return self._keyword_memories(query, limit, repository_id, every_scope)
         pool = max(limit * 3, 20)
-        keyword = self._keyword_memories(query, pool, repository_id, every_scope)
         semantic = [item for item, _ in self.semantic_memories(
             query, pool, repository_id, every_scope=every_scope)]  # Backfills once.
+        # Last, because embedding takes a while and a memory can be replaced meanwhile.
+        keyword = self._keyword_memories(query, pool, repository_id, every_scope)
+        if not every_scope:
+            replaced = {item["supersedes_id"] for item in keyword}
+            semantic = [item for item in semantic if item["id"] not in replaced]
         if not semantic:
             return keyword[:limit]
         scores: dict[str, float] = {}
@@ -1457,7 +1468,10 @@ class Store:
                 return None
             merged = {**dict(row), **{key: value for key, value in (changes or {}).items()
                                        if key in ("title", "description", "instructions")}}
-            previous = json.loads(row["gate"]) if row["gate"] else None
+            try:
+                previous = json.loads(row["gate"]) if row["gate"] else None
+            except ValueError:
+                previous = None
             gate = {"decision": "forced", "forced_at": now, "skill_hash": skill_hash(merged),
                     "previous_status": row["status"], "previous_gate": previous,
                     "reason": "activated by the user without a passing eval gate"}

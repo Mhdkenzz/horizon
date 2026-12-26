@@ -105,16 +105,32 @@ class CodeHandoff:
     def _report_back(self, run_id, status, error=None):
         """Post the end of a coding run to the chat that started it. Never changes how the run ended."""
         try:
+            if report := self._report_for(run_id):
+                report(status, error)
+        except Exception as exc:
+            self._event(run_id, "report_failed", {"error": _safe_error(exc)})
+
+
+    def _report_for(self, run_id):
+        """What posts the end of a coding run to the chat that started it, or None when no chat did. Everything it
+        needs is read here, so that it can write within the step that ends the run."""
+        try:
             inputs = self.ledger.inputs(run_id) or {}
             config = inputs.get("config") or {}
             origin = config.get("origin_conversation")
             if not origin:
-                return
+                return None
             name = config.get("origin_repository") or "the repository"
             replies = [event["data"].get("content") for event in self.store.events(run_id, kind="message")
                        if event["data"].get("role") == "assistant" and not event["data"].get("tool_calls")]
-            answer = str(replies[-1] or "").strip()[:MAX_REPORT_CHARS] if replies else ""
+            last = str(replies[-1] or "").strip()[:MAX_REPORT_CHARS] if replies else ""
             task_id = inputs["task_id"]
+        except Exception as exc:
+            self._event(run_id, "report_failed", {"error": _safe_error(exc)})
+            return None
+
+        def post(status, error=None, connection=None):
+            answer = last
             if status == "completed":
                 text = (f"The code work in {name} is done and its checks passed.\n\n{answer}\n\nIt is waiting for you to "
                         f"accept it. See the changes with `horizon code review {task_id}`.")
@@ -125,6 +141,5 @@ class CodeHandoff:
                     answer = f"{(error or status).rstrip('.')}." + (f"\n\n{answer}" if answer else "")
                 text = (f"The code work in {name} is not finished, and nothing reached the repository.\n\n{answer}\n\n"
                         f"See what it changed so far with `horizon code review {task_id}`.")
-            self.store.add_message(origin, "assistant", _sanitize_text(text))
-        except Exception as exc:
-            self._event(run_id, "report_failed", {"error": _safe_error(exc)})
+            self.store.add_message(origin, "assistant", _sanitize_text(text), connection=connection)
+        return post

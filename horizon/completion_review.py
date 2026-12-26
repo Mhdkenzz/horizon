@@ -21,6 +21,7 @@ MAX_SCANNED = 2_000  # Unchanged files read to find the ones the change affects.
 MAX_FINDINGS = 10
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
+_BINARY = re.compile(r"^GIT binary patch$", re.MULTILINE)  # A line of a text diff starts with a space, a plus or a minus.
 _COMMON = frozenset("self none true false return import from class else elif with this that then when raise except "
                     "pass assert print const function async await static public private void null string".split())
 
@@ -122,7 +123,7 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
     root = Path(root)
     budget = min(budget, MAX_REVIEW_CHARS) - len(INSTRUCTIONS) - 400
     whole = _split_diff(diff_with(100_000))
-    changed = {name: part for name, part in whole.items() if not _private(name) and "GIT binary patch" not in part
+    changed = {name: part for name, part in whole.items() if not _private(name) and not _BINARY.search(part)
                and not _aliased(root, name)}
     if not changed or budget < 3_000:
         return None

@@ -16,7 +16,7 @@ from .handoff import CodeHandoff
 from .helpers import Helpers
 from .errors import RunBusyError as RunBusyError
 from .coding import CodingTools, worktree_digest
-from .ledger import Ledger, RunInactive, budgets_for
+from .ledger import Ledger, RunInactive, StopRequested, budgets_for
 from .learning import improve_draft, propose_skill
 from .memory import auto_memory_enabled, post_task_check_enabled
 from .profiles import KNOWN_TOOLS
@@ -337,8 +337,9 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                 self._session_documents[run_id] = snapshot["documents"]
                 self._run_recall[run_id] = await asyncio.to_thread(
                     self._recall_for_run, run_id, content, task.get("repository_id") if task else None, config)
-                self._run_commitments[run_id] = self.ledger.commitments(
-                    conversation_id, task_id=task_id, open_only=True, applicable=True)
+                own = {None, *self.ledger.lineage(run_id)}  # One that belongs to a run holds for it and for what continues it.
+                self._run_commitments[run_id] = [item for item in self.ledger.commitments(
+                    conversation_id, task_id=task_id, open_only=True, applicable=True) if item["run_id"] in own]
                 if task:
                     config = await self._choose_check(run_id, task, config)
                     digest = await asyncio.to_thread(worktree_digest, task["path"])
@@ -369,20 +370,22 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
                                                  agent=config.get("bound_agent"))
                 # The loop settled the reply against one checklist snapshot, and nothing awaits between that
                 # publish and finishing the run, so the run ends on the same decision the reply was published under.
-            self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
-                                                       _safe_episode_text(result, 1_000)))
+            ended = self._finish(run_id, "completed", episode=(_safe_episode_text(content, 600),
+                                                               _safe_episode_text(result, 1_000)))
             # A goal's step, a thread's task and a lead's news are not the owner's words, and whoever sent them reviews the result.
-            if not config.get("goal_id") and not config.get("automatic"):
+            if ended == "completed" and not config.get("goal_id") and not config.get("automatic"):
                 self._schedule_after_run(run_id, conversation_id, provider, content, result,
                                          task.get("repository_id") if task else None, "completed")
         except asyncio.CancelledError:
             self._finish_cancelled(run_id)
             raise
+        except StopRequested:
+            self._finish(run_id, "cancelled")
         except RunInactive:
             pass  # Another worker recovered this run; its recorded state stands.
         except (IncompleteRun, ProviderLimit, TimeoutError) as exc:
-            self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
-            if not config.get("goal_id") and not config.get("automatic"):
+            ended = self._finish(run_id, "incomplete", error=str(exc) or "Run time budget exhausted")
+            if ended == "incomplete" and not config.get("goal_id") and not config.get("automatic"):
                 self._schedule_after_run(run_id, conversation_id, provider, content, None, None, "incomplete")
         except Exception as exc:
             try:
@@ -402,13 +405,25 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _finish(self, run_id, status, *, error=None, episode=None, resume_at=None):
-        ended = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at)
+        report, unsaved = self._report_for(run_id), []
+
+        def tell(conn, ended, reason):  # In the same step, or a crash in between would leave the other chat waiting.
+            # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
+            continues = self.auto_resume is not None and ended != "cancelled" and (
+                resume_at is not None or ended == "interrupted")
+            if not continues:
+                conn.execute("SAVEPOINT report")
+                try:
+                    report(ended, reason, conn)
+                except Exception:  # A report that cannot be saved does not change how the work ended.
+                    conn.execute("ROLLBACK TO report")
+                    unsaved.append((ended, reason))
+                conn.execute("RELEASE report")
+        ended = self.ledger.finish(run_id, status, error=error, episode=episode, resume_at=resume_at, within=report and tell)
+        for ending in unsaved:  # Once more, now by itself. This notes a second failure.
+            self._report_back(run_id, *ending)
         self._terminal_runs.add(run_id)
-        # Work that Horizon is about to continue has not ended yet; resume_due reports it if that does not happen.
-        continues = self.auto_resume is not None and ended != "cancelled" and (
-            resume_at is not None or ended == "interrupted")
-        if ended and not continues:
-            self._report_back(run_id, ended, error)
+        return ended
 
 
     def _finish_cancelled(self, run_id):
@@ -476,7 +491,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
 
 
     def _persist_message(self, conversation_id: str, message: dict[str, Any],
-                         agent: str | None) -> dict[str, Any] | None:
+                         agent: str | None, connection=None) -> dict[str, Any] | None:
         content = message.get("content", "")
         role = message.get("role", "assistant")
         if message.get("tool_calls"):
@@ -486,7 +501,7 @@ class Runtime(ConversationLoop, PromptAssembly, ToolDispatch, TaskVerification, 
             content = json.dumps(message, ensure_ascii=False)
         if role in ("assistant", "assistant_tool_call") and isinstance(content, str):
             content = _sanitize_text(content)
-        return self.store.add_message(conversation_id, role, content, agent=agent)
+        return self.store.add_message(conversation_id, role, content, agent=agent, connection=connection)
 
 
     def _event(self, run_id: str, kind: str, data: dict[str, Any]) -> None:

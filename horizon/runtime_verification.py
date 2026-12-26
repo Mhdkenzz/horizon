@@ -15,7 +15,7 @@ from .autonomy import candidate_checks, usable_check
 from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
 from .common import utc_stamp
 from .completion_review import _split_diff, parse_review, review_prompt
-from .ledger import ALREADY_PASSING, NOTHING_CHANGED, _may_edit, encode
+from .ledger import ALREADY_PASSING, NOTHING_CHANGED, RunInactive, _may_edit, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
@@ -197,12 +197,13 @@ class TaskVerification:
         if not chosen:
             source = "repository"
             for command in await asyncio.to_thread(candidate_checks, task["path"]):
+                before = await self._verification_snapshot(task)
                 result = await CodingTools(task["path"], command, config["budgets"]["verification_seconds"],
                                            sandbox=config.get("sandbox"), private_roots=self._private_roots(),
                                            workspace_guard=lambda: self._require_task_owned(task["id"])).execute(
                     "run_verification", {"criteria": []})
                 if usable_check(command, result, task["path"]):
-                    chosen = {"verification": command, "_check_result": result}  # So nobody has to run it again.
+                    chosen = {"verification": command, "_check_result": result, "_check_before": before}  # So nobody has to run it again.
                     break
                 if isinstance(result, dict) and result.get("timed_out"):
                     break  # The other commands would run the same slow tests.
@@ -216,10 +217,12 @@ class TaskVerification:
 
 
     async def _auto_repository_check(self, run_id, task, config):
-        argv, result = config["verification"], config.pop("_check_result", None)
+        argv, result, before = config["verification"], config.pop("_check_result", None), config.pop("_check_before", None)
         command_id, key = self._verification_identity(task["repository_id"], argv, config.get("sandbox"))
         revision, clean = await self._verification_snapshot(task)
-        if clean and not (config.get("sandbox") or {}).get("mounts"):
+        if before not in (None, (revision, clean)):
+            result = None  # It says nothing about the files as they are now.
+        if result is None and clean and not (config.get("sandbox") or {}).get("mounts"):
             if saved := self._fresh_fact(task["repository_id"], command_id, revision):
                 return saved
         step = self.ledger.begin_step(run_id, "tool", "repository_verification_precheck", None,
@@ -341,6 +344,8 @@ class TaskVerification:
             response = await asyncio.wait_for(
                 self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
             findings = parse_review(response.get("content") if isinstance(response, dict) else None)
+        except RunInactive:
+            raise  # Another worker has this run now, so nothing more may be said in it.
         except Exception as exc:
             skip(_safe_error(exc))
             return None

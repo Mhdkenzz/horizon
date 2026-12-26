@@ -9,18 +9,20 @@ import json
 import logging
 import re
 import subprocess
+from difflib import SequenceMatcher
 from pathlib import PurePosixPath
 from typing import Any
 
 from .builtin import BLOCKER_RECOVERY_SKILL, CLI_SKILL
 from .coding import EDIT_TOOLS, CodingTools, git, schema, worktree_digest
 from .memory import UNTRUSTED_TOOLS
-from .codexpatch import in_effect, is_codex_patch, parse_patch, patch_paths
+from .codexpatch import apply_changes, in_effect, is_codex_patch, parse_patch, patch_paths
 from .tools import Toolbox, content_digest
 from .handoff import START_CODING
 from .helpers import HELPERS
 from .leadtools import LEAD_TOOLS, READ, READ_ROOM, ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, RunInactive, encode
+from .redaction import MARK, URL_MARK
 from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
@@ -143,6 +145,62 @@ def _normalize_tool_call(call: Any, index: int, run_id: str, offset: int) -> dic
             }}
 
 
+def _marked(text: str) -> bool:
+    return MARK in text or URL_MARK in text
+
+
+def _lines(text: str) -> list[str]:
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")  # Edits keep a file's own line endings.
+
+
+def _edited_lines(name, args, toolbox) -> list[tuple[str, str, list[str], list[str]]]:
+    """What an edit does to each file: its path, its text now, and the lines that go and come. Empty when the edit
+    cannot be made; the tool itself says why."""
+    def read(path):
+        try:
+            return toolbox._read_bytes(toolbox._path(path, allow_missing=True)).decode("utf-8")
+        except (OSError, ValueError):
+            return None
+
+    def compared(path, before, after):
+        old, new = _lines(before or ""), _lines(after or "")
+        gone, added = [], []
+        for kind, start, end, new_start, new_end in SequenceMatcher(None, old, new).get_opcodes():
+            if kind != "equal":
+                gone += old[start:end]
+                added += new[new_start:new_end]
+        return path, before or "", gone, added
+
+    if name == "write_file":
+        return [compared(args["path"], read(args["path"]), args["content"])]
+    if name == "replace_text":
+        current = read(args["path"])
+        text, excerpt, after = ("\n".join(_lines(item or "")) for item in (current, args["before"], args["after"]))
+        return [compared(args["path"], current, text.replace(excerpt, after))] if excerpt and text.count(excerpt) == 1 else []
+    if is_codex_patch(args["patch"]):
+        try:
+            changes = parse_patch(args["patch"])
+            contents = {path: read(path) for path in patch_paths(changes)}
+            files = apply_changes(changes, contents)
+        except ValueError:
+            return []
+        return [compared(change.path, contents[change.path], files[change.move_to or change.path]) for change in changes]
+    edits, lines = [], _lines(args["patch"])
+    for index, line in enumerate(lines):
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        if line.startswith("--- ") and following.startswith("+++ "):
+            path = _patch_path(line[4:]) or _patch_path(following[4:]) or ""
+            edits.append((path, read(path) or "", [], []))
+        elif edits and line[:1] in ("+", "-") and not (line.startswith("+++ ") and lines[index - 1].startswith("--- ")):
+            edits[-1][2 if line[0] == "-" else 3].append(line[1:])
+    return edits
+
+
+def _until_mark(line: str) -> str:
+    """What a line says before the mark for a hidden secret, however it is spaced and quoted."""
+    return re.sub(r"[\s\"']", "", re.split(re.escape(MARK) + "|" + re.escape(URL_MARK), line, maxsplit=1)[0])
+
+
 def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None:
     if isinstance(value, dict):
         return value
@@ -150,7 +208,7 @@ def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None
         return None
     try:
         parsed = json.loads(value)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):  # A number of thousands of digits is a plain ValueError.
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -477,6 +535,26 @@ class ToolDispatch:
 
 
     @staticmethod
+    def _writes_mark(name, args, toolbox):
+        """Why an edit is refused that would put Horizon's mark for a hidden secret into a file, where the secret is.
+
+        The model sees the mark in place of the secret, so writing back what it read would destroy the real value."""
+        written = args["patch"] if name == "apply_patch" else args.get("content", args.get("after", ""))
+        if not _marked(written):
+            return None
+        edits = _edited_lines(name, args, toolbox)
+        marked = [line for _, _, _, added in edits for line in added if _marked(line)]
+        for path, current, gone, _ in edits if marked else ():
+            before, shown = set(_lines(current)), set(_lines(_sanitize_text(current)))
+            # Either a line that hides a secret is written as it was shown, or such a line goes and a mark comes.
+            if (before - shown).intersection(gone) or {_until_mark(line) for line in marked} & {
+                    _until_mark(line) for line in shown - before if _marked(line)}:
+                return (f"{path} holds a secret that Horizon shows as {MARK} or {URL_MARK}. This edit would write that over it. Leave "
+                        "that line out of the edit: change the other lines with replace_text")
+        return None
+
+
+    @staticmethod
     def _edit_in_effect(name, args, toolbox):
         """Whether the file already shows this edit, so running it again would change nothing or insert it twice.
 
@@ -526,6 +604,9 @@ class ToolDispatch:
         if "path" in args and isinstance(toolbox, Toolbox):
             # One spelling per file, so receipts and recovery checks match however the model wrote the path.
             args = {**args, "path": toolbox.relative_path(args["path"])}
+        if name in EDIT_TOOLS and isinstance(toolbox, Toolbox) and (
+                hidden := await asyncio.to_thread(self._writes_mark, name, args, toolbox)):
+            return {"error": hidden}
         inputs = self._logged_arguments(name, args)
         if name == "apply_patch" and isinstance(toolbox, Toolbox):
             inputs["paths"] = sorted({toolbox.relative_path(path) for path in inputs["paths"]})

@@ -373,8 +373,10 @@ async def gate_skill(store: Any, skill_id: str, suite, target: str, *, tags=("ea
                 elif complete:
                     # Tasks that never loaded the skill say nothing about its rules, so the owner sees where it was used.
                     used = [task for task in tasks if after[task].get("candidate_exposed")]
+                    # Only passes with the skill beyond what the model manages without it can be the skill's doing.
                     helped = sum(min(after[task]["graded_pass"] - before[task]["graded_pass"],
-                                     after[task].get("candidate_passes") or 0) for task in used)
+                                     max(0, (after[task].get("candidate_passes") or 0) - before[task]["graded_pass"]))
+                                 for task in used)
                     if possible and helped < max(1, min_extra_passes):
                         found = "inconclusive", "unused", (
                             "inconclusive: the gain came from attempts in which the model never loaded the skill, "

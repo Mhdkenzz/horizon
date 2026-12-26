@@ -18,6 +18,7 @@ from .store import _now
 
 SOURCES = frozenset({"gmail", "github"})
 PAGE_SIZE = 25
+MAX_REFUSED = 3  # Messages in a row that Gmail answers with a server error before a scan gives up.
 POLL_SECONDS = 60
 _SAFE_PROFILE = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 logger = logging.getLogger(__name__)
@@ -133,8 +134,11 @@ class AgentMonitor:
             await asyncio.sleep(POLL_SECONDS)
 
     async def scan_once(self) -> None:
-        with self.store._connection() as conn:
-            profiles = conn.execute("SELECT name,config FROM agent_profiles ORDER BY name").fetchall()
+        def read_profiles():
+            with self.store._connection() as conn:
+                return conn.execute("SELECT name,config FROM agent_profiles ORDER BY name").fetchall()
+        # Off the event loop, like every other use of the database here: it can be locked for seconds.
+        profiles = await asyncio.to_thread(read_profiles)
         available = self.source_availability()
         fetched = {}
         for row in profiles:
@@ -148,7 +152,7 @@ class AgentMonitor:
             for source in config.get("sources", []):
                 if interval == 0 or source not in SOURCES or not available[source]:
                     continue
-                state = self._read_source(name, source)
+                state = await asyncio.to_thread(self._read_source, name, source)
                 if state is None or state["config"] != row["config"]:
                     break
                 if state["last_attempt_at"]:
@@ -170,7 +174,7 @@ class AgentMonitor:
                         # Exception messages can contain request URLs or credentials.
                         fetched[source] = ([], f"{source} scan failed ({type(exc).__name__})")
                 records, error = fetched[source]
-                self._record_batch(name, source, records, expected_config=config, error=error)
+                await asyncio.to_thread(self._record_batch, name, source, records, expected_config=config, error=error)
 
     def _read_source(self, profile, source):
         with self.store._connection() as conn:
@@ -179,9 +183,14 @@ class AgentMonitor:
                                 "WHERE p.name=?", (source, profile)).fetchone()
 
     async def _fetch(self, source, profile, expected_config):
-        def still_enabled():
-            state = self._read_source(profile, source)
+        async def still_enabled():
+            state = await asyncio.to_thread(self._read_source, profile, source)
             return state is not None and state["config"] == expected_config
+
+        def read_cache():
+            with self.store._connection() as conn:
+                return {entry["item_id"]: entry["summary"] for entry in conn.execute(
+                    "SELECT item_id,summary FROM agent_monitor_cache WHERE source='gmail'")}
 
         async with self.client_factory(timeout=15, follow_redirects=False) as client:
             if source == "gmail":
@@ -192,7 +201,7 @@ class AgentMonitor:
                     "grant_type": "refresh_token",
                 })
                 token_response.raise_for_status()
-                if not still_enabled():
+                if not await still_enabled():
                     return None
                 access_token = token_response.json()["access_token"]
                 listing = await client.get(
@@ -203,10 +212,8 @@ class AgentMonitor:
                 messages = listing.json().get("messages", [])[:PAGE_SIZE]
                 result = []
                 seen_ids = set()
-                with self.store._connection() as conn:
-                    cached = {entry["item_id"]: entry["summary"] for entry in conn.execute(
-                        "SELECT item_id,summary FROM agent_monitor_cache WHERE source='gmail'")}
-                partial_failures, unreadable, stopped = 0, 0, None
+                cached = await asyncio.to_thread(read_cache)
+                partial_failures, unreadable, refused, stopped = 0, 0, 0, None
                 for message in messages:
                     ident = str(message.get("id", ""))
                     if not ident or ident in seen_ids:
@@ -215,7 +222,7 @@ class AgentMonitor:
                     if ident in cached:
                         result.append((ident, cached[ident]))
                         continue
-                    if not still_enabled():
+                    if not await still_enabled():
                         return None
                     try:
                         detail = await client.get(
@@ -226,10 +233,12 @@ class AgentMonitor:
                         summary = self._gmail_summary(detail.json())
                     except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:  # Also an answer that is no message.
                         code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                        refused = refused + 1 if (code or 0) >= 500 else 0
                         if code == 404:
                             partial_failures += 1
                             continue
-                        if not isinstance(exc, httpx.HTTPError):  # This one alone. It is tried again with the next scan.
+                        # This one alone, and it is tried again with the next scan. Several in a row are Gmail's own trouble.
+                        if not isinstance(exc, httpx.HTTPError) or ((code or 0) >= 500 and refused < MAX_REFUSED):
                             unreadable += 1
                             continue
                         if not result:
@@ -237,6 +246,7 @@ class AgentMonitor:
                         # What was read so far is kept, so the next scan starts after it.
                         stopped = f"gmail scan stopped early ({f'HTTP {code}' if code else type(exc).__name__})"
                         break
+                    refused = 0
                     result.append((ident, summary))
                 failures = [*([f"HTTP 404 for {partial_failures} vanished message(s)"] if partial_failures else []),
                             *([f"{unreadable} message(s) could not be read"] if unreadable else [])]

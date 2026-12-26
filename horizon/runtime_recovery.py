@@ -74,6 +74,7 @@ class RunRecovery:
         fixed = config.get("fixed_budgets", GROWING_BUDGETS)
         self.left = {kind: 0 if kind in fixed else extensions for kind in GROWING_BUDGETS}
         self.marks = dict.fromkeys(GROWING_BUDGETS, 0)
+        self.growing = asyncio.Lock()  # Helpers share the budgets and may reach a limit at the same time.
         self.timer: asyncio.Timeout | None = None
         self._check_stuck = False
         self._check: tuple[str, int] | None = None  # The last failure of the check, and how often it came back.
@@ -107,6 +108,7 @@ class RunRecovery:
     def _note_check(self, result, failed):
         if not failed:
             self._check, self._check_stuck, self._edited = None, False, False
+            self._failed_calls = 0
             return result
         output = str(result.get("stdout") or "") + str(result.get("stderr") or "") + str(result.get("error") or "")
         signature = f"{result.get('returncode')} {_NOISE.sub('#', output)[-1500:]}"
@@ -151,6 +153,13 @@ class Recovery:
         state = config.get("_recovery")
         if state is None or not state.left[kind]:
             return 0
+        before = state.left[kind]
+        async with state.growing:
+            if state.left[kind] < before:
+                return state.base[kind]  # Another helper asked first, and what it got is shared.
+            return await self._grow_now(run_id, config, kind, state)
+
+    async def _grow_now(self, run_id, config, kind, state) -> int:
         steps = [step for step in await asyncio.to_thread(self.ledger.steps, run_id)
                  if step["kind"] == "tool" and not step["input"].get("harness")]
         if not state.progressing(steps, kind):
@@ -260,13 +269,11 @@ class Recovery:
                 self.ledger.clear_resume(run_id)
                 continue  # The goal, or the lead chat's supervisor, decides what follows its own runs.
             try:
-                attempt = self._auto_resumes(run_id) + 1
                 if item["resume_at"] < time.time() - RESUME_WINDOW:
                     raise ValueError("It was stopped, or Horizon was off when it should have gone on")
-                if attempt > MAX_AUTO_RESUMES:
+                if self._auto_resumes(run_id) >= MAX_AUTO_RESUMES:
                     raise ValueError(f"Horizon already continued this {MAX_AUTO_RESUMES} times in a row")
-                run = self.auto_resume(run_id)
-                self._event(run["id"], "auto_resumed", {"from": run_id, "reason": item["reason"], "attempt": attempt})
+                self.auto_resume(run_id)
             except Exception as exc:
                 if not self.ledger.clear_resume(run_id):
                     continue  # Stopped or continued since the list was read; whoever did that reports it.
@@ -286,4 +293,6 @@ class Recovery:
         return ("An earlier run of this same request stopped before it was done. Reason (data): "
                 + encode(str(parent.get("error") or parent["status"])[:300])
                 + ". Continue from the current state" + (" of the files" if coding else "")
-                + " and the receipts; do not start over. If the earlier approach kept failing, use a different one.")
+                + " and the receipts; do not start over. If the earlier approach kept failing, use a different one. "
+                "Whoever reads your final answer sees only that one, so it must cover the whole request, also what the "
+                "earlier run already did.")

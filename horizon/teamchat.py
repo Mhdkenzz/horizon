@@ -309,14 +309,17 @@ class TeamChat:
     def unread(self, conversation_id: str) -> bool:
         return bool(self._rows(f"SELECT 1 {self._UNREAD} LIMIT 1", (conversation_id,)))
 
-    def news(self, conversation_id: str) -> list[dict[str, Any]]:
-        """What an agent in the middle of its work has not read yet. It counts as read from now on."""
+    def news(self, conversation_id: str, within=None) -> list[dict[str, Any]]:
+        """What an agent in the middle of its work has not read yet. It counts as read from now on. ``within`` saves
+        what belongs to that in the same step."""
         def take(conn):
             found = [dict(row) for row in conn.execute(f"SELECT m.* {self._UNREAD} ORDER BY m.id", (conversation_id,))]
             if found:
                 conn.execute("UPDATE team_agents SET seen=max(seen,?) WHERE conversation_id=?", (found[-1]["id"], conversation_id))
                 self._delivered(conn, found)
                 self._has_read(conn, conversation_id, found)
+                if within:
+                    within(conn, found)
             return found
         # Almost every look finds nothing, and that must not take the database's write lock.
         return self.store._transaction(take) if self.unread(conversation_id) else []

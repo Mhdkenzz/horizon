@@ -114,6 +114,10 @@ def checkpoint_transcript(store, conversation_id, history, *, budget, agent=None
     return history, []
 
 
+# Without it the results of the other calls in the same reply would have to go too.
+INTERRUPTED = json.dumps({"error": "The run stopped before this call had a result. It may have taken effect. Look before you repeat it"})
+
+
 def transcript_messages(history, *, agent=None, shared=False, current_content=None):
     """Decode stored protocol envelopes, grouping parallel agents' results with their own call."""
     history = list(history)
@@ -151,10 +155,12 @@ def transcript_messages(history, *, agent=None, shared=False, current_content=No
                     results[call_id] = result
     messages = []
     for message, results in ordered:
-        calls = message.get("tool_calls", [])
-        if all(call["id"] in results for call in calls):
-            messages.append(message)
-            messages.extend(results[call["id"]] for call in calls)
+        if message.get("tool_calls") and not results:
+            continue  # Nothing came back at all.
+        messages.append(message)
+        messages.extend(results.get(call["id"]) or {
+            "role": "tool", "tool_call_id": call["id"], "name": call["function"].get("name"), "content": INTERRUPTED}
+            for call in message.get("tool_calls", []))
     return messages
 
 
@@ -324,6 +330,9 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
     # else: its results are clipped to at most half the budget and the user turn yields the rest.
     reserved: list[dict[str, Any]] = []
     newest = len(groups) - 1
+    while newest in selected_indexes and newest != latest_user_index and newest > 0:
+        newest -= 1  # Behind the notice about it.
+    noticed = newest < len(groups) - 1
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
@@ -332,10 +341,16 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
         room = selection_budget - size(system + preamble + opening_group + exchange[:1])
         user = groups[latest_user_index] if latest_user_index is not None else []
         allowance = room - min(_serialized_size(user), room // 2)
-        if allowance < sum(_serialized_size([dict(message, content="")]) + 64 for message in results):
+        needed = sum(_serialized_size([dict(message, content="")]) + 64 for message in results)
+        if allowance < needed:
             exchange[0] = _compact_call_arguments(exchange[0])
             room = selection_budget - size(system + preamble + opening_group + exchange[:1])
             allowance = room - min(_serialized_size(user), room // 2)
+            if allowance < needed:  # What the model said next to its calls matters less than the results it asked for.
+                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, selection_budget // 8)
+                exchange[0] = {**exchange[0], "content": remark}
+                room = selection_budget - size(system + preamble + opening_group + exchange[:1])
+                allowance = room - min(_serialized_size(user), room // 2)
         if results and _serialized_size(exchange[1:]) > allowance:
             share = allowance // len(results)
             # Each result needs room for its envelope and some content; below that the exchange is left
@@ -347,11 +362,12 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
                 exchange = None
         if exchange is not None and size(system + preamble + opening_group + exchange) > selection_budget:
             exchange = None
-        if exchange is None:
+        if exchange is not None:
+            groups[newest] = exchange
+            selected_indexes.add(newest)
+            reserved = exchange
+        elif summary_reserve or not noticed:  # Tried again without the reserve. With a notice the model still has something to go on.
             raise ProviderLimit("The model's context window cannot fit the newest tool exchange")
-        groups[newest] = exchange
-        selected_indexes.add(newest)
-        reserved = exchange
     if latest_user_index is not None:
         latest = groups[latest_user_index]
         if size(system + preamble + opening_group + reserved + latest) > selection_budget:
