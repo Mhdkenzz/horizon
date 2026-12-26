@@ -469,18 +469,23 @@ class Ledger:
             "DO UPDATE SET provider=excluded.provider, model=excluded.model",
             (conversation_id, choice["provider"], choice["model"])))
 
+    def _lineage(self, run_id):
+        """This run and those it continues, oldest first, each with its task."""
+        found = {}
+        with self.store._connection() as conn:
+            while run_id and run_id not in found:
+                row = conn.execute("SELECT parent_id,task_id FROM run_inputs WHERE run_id=?", (run_id,)).fetchone()
+                found[run_id] = row["task_id"] if row else None
+                run_id = row["parent_id"] if row else None
+        return list(reversed(found.items()))
+
     def lineage(self, run_id):
-        lineage = []
-        while run_id:
-            lineage.append(run_id)
-            inputs = self.inputs(run_id)
-            run_id = inputs["parent_id"] if inputs else None
-        return list(reversed(lineage))
+        return [origin for origin, _ in self._lineage(run_id)]
 
     def task_lineage(self, run_id):
         """The run's lineage restricted to runs in the same workspace: other tasks' actions say nothing here."""
-        task = (self.inputs(run_id) or {}).get("task_id")
-        return [origin for origin in self.lineage(run_id) if (self.inputs(origin) or {}).get("task_id") == task]
+        runs = self._lineage(run_id)
+        return [origin for origin, task in runs if task == runs[-1][1]]
 
     def latest_task_run(self, task_id):
         with self.store._connection() as conn:
@@ -575,7 +580,7 @@ class Ledger:
     def commitments(self, conversation_id, *, task_id=None, run_id=None, open_only=False, applicable=False):
         with self.store._connection() as conn:
             rows = [dict(row) for row in conn.execute(
-                "SELECT * FROM conversation_commitments WHERE conversation_id=? ORDER BY created_at,id",
+                "SELECT * FROM conversation_commitments WHERE conversation_id=? ORDER BY created_at,rowid",
                 (conversation_id,))]
         return [item for item in rows if (not open_only or item["status"] == "open")
                 and (not (applicable or task_id is not None)

@@ -425,10 +425,11 @@ class ToolDispatch:
         })
 
 
-    def _receipts(self, run_id):
+    def _receipts(self, run_id, steps=None):
+        """``steps`` holds those of the runs in the lineage, when the caller has read them already."""
         facts = []
         for origin in reversed(self.ledger.task_lineage(run_id)):
-            for step in reversed(self.ledger.steps(origin)):
+            for step in reversed(self.ledger.steps(origin) if steps is None else steps[origin]):
                 if step["kind"] != "tool" or step["name"] == "workspace_status" or not step["result"]:
                     continue
                 item = {"step_id": step["id"], "tool": step["name"], "status": step["status"]}

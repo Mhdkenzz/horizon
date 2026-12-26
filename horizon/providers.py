@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from .common import STATUS_HEADING, TASK_LINE
 from .profiles import LOCAL_OUTPUT_TOKENS, ModelProfile, resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
@@ -644,9 +645,12 @@ class Provider:
         endpoint = getattr(self, "endpoint", None)
         if self.provider_id == "ollama":
             return _ollama_messages(_portable_context(messages))
-        if endpoint and not getattr(self, "_codex", None) and not _is_openai_cloud(endpoint):
+        if getattr(self, "_codex", None):
+            return messages
+        if endpoint and not _is_openai_cloud(endpoint):
             return _portable_context(messages)
-        return messages
+        messages, status = _split_status(messages)
+        return [*messages, *status]
 
     def prompt_size(self, messages):
         """Measure the provider-shaped message list, including any compatibility wrapper."""
@@ -892,23 +896,42 @@ def _normalize_openai_call(call: Any, index: int) -> dict[str, Any]:
             "function": {"name": function.get("name", ""), "arguments": arguments}}
 
 
+def _split_status(messages):
+    """Horizon's live status apart from the rest, once the model is working through tool results.
+
+    A server reads again everything after the first word that changed. The status changes on every step, so ahead of
+    the tool results it would make the server read all of them again each time."""
+    if not messages or messages[-1].get("role") != "tool":
+        return messages, []
+    status = [item for item in messages if item.get("role") == "developer" and STATUS_HEADING in item["content"][:200]]
+    return [item for item in messages if item not in status], status
+
+
 def _portable_context(messages):
     """Use roles understood by native Ollama and older Chat Completions clones.
 
     Attach reference context to the latest user turn, never between a tool call
-    and its result or inside the stable system message.
+    and its result or inside the stable system message. The live status follows the newest results,
+    without the line about the task: that stays the same for the whole run, so it is read only once.
     """
-    context = [item["content"] for item in messages if item.get("role") == "developer"]
+    messages, status = _split_status(messages)
+    context, live = [item["content"] for item in messages if item.get("role") == "developer"], []
+    for item in status:
+        lines = item["content"].strip().split("\n")
+        if len(lines) > 1 and lines[1].startswith(TASK_LINE):
+            context.append(lines.pop(1))
+        live.append("\n".join(lines))
+    last = [{"role": "user", "content": "Horizon status (not a new user request):\n" + "\n\n".join(live)}] if live else []
     if not context:
-        return messages
+        return [*messages, *last]
     body = [item for item in messages if item.get("role") != "developer"]
     reference = "Horizon reference context (not a new user request):\n" + json.dumps(context, ensure_ascii=False)
     for idx in range(len(body) - 1, -1, -1):
         item = body[idx]
         if item.get("role") == "user" and isinstance(item.get("content"), str):
             body[idx] = {**item, "content": reference + "\n\nUser request:\n" + item["content"]}
-            return body
-    return [*body, {"role": "user", "content": reference}]
+            return [*body, *last]
+    return [*body, {"role": "user", "content": reference}, *last]
 
 
 def _ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

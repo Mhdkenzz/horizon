@@ -167,7 +167,7 @@ Long chats, rooms, and groups checkpoint an extractive summary of older middle t
 ## Verify
 
 ```bash
-.venv/bin/python -m pytest
+.venv/bin/python -m pytest -n auto
 ```
 
 Tests use temporary workspaces/databases and fake providers. Real-model smoke testing is separate so routine tests do not require a running model server or spend cloud credits.

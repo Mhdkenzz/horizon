@@ -41,13 +41,11 @@ CLOSE_GAPS = (
 def _local_git_overrides(path):
     """Disable repository-configured commands and filters for every Git operation."""
     prefix = ["git", "-C", str(path)]
-    repository = subprocess.run([*prefix, "rev-parse", "--git-dir"], env=ENV,
-                                capture_output=True, timeout=20)
-    if repository.returncode:
-        return []  # Git will report the original not-a-repository error for the requested operation.
     configured = subprocess.run([*prefix, "config", "--null", "--name-only", "--list", "--includes"],
                                 env=ENV, capture_output=True, timeout=20)
     if configured.returncode:
+        if subprocess.run([*prefix, "rev-parse", "--git-dir"], env=ENV, capture_output=True, timeout=20).returncode:
+            return []  # Git will report the original not-a-repository error for the requested operation.
         error = configured.stderr.decode("utf-8", "replace").strip()
         raise ValueError(error[:700] or "Could not inspect repository Git configuration")
     # Section and variable names are case-insensitive, but subsection (driver) names are case-sensitive,

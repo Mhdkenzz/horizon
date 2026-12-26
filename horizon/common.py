@@ -9,6 +9,12 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
+# Opens the message with the checklist and receipts, which changes on almost every step. The rest stays the same.
+STATUS_HEADING = "Current user turn is the highest-priority task context"
+RECEIPT = "Action receipt: "  # Before each receipt, so that a new one can be told apart from those already sent.
+TASK_LINE = "Active coding task: "
+CHECK_REFERENCE = "Prior repository check reference"
+
 
 def switched_on(name: str, *, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
     """An on/off setting from the environment. A value that is neither on nor off leaves the default."""

@@ -452,6 +452,7 @@ class ConversationLoop:
         gaps_checked = False  # Tests this run wrote are tried against small faults once, before any review.
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
         repeats = _RepeatedCalls()
+        trimmed: set[Any] = set()  # Older exchanges left out of the prompt, kept steady between steps.
         cut_replies = 0
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
         confirm_shared = coding_run and policy.verification and getattr(profile, "confirm_shared_checks", False)
@@ -495,7 +496,7 @@ class ConversationLoop:
                     "skills": [{"id": item["id"], "name": item["title"], "description": item["description"]}
                                for item in page["skills"]]})
                 first_reply = False
-            context = await self._context(run_id, turn_messages, config, provider, schemas)
+            context = await self._context(run_id, turn_messages, config, provider, schemas, trimmed)
             repeats.visible = {item.get("tool_call_id") for item in context if item.get("role") == "tool"}
             try:
                 async with asyncio.timeout(self._seconds_left(config) - 5 if sent_back else None):
@@ -841,7 +842,7 @@ class ConversationLoop:
                         final_messages = _omit_tool_exchanges(messages, {
                             call_id for call_id, ids in skill_responses.items() if not ids <= visible_ids})
                     final = await self._complete(run_id, provider,
-                                                 await self._context(run_id, final_messages, config, provider),
+                                                 await self._context(run_id, final_messages, config, provider, trimmed=trimmed),
                                                  None, config, "summarize_budget", agent, instructions_hash)
                 except (ProviderUnavailable, ProviderAllowance):
                     raise  # Not the budget's fault. The run can be continued once the provider is back.

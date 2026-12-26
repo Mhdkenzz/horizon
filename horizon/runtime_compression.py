@@ -235,7 +235,17 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         return _bounded(messages, budget, reserve=False, **options)
 
 
-def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list[dict[str, Any]]:
+def _group_key(group):
+    """Tells a turn or tool exchange from the others of a run, however its position changes."""
+    first = group[0]
+    calls = first.get("tool_calls") or [{}]
+    return first.get("role"), str(first.get("content")), str(calls[0].get("id") if isinstance(calls[0], dict) else "")
+
+
+def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed=None) -> list[dict[str, Any]]:
+    """``trimmed`` is a set the caller keeps between the steps of a run: what was left out stays out until the rest no
+    longer fits, and then enough goes to last for a while. Leaving out a little more on every step would change the
+    start of the prompt each time, and the provider would have to read all of it again."""
     size = measure or _serialized_size
     # System identity is stable. Session files and authoritative changing status are separate
     # developer messages so compression never turns receipts or checklists into persona text.
@@ -300,6 +310,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
                 continue
         groups.append(group)
 
+    keys = [_group_key(group) for group in groups]
     message_cap = max(MAX_HISTORY_MESSAGES, MAX_HISTORY_MESSAGES * budget // MAX_CONTEXT_CHARS)
     too_long = size(system + preamble + body) > budget
     needs_summary = saved or too_long or len(body) > message_cap
@@ -407,14 +418,22 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
     # Take previous turns as units. A short reply is not useful without its question; an
     # oversized turn contributes to the summary instead of leaving orphaned text or tool calls.
     boundaries = [0] + [i for i, group in enumerate(groups) if i and group[0].get("role") == "user"] + [len(groups)]
-    def fitting(indexes):
+    def fitting(indexes, room=selection_budget):
         candidate = system + preamble + [message for index, group in enumerate(groups) if index in indexes
                                         for message in group]
-        return candidate if len(candidate) <= message_cap and size(candidate) <= selection_budget else None
+        return candidate if len(candidate) <= message_cap and size(candidate) <= room else None
 
-    for start, end in reversed(list(zip(boundaries, boundaries[1:]))):
+    room = selection_budget
+    turns = reversed(list(zip(boundaries, boundaries[1:])))
+    if trimmed is not None and (too_long or len(body) > message_cap):
+        kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
+        if trimmed and (candidate := fitting(kept)) is not None:
+            selected_indexes, current, turns = kept, candidate, ()
+        elif body[-1].get("role") == "tool":  # The first prompt of a run still gets all that fits.
+            room = selection_budget * 7 // 10
+    for start, end in turns:
         pending = [i for i in range(start, end) if i not in selected_indexes]
-        candidate = fitting(selected_indexes.union(pending))
+        candidate = fitting(selected_indexes.union(pending), room)
         if candidate is not None:
             selected_indexes.update(pending)
             current = candidate
@@ -424,12 +443,15 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
         # A long run is one turn, and dropping all of it would make the model repeat its work. Keep its request and
         # as many of the newest exchanges as fit. Nothing older is taken, so the history has a single gap.
         for index in ([start] if start in pending else []) + [i for i in reversed(pending) if i != start]:
-            candidate = fitting(selected_indexes | {index})
+            candidate = fitting(selected_indexes | {index}, room)
             if candidate is None:
                 break
             selected_indexes.add(index)
             current = candidate
         break
+    if trimmed is not None and turns != ():
+        trimmed.clear()
+        trimmed.update(key for index, key in enumerate(keys) if index not in selected_indexes)
     entries = saved + summarize_omitted_turns(groups, selected_indexes, {
         i for i, group in enumerate(groups) if group[0].get("role") == "user" and i not in owner_groups})
     if entries:
