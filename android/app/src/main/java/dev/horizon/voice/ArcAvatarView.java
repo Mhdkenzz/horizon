@@ -90,7 +90,6 @@ final class ArcAvatarView extends View {
 
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        scheduleBlink();
         wake();
     }
 
@@ -105,7 +104,7 @@ final class ArcAvatarView extends View {
     }
 
     private void blink() {
-        if (ArcMotion.enabled() && isShown()) {
+        if (ArcMotion.enabled()) {
             blinkStart = SystemClock.uptimeMillis();
             postInvalidateOnAnimation();
         }
@@ -253,13 +252,12 @@ final class ArcAvatarView extends View {
         return color;
     }
 
-    @Override protected void onWindowVisibilityChanged(int visibility) {
-        super.onWindowVisibilityChanged(visibility);
-        if (visibility == VISIBLE) wake();
-    }
-
-    @Override protected void onVisibilityChanged(View changedView, int visibility) {
-        super.onVisibilityChanged(changedView, visibility);
-        if (visibility == VISIBLE) wake();
+    /** A face nobody can see doesn't blink, so it never wakes the phone. */
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        if (visible) {
+            scheduleBlink();
+            wake();
+        } else removeCallbacks(blink);
     }
 }

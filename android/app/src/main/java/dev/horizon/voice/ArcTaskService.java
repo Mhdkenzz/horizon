@@ -40,7 +40,6 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 
 /** Owns the turn, progress and local voice independently of the Activity. */
 public final class ArcTaskService extends Service {
-    static final String CHANGED = "dev.horizon.voice.ARC_TASK_CHANGED";
     private static final String CANCEL = "dev.horizon.voice.ARC_TASK_CANCEL";
     private static final String HUSH = "dev.horizon.voice.ARC_TASK_HUSH";
     private static final String CHANNEL = "arc_activity";
@@ -883,11 +882,21 @@ public final class ArcTaskService extends Service {
         });
     }
 
-    private void changed() { changed(this); }
+    // The screen in front, if any. Main thread only.
+    private static Runnable screen;
+    private static final Handler SCREEN = new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean telling = new AtomicBoolean();
 
-    /** Tells the screen to read the conversation, the channels and Arc's progress again. */
-    static void changed(Context context) {
-        context.sendBroadcast(new Intent(CHANGED).setPackage(context.getPackageName()), "dev.horizon.voice.permission.INTERNAL");
+    /** Main thread only. Runs {@code update} there after every change, until another screen or null takes its place. */
+    static void watch(Runnable update) { screen = update; }
+
+    /** Tells the screen to read the conversation, the channels and Arc's progress again. Changes in quick succession are told once. */
+    static void changed() {
+        if (telling.getAndSet(true)) return;
+        SCREEN.post(() -> {
+            telling.set(false);
+            if (screen != null) screen.run();
+        });
     }
 
     private Notification notification(String text, boolean ongoing, boolean canCancel) {
