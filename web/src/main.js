@@ -163,8 +163,7 @@ const tasks = createTaskPanel({
   },
 });
 const team = createTeamChat({
-  button: ui.teamButton, page: ui.teamPage,
-  notice: message => showNotice(message),
+  button: ui.teamButton, page: ui.teamPage, notice: showNotice,
   openConversation: id => { team.close(); if (id !== state.currentId) void openConversation(id, true); },
   opened: on => { root.dataset.team = on ? "open" : ""; clearNotice(); if (on && window.innerWidth <= 760) setSidebarOpen(false); },
 });

@@ -776,7 +776,8 @@ html, body, #app { overflow-x: hidden; }
 .team-name:hover { text-decoration: underline; text-underline-offset: 3px; }
 .team-to { color: #8a867e; font-size: 11px; }
 .team-message time { margin-left: auto; color: #7b776f; font-size: 10px; }
-.team-message > p { margin: 4px 0 0; color: #c3beb4; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.team-message > p, .team-text { margin: 4px 0 0; color: #c3beb4; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.team-message > p { white-space: pre-wrap; }
 .team-message.is-message { background: var(--panel); }
 .team-message.is-mine { background: #26211d; }
 .team-message .small-primary { margin-top: 8px; }

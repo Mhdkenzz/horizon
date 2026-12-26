@@ -174,6 +174,13 @@ def test_the_answer_to_the_owner_shows_in_the_room(tmp_path):
         assert {item["to"] for item in store.read(ident)["messages"] if "I tidied" in item["text"]} == {"the user"}
 
 
+def test_a_status_leaves_out_tables_and_code():
+    report = "## Phones\n\nI compared **two** phones.\n\n| Phone | Display |\n|---|---|\n| A | 6 in |\n\n```sh\nls\n```\nA is `smaller`."
+    assert teamchat._brief(teamchat._gist(report)) == "I compared **two** phones. A is `smaller`."
+    assert teamchat._gist("| A | B |") == "| A | B |"
+    assert teamchat._gist("Look:\n```\nunfinished") == "Look:"
+
+
 def test_a_lead_answers_the_owner_in_the_room(tmp_path):
     with serve(tmp_path, Team(starter(), lambda *_: text("Built."))) as client:
         lead = open_lead(client)
@@ -191,7 +198,7 @@ def test_a_message_to_everyone_needs_someone_who_works(tmp_path):
         chat(client, "Tidy up")
         posted(client, "done")
         response = client.post("/api/team-chat/messages", json={"text": "Is anyone working?"})
-        assert response.status_code == 422 and "Nobody is working right now" in response.text
+        assert response.status_code == 409 and "Nobody is working right now" in response.text
         assert not any(item["kind"] == "message" for item in room(client)["messages"])
 
 

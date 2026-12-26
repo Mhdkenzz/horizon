@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { el, icon } from "./components.js";
+import { markdown } from "./markdown.js";
 import { pill } from "./tasks.js";
 
 const WORDS = { working: "started", done: "done", needs_you: "needs you", failed: "not finished", stopped: "stopped", paused: "paused", refused: "not delivered" };
@@ -7,7 +8,7 @@ const STATES = { ...WORDS, working: "working", queued: "waiting" };
 const POLL = 1500;
 
 /** The room where agents show their status and write to each other, and the owner to them. The server posts and delivers. */
-export function createTeamChat({ button, page, notice, openConversation, opened }) {
+export function createTeamChat({ button, page, notice: showNotice, openConversation, opened }) {
   let data = null, older = [], more = false, shown = "", isOpen = false, sending = false, choice = 0;
   const count = el("span", { class: "tab-count", hidden: true });
   button.append(count);
@@ -22,6 +23,13 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     el("div", { class: "composer-hint" }, el("span", {}, "Enter to send")), send));
   const pause = el("button", { class: "team-pause", type: "button" });
   page.append(el("div", { class: "team-top" }, strip, pause), list, el("div", { class: "composer-wrap" }, menu, form));
+
+  /** A notice above the room. It takes space, so the latest message is kept in view. */
+  function notice(message, kind) {
+    const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+    showNotice(message, kind);
+    if (atEnd) list.scrollTop = list.scrollHeight;
+  }
 
   const agents = () => data?.agents ?? [];
   /** The agent a text starts with, by the longest name that fits, and the text after it. */
@@ -59,7 +67,9 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
     if (item.kind === "message") head.append(el("span", { class: "team-to" }, "to"), item.target_name ? name(item.target_name === "You" ? "you" : item.target_name, item.target, "Open this agent's chat") : el("strong", {}, "everyone"));
     if (item.waiting) head.append(el("span", { class: "team-to" }, "· not read yet"));
     head.append(el("time", { datetime: item.created_at }, time(item.created_at)));
-    const node = el("article", { class: `team-message is-${item.kind}${mine ? " is-mine" : ""}` }, head, el("p", {}, item.text));
+    const node = el("article", { class: `team-message is-${item.kind}${mine ? " is-mine" : ""}` }, head,
+      // What the owner wrote, also as a task, shows as it was typed.
+      mine || item.status === "working" ? el("p", {}, item.text) : el("div", { class: "team-text is-rich" }, markdown(item.text)));
     // Only the latest question of an agent that still waits can be answered.
     const agent = agents().find(entry => entry.conversation_id === item.sender);
     if (item.status === "needs_you" && agent?.status === "needs_you" && agent.updated_at <= item.created_at) {
@@ -142,7 +152,7 @@ export function createTeamChat({ button, page, notice, openConversation, opened 
       await api.writeToTeam(text.trim(), agent?.conversation_id ?? null);
       input.value = ""; menu.hidden = true; size(); notice("");
       await sync(); list.scrollTop = list.scrollHeight;
-    } catch (error) { notice(`Could not send: ${error.message}`); }
+    } catch (error) { if (error.status === 409) notice(error.message, "info"); else notice(`Could not send: ${error.message}`); }
     finally { sending = false; send.disabled = false; }
   }
 
