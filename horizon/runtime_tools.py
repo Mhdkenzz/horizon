@@ -27,6 +27,7 @@ from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
+from .workbench import RUN_CODE
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
@@ -471,6 +472,8 @@ class ToolDispatch:
             return None  # A command can touch any path in its workspace.
         if name == "move_file":
             return {PurePosixPath(inputs[key]).as_posix() for key in ("path", "to") if isinstance(inputs.get(key), str)} or None
+        if name == RUN_CODE:
+            return {PurePosixPath(path).as_posix() for path in inputs.get("save") or []}
         if name in {"write_file", "replace_text", "delete_file", "restore_file"}:
             path = inputs.get("path")
             return {PurePosixPath(path).as_posix()} if isinstance(path, str) else None
@@ -613,7 +616,8 @@ class ToolDispatch:
         inputs.pop("harness", None)
         if harness:
             inputs["harness"] = True
-        mutates = name in MUTATING_TOOLS
+        # Code runs on a throwaway copy, so a cut-off call leaves nothing in doubt and may simply run again.
+        mutates = name in MUTATING_TOOLS and name != RUN_CODE
         if mutates:
             inputs["fingerprint"] = self._fingerprint(args)
             latest = replaced = None
@@ -838,7 +842,7 @@ class ToolDispatch:
                   READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
-                "url", "title", "next_start", "query", "truncated", "untrusted_web_content", "outcome_unknown", "uncertain"}}
+                "url", "title", "next_start", "saved", "thrown_away", "query", "truncated", "untrusted_web_content", "outcome_unknown", "uncertain"}}
             whole = _readable(result)
             shown = _fitting(whole, READ_FILE_CHARS if name in WEB_PAGE_TOOLS else PAGE_CHARS)
             receipt.update(preview=whole[:shown], artifact=True)
