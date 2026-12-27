@@ -10,13 +10,14 @@ import asyncio
 import contextlib
 import mimetypes
 import os
+import socket
 import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
-from .coding import CodingTools, schema
-from .tools import MAX_BROWSER_CLOSE_SECONDS, Toolbox, _run_edit, trusted_executable
+from .coding import SCRATCH_MAX_BYTES, CodingTools, schema
+from .tools import MAX_BROWSER_CLOSE_SECONDS, Toolbox, _run_edit, content_digest, trusted_executable
 
 RUN_CODE = "run_code"
 VIEW_PAGE = "view_page"
@@ -67,6 +68,12 @@ def _files(root: Path) -> dict[str, tuple[int, int, int]]:
     return found
 
 
+def _digest(box: Toolbox, name: str) -> str | None:
+    with contextlib.suppress(FileNotFoundError):
+        return content_digest(box._read_bytes(box.workspace / name, SCRATCH_MAX_BYTES))
+    return None
+
+
 class Workbench(Toolbox):
     """The workspace tools of a chat, with a sandbox to run code in and a browser for its own pages."""
 
@@ -99,22 +106,30 @@ class Workbench(Toolbox):
             raise ValueError(f"save must name at most {MAX_SAVES} files")
         self.workspace.mkdir(parents=True, exist_ok=True)
         before: dict[str, tuple[int, int, int]] = {}
+        started: dict[str, str] = {}  # What each named file held when it was copied.
         wrote: list[str] = []
         contents: dict[str, bytes] = {}
-        missing: list[str] = []
+        problems: list[str] = []
 
         def look(scratch):
             before.update(_files(Path(scratch)))
+            copy = Toolbox(scratch)
+            started.update({name: _digest(copy, name) for name in names if name in before})
 
-        def collect(scratch):
+        def collect(scratch, result):
+            if result["timed_out"]:
+                return
             # The code may have left links there, so its files are read with the same care as the workspace's own.
             copy, after = Toolbox(scratch), _files(Path(scratch))
             wrote.extend(sorted(name for name, state in after.items() if before.get(name) != state))
-            for name in names:
-                if name not in after:
-                    missing.append(name)
+            for name in names if not result["returncode"] else ():
+                if name not in wrote:
+                    problems.append(f"The code did not write {name}")
                     continue
-                contents[name] = copy._read_bytes(copy.workspace / name, MAX_SAVED_BYTES)
+                try:
+                    contents[name] = copy._read_bytes(copy.workspace / name, MAX_SAVED_BYTES)
+                except (OSError, ValueError) as exc:
+                    problems.append(f"{name} was not saved: {exc}")
 
         sandbox = CodingTools(self.workspace, None, private_roots=self.protected,
                               sandbox={"workspace": "scratch", **CODE_LIMITS})
@@ -131,17 +146,29 @@ class Workbench(Toolbox):
                 result["not_saved"] = "The code failed, so no file was saved"
         else:
             if contents:
-                result["saved"] = await _run_edit(self._save_all, contents)
-            if missing:
-                result["error"] = "The code did not write " + ", ".join(missing)
+                done = await _run_edit(self._save_all, contents, started)
+                problems.extend(filter(None, [done.pop("error", None)]))
+                result.update(done)
+            if problems:
+                result["error"] = ". ".join(problems)
         if thrown := [name for name in wrote if name not in result.get("saved", ())]:
             result["thrown_away"] = thrown[:MAX_LISTED]
         return result
 
-    def _save_all(self, contents: dict[str, bytes]) -> list[str]:
-        for name, content in contents.items():
-            self._save_bytes(name, content)
-        return list(contents)
+    def _save_all(self, contents: dict[str, bytes], started: dict[str, str]) -> dict[str, Any]:
+        """Save every file, or none if one was changed meanwhile. If one fails, the result still names those saved."""
+        saved: list[str] = []
+        name = ""
+        try:
+            for name in contents:
+                if _digest(self, name) != started.get(name):
+                    return {"error": f"{name} was changed while the code ran, so nothing was saved. Read it and run again"}
+            for name, content in contents.items():
+                self._save_bytes(name, content)
+                saved.append(name)
+        except (OSError, ValueError) as exc:
+            return {**({"saved": saved} if saved else {}), "error": f"{name} was not saved: {exc}"}
+        return {"saved": saved}
 
     def _save_bytes(self, name: str, content: bytes) -> None:
         path = self._path(name, allow_missing=True)  # Again: the workspace may have changed while the code ran.
@@ -174,16 +201,20 @@ class Workbench(Toolbox):
         steps = [_action(item) for item in actions or []]
         name = target.relative_to(self.workspace).as_posix()
         url = f"{PAGE_ORIGIN}/{quote(name)}"
-        async with asyncio.timeout(PAGE_SECONDS), async_playwright() as playwright:
-            # Requests are answered below. For what a route does not see, such as WebRTC, no way out is left.
-            browser = await playwright.chromium.launch(
-                headless=True, chromium_sandbox=True, proxy={"server": "http://127.0.0.1:9", "bypass": "<-loopback>"},
-                args=["--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
-            try:
-                seen = {device: await self._open_page(browser, url, size, steps) for device, size in WIDTHS.items()}
-            finally:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(browser.close(), MAX_BROWSER_CLOSE_SECONDS)
+        with socket.socket() as nowhere:
+            async with asyncio.timeout(PAGE_SECONDS), async_playwright() as playwright:
+                # Requests are answered below. For what a route does not see, such as WebRTC, no way out is left: the
+                # proxy is a port that is held here and never answers.
+                nowhere.bind(("127.0.0.1", 0))
+                browser = await playwright.chromium.launch(
+                    headless=True, chromium_sandbox=True,
+                    proxy={"server": f"http://127.0.0.1:{nowhere.getsockname()[1]}", "bypass": "<-loopback>"},
+                    args=["--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+                try:
+                    seen = {device: await self._open_page(browser, url, size, steps) for device, size in WIDTHS.items()}
+                finally:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(browser.close(), MAX_BROWSER_CLOSE_SECONDS)
         desktop, phone = seen["desktop"], seen["phone"]
         result = {"path": name, "title": desktop["title"], "text": desktop["text"][:MAX_PAGE_TEXT]}
         if len(desktop["text"]) > MAX_PAGE_TEXT:

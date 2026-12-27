@@ -1046,7 +1046,8 @@ class Toolbox:
         try:
             proc = await asyncio.create_subprocess_exec(*argv, cwd=cwd or self.workspace, start_new_session=True,
                 env=env if env is not None else {"PATH": os.defpath, "LANG": "C.UTF-8"},
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds)
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                pass_fds=pass_fds)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not start command: {exc}") from exc
         heads, tails, sizes = {}, {}, {}  # By stream, kept up to date so that a read cut short loses nothing.

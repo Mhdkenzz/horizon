@@ -1,7 +1,9 @@
 """A chat runs code on a copy of its files and opens the pages it builds, without risk to either."""
 
 import asyncio
+import errno
 import os
+from pathlib import Path
 
 import pytest
 
@@ -54,7 +56,7 @@ def test_code_cannot_read_protected_directories_or_links_into_them(box, bubblewr
                  "print(Path('nested/hidden-cache/one/two/secret.txt').exists(), Path('alias').is_symlink(), "
                  "Path('alias/one/two/secret.txt').exists(), Path('kept/old.txt').exists(), "
                  "Path('ordinary.txt').read_text())")
-    assert result["stdout"] == "False True False False ordinary readable\n"
+    assert result["stdout"] == "False False False False ordinary readable\n"
 
 
 def test_code_cannot_read_a_hard_link(box, tmp_path, bubblewrap):
@@ -157,12 +159,91 @@ def test_a_link_in_the_workspace_is_not_written_through(box, tmp_path, bubblewra
 @pytest.mark.parametrize("save", [["../x"], ["/etc/x"], [".env"], ["."]])
 def test_a_bad_name_is_refused_before_the_code_runs(box, save, monkeypatch):
     monkeypatch.setattr("horizon.workbench.CodingTools", None)
-    assert run(box, "python", "print(1)", save=save).get("error")
+    assert "NoneType" not in run(box, "python", "print(1)", save=save)["error"]
 
 
 def test_code_has_no_network(box, bubblewrap):
     code = "import socket\ntry:\n    socket.create_connection(('1.1.1.1', 53), 2)\nexcept OSError:\n    print('offline')"
     assert run(box, "python", code)["stdout"] == "offline\n"
+
+
+def test_code_cannot_reach_the_host_past_its_network(box, bubblewrap):
+    """A network namespace does not confine every socket family. VSOCK, for one, connects to the host from inside it."""
+    code = ("import ctypes, socket\nopened = []\nfor family in range(1, 46):\n    for kind in (1, 2, 3, 5):\n        try:\n"
+            "            socket.socket(family, kind).close()\n            opened.append(family)\n"
+            "        except OSError:\n            pass\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\nring = libc.syscall(425, 1, ctypes.create_string_buffer(200))\n"
+            "print(sorted(set(opened)), ring, ctypes.get_errno())")
+    assert run(box, "python", code)["stdout"] == f"[1, 2, 10, 16] -1 {errno.ENOSYS}\n"
+
+
+def test_code_does_not_get_the_servers_input(box, bubblewrap):
+    ours, end = os.pipe()
+    os.write(end, b"typed into the server")
+    os.close(end)
+    kept = os.dup(0)
+    try:
+        os.dup2(ours, 0)
+        assert run(box, "shell", "cat; echo done")["stdout"] == "done\n"
+    finally:
+        os.dup2(kept, 0)
+        os.close(kept)
+        os.close(ours)
+
+
+def test_code_cannot_read_a_workspace_or_protected_path_in_usr(bubblewrap):
+    found = [path for path in sorted(Path("/usr/share").iterdir()) if path.is_dir() and not path.is_symlink()
+             and any(item.is_file() for item in path.iterdir())][:2]
+    if len(found) < 2:
+        pytest.skip("No folders to try it on")
+    # The fixture folders are the system's own, only read. The first is the workspace, the second is protected.
+    result = run(Workbench(found[0], protected=[found[1]]), "shell", f"ls -A {found[0]} {found[1]}; ls -A . | wc -l")
+    assert result["stdout"].splitlines()[:4] == [f"{found[0]}:", "", f"{found[1]}:", str(len(list(found[0].iterdir())))]
+
+
+def test_code_sees_only_links_it_may_follow(box, tmp_path, bubblewrap):
+    (box.workspace / "real.txt").write_text("fine")
+    (box.workspace / "good").symlink_to("real.txt")
+    (box.workspace / "python").symlink_to("/usr/bin/python3")
+    (box.workspace / "outside").symlink_to(tmp_path / "a private name")
+    (box.workspace / "folder").symlink_to(tmp_path)
+    assert run(box, "shell", "ls; cat good")["stdout"] == "good\npython\nreal.txt\nfine"
+
+
+def test_a_save_does_not_undo_a_change_made_meanwhile(box, bubblewrap, monkeypatch):
+    for name in ("a.txt", "b.txt"):
+        (box.workspace / name).write_text("old")
+    save_all = Workbench._save_all
+
+    def edited_first(self, *args):
+        (self.workspace / "b.txt").write_text("the owner's")
+        return save_all(self, *args)
+
+    monkeypatch.setattr(Workbench, "_save_all", edited_first)
+    result = run(box, "shell", "echo new > a.txt; echo new > b.txt; echo shown", save=["a.txt", "b.txt"])
+    assert "b.txt was changed while the code ran" in result["error"] and "saved" not in result
+    assert result["stdout"] == "shown\n"
+    assert [(box.workspace / name).read_text() for name in ("a.txt", "b.txt")] == ["old", "the owner's"]
+    assert "did not write a.txt" in run(box, "shell", "true", save=["a.txt"])["error"]
+
+
+def test_a_save_that_fails_names_what_was_saved(box, bubblewrap, monkeypatch):
+    save_bytes = Workbench._save_bytes
+
+    def full_disk(self, name, content):
+        if name == "b.txt":
+            raise OSError("No space left")
+        save_bytes(self, name, content)
+
+    monkeypatch.setattr(Workbench, "_save_bytes", full_disk)
+    result = run(box, "shell", "echo 1 > a.txt; echo 2 > b.txt", save=["a.txt", "b.txt"])
+    assert result["saved"] == ["a.txt"] and "b.txt was not saved: No space left" in result["error"]
+
+
+def test_a_file_too_large_to_save_does_not_hide_the_output(box, bubblewrap, monkeypatch):
+    monkeypatch.setattr("horizon.workbench.MAX_SAVED_BYTES", 10)
+    result = run(box, "shell", "echo shown; echo longer than ten > big; echo ok > small", save=["big", "small"])
+    assert result["stdout"] == "shown\n" and result["saved"] == ["small"] and "big was not saved" in result["error"]
 
 
 def test_endless_code_is_stopped(box, bubblewrap, monkeypatch):
