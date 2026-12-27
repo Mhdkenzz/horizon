@@ -609,12 +609,35 @@ def test_skipped_second_review_keeps_prior_unchecked_rules(repo):
     assert events[0]["outcome"] == "skipped"
 
 
-def test_verification_failure_reason_keeps_review_findings_and_unchecked_text():
-    from horizon.runtime_loop import _final_reason
+@pytest.mark.parametrize("weak", [None, "The check passed before the work began"])
+def test_verification_failure_reason_keeps_review_findings_and_unchecked_text(weak):
+    from horizon.runtime_loop import ConversationLoop, _review_reason
 
+    settled = {}
+    async def why_weak(*_, **__):
+        return weak
+    holder = SimpleNamespace(_unproven=why_weak, _settle_reply=lambda *args, unproven: settled.update(
+        reason=args[4], unproven=unproven))
     finding = {"requirement": "Preserve values", "where": "calc.py add", "proof": "0.5 + 0.5 gives 1"}
-    reason = _final_reason("Verification failed", [finding], "Unchecked R2: Keep fractions")
-    assert "Verification failed" in reason and "0.5 + 0.5 gives 1" in reason and "Keep fractions" in reason
+    asyncio.run(ConversationLoop._settle_reviewed(holder, "run", "thread", None, {}, "Verification failed", [], False,
+                                                  _review_reason([finding], "Unchecked R2: Keep fractions")))
+    for text_ in filter(None, (settled["reason"], settled["unproven"])):
+        assert "0.5 + 0.5 gives 1" in text_ and "Keep fractions" in text_
+    assert "Verification failed" in settled["reason"]
+    assert bool(settled["unproven"]) == bool(weak)  # A failing check is a failure, not merely unproven work.
+
+
+def test_unreadable_document_costs_no_further_calls_and_ends_incomplete(repo):
+    holder, config, provider, events, prompts = review_harness(repo, [])
+    (repo / "docs").mkdir()
+    (repo / "docs/RULES.md").write_bytes(b"\xff\xfe not text")
+    holder.ledger.inputs = lambda _: {"task_id": "t", "goal": "Follow docs/RULES.md."}
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        prompts.append(prompt[1]["content"])
+        return {"content": full_reply(prompt[1]["content"])}
+    holder._complete = complete
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert len(prompts) == 1 and "could not read docs/RULES.md" in result["incomplete"]
 
 
 def test_initial_review_outage_still_skips(repo):

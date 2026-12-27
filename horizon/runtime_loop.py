@@ -171,10 +171,6 @@ def _review_reason(findings, incomplete=None):
     return "; ".join(parts) or None
 
 
-def _final_reason(reason, findings, incomplete):
-    return "; ".join(filter(None, (reason, _review_reason(findings, incomplete)))) or None
-
-
 class ConversationLoop:
     """Runtime component; shares run state through the lifecycle facade."""
 
@@ -211,6 +207,16 @@ class ConversationLoop:
             self._publish_result(run_id, conversation_id, agent, {"role": "assistant", "content": content})
             raise IncompleteRun(reason)
         self._publish_result(run_id, conversation_id, agent, message)
+
+
+    async def _settle_reviewed(self, run_id, conversation_id, agent, message, reason, unverified, confirm_shared, review):
+        """Settle with what the review left open as well. A failing check stays a failure: only passing checks
+        that prove too little, or a review alone, keep the answer as not verified."""
+        unproven = (await self._unproven(run_id, unverified, confirm_shared_checks=confirm_shared) if reason else review)
+        if reason and review:
+            reason = f"{reason}; {review}"
+            unproven = unproven and f"{unproven}; {review}"
+        self._settle_reply(run_id, conversation_id, agent, message, reason or review, unproven=unproven)
 
 
     def _may_decide(self, writable, config, definitions):
@@ -713,12 +719,8 @@ class ConversationLoop:
                             "The files changed while your finished work was being looked at. " + (note + " " if note else "") +
                             "Look at what changed, keep it, and run the verification again. Then give your complete final answer.")})
                         continue
-                final_review_reason = _review_reason(findings, review_incomplete)
-                final_reason = _final_reason(reason, findings, review_incomplete)
-                unproven = await self._unproven(run_id, unverified, confirm_shared_checks=confirm_shared) if reason else None
-                unproven = "; ".join(filter(None, (reason, unproven, final_review_reason))) if reason else final_review_reason
-                self._settle_reply(run_id, conversation_id, agent, recorded,
-                                   final_reason, unproven=unproven or final_review_reason)
+                await self._settle_reviewed(run_id, conversation_id, agent, recorded, reason, unverified, confirm_shared,
+                                            _review_reason(findings, review_incomplete))
                 return assistant_message["content"]
             for call in tool_calls:
                 activity_id = f"tool-{uuid4().hex}"
@@ -909,12 +911,8 @@ class ConversationLoop:
                         review_incomplete = result["incomplete"]
                     reason, unverified, _ = await self._recheck(run_id, conversation_id, agent, toolbox, policy,
                                                                          confirm_shared)
-                final_review_reason = _review_reason(findings, review_incomplete)
-                final_reason = _final_reason(reason, findings, review_incomplete)
-                unproven = await self._unproven(run_id, unverified, confirm_shared_checks=confirm_shared) if reason else None
-                unproven = "; ".join(filter(None, (reason, unproven, final_review_reason))) if reason else final_review_reason
-                self._settle_reply(run_id, conversation_id, agent, final_message,
-                                   final_reason, unproven=unproven or final_review_reason)
+                await self._settle_reviewed(run_id, conversation_id, agent, final_message, reason, unverified, confirm_shared,
+                                            _review_reason(findings, review_incomplete))
                 return final_message["content"]
 
 

@@ -347,7 +347,7 @@ class TaskVerification:
             all_rules = list(rules) if rules is not None else shown + omitted
             pending, findings, calls, rule_limit, reason = all_rules, [], 0, MAX_RULES, None
             review_again, snapshot_pending, rounds, refresh = False, False, 0, False
-            while rounds < 3 and (pending or calls == 0 or review_again):
+            while rounds < 3 and (calls == 0 or review_again or any(not item.get("unreadable") for item in pending)):
                 if calls:
                     if config["_deadline"] - asyncio.get_running_loop().time() - 10 < MIN_REVIEW_SECONDS:
                         reason = "No time remained to prepare pending review rules"
