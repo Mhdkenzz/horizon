@@ -5,12 +5,27 @@ async function request(path, options = {}) {
     ...options,
     headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers },
   });
+  return readBody(response);
+}
+
+async function readBody(response) {
   const body = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
     const error = new Error(body?.detail || body?.error || `Request failed (${response.status})`);
     error.status = response.status;
     throw error;
   }
+  return body;
+}
+
+const polled = new Map();
+/** For what the page asks again and again. While nothing changed, the server sends nothing and this returns the same object. */
+async function poll(path) {
+  const known = polled.get(path);
+  const response = await fetch(`${API}${path}`, { cache: "no-store", headers: known ? { "If-None-Match": known.tag } : {} });
+  if (response.status === 304 && known) return known.body;
+  const body = await readBody(response), tag = response.headers.get("ETag");
+  if (tag) polled.set(path, { tag, body }); else polled.delete(path);
   return body;
 }
 
@@ -34,7 +49,7 @@ export const api = {
       modelDetails: p.model_details ?? {}, usage: listFrom(p, "usage"),
     })), default_provider: raw?.default_provider ?? raw?.defaultProvider ?? "", workspace: raw?.workspace ?? "Workspace", terminal_enabled: Boolean(raw?.terminal_enabled ?? raw?.terminalEnabled) };
   },
-  async conversations() { return listFrom(await request("/conversations"), "conversations"); },
+  async conversations() { return listFrom(await poll("/conversations"), "conversations"); },
   async workspaceStartup() {
     const body = await request("/workspace/startup");
     return { conversations: listFrom(body, "conversations"), selected: body?.selected ? normalizeConversation(body.selected) : null };
@@ -106,15 +121,15 @@ export const api = {
   },
   decideSuggestion(id, decision) { return request(`/suggestions/${encodeURIComponent(id)}/${encodeURIComponent(decision)}`, { method: "POST", body: "{}" }); },
   startSuggestion(id) { return request(`/suggestions/${encodeURIComponent(id)}/start`, { method: "POST", body: "{}" }); },
-  async goals() { return listFrom(await request("/goals?all=true", { cache: "no-store" }), "goals"); },
+  async goals() { return listFrom(await poll("/goals?all=true"), "goals"); },
   async startGoal(payload) { return (await request("/goals", { method: "POST", body: JSON.stringify(payload) })).goal; },
   changeGoal(id, action, payload = {}) {
     return request(`/goals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });
   },
-  teamChat(before) { return request(`/team-chat${before ? `?before=${encodeURIComponent(before)}` : ""}`, { cache: "no-store" }); },
+  teamChat(before) { return before ? request(`/team-chat?before=${encodeURIComponent(before)}`, { cache: "no-store" }) : poll("/team-chat"); },
   pauseTeam(paused) { return request("/team-chat", { method: "PUT", body: JSON.stringify({ paused }) }); },
   writeToTeam(text, to) { return request("/team-chat/messages", { method: "POST", body: JSON.stringify({ text, to }) }); },
-  leads() { return request("/leads", { cache: "no-store" }); },
+  leads() { return poll("/leads"); },
   setLead(id, enabled, leader) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled, ...(leader ? { leader } : {}) }) }); },
   startThread(id, payload) { return request(`/conversations/${encodeURIComponent(id)}/threads`, { method: "POST", body: JSON.stringify(payload) }); },
   changeThread(id, action, payload = {}) {

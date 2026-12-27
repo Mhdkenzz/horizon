@@ -33,6 +33,7 @@ from .leadtools import ROOM_TOOLS
 from .ledger import encode
 from .memory import same_words
 from .providers import ProviderError, prepare_provider
+from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 
@@ -246,6 +247,7 @@ class Goals:
                 if "goals.conversation_id" in str(exc):
                     raise ValueError("This conversation already has a goal; finish or stop it first") from None
                 raise
+            conn.execute("INSERT INTO creation_order(kind,entity_id) VALUES ('goal',?)", (ident,))
             return ident
         return self.get(self.store._transaction(add))
 
@@ -274,8 +276,13 @@ class Goals:
         """Whether the latest run of a chat belongs to a goal that the owner stopped, as one of its steps or as the run
         that began it, or came before a goal that was stopped without any run."""
         with self.store._connection() as conn:
-            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=? OR conversation_id=? AND created_at>?)",
-                                (goal_id, run["id"], run["conversation_id"], run["created_at"])).fetchone() is not None
+            return conn.execute(
+                "SELECT 1 FROM goals g WHERE g.status='stopped' AND (g.id=? OR g.run_id=? OR "
+                "g.conversation_id=? AND (g.created_at>? OR (g.created_at=? AND "
+                "(SELECT sequence FROM creation_order WHERE kind='goal' AND entity_id=g.id) > "
+                "(SELECT sequence FROM creation_order WHERE kind='run' AND entity_id=?))))",
+                (goal_id, run["id"], run["conversation_id"], run["created_at"], run["created_at"], run["id"])
+            ).fetchone() is not None
 
     def cut_off(self) -> list[dict[str, Any]]:
         """Steps that still run although their goal was stopped."""
@@ -392,13 +399,23 @@ class Goals:
     def release(self, owner: str) -> None:
         self.store._transaction(lambda conn: conn.execute("DELETE FROM goal_driver WHERE owner=?", (owner,)))
 
-    def describe(self, goal: dict[str, Any]) -> dict[str, Any]:
+    def board(self, *, open_only=False) -> list[dict[str, Any]]:
+        """The goals as the page shows them, with all their steps read at once."""
+        found = self.list(open_only=open_only)
+        steps: dict[str, list[dict[str, Any]]] = {goal["id"]: [] for goal in found}
+        with self.store._connection() as conn:
+            for row in conn.execute(f"SELECT * FROM goal_steps WHERE goal_id IN ({','.join('?' for _ in steps)}) ORDER BY rowid",
+                                    tuple(steps)):
+                steps[row["goal_id"]].append(dict(row))
+        return [self.describe(goal, steps[goal["id"]]) for goal in found]
+
+    def describe(self, goal: dict[str, Any], steps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         return {key: goal[key] for key in (
             "id", "conversation_id", "text", "status", "waiting_for", "question", "note", "result", "provider", "model",
             "task_id", "answers", "max_steps", "created_at", "updated_at", "revision")} | {
             "access": goal["options"].get("access", []), "wants": goal["options"].get("wants", []),
             "steps": [{key: step[key] for key in ("id", "kind", "text", "status", "run_id", "learned")}
-                      for step in self.steps(goal["id"])]}
+                      for step in (self.steps(goal["id"]) if steps is None else steps)]}
 
 
 class GoalDriver:
@@ -847,8 +864,8 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
         return sorted(set(value))
 
     @app.get("/api/goals")
-    def list_goals(all: bool = False):
-        return {"goals": [goals.describe(goal) for goal in goals.list(open_only=not all)]}
+    def list_goals(request: Request, all: bool = False):
+        return json_reply({"goals": goals.board(open_only=not all)}, request)
 
     @app.get("/api/goals/{goal_id}")
     def show_goal(goal_id: str):

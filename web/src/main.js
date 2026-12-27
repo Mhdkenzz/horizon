@@ -249,29 +249,62 @@ function renderConversations() {
   const key = `${state.view}|${state.currentId ?? ""}|${leads.key()}|${[...state.selectedAgents].sort().join(",")}|${state.expandedAgent}|${state.agentsLoading}|${state.agentsError}|${JSON.stringify([state.agents, state.agentSources])}|${state.conversations.map(c => `${c.id}:${c.title ?? c.name ?? ""}:${c.updated_at ?? ""}`).join("|")}`;
   if (key === state.conversationRenderKey || state.renaming && state.view === "home") return;
   state.conversationRenderKey = key;
-  const listKey = node => node.dataset?.key;
-  const before = motion.measure(ui.convList.querySelectorAll("[data-key]"), listKey);
   const sameList = ui.convList.dataset.view === state.view;
   ui.convList.dataset.view = state.view;
-  queueMicrotask(() => { if (sameList) motion.playMoves(before, ui.convList.querySelectorAll("[data-key]"), listKey); });
-  ui.convList.replaceChildren();
-  if (state.view === "agents") { renderAgentSidebar(); return; }
+  if (state.view === "agents") {
+    conversationRows.clear();
+    playListMoves(sameList);
+    ui.convList.replaceChildren(); renderAgentSidebar(); return;
+  }
   const homeConversations = state.conversations.filter(conversation => !conversationAgents(conversation).length && !["room", "agent_room"].includes(conversation.mode));
-  if (!homeConversations.length) ui.convList.append(el("p", { class: "sidebar-empty" }, "Your conversations will appear here."));
+  const rows = homeConversations.length ? [] : [el("p", { class: "sidebar-empty" }, "Your conversations will appear here.")];
+  const byId = new Map(homeConversations.map(conversation => [conversation.id, conversation]));
   const add = (conversation, thread = null) => {
-    const item = conversationButton(conversation, conversation.id === state.currentId, () => openConversation(conversation.id, true));
-    leads.decorate(item, conversation.id, thread);
-    const row = el("div", { class: "conversation-row", "data-key": String(conversation.id) }, item);
-    if (!thread) row.append(conversationActions(conversation, row));  // A thread keeps the name its lead gave it.
-    ui.convList.append(row);
+    const active = conversation.id === state.currentId;
+    const signature = JSON.stringify([conversation.title, conversation.name, active, Boolean(thread), leads.mark(conversation.id, thread)]);
+    let known = conversationRows.get(conversation.id);
+    if (known?.signature !== signature) {
+      const item = conversationButton(conversation, active, () => openConversation(conversation.id, true));
+      leads.decorate(item, conversation.id, thread);
+      const row = el("div", { class: "conversation-row", "data-key": String(conversation.id) }, item);
+      if (!thread) row.append(conversationActions(conversation, row));  // A thread keeps the name its lead gave it.
+      known = { signature, row };
+      conversationRows.set(conversation.id, known);
+    }
+    rows.push(known.row);
   };
   for (const conversation of homeConversations) {
     if (leads.thread(conversation.id)) continue;  // Listed under its lead chat.
     add(conversation);
     for (const thread of leads.expanded(conversation.id, state.currentId)) {
-      const own = homeConversations.find(item => item.id === thread.conversation_id);
+      const own = byId.get(thread.conversation_id);
       if (own) add(own, thread);
     }
+  }
+  const shown = [...ui.convList.children];
+  if (rows.length !== shown.length || rows.some((row, index) => row.dataset.key !== shown[index].dataset.key)) playListMoves(sameList);
+  placeChildren(ui.convList, rows);
+  if (conversationRows.size > rows.length) {
+    const kept = new Set(rows.map(row => row.dataset.key));
+    for (const id of conversationRows.keys()) if (!kept.has(String(id))) conversationRows.delete(id);
+  }
+}
+const conversationRows = new Map();  // Rows of the Home list, kept while they look the same.
+/** Call before the list changes: its rows then glide from where they are now to their new places. */
+function playListMoves(sameList) {
+  if (!sameList) return;
+  const listKey = node => node.dataset?.key;
+  const before = motion.measure(ui.convList.querySelectorAll("[data-key]"), listKey);
+  queueMicrotask(() => motion.playMoves(before, ui.convList.querySelectorAll("[data-key]"), listKey));
+}
+/** Makes these nodes the children of `parent` and leaves alone what is in its place already. */
+function placeChildren(parent, nodes) {
+  const wanted = new Set(nodes);
+  for (const child of [...parent.children]) if (!wanted.has(child)) child.remove();
+  let at = parent.firstElementChild;
+  for (const node of nodes) {
+    if (node === at) at = at.nextElementSibling;
+    else parent.insertBefore(node, at);
   }
 }
 function conversationActions(conversation, row) {
@@ -283,6 +316,7 @@ function conversationActions(conversation, row) {
 }
 function renameConversation(conversation, row) {
   const input = el("input", { class: "conversation-rename", value: conversation.title, maxlength: "300", "aria-label": "Conversation name" });
+  conversationRows.delete(conversation.id);
   state.renaming = true;  // The list is not redrawn under someone who types in it.
   const close = async save => {
     if (!state.renaming) return;
@@ -561,11 +595,7 @@ function renderMessages({ scrollToBottom = false } = {}) {
       desired.push(cached.node);
     });
   }
-  for (let index = 0; index < desired.length; index += 1) {
-    const current = state.messageListNode.children[index];
-    if (current !== desired[index]) state.messageListNode.insertBefore(desired[index], current ?? null);
-  }
-  while (state.messageListNode.children.length > desired.length) state.messageListNode.lastElementChild.remove();
+  placeChildren(state.messageListNode, desired);
   if (scrollToBottom) ui.scroll.scrollTop = ui.scroll.scrollHeight;
   const listTail = [...state.messageListNode.children].slice(-entering.length);
   const atTail = entering.every(node => listTail.includes(node));
@@ -577,18 +607,19 @@ function renderMessages({ scrollToBottom = false } = {}) {
   syncJumpButton();
 }
 // The newest assistant message wears a gentle glow while it streams and for a few seconds after it lands.
-const latestMark = { key: "", at: 0, timer: 0 };
+const latestMark = { key: "", at: 0, timer: 0, row: null };
 function syncLatestMessage() {
-  const rows = state.messageListNode?.querySelectorAll(".assistant-message:not(:has(.tool-history))");
   const last = state.messages[state.messages.length - 1];
-  const lastRow = rows?.length ? rows[rows.length - 1] : null;
-  const isLastAssistant = last && last.role !== "user" && last.role !== "tool_activity" && lastRow === state.messageListNode.lastElementChild;
+  const lastRow = state.messageListNode?.lastElementChild;
+  const isLastAssistant = last && last.role !== "user" && last.role !== "tool_activity"
+    && lastRow?.classList.contains("assistant-message") && !lastRow.querySelector(".tool-history");
   const key = isLastAssistant ? `${last.id}:${String(last.content ?? "").length}` : "";
   if (key && key !== latestMark.key) latestMark.at = Date.now();
   latestMark.key = key;
   const fresh = Boolean(key) && (state.running || Date.now() - latestMark.at < 6000);
-  state.messageListNode?.querySelectorAll(".assistant-message.is-latest").forEach(row => { if (row !== lastRow || !fresh) row.classList.remove("is-latest"); });
-  if (fresh && lastRow) lastRow.classList.add("is-latest");
+  if (latestMark.row && (latestMark.row !== lastRow || !fresh)) latestMark.row.classList.remove("is-latest");
+  latestMark.row = fresh ? lastRow : null;
+  latestMark.row?.classList.add("is-latest");
   clearTimeout(latestMark.timer);
   if (fresh && !state.running) latestMark.timer = setTimeout(syncLatestMessage, 6100 - (Date.now() - latestMark.at));
 }
@@ -1389,12 +1420,40 @@ function seenEventsForRun(runId) {
     return new Set(Array.isArray(stored) ? stored.map(String) : []);
   } catch { return new Set(); }
 }
+let unsavedEvents = null;
+/** Notes for a reload which events of the run were shown. A run has many, so they are saved together, a moment later. */
+function rememberEvents(runId, ids) {
+  if (unsavedEvents && unsavedEvents.ids !== ids) saveEvents();
+  unsavedEvents ??= { runId, ids, timer: window.setTimeout(saveEvents, 300) };
+}
+function saveEvents() {
+  if (!unsavedEvents) return;
+  const { runId, ids, timer } = unsavedEvents;
+  clearTimeout(timer); unsavedEvents = null;
+  try { sessionStorage.setItem(`horizon:events:${runId}`, JSON.stringify([...ids])); } catch { /* event IDs are also deduplicated by persisted message ID */ }
+}
+window.addEventListener("pagehide", saveEvents);
+let drawing = false, newMessages = false;
+/** Draws what run events changed once per frame, however many of them arrive together. */
+function drawSoon({ messages = false } = {}) {
+  newMessages ||= messages;
+  if (drawing) return;
+  drawing = true;
+  const draw = () => {
+    const withMessages = newMessages;
+    drawing = newMessages = false;
+    if (withMessages) renderMessages({ scrollToBottom: nearMessageBottom() });
+    renderActivity();
+  };
+  if (document.hidden) draw(); else requestAnimationFrame(draw);
+}
 const ACTIVITY_REPLAY_KINDS = new Set([
   "run_started", "model_started", "model_step", "model_failed", "agent_started", "agent_completed",
   "tool_started", "tool_result", "run_completed", "run_failed", "run_incomplete", "run_cancelled", "run_interrupted",
 ]);
 function attachRunStream(runId, conversationId, messageCursor = 0, eventCursor = state.runId === runId ? state.runEventCursor : 0) {
   state.source?.close();
+  saveEvents();
   state.seenEventIds = seenEventsForRun(runId);
   const source = api.events(runId, eventCursor);
   state.source = source;
@@ -1411,7 +1470,7 @@ function attachRunStream(runId, conversationId, messageCursor = 0, eventCursor =
       wasSeen = state.seenEventIds.has(id);
       if (!wasSeen) {
         state.seenEventIds.add(id);
-        try { sessionStorage.setItem(`horizon:events:${runId}`, JSON.stringify([...state.seenEventIds])); } catch { /* event IDs are also deduplicated by persisted message ID */ }
+        rememberEvents(runId, state.seenEventIds);
       }
     }
     if (wasSeen && !ACTIVITY_REPLAY_KINDS.has(event.kind)) return;
@@ -1482,7 +1541,7 @@ function handleRunEvent(event) {
         if (pendingLocal >= 0) state.messages[pendingLocal] = { ...message, id, role: "user", content };
         else if (id && !state.messages.some(m => String(m.id) === String(id))) state.messages.push({ ...message, id, role: message.role || "assistant", content, agent: message.agent ?? d.agent });
         const agent = state.roomAgents.find(a => a.name === (message.agent ?? d.agent)); if (agent) { agent.content = content; agent.state = "Shared a perspective"; }
-        if (id) renderMessages({ scrollToBottom: nearMessageBottom() });
+        if (id) drawSoon({ messages: true });
       }
       break;
     }
@@ -1535,7 +1594,7 @@ function handleRunEvent(event) {
     }
     default: break;
   }
-  renderActivity();
+  drawSoon();
 }
 async function finishRun(refresh = true) {
   const conversationId = state.runConversationId;

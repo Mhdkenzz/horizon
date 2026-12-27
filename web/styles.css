@@ -629,7 +629,7 @@ dialog[open]::backdrop { animation: fade-in .25s ease-out; }
 .chat-scroll, .conversation-list, .sidebar { overscroll-behavior: contain; }
 .chat-scroll { scrollbar-gutter: stable both-edges; }
 .sidebar { overflow: hidden; }
-.conversation-list { min-height: 0; flex: 1 1 auto; padding-right: 2px; }
+.conversation-list { min-height: 0; flex: 1 1 auto; padding-right: 2px; overflow-anchor: none; }
 .context-body, .context-body *, .context-panel * { scrollbar-width: none; -ms-overflow-style: none; }
 .context-body::-webkit-scrollbar, .context-panel *::-webkit-scrollbar { display: none; width: 0; height: 0; }
 html, body, #app { overflow-x: hidden; }

@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
 
 from . import ade_api
 from .ade_api import resume_run
@@ -33,6 +34,7 @@ from . import teamchat, teamtalk
 from .ledger import Ledger
 from .monitoring import AgentMonitor
 from .providers import PROVIDER_LABELS, ProviderError
+from .replies import json_reply
 from .errors import RunBusyError
 from .runtime_recovery import auto_resume_enabled
 from .skilltests import SkillTester
@@ -68,6 +70,37 @@ def _is_loopback(host: str | None) -> bool:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+def _host_name(value: str) -> str:
+    """The Host header without its port."""
+    if value.startswith("[") and "]" in value:
+        return value[1:value.index("]")]
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+class LoopbackOnly:
+    """Refuses requests for another host, and keeps every page out of frames."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_guarded(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Frame-Options"] = "DENY"
+                headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+            await send(message)
+
+        app = self.app
+        if not _is_loopback(_host_name(Headers(scope=scope).get("host", ""))):
+            app = JSONResponse({"detail": "Host must be loopback"}, status_code=400)
+        await app(scope, receive, send_guarded)
 
 
 def _valid_id(value: str) -> str:
@@ -145,11 +178,7 @@ async def _body(request: Request) -> dict[str, Any]:
 
 def _write_guard(request: Request) -> None:
     host_value = request.headers.get("host", "")
-    if host_value.startswith("[") and "]" in host_value:
-        host_header = host_value[1:host_value.index("]")]
-    else:
-        host_header = host_value.rsplit(":", 1)[0] if host_value.count(":") == 1 else host_value
-    if not _is_loopback(host_header):
+    if not _is_loopback(_host_name(host_value)):
         raise HTTPException(403, "Writes are available only from a loopback host")
     origin = request.headers.get("origin")
     if origin:
@@ -177,15 +206,15 @@ async def _stream_run_events(store: Store, request: Request, run_id: str, cursor
     with store.run_event_notifications(run_id) as wake:
         while True:
             wake.clear()
-            for event in store.events(run_id, after=cursor):
-                cursor = event["id"]
-                yield _sse_frame(event)
+            if events := store.events(run_id, after=cursor):
+                cursor = events[-1]["id"]
+                yield "".join(map(_sse_frame, events))  # Together, because each part sent costs time here and in the page.
 
             current = store.get_run(run_id)
             if current is None or current["status"] != "running":
                 # Drain terminal events committed while the prior batch was being sent.
-                for event in store.events(run_id, after=cursor):
-                    yield _sse_frame(event)
+                if events := store.events(run_id, after=cursor):
+                    yield "".join(map(_sse_frame, events))
                 break
             if await request.is_disconnected():
                 break
@@ -323,17 +352,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     app.state.workspace = workdir.resolve()
     outcome_locks: dict[str, asyncio.Lock] = {}
 
-    @app.middleware("http")
-    async def loopback_host_guard(request: Request, call_next):
-        host_value = request.headers.get("host", "")
-        if host_value.startswith("[") and "]" in host_value:
-            hostname = host_value[1:host_value.index("]")]
-        else:
-            hostname = host_value.rsplit(":", 1)[0] if host_value.count(":") == 1 else host_value
-        if not _is_loopback(hostname):
-            return _security_headers(JSONResponse({"detail": "Host must be loopback"}, status_code=400))
-        response = await call_next(request)
-        return _security_headers(response)
+    app.add_middleware(LoopbackOnly)
 
     @app.exception_handler(sqlite3.OperationalError)
     async def database_busy(request: Request, exc: sqlite3.OperationalError):
@@ -341,11 +360,6 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise exc
         return JSONResponse({"detail": "Horizon's database is busy. Try again in a moment"}, status_code=503,
                             headers={"Retry-After": "1"})
-
-    def _security_headers(response):
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
-        return response
 
     @app.get("/api/config")
     async def config(refresh: bool = False):
@@ -454,26 +468,23 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         return data
 
     @app.get("/api/conversations")
-    async def list_conversations(include_archived: bool = False):
+    def list_conversations(request: Request, include_archived: bool = False):
         with store._connection() as conn:
+            conn.execute("BEGIN")
             archived = {row["conversation_id"] for row in conn.execute("SELECT * FROM archived_conversations")}
-        items = store.list_conversations()
-        return {"conversations": [{**item, "archived": item["id"] in archived} for item in items
-                                  if include_archived or item["id"] not in archived]}
+            items = store.list_conversations(archived=include_archived, connection=conn)
+        return json_reply({"conversations": [{**item, "archived": item["id"] in archived} for item in items]}, request)
 
     @app.get("/api/workspace/startup")
     def workspace_startup(message_limit: int = Query(60, ge=1, le=200)):
         with store._connection() as conn:
             conn.execute("BEGIN")
-            conversations = [store._conversation_dict(row, conn) for row in conn.execute(
-                "SELECT c.* FROM conversations c LEFT JOIN archived_conversations a ON a.conversation_id=c.id "
-                "WHERE a.conversation_id IS NULL ORDER BY c.updated_at DESC,c.id"
-            )]
+            conversations = store.list_conversations(archived=False, connection=conn)
             preference = conn.execute("SELECT value FROM app_preferences WHERE key='conversation'").fetchone()
             selected = next((item for item in conversations if preference and item["id"] == preference["value"]),
                             conversations[0] if conversations else None)
             detail = paged_conversation(conn, selected, message_limit) if selected else None
-        return {"conversations": conversations, "selected": detail}
+        return json_reply({"conversations": conversations, "selected": detail})
 
     @app.post("/api/conversations")
     async def create_conversation(request: Request):
@@ -518,8 +529,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 raise HTTPException(404, "Conversation not found")
             with store._connection() as conn:
                 archived = is_archived(conn, conversation_id)
-            return {"conversation": item, "archived": archived, "model_selection": ledger.conversation_model(conversation_id),
-                    "messages": store.messages(conversation_id), "runs": store.runs(conversation_id)}
+            return json_reply({"conversation": item, "archived": archived, "model_selection": ledger.conversation_model(conversation_id),
+                               "messages": store.messages(conversation_id), "runs": store.runs(conversation_id)})
         before_message = _valid_id(before_message) if before_message is not None else None
         with store._connection() as conn:
             # Reconnecting clients need a consistent transcript, run state, and replay boundary.
@@ -527,7 +538,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             item = store.get_conversation(conversation_id, connection=conn)
             if item is None:
                 raise HTTPException(404, "Conversation not found")
-            return paged_conversation(conn, item, message_limit, before_message)
+            return json_reply(paged_conversation(conn, item, message_limit, before_message))
 
     def is_archived(conn, conversation_id):
         return conn.execute("SELECT 1 FROM archived_conversations WHERE conversation_id=?",
@@ -860,7 +871,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             raise HTTPException(422, "offset must be between 0 and 10000000")
         total = store.count_episodes()
         episodes = store.list_episodes(limit=limit, offset=offset)
-        return {"episodes": episodes, "offset": offset, "limit": limit, "total": total}
+        return json_reply({"episodes": episodes, "offset": offset, "limit": limit, "total": total})
 
     @app.get("/api/episodes/{episode_id}")
     async def get_episode(episode_id: str):
@@ -1077,7 +1088,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                         (row["scope"] == "project" and row.get("repository_id") == repository_id)]
             if limit is not None:
                 rows = rows[-limit:]
-        return {"memories": memory_history(rows)}
+        return json_reply({"memories": memory_history(rows)})
 
     @app.post("/api/memories")
     @app.patch("/api/memories/{memory_id}")

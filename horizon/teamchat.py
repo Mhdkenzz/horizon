@@ -25,6 +25,7 @@ from .common import switched_on, utc_stamp
 from .errors import RunBusyError
 from .leadtools import READ_ROOM
 from .memory import UNTRUSTED_TOOLS
+from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 
@@ -536,9 +537,9 @@ def install(app, room: TeamChat, guard, body, valid_id) -> None:
     """HTTP entry points for the page."""
 
     @app.get("/api/team-chat")
-    def show(before: int | None = None):
+    def show(request: Request, before: int | None = None):
         found = room.messages(before=before)
-        return {**room.describe(), "messages": found, "more": len(found) == PAGE}
+        return json_reply({**room.describe(), "messages": found, "more": len(found) == PAGE}, request)
 
     @app.put("/api/team-chat")
     async def change(request: Request):

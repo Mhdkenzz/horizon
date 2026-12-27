@@ -245,6 +245,7 @@ class Ledger:
                 raise ValueError("The planned resume was cancelled")
             conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?, 'running', NULL, ?, ?)",
                          (run_id, conversation_id, model, mode, now, now))
+            conn.execute("INSERT INTO creation_order(kind,entity_id) VALUES ('run',?)", (run_id,))
             conn.execute("INSERT INTO run_inputs VALUES (?, ?, ?, ?, ?, ?)",
                          (run_id, provider, goal, encode(config), parent_id, task_id))
             if request_id:
