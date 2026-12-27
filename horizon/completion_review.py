@@ -46,7 +46,8 @@ INSTRUCTIONS = (
 
 MAX_RULES = 80
 _FENCE = re.compile(r"(?ms)^\s*(```|~~~).*?^\s*\1\s*$")
-_PATH = re.compile(r"(?<![\w./-])([\w./-]+\.(?:md|rst|txt))(?![\w./-])", re.I)
+_PATH = re.compile(r"(?<![\w./-])([\w./-]+\.(?:md|markdown|rst|txt|adoc|json|ya?ml|toml|ini|cfg|conf|xml))"
+                   r"(?![\w./-])", re.I)
 
 
 def split_rules(text: str, heading: str = "") -> list[str]:
