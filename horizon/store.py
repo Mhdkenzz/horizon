@@ -297,6 +297,9 @@ class Store:
                     model TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
                     error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS creation_order (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, entity_id TEXT NOT NULL UNIQUE
+                );
                 CREATE INDEX IF NOT EXISTS runs_conversation_time_idx ON runs(conversation_id, created_at);
                 DROP INDEX IF EXISTS runs_conversation_idx;
                 CREATE TABLE IF NOT EXISTS events (
@@ -759,6 +762,7 @@ class Store:
             if not c.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
                 return None
             c.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", tuple(item.values()))
+            c.execute("INSERT INTO creation_order(kind,entity_id) VALUES ('run',?)", (ident,))
             return item
         return self._transaction(insert)
 

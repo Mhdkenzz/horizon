@@ -247,6 +247,7 @@ class Goals:
                 if "goals.conversation_id" in str(exc):
                     raise ValueError("This conversation already has a goal; finish or stop it first") from None
                 raise
+            conn.execute("INSERT INTO creation_order(kind,entity_id) VALUES ('goal',?)", (ident,))
             return ident
         return self.get(self.store._transaction(add))
 
@@ -275,8 +276,13 @@ class Goals:
         """Whether the latest run of a chat belongs to a goal that the owner stopped, as one of its steps or as the run
         that began it, or came before a goal that was stopped without any run."""
         with self.store._connection() as conn:
-            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=? OR conversation_id=? AND created_at>=?)",
-                                (goal_id, run["id"], run["conversation_id"], run["created_at"])).fetchone() is not None
+            return conn.execute(
+                "SELECT 1 FROM goals g WHERE g.status='stopped' AND (g.id=? OR g.run_id=? OR "
+                "g.conversation_id=? AND (g.created_at>? OR (g.created_at=? AND "
+                "(SELECT sequence FROM creation_order WHERE kind='goal' AND entity_id=g.id) > "
+                "(SELECT sequence FROM creation_order WHERE kind='run' AND entity_id=?))))",
+                (goal_id, run["id"], run["conversation_id"], run["created_at"], run["created_at"], run["id"])
+            ).fetchone() is not None
 
     def cut_off(self) -> list[dict[str, Any]]:
         """Steps that still run although their goal was stopped."""
