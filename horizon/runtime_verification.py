@@ -16,7 +16,7 @@ from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
 from .common import utc_stamp
 from .completion_review import MAX_FINDINGS, MAX_RULES, _split_diff, parse_review, review_prompt
 from .ledger import ALREADY_PASSING, NOTHING_CHANGED, RunInactive, _may_edit, encode
-from .providers import prepare_provider
+from .providers import ProviderLimit, prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
 from .runtime_support import _safe_error
 from .runtime_tools import _command_completed, _confirmed_pass, _truncate_result
@@ -319,7 +319,7 @@ class TaskVerification:
             self._event(run_id, "completion_review", {"agent": agent, "outcome": outcome,
                                                       "findings": list(findings), **extra})
 
-        def prepare(pending=None, limit=MAX_RULES):
+        def prepare(pending=None, limit=MAX_RULES, refresh=False):
             if self.ledger.baseline(run_id) is None:
                 return None
             inputs = self.ledger.inputs(run_id)
@@ -328,12 +328,16 @@ class TaskVerification:
             built = review_prompt(task["path"], lambda lines: self.workspaces.changes(task, lines), inputs["goal"],
                                   [item["description"] for item in self.ledger.criteria(run_id)],
                                   self._context_budget(run_id, config, provider), previous=previous, reply=reply,
-                                  rules=pending if pending is not None else rules, rule_limit=limit)
+                                  rules=pending if pending is not None else rules, rule_limit=limit,
+                                  refresh_rules=refresh)
             return (built, digest, task["path"]) if built is not None else None
 
         turns = min(config.get("run_budget_caps", config["budgets"])["model_turns"], config["budgets"]["model_turns"])
         longest = getattr(getattr(provider, "profile", None), "review_seconds", 300)
         try:
+            if config["_deadline"] - asyncio.get_running_loop().time() - 10 < MIN_REVIEW_SECONDS:
+                event("skipped", reason="The run has no time left for a review")
+                return None
             prepared = await asyncio.to_thread(prepare)
             if prepared is None:
                 event("skipped", reason="No change could be reviewed")
@@ -342,11 +346,14 @@ class TaskVerification:
             prompt, shown, omitted = built
             all_rules = list(rules) if rules is not None else shown + omitted
             pending, findings, calls, rule_limit, reason = all_rules, [], 0, MAX_RULES, None
-            review_again, snapshot_pending = False, False
-            while calls < 3 and (pending or calls == 0 or review_again):
+            review_again, snapshot_pending, rounds, refresh = False, False, 0, False
+            while rounds < 3 and (pending or calls == 0 or review_again):
                 if calls:
+                    if config["_deadline"] - asyncio.get_running_loop().time() - 10 < MIN_REVIEW_SECONDS:
+                        reason = "No time remained to prepare pending review rules"
+                        break
                     try:
-                        prepared = await asyncio.to_thread(prepare, pending, rule_limit)
+                        prepared = await asyncio.to_thread(prepare, all_rules if refresh else pending, rule_limit, refresh)
                     except RunInactive:
                         raise
                     except Exception:
@@ -356,11 +363,19 @@ class TaskVerification:
                         reason = "Could not prepare the pending review rules"
                         break
                     built, current, task_path = prepared
+                    if refresh:
+                        prompt, shown, omitted = built
+                        all_rules = shown + omitted
+                        pending = all_rules
                     if current != snapshot:
                         snapshot, findings, pending, reason = current, [], all_rules, None
-                        review_again, snapshot_pending = True, True
+                        review_again, snapshot_pending, refresh, rounds = True, True, True, rounds + 1
+                        if rounds >= 3:
+                            reason = "Worktree restarts used all three review rounds"
+                            break
                         continue
                     prompt, shown, omitted = built
+                    refresh = False
                 review_again = False
                 left = config["_deadline"] - asyncio.get_running_loop().time() - 10
                 if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
@@ -371,10 +386,11 @@ class TaskVerification:
                     break
                 call_rules = shown + omitted
                 calls += 1
+                rounds += 1
                 try:
                     response = await asyncio.wait_for(
                         self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
-                    truncated = isinstance(response, dict) and response.get("finish_reason") == "length"
+                    truncated = isinstance(response, dict) and response.get("finish_reason") in {"length", "max_tokens"}
                     try:
                         new_findings, missing = parse_review(response.get("content") if isinstance(response, dict) else None,
                                                              shown)
@@ -382,6 +398,8 @@ class TaskVerification:
                         if not truncated:
                             raise
                         new_findings, missing = [], [item["id"] for item in shown]
+                except ProviderLimit:
+                    new_findings, missing, truncated = [], [item["id"] for item in shown], True
                 except RunInactive:
                     raise
                 except Exception as exc:
@@ -397,20 +415,22 @@ class TaskVerification:
                 if current != snapshot:
                     findings, pending = [], all_rules
                     snapshot_pending = True
-                    if calls < 3:
-                        snapshot, reason, review_again = current, None, True
+                    if rounds < 3:
+                        snapshot, reason, review_again, refresh = current, None, True, True
                         continue
                     reason = "The worktree changed during the final review call"
                     break
                 snapshot_pending = False
                 for finding in new_findings:
-                    if finding not in findings and len(findings) < MAX_FINDINGS:
+                    if not any(item["where"] == finding["where"] and item["proof"] == finding["proof"]
+                               for item in findings) and len(findings) < MAX_FINDINGS:
                         findings.append(finding)
                 pending = omitted + [item for item in shown if item["id"] in set(missing)]
                 if truncated:
                     rule_limit = max(1, len(shown) // 2)
                 if findings and self._turns.get(run_id, 0) >= turns - 1:
-                    reason = "Stopped follow-up calls to reserve the last model turn for a fix"
+                    reason = ("No model turn remained to ask for a fix" if self._turns.get(run_id, 0) >= turns
+                              else "Stopped follow-up calls to reserve the last model turn for a fix")
                     break
             missing = [f"{item['id']} ({item['text']})" for item in pending]
         except RunInactive:

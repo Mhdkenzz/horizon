@@ -83,8 +83,13 @@ def _sentences(text: str, context: str) -> list[str]:
 
 
 def _cells(line: str) -> list[str]:
+    line = line.strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|") and (len(line[:-1]) - len(line[:-1].rstrip("\\"))) % 2 == 0:
+        line = line[:-1]
     cells, cell, escaped = [], [], False
-    for char in line.strip().strip("|"):
+    for char in line:
         if char == "|" and not escaped:
             cells.append("".join(cell).strip().replace("\\|", "|"))
             cell = []
@@ -95,6 +100,11 @@ def _cells(line: str) -> list[str]:
             escaped = False
     cells.append("".join(cell).strip().replace("\\|", "|"))
     return cells
+
+
+def _table_separator(line: str) -> bool:
+    cells = _cells(line)
+    return bool(cells) and all(cell.strip().strip(":") and set(cell.strip().strip(":")) == {"-"} for cell in cells)
 
 
 def split_rules(text: str, heading: str = "") -> list[str]:
@@ -113,7 +123,7 @@ def split_rules(text: str, heading: str = "") -> list[str]:
             i += 1
             continue
         bullet = re.match(r"^(\s*)([-*+] |\d+[.)] )(.*)$", raw)
-        table = "|" in line and i + 1 < len(lines) and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1])
+        table = "|" in line and i + 1 < len(lines) and _table_separator(lines[i + 1])
         if lead_in and not bullet and not table and not raw.startswith(("    ", "\t")):
             lead_in = ""
         if raw.startswith(("    ", "\t")) and not bullet and (
@@ -145,10 +155,10 @@ def split_rules(text: str, heading: str = "") -> list[str]:
                 candidate = lines[i]
                 if not candidate.strip() or re.match(r"^\s*(?:[-*+] |\d+[.)] )", candidate):
                     break
-                if candidate.startswith(("    ", "\t")) and len(indent) < 4:
+                if candidate.startswith(("    ", "\t")) and len(indent) < 4 and not re.match(r"\s*\d+[.)] ", raw):
                     break
                 if candidate.lstrip().startswith("#") or ("|" in candidate and i + 1 < len(lines)
-                                                             and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1])):
+                                                             and _table_separator(lines[i + 1])):
                     break
                 parts.append(candidate.strip())
                 i += 1
@@ -158,15 +168,19 @@ def split_rules(text: str, heading: str = "") -> list[str]:
             add("; ".join(_cells(line)))
             i += 1
             continue
+        paragraph_indent = len(raw) - len(raw.lstrip())
         parts, i = [line], i + 1
         while i < len(lines):
             candidate, stripped = lines[i], lines[i].strip()
             if (not stripped or parts[-1].endswith(":") or stripped.endswith(":")
                     or (candidate.startswith(("    ", "\t")) and (not lead_in or not re.match(
-                        r"\s*[-*+]|\s*[A-Za-z_][\w.-]*\s*:", candidate))) or stripped.startswith("#")
+                        r"\s*[-*+]|\s*[A-Za-z_][\w.-]*\s*:", candidate)) and not (
+                            lead_in.lower() == "args" and re.match(r"\s*[A-Za-z_][\w.-]*\s*:", parts[-1])
+                            and len(candidate) - len(candidate.lstrip()) > paragraph_indent))
+                    or stripped.startswith("#")
                     or re.match(r"^\s*(?:[-*+] |\d+[.)] )", candidate)):
                 break
-            if "|" in stripped and i + 1 < len(lines) and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1]):
+            if "|" in stripped and i + 1 < len(lines) and _table_separator(lines[i + 1]):
                 break
             parts.append(stripped)
             i += 1
@@ -222,6 +236,8 @@ def _changed_lines(diff: str) -> set[int]:
             number += 1
         elif number is not None and line.startswith(" "):
             number += 1
+        elif number is not None and line.startswith("-") and not line.startswith("---"):
+            lines.add(max(1, number - 1))
     return lines
 
 
@@ -235,13 +251,21 @@ def _rules(root: Path, goal: str, criteria: list[str], changed: dict[str, str]):
             continue
         raw.extend(split_rules(item, f"Acceptance criterion {number}"))
     references = {str(Path(name)) for name in _PATH.findall(goal + "\n" + "\n".join(criteria))}
-    for name in sorted(references):
+    for reference in sorted(references):
+        name = reference
+        if not _safe_path(root, name) or not (root / name).exists():
+            tracked = set(git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0"))
+            tracked.update(changed)
+            matches = [path for path in tracked
+                       if path and Path(path).name == Path(reference).name and _safe_path(root, path)]
+            if len(matches) == 1:
+                name = matches[0]
         if _private(name):
             continue
         content = _read(root, name)
         if content is not None:
             raw.extend(split_rules(content, name))
-        elif os.path.lexists(root / name):
+        elif os.path.lexists(root / name) or name in changed:
             raw.append(f"could not read {name}")
     python_names = set(_PY_PATH.findall(goal + "\n" + "\n".join(criteria)))
     changed_python = {name: _changed_lines(diff) for name, diff in changed.items() if name.endswith(".py")}
@@ -257,7 +281,20 @@ def _rules(root: Path, goal: str, criteria: list[str], changed: dict[str, str]):
             raw.extend(_docstring_rules(name, source, seen_docstrings,
                                         None if name in python_names else changed_python[name]))
     unique = list(dict.fromkeys(raw))
-    return [{"id": f"R{i}", "text": rule} for i, rule in enumerate(unique, 1)]
+    return [{"id": f"R{i}", "text": rule, **({"unreadable": True} if rule.startswith("could not read ") else {})}
+            for i, rule in enumerate(unique, 1)]
+
+
+def _merge_rules(saved, fresh):
+    merged = list(saved)
+    texts = {item["text"] for item in merged}
+    next_id = max((int(item["id"][1:]) for item in merged if item["id"].startswith("R")), default=0) + 1
+    for item in fresh:
+        if item["text"] not in texts:
+            merged.append({**item, "id": f"R{next_id}"})
+            texts.add(item["text"])
+            next_id += 1
+    return merged
 
 
 def _private(name: str) -> bool:
@@ -278,9 +315,10 @@ def _safe_path(root: Path, name: str) -> bool:
     path = root / name
     parts = Path(name).parts
     try:
-        return (not _private(name) and path.resolve().is_relative_to(root.resolve())
-                and not any((root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1)))
-    except OSError:
+        if _private(name) or any((root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1)):
+            return False
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError):
         return False
 
 
@@ -342,7 +380,7 @@ def _related(root: Path, changed: dict[str, str], request: str) -> tuple[list[tu
 
 def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, *,
                   previous: list[dict[str, str]] = (), reply: str = "", rules=None,
-                  rule_limit: int = MAX_RULES
+                  rule_limit: int = MAX_RULES, refresh_rules: bool = False
                   ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, str]]] | None:
     """The messages for one review, or None when no readable file changed.
 
@@ -360,6 +398,8 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
                    for name, part in changed.items()}
     related, rest = _related(root, changed, goal + "\n" + "\n".join(criteria) + "\n" + "\n".join(changed.values()))
     candidates = _rules(root, goal, criteria, changed) if rules is None else list(rules)
+    if refresh_rules and rules is not None:
+        candidates = _merge_rules(candidates, _rules(root, goal, criteria, changed))
     task = "# Task\n" + _clip(goal, budget // 5)
     if previous:
         task += ("\n\n# Earlier review\nAn earlier review of this work reported the problems below, and the author has "
@@ -373,7 +413,9 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
         line = f"{item['id']}. {item['text']}"
         extra = len(line) + bool(shown_rules)
         full_room = budget - len(task) - 1_000
-        if len(shown_rules) < rule_limit and (used + extra <= rule_budget or
+        if item.get("unreadable"):
+            omitted_rules.append(item)
+        elif len(shown_rules) < rule_limit and (used + extra <= rule_budget or
                                                (not shown_rules and len(line) <= full_room)):
             shown_rules.append(item)
             used += extra
@@ -438,6 +480,7 @@ def parse_review(content, rules) -> tuple[list[dict[str, str]], list[str]]:
     problems = problems if isinstance(problems, list) else []
     verdicts = verdicts if isinstance(verdicts, list) else []
     expected = {item["id"]: item["text"] for item in rules}
+    unreadable = {item["id"] for item in rules if item.get("unreadable")}
     verdicts_by_id, findings, broken = {}, [], {}
     for item in verdicts:
         if not isinstance(item, dict):
@@ -477,7 +520,7 @@ def parse_review(content, rules) -> tuple[list[dict[str, str]], list[str]]:
                    for finding in findings):
             findings.append(entry)
     answered = {ident for ident, values in verdicts_by_id.items() if len(values) == 1}
-    return findings[:MAX_FINDINGS], [ident for ident in expected if ident not in answered]
+    return findings[:MAX_FINDINGS], [ident for ident in expected if ident not in answered or ident in unreadable]
 
 
 def findings_text(findings) -> str:

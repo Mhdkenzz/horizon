@@ -256,6 +256,20 @@ def test_split_rules_keeps_nested_items_tables_leadins_and_distinct_context():
     assert split_rules("# First\nSame.\n# Second\nSame.") == ["First: Same.", "Second: Same."]
 
 
+def test_numbered_and_args_entries_keep_four_space_continuations_and_escaped_pipe():
+    rules = split_rules("1. First line\n    continued here.\nArgs:\n    value: starts here\n"
+                        "        and continues.\n| Key | Value |\n|---|---|\n| x | tail\\|\n")
+    assert rules == ["First line continued here.", "Args: value: starts here and continues.",
+                     "Key: x; Value: tail|"]
+
+
+def test_table_separator_scan_needs_dashes_in_each_cell():
+    from horizon.completion_review import _table_separator
+
+    assert _table_separator(" | :----- | -----: | ")
+    assert not _table_separator(" " * 20_000 + "|   | " + " " * 20_000)
+
+
 @pytest.mark.parametrize("entry", [
     {"id": "R1", "verdict": "holds", "where": "x f", "example": "input gives required result"},
     {"id": "R1", "verdict": "broken", "where": "x f", "example": "input gives wrong result"},
@@ -332,6 +346,74 @@ def test_changed_comment_does_not_name_documents_as_rules(repo):
     changed = {"calc.py": "diff --git a/calc.py b/calc.py\n+++ b/calc.py\n@@ -0,0 +1 @@\n+# Follow docs/EXTRA.md\n"}
     rules = _rules(repo, "Fix calc.py", [], changed)
     assert not any("Do this extra thing" in item["text"] for item in rules)
+
+
+def test_named_basename_resolves_one_nonprivate_document(repo):
+    from horizon.completion_review import _rules
+
+    (repo / "docs").mkdir()
+    (repo / "docs/X.md").write_text("Named document sentence.\n")
+    rules = _rules(repo, "Follow X.md", [], {"calc.py": "diff --git a/calc.py b/calc.py\n"})
+    assert any("docs/X.md: Named document sentence." == item["text"] for item in rules)
+
+
+def test_restart_refreshes_rules_without_changing_saved_ids(repo):
+    (repo / "docs").mkdir()
+    (repo / "docs/X.md").write_text("New document requirement.\n")
+    (repo / "calc.py").write_text("value = 1\n")
+    saved = [{"id": "R7", "text": "Saved requirement."}]
+    result = review_prompt(repo, lambda lines: git(repo, "diff", f"--unified={lines}", "HEAD"),
+                           "Follow docs/X.md", [], 20_000, rules=saved, refresh_rules=True)
+    all_rules = result[1] + result[2]
+    assert all_rules[0] == saved[0]
+    assert [item["id"] for item in all_rules] == ["R7", "R8", "R9"]
+    assert any("New document requirement." in item["text"] for item in all_rules)
+
+
+def test_symlink_loop_is_an_unreadable_rule_source(repo):
+    from horizon.completion_review import _rules, _safe_path
+
+    (repo / "docs").mkdir()
+    (repo / "docs/LOOP.md").symlink_to("LOOP.md")
+    assert not _safe_path(repo, "docs/LOOP.md")
+    rules = _rules(repo, "Read docs/LOOP.md", [], {"calc.py": "diff --git a/calc.py b/calc.py\n"})
+    assert any(item.get("unreadable") for item in rules)
+
+
+def test_unreadable_named_rules_never_accept_a_verdict(repo):
+    from horizon.completion_review import _rules
+
+    (repo / "docs").mkdir()
+    (repo / "docs/HUGE.md").write_text("X" * 100_000)
+    (repo / "calc.py").write_text("value = 1\n")
+    rules = _rules(repo, "Follow docs/HUGE.md", [], {"calc.py": "diff --git a/calc.py b/calc.py\n"})
+    [rule] = [item for item in rules if item.get("unreadable")]
+    result = review_prompt(repo, lambda lines: git(repo, "diff", f"--unified={lines}", "HEAD"),
+                           "Follow docs/HUGE.md", [], 20_000, rules=rules)
+    assert rule not in result[1] and rule in result[2]
+    findings, missing = parse_review(json.dumps({"verdicts": [{"id": rule["id"], "verdict": "holds",
+        "where": "docs/HUGE.md", "example": "not shown"}], "problems": []}), [rule])
+    assert not findings and missing == [rule["id"]]
+
+
+def test_deleted_named_document_is_unreadable_and_unanswerable(repo):
+    from horizon.completion_review import _rules
+
+    changed = {"docs/GONE.md": "diff --git a/docs/GONE.md b/docs/GONE.md\n--- a/docs/GONE.md\n+++ /dev/null\n"}
+    rules = _rules(repo, "Follow docs/GONE.md", [], changed)
+    [rule] = [item for item in rules if item.get("unreadable")]
+    _, missing = parse_review(json.dumps({"verdicts": [{"id": rule["id"], "verdict": "holds",
+        "where": "docs/GONE.md", "example": "gone"}], "problems": []}), [rule])
+    assert missing == [rule["id"]]
+
+
+def test_deletion_only_change_marks_docstring_function_changed():
+    from horizon.completion_review import _changed_lines, _docstring_rules
+
+    diff = "@@ -1,4 +1,3 @@\n def run():\n     \"\"\"Run as documented.\"\"\"\n-    old_line()\n     return True\n"
+    lines = _changed_lines(diff)
+    assert lines and _docstring_rules("app.py", "def run():\n    \"\"\"Run as documented.\"\"\"\n    return True\n",
+                                     set(), lines)
 
 
 def review_harness(repo, replies, budget=48_000):
@@ -438,6 +520,42 @@ def test_retry_outage_is_incomplete_but_keeps_findings(repo):
     assert result["findings"] and result["incomplete"] and events[0]["outcome"] == "incomplete"
 
 
+@pytest.mark.parametrize("cutoff", ["max_tokens", "provider_limit"])
+def test_output_cutoff_retries_pending_rules(repo, cutoff):
+    from horizon.providers import ProviderLimit
+
+    holder, config, provider, events, prompts = review_harness(repo, [])
+    rules = [{"id": "R1", "text": "First requirement."}, {"id": "R2", "text": "Second requirement."}]
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        prompts.append(prompt[1]["content"])
+        if len(prompts) == 1:
+            if cutoff == "provider_limit":
+                raise ProviderLimit("opaque output limit")
+            return {"content": '{"verdicts": []}', "finish_reason": "max_tokens"}
+        return {"content": full_reply(prompt[1]["content"])}
+    holder._complete = complete
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], "", rules))
+    assert result["incomplete"] is None and events[0]["outcome"] == "clean" and len(prompts) == 3
+
+
+def test_duplicate_findings_from_different_calls_do_not_fill_limit(repo):
+    holder, config, provider, events, prompts = review_harness(repo, [])
+    fault = {"verdict": "broken", "where": "calc.py add", "example": "zero gives one"}
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        prompts.append(prompt[1]["content"])
+        ids = re.findall(r"(?m)^(R\d+)\. ", prompt[1]["content"])
+        if len(prompts) == 1:
+            verdicts = [{"id": "R1", **fault}]
+        else:
+            verdicts = [{"id": ident, "verdict": "broken" if ident == "R2" else "holds",
+                         "where": fault["where"], "example": fault["example"] if ident == "R2"
+                         else "sum returns value"} for ident in ids]
+        return {"content": json.dumps({"verdicts": verdicts, "problems": []})}
+    holder._complete = complete
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert len(result["findings"]) == 1 and result["findings"][0]["proof"] == fault["example"]
+
+
 def test_worktree_change_restarts_review_with_new_snapshot(repo, monkeypatch):
     import horizon.runtime_verification as verification
 
@@ -453,6 +571,34 @@ def test_worktree_change_restarts_review_with_new_snapshot(repo, monkeypatch):
     assert events[0]["outcome"] == "clean" and len(prompts) == 2
 
 
+def test_restart_detected_while_preparing_uses_a_review_round(repo, monkeypatch):
+    import horizon.runtime_verification as verification
+
+    holder, config, provider, events, prompts = review_harness(repo, [])
+    digests = iter(["before", "before", "changed", "changed", "changed"])
+    monkeypatch.setattr(verification, "worktree_digest", lambda _: next(digests))
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        prompts.append(prompt[1]["content"])
+        return {"content": '{"verdicts": []}' if len(prompts) == 1 else full_reply(prompt[1]["content"])}
+    holder._complete = complete
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert result["incomplete"] is None and len(prompts) == 2 and events[0]["outcome"] == "clean"
+
+
+def test_problem_on_the_last_turn_does_not_claim_a_turn_was_reserved(repo):
+    holder, config, provider, events, _ = review_harness(repo, [])
+    holder._turns = {"run": 0}
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        holder._turns[run_id] = 5
+        ids = re.findall(r"(?m)^(R\d+)\. ", prompt[1]["content"])
+        return {"content": json.dumps({"verdicts": [{"id": ident, "verdict": "broken" if ident == "R1" else "holds",
+            "where": "calc.py add", "example": "zero gives one"} for ident in ids], "problems": []})}
+    holder._complete = complete
+    asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert "No model turn remained" in events[0]["reason"]
+    assert "reserve the last model turn" not in events[0]["reason"]
+
+
 def test_skipped_second_review_keeps_prior_unchecked_rules(repo):
     holder, config, provider, events, _ = review_harness(repo, [RuntimeError("offline")])
     rules = [{"id": "R1", "text": "Task: Keep the API."}]
@@ -461,6 +607,14 @@ def test_skipped_second_review_keeps_prior_unchecked_rules(repo):
                                                         rules, earlier))
     assert result["incomplete"] == earlier and result["rules"] == rules
     assert events[0]["outcome"] == "skipped"
+
+
+def test_verification_failure_reason_keeps_review_findings_and_unchecked_text():
+    from horizon.runtime_loop import _final_reason
+
+    finding = {"requirement": "Preserve values", "where": "calc.py add", "proof": "0.5 + 0.5 gives 1"}
+    reason = _final_reason("Verification failed", [finding], "Unchecked R2: Keep fractions")
+    assert "Verification failed" in reason and "0.5 + 0.5 gives 1" in reason and "Keep fractions" in reason
 
 
 def test_initial_review_outage_still_skips(repo):
