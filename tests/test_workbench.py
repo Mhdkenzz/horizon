@@ -3,6 +3,7 @@
 import asyncio
 import errno
 import os
+import struct
 from pathlib import Path
 
 import pytest
@@ -183,13 +184,41 @@ def test_code_cannot_use_the_servers_keyring(box, bubblewrap):
             "for call in {'x86_64': (248, 249, 250), 'aarch64': (217, 218, 219)}[platform.machine()]:\n"
             "    print(libc.syscall(call, 0, 0, 0, 0, 0), ctypes.get_errno())")
     assert run(box, "python", code)["stdout"] == f"-1 {errno.ENOSYS}\n" * 3
-    assert run(box, "shell", "cat /proc/keys")["stdout"] == ""
+    if os.path.exists("/proc/keys"):
+        assert run(box, "shell", "stat -c %t:%T /proc/keys")["stdout"] == "1:3\n"  # /dev/null
+
+
+@pytest.mark.parametrize("machine, convention, opens, closed", [
+    ("x86_64", 0xC000003E, (41, 53), (248, 249, 250, 425)), ("aarch64", 0xC00000B7, (198, 199), (217, 218, 219, 425))])
+def test_the_call_filter_decides_alike_on_both_machines(machine, convention, opens, closed):
+    from horizon.coding import _call_filter
+    program = list(struct.iter_unpack("=HBBI", _call_filter(machine)))
+
+    def decide(number, family=0, convention=convention):
+        words, held, at = {0: number, 4: convention, 16: family}, 0, 0
+        while True:
+            code, yes, no, value = program[at]
+            if code == 0x06:
+                return {0x7FFF0000: "allow", 0x80000000: "kill"}.get(value) or value & 0xFFFF
+            if code == 0x20:
+                held = words[value]
+            at += 1 + (0 if code == 0x20 else yes if (held == value if code == 0x15 else held >= value) else no)
+
+    for number in opens:
+        assert [family for family in range(64) if decide(number, family) == "allow"] == [1, 2, 10, 16]
+        assert decide(number, 40) == errno.EAFNOSUPPORT
+    assert {decide(number) for number in closed} == {errno.ENOSYS} == {decide(0x40000000 | opens[0], 40)}
+    assert {number for number in range(500) if decide(number, 40) != "allow"} == {*opens, *closed}
+    assert decide(opens[0], 1, convention=0x40000003) == "kill"  # 32-bit calls have other numbers.
 
 
 def test_a_state_folder_in_usr_is_hidden_with_files_still_to_come():
     from horizon.coding import _usr_masks
-    assert _usr_masks(["/usr/share/doc/horizon.db-wal", "/usr/share/doc/no/such/folder", "/usr/bin/env", "/home"]) == [
-        ("directory", "/usr/bin"), ("directory", "/usr/share/doc")]
+    assert _usr_masks(["/usr/share/doc/horizon.db-wal", "/usr/share/doc/no/such/folder", "/usr/share", "/home"]) == [
+        ("directory", "/usr/share"), ("directory", "/usr/share/doc")]
+    for path in ("/usr/bin/env", "/usr/horizon.db", "/usr/lib"):  # Hidden, nothing could run. Shown, it would leak.
+        with pytest.raises(ValueError, match="a folder of their own"):
+            _usr_masks([path])
 
 
 def test_code_does_not_get_the_servers_input(box, bubblewrap):
@@ -223,6 +252,8 @@ def test_code_sees_only_links_it_may_follow(box, tmp_path, bubblewrap):
     (box.workspace / "outside").symlink_to(tmp_path / "a private name")
     (box.workspace / "folder").symlink_to(tmp_path)
     (box.workspace / "loop").symlink_to("loop")
+    (box.workspace / "hidden").symlink_to("/usr/share/doc")
+    box.protect(Path("/usr/share/doc"))
     assert run(box, "shell", "ls; cat good")["stdout"] == "good\npython\nreal.txt\nfine"
 
 
@@ -267,6 +298,35 @@ def test_a_change_made_during_the_save_is_kept(box, bubblewrap, monkeypatch):
     result = run(box, "shell", "echo 1 > a.txt; echo 2 > b.txt", save=["a.txt", "b.txt"])
     assert result["saved"] == ["a.txt"] and "b.txt was not saved: it was changed meanwhile" in result["error"]
     assert (box.workspace / "b.txt").read_text() == "the owner's"
+
+
+@pytest.mark.parametrize("held, problem", [("the owner's", "it was changed"), ("old", "its folder was moved")])
+def test_a_save_looks_at_the_folder_it_writes_to(box, bubblewrap, monkeypatch, held, problem):
+    folder, moved = box.workspace / "docs", box.workspace / "moved"
+    folder.mkdir()
+    (folder / "a.txt").write_text("old")
+    walk = Workbench._walk_dir
+
+    def moved_away(self, parts, make_dirs=False):
+        opened = walk(self, parts, make_dirs=make_dirs)
+        if make_dirs:  # The save has its folder open. The owner now moves it and puts one like it there.
+            (folder / "a.txt").write_text(held)
+            folder.rename(moved)
+            folder.mkdir()
+            (folder / "a.txt").write_text("old")
+        return opened
+
+    monkeypatch.setattr(Workbench, "_walk_dir", moved_away)
+    result = run(box, "shell", "echo new > docs/a.txt", save=["docs/a.txt"])
+    assert f"docs/a.txt was not saved: {problem} meanwhile" in result["error"] and "saved" not in result
+    assert (moved / "a.txt").read_text() == held and (folder / "a.txt").read_text() == "old"
+
+
+def test_a_file_written_as_it_was_stays_the_same_file(box, bubblewrap):
+    (box.workspace / "a.txt").write_text("old")
+    before = (box.workspace / "a.txt").stat()
+    assert run(box, "shell", "touch a.txt", save=["a.txt"])["saved"] == ["a.txt"]
+    assert (box.workspace / "a.txt").stat() == before
 
 
 def test_a_write_that_keeps_size_and_time_is_saved(box, bubblewrap):

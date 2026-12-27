@@ -430,6 +430,9 @@ def _usr_masks(paths):
         if path.is_relative_to("/usr"):
             while not path.is_dir():
                 path = path.parent
+            if any(Path(needed).resolve().is_relative_to(path) for needed in ("/usr/bin", "/usr/lib", "/usr/lib64")):
+                raise ValueError(f"The sandbox needs {path}, so it cannot hide the private files there. "
+                                 "Give Horizon's workspace and data a folder of their own")
             folders.add(str(path))
     return [("directory", folder) for folder in sorted(folders)]  # Parents come first.
 

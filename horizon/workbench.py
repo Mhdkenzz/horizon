@@ -11,6 +11,7 @@ import contextlib
 import mimetypes
 import os
 import socket
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,18 @@ def _digest(box: Toolbox, name: str) -> str | None:
     with contextlib.suppress(FileNotFoundError):
         return content_digest(box._read_bytes(box.workspace / name, SCRATCH_MAX_BYTES))
     return None
+
+
+def _digest_at(name: str, directory: int) -> str | None:
+    """What a file holds, read through the open folder it is in, whatever has become of the folder's path."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("it is not a regular file")
+        return content_digest(handle.read(SCRATCH_MAX_BYTES + 1))
 
 
 class Workbench(Toolbox):
@@ -167,7 +180,8 @@ class Workbench(Toolbox):
                 if _digest(self, name) != started.get(name):
                     return {"error": f"{name} was changed while the code ran, so nothing was saved. Read it and run again"}
             for name, content in contents.items():
-                self._save_bytes(name, content, started.get(name))
+                if content_digest(content) != started.get(name):  # The code may have written what was there.
+                    self._save_bytes(name, content, started.get(name))
                 saved.append(name)
         except (OSError, ValueError) as exc:
             return {**({"saved": saved} if saved else {}), "error": f"{name} was not saved: {exc}"}
@@ -189,8 +203,14 @@ class Workbench(Toolbox):
             fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=directory)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(content)
-            if _digest(self, name) != expected:  # Again: the files before it took time to save.
+            if _digest_at(last, directory) != expected:  # Again: the files before it took time to save.
                 raise ValueError("it was changed meanwhile")
+            there = self._walk_dir(folders)
+            try:
+                if not os.path.samestat(os.fstat(there), os.fstat(directory)):
+                    raise ValueError("its folder was moved meanwhile")
+            finally:
+                os.close(there)
             os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             with contextlib.suppress(OSError):
