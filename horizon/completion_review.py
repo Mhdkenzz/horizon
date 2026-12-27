@@ -39,6 +39,16 @@ INSTRUCTIONS = (
     "each rule into unchanged callers, lists and registries, and try rules in combination. When the work is "
     "tests, name documented behaviour that could break without any test failing, and tests that demand something "
     "undocumented.\n"
+    "A broken rule must describe a fault this work caused or the task asked to put right. Behaviour the diff did not "
+    "change and the task does not mention is not a fault of this work. Text describing background, prior state, or an "
+    "example is not_applicable. Use inputs described by the documents or produced by shown callers; huge numbers, "
+    "corrupted data, concurrent calls, explicit default values, and odd types do not count unless a rule covers them. "
+    "When unsure whether the documents allow a situation, do not call it broken. For tests, a missing test is a "
+    "problem only when the task or a criterion asks for that behaviour to be tested and a plausible fault would pass "
+    "Choose the most specific rule for a fault and point any broader rules to it by id (for example, see R13). "
+    "Use problems only for a fault no listed rule covers.\n"
+    "Choose the documented input most likely to expose a fault, especially when another rule covers the same input, "
+    "and trace that input through the code step by step.\n"
     "Report only problems you can prove from the text shown: a concrete input or situation, what the requirement "
     "says must happen, and what happens instead. The situation must be one the task and its documents allow: input "
     "that breaks the documented format or schema, or a contrived call the documents do not cover, proves nothing. "
@@ -49,7 +59,21 @@ INSTRUCTIONS = (
     "\"where\": \"file and function\", \"proof\": \"input or situation, required result, actual result\"}]}")
 
 MAX_RULES = 80
-_FENCE = re.compile(r"(?ms)^\s*(```|~~~).*?^\s*\1\s*$")
+def _without_fences(text: str) -> list[str]:
+    lines, fence, size = [], "", 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        marker = stripped[:1]
+        run = len(stripped) - len(stripped.lstrip(marker)) if marker in ("`", "~") else 0
+        if fence:
+            if marker == fence and run >= size and not stripped[run:].strip():
+                fence = ""
+            continue
+        if marker in "`~" and run >= 3:
+            fence, size = marker, run
+            continue
+        lines.append(line)
+    return lines
 _PATH = re.compile(r"(?<![\w./-])([\w./-]+\.(?:md|markdown|rst|txt|adoc|json|ya?ml|toml|ini|cfg|conf|xml))"
                    r"(?![\w/-])", re.I)
 _PY_PATH = re.compile(r"(?<![\w./-])([\w./-]+\.py)(?![\w/-])", re.I)
@@ -57,14 +81,32 @@ _PY_PATH = re.compile(r"(?<![\w./-])([\w./-]+\.py)(?![\w/-])", re.I)
 
 def _sentences(text: str, context: str) -> list[str]:
     protected = re.sub(r"\b(R\d+)\.", r"\1<rule-dot>", text.strip())
+    protected = re.sub(r"\b(e\.g\.|i\.e\.)", lambda m: m.group().replace(".", "<abbr-dot>"), protected,
+                       flags=re.I)
     parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9`*_])", protected)
-    return [f"{context}: {part.replace('<rule-dot>', '.').strip()}" if context else part.replace("<rule-dot>", ".").strip()
+    parts = [part.replace("<rule-dot>", ".").replace("<abbr-dot>", ".") for part in parts]
+    return [f"{context}: {part.strip()}" if context else part.strip()
             for part in parts if part.strip()]
+
+
+def _cells(line: str) -> list[str]:
+    cells, cell, escaped = [], [], False
+    for char in line.strip().strip("|"):
+        if char == "|" and not escaped:
+            cells.append("".join(cell).strip().replace("\\|", "|"))
+            cell = []
+        else:
+            cell.append(char)
+        escaped = char == "\\" and not escaped
+        if char != "\\":
+            escaped = False
+    cells.append("".join(cell).strip().replace("\\|", "|"))
+    return cells
 
 
 def split_rules(text: str, heading: str = "") -> list[str]:
     """Split Markdown paragraphs, list items, and table rows while retaining their context."""
-    lines = _FENCE.sub("", text or "").splitlines()
+    lines = _without_fences(text or "")
     rules, context, lead_in, i = [], heading, "", 0
 
     def add(value):
@@ -77,33 +119,40 @@ def split_rules(text: str, heading: str = "") -> list[str]:
         if not line:
             i += 1
             continue
-        if raw.startswith(("    ", "\t")):
+        bullet = re.match(r"^(\s*)([-*+] |\d+[.)] )(.*)$", raw)
+        table = "|" in line and i + 1 < len(lines) and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1])
+        if lead_in and not bullet and not table and not raw.startswith(("    ", "\t")):
+            lead_in = ""
+        if raw.startswith(("    ", "\t")) and not bullet and (
+                not lead_in or not re.match(r"\s*[-*+]|\s*[A-Za-z_][\w.-]*\s*:", raw)):
             i += 1
             continue
         if line.startswith("#"):
             context, lead_in = line.lstrip("# "), ""
             i += 1
             continue
-        if ("|" in line and i + 1 < len(lines)
-                and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1])):
-            headers = [part.strip() for part in line.strip().strip("|").split("|")]
+        if table:
+            headers = _cells(line)
+            if not (i and lines[i - 1].strip().endswith(":")):
+                lead_in = ""
             i += 2
             while i < len(lines) and "|" in lines[i] and lines[i].strip():
-                values = [part.strip() for part in lines[i].strip().strip("|").split("|")]
+                values = _cells(lines[i])
                 if len(values) == len(headers):
-                    add("; ".join(f"{name}: {value}" for name, value in zip(headers, values)))
+                    prefix = ": ".join(part for part in (context, lead_in) if part)
+                    row = "; ".join(f"{name}: {value}" for name, value in zip(headers, values))
+                    rules.append(f"{prefix}: {row}" if prefix else row)
                 i += 1
             lead_in = ""
             continue
-        bullet = re.match(r"^(\s*)([-*+] |\d+[.)] )(.*)$", raw)
         if bullet:
-            _, _, first = bullet.groups()
+            indent, _, first = bullet.groups()
             parts, i = [first.strip()], i + 1
             while i < len(lines):
                 candidate = lines[i]
                 if not candidate.strip() or re.match(r"^\s*(?:[-*+] |\d+[.)] )", candidate):
                     break
-                if candidate.startswith(("    ", "\t")):
+                if candidate.startswith(("    ", "\t")) and len(indent) < 4:
                     break
                 if candidate.lstrip().startswith("#") or ("|" in candidate and i + 1 < len(lines)
                                                              and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1])):
@@ -111,17 +160,17 @@ def split_rules(text: str, heading: str = "") -> list[str]:
                 parts.append(candidate.strip())
                 i += 1
             add(" ".join(parts))
-            lead_in = ""
             continue
         if "|" in line:
-            add("; ".join(part.strip() for part in line.strip("|").split("|")))
+            add("; ".join(_cells(line)))
             i += 1
             continue
         parts, i = [line], i + 1
         while i < len(lines):
             candidate, stripped = lines[i], lines[i].strip()
             if (not stripped or parts[-1].endswith(":") or stripped.endswith(":")
-                    or candidate.startswith(("    ", "\t")) or stripped.startswith("#")
+                    or (candidate.startswith(("    ", "\t")) and (not lead_in or not re.match(
+                        r"\s*[-*+]|\s*[A-Za-z_][\w.-]*\s*:", candidate))) or stripped.startswith("#")
                     or re.match(r"^\s*(?:[-*+] |\d+[.)] )", candidate)):
                 break
             if "|" in stripped and i + 1 < len(lines) and re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", lines[i + 1]):
@@ -137,9 +186,7 @@ def split_rules(text: str, heading: str = "") -> list[str]:
     return rules
 
 
-def _docstring_rules(path: str, source: str, seen: set[str]) -> list[str]:
-    if path.startswith("tests/") or Path(path).name.startswith("test_") or Path(path).stem.endswith("_test"):
-        return []
+def _docstring_rules(path: str, source: str, seen: set[tuple], changed_lines=None) -> list[str]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -148,18 +195,44 @@ def _docstring_rules(path: str, source: str, seen: set[str]) -> list[str]:
 
     def visit(node, name):
         if doc := ast.get_docstring(node, clean=True):
-            if doc not in seen:
-                seen.add(doc)
+            key = (path, name, doc)
+            first = getattr(node, "body", [None])[0]
+            doc_node = first if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) \
+                and isinstance(first.value.value, str) else None
+            if changed_lines is None:
+                touched = True
+            elif name == "module":
+                touched = doc_node is not None and any(
+                    doc_node.lineno <= line <= getattr(doc_node, "end_lineno", doc_node.lineno)
+                    for line in changed_lines)
+            else:
+                touched = any(getattr(node, "lineno", 0) <= line <= getattr(node, "end_lineno", 0)
+                              for line in changed_lines)
+            if touched and key not in seen:
+                seen.add(key)
                 rules.extend(split_rules(doc, f"{path} {name} docstring"))
         for child in getattr(node, "body", ()):
             if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit(child, child.name)
+                visit(child, f"{name}.{child.name}" if name != "module" else child.name)
 
     visit(tree, "module")
     return rules
 
 
-def _rules(root: Path, goal: str, criteria: list[str], changed: dict[str, str], related: list[tuple[str, str]]):
+def _changed_lines(diff: str) -> set[int]:
+    lines, number = set(), None
+    for line in diff.splitlines():
+        if match := re.match(r"^@@ .* \+(\d+)(?:,\d+)? @@", line):
+            number = int(match.group(1))
+        elif number is not None and line.startswith("+") and not line.startswith("+++"):
+            lines.add(number)
+            number += 1
+        elif number is not None and line.startswith(" "):
+            number += 1
+    return lines
+
+
+def _rules(root: Path, goal: str, criteria: list[str], changed: dict[str, str]):
     """Build a deterministic harness-owned rule list."""
     raw = []
     raw.extend(split_rules(goal, "Task"))
@@ -168,24 +241,28 @@ def _rules(root: Path, goal: str, criteria: list[str], changed: dict[str, str], 
         if re.fullmatch(r"(?:the )?(?:check|tests?) (?:passes|pass|succeeds|succeed)(?: successfully)?[.! ]*", item.strip(), re.I):
             continue
         raw.extend(split_rules(item, f"Acceptance criterion {number}"))
-    references = set(_PATH.findall(goal + "\n" + "\n".join(criteria)))
-    added = [line[1:] for diff in changed.values() for line in diff.splitlines()
-             if line.startswith("+") and not line.startswith("+++")]
-    changed_text = "\n".join(line for line in added
-                               if re.match(r"\s*(?:#|//|/\*|\*|\"\"\"|''')", line))
-    references.update(_PATH.findall(changed_text))
-    by_name = {name: content for name, content in related}
-    for name in sorted(by_name):
-        if name in references or Path(name).name in references:
-            raw.extend(split_rules(by_name[name], name))
-    python_names = {name for name in changed if name.endswith(".py")}
-    python_names.update(_PY_PATH.findall(goal + "\n" + "\n".join(criteria)))
+    references = {str(Path(name)) for name in _PATH.findall(goal + "\n" + "\n".join(criteria))}
+    for name in sorted(references):
+        if _private(name):
+            continue
+        content = _read(root, name)
+        if content is not None:
+            raw.extend(split_rules(content, name))
+        elif os.path.lexists(root / name):
+            raw.append(f"could not read {name}")
+    python_names = set(_PY_PATH.findall(goal + "\n" + "\n".join(criteria)))
+    changed_python = {name: _changed_lines(diff) for name, diff in changed.items() if name.endswith(".py")}
     seen_docstrings = set()
-    for name in sorted(python_names):
+    for name in sorted(python_names | changed_python.keys()):
         if name.startswith("tests/") or Path(name).name.startswith("test_") or Path(name).stem.endswith("_test"):
             continue
-        if source := _read(root, name):
-            raw.extend(_docstring_rules(name, source, seen_docstrings))
+        normalized = str(Path(name))
+        source = _read(root, normalized)
+        if source is None and name in python_names and not _private(normalized) and os.path.lexists(root / normalized):
+            raw.append(f"could not read {normalized}")
+        if source is not None:
+            raw.extend(_docstring_rules(name, source, seen_docstrings,
+                                        None if name in python_names else changed_python[name]))
     unique = list(dict.fromkeys(raw))
     return [{"id": f"R{i}", "text": rule} for i, rule in enumerate(unique, 1)]
 
@@ -204,13 +281,21 @@ def _aliased(root: Path, name: str) -> bool:
         return True  # Nobody could look, so it is not shown.
 
 
+def _safe_path(root: Path, name: str) -> bool:
+    path = root / name
+    parts = Path(name).parts
+    try:
+        return (not _private(name) and path.resolve().is_relative_to(root.resolve())
+                and not any((root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1)))
+    except OSError:
+        return False
+
+
 def _read(root: Path, name: str) -> str | None:
     path = root / name
     try:
-        if (path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * MAX_FILE_CHARS
+        if (not _safe_path(root, name) or not path.is_file() or path.stat().st_size > 4 * MAX_FILE_CHARS
                 or _aliased(root, name)):
-            return None
-        if not path.resolve().is_relative_to(root.resolve()):
             return None
         return path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
@@ -263,7 +348,8 @@ def _related(root: Path, changed: dict[str, str], request: str) -> tuple[list[tu
 
 
 def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, *,
-                  previous: list[dict[str, str]] = (), reply: str = "", rules=None
+                  previous: list[dict[str, str]] = (), reply: str = "", rules=None,
+                  rule_limit: int = MAX_RULES
                   ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, str]]] | None:
     """The messages for one review, or None when no readable file changed.
 
@@ -271,16 +357,16 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
     root = Path(root)
     budget = min(budget, MAX_REVIEW_CHARS) - len(INSTRUCTIONS) - 400
     whole = _split_diff(diff_with(100_000))
-    changed = {name: part for name, part in whole.items() if not _private(name) and not _BINARY.search(part)
+    changed = {name: part for name, part in whole.items() if _safe_path(root, name) and not _BINARY.search(part)
                and not _aliased(root, name)}
-    if not changed or budget < 3_000:
+    if not changed or budget < 1_500:
         return None
     if any(len(part) > MAX_FILE_CHARS for part in changed.values()):
         narrow = _split_diff(diff_with(12))
         changed = {name: part if len(part) <= MAX_FILE_CHARS else narrow.get(name, part)
                    for name, part in changed.items()}
     related, rest = _related(root, changed, goal + "\n" + "\n".join(criteria) + "\n" + "\n".join(changed.values()))
-    candidates = _rules(root, goal, criteria, changed, related) if rules is None else list(rules)
+    candidates = _rules(root, goal, criteria, changed) if rules is None else list(rules)
     task = "# Task\n" + _clip(goal, budget // 5)
     if previous:
         task += ("\n\n# Earlier review\nAn earlier review of this work reported the problems below, and the author has "
@@ -288,12 +374,14 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
                  "earlier review did not mention. The earlier findings are extra context only.\n"
                  + _clip(findings_text(previous), budget // 8)
                  + "\n\nThe author's answer:\n" + _clip(reply, budget // 12))
-    rule_budget = max(0, budget // 5 - (len(task) - len(_clip(goal, budget // 5))))
+    rule_budget = budget // 5
     shown_rules, omitted_rules, used = [], [], 0
     for item in candidates:
         line = f"{item['id']}. {item['text']}"
         extra = len(line) + bool(shown_rules)
-        if len(shown_rules) < MAX_RULES and used + extra <= rule_budget:
+        full_room = budget - len(task) - 1_000
+        if len(shown_rules) < rule_limit and (used + extra <= rule_budget or
+                                               (not shown_rules and len(line) <= full_room)):
             shown_rules.append(item)
             used += extra
         else:
@@ -302,9 +390,9 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
     task += "\n\n# Numbered rules\n" + listing
     if omitted_rules:
         shown_ids = ", ".join(item["id"] for item in omitted_rules[:MAX_RULES])
-        rest = f" and {len(omitted_rules) - MAX_RULES} more" if len(omitted_rules) > MAX_RULES else ""
+        more_ids = f" and {len(omitted_rules) - MAX_RULES} more" if len(omitted_rules) > MAX_RULES else ""
         task += (f"\n\n{len(omitted_rules)} rules are pending for a follow-up call because they do not fit here: "
-                 + shown_ids + rest)
+                 + shown_ids + more_ids)
     left = budget - len(task)
     sections, omitted = [], []
     space = left * 3 // 4  # The rest is for the files around the change.
@@ -341,7 +429,12 @@ def review_prompt(root, diff_with, goal: str, criteria: list[str], budget: int, 
 
 def parse_review(content, rules) -> tuple[list[dict[str, str]], list[str]]:
     """Return proven findings and rule ids without a complete usable verdict."""
-    text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", content if isinstance(content, str) else "")
+    lines = (content.strip().splitlines() if isinstance(content, str) else [])
+    if lines and lines[0].strip().startswith("```"):
+        lines.pop(0)
+    if lines and lines[-1].strip().startswith("```"):
+        lines.pop()
+    text = "\n".join(lines).strip()
     start = text.find("{")
     try:
         value = json.loads(text.strip()) if start < 0 else json.JSONDecoder().raw_decode(text[start:])[0]
@@ -352,27 +445,45 @@ def parse_review(content, rules) -> tuple[list[dict[str, str]], list[str]]:
     problems = problems if isinstance(problems, list) else []
     verdicts = verdicts if isinstance(verdicts, list) else []
     expected = {item["id"]: item["text"] for item in rules}
-    answered, findings = {}, []
+    verdicts_by_id, findings, broken = {}, [], {}
     for item in verdicts:
-        if not isinstance(item, dict) or item.get("id") not in expected or item.get("verdict") not in {"holds", "broken", "not_applicable"}:
+        if not isinstance(item, dict):
             continue
-        ident = item["id"]
-        where = " ".join(str(item.get("where") or "").split())[:600]
-        example = " ".join(str(item.get("example") or "").split())[:2_400]
-        if not where or not example or (item["verdict"] == "not_applicable" and not str(item.get("reason") or "").strip()):
+        ident = item.get("id")
+        if not isinstance(ident, str) or ident not in expected:
             continue
-        answered[ident] = True
-        if item["verdict"] == "broken":
-            findings.append({"requirement": expected[ident][:600], "where": where, "proof": example})
+        verdict = item.get("verdict")
+        where, example = item.get("where"), item.get("example")
+        reason = item.get("reason")
+        if (not isinstance(verdict, str) or verdict not in {"holds", "broken", "not_applicable"}
+                or not isinstance(where, str)
+                or not isinstance(example, str) or (verdict == "not_applicable" and not isinstance(reason, str))):
+            continue
+        where, example = " ".join(where.split())[:600], " ".join(example.split())[:2_400]
+        if not where or not example or (verdict == "not_applicable" and not reason.strip()):
+            continue
+        verdicts_by_id.setdefault(ident, set()).add(verdict)
+        if verdict == "broken":
+            finding = {"requirement": expected[ident][:600], "where": where, "proof": example}
+            broken[ident] = finding
+            if not any(item["where"] == where and item["proof"] == example for item in findings):
+                findings.append(finding)
     for item in problems:
         if not isinstance(item, dict):
             continue
-        entry = {key: " ".join(str(item.get(key) or "").split())[:600] for key in ("requirement", "where", "proof")}
-        if entry["proof"]:  # A complaint without a case that shows it is an opinion.
-            if not any(entry["where"] == finding["where"] and entry["proof"] == finding["proof"]
-                       and (not entry["requirement"] or not finding["requirement"]
-                            or entry["requirement"] == finding["requirement"]) for finding in findings):
-                findings.append(entry)
+        requirement, where, proof = (item.get(key, "") for key in ("requirement", "where", "proof"))
+        if not all(isinstance(value, str) for value in (requirement, where, proof)) or not proof.strip():
+            continue
+        entry = {key: " ".join(value.split())[:600] for key, value in
+                 zip(("requirement", "where", "proof"), (requirement, where, proof))}
+        named = set(re.findall(r"\bR\d+\b", " ".join((requirement, where, proof))))
+        quoted = any(rule in requirement for rule in (expected[ident] for ident in broken))
+        if named & broken.keys() or quoted:
+            continue
+        if not any(entry["where"] == finding["where"] and entry["proof"] == finding["proof"]
+                   for finding in findings):
+            findings.append(entry)
+    answered = {ident for ident, values in verdicts_by_id.items() if len(values) == 1}
     return findings[:MAX_FINDINGS], [ident for ident in expected if ident not in answered]
 
 

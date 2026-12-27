@@ -15,7 +15,7 @@ from .autonomy import DECIDE_NUDGE, MIN_NUDGE_SECONDS, asking
 from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import EDIT_TOOLS, CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
-from .completion_review import findings_text
+from .completion_review import MAX_FINDINGS, findings_text
 from .leadtools import ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, RunInactive, StopRequested, budgets_for, encode, event
 from .profiles import KNOWN_TOOLS
@@ -164,12 +164,11 @@ _SAID_INCOMPLETE = re.compile(
     r"[\s*_]*(?:[:.;,]|\n|\Z)[\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
 
 
-def _review_reason(findings):
-    """Why unsettled review findings keep a run from completing, or None when there are none."""
-    if not findings:
-        return None
-    return "The checks pass, but a separate review reports problems: " + "; ".join(
-        f"{item['where'] or 'unknown place'}: {item['proof'][:300]}".rstrip(".") for item in findings)
+def _review_reason(findings, incomplete=None):
+    parts = (["The review reports problems: " + "; ".join(
+        f"{item['where'] or 'unknown place'}: {item['proof'][:300]}".rstrip(".") for item in findings)] if findings else [])
+    parts.extend([incomplete] if incomplete else [])
+    return "; ".join(parts) or None
 
 
 class ConversationLoop:
@@ -457,6 +456,7 @@ class ConversationLoop:
         confirm_shared = coding_run and policy.verification and getattr(profile, "confirm_shared_checks", False)
         findings: list[dict[str, str]] = []  # What the last review reported and no later one has cleared.
         review_incomplete = None
+        review_rules = None
         stop_rounds = nudged_edits = 0  # Edits made by the last stop nudge, to tell work from repeated stopping.
         recovery = config.get("_recovery")
         limit_refused = False  # A call was refused for lack of budget: the run really was cut short.
@@ -682,11 +682,14 @@ class ConversationLoop:
                     reviews += 1
                     looked = True
                     result = await self._review_work(run_id, provider, config, agent, findings,
-                                                     assistant_message["content"])
+                                                     assistant_message["content"], review_rules)
                     found = None if result is None else result["findings"]
                     if result is not None:
-                        findings, review_incomplete = found, result["incomplete"]
-                    if found and reviews < review_limit:
+                        review_rules = result["rules"]
+                        findings = list({(item["requirement"], item["where"], item["proof"]): item
+                                         for item in (findings + found if result["incomplete"] else found)}.values())[:MAX_FINDINGS]
+                        review_incomplete = result["incomplete"]
+                    if found and reviews < review_limit and self._model_turn_available(run_id, member_key, config):
                         # The fix needs its own check, so the harness may verify once more and nudge again.
                         auto_checked, nudges = False, 0
                         messages.append({"role": "user", "notice": True, "content": (
@@ -706,11 +709,12 @@ class ConversationLoop:
                             "The files changed while your finished work was being looked at. " + (note + " " if note else "") +
                             "Look at what changed, keep it, and run the verification again. Then give your complete final answer.")})
                         continue
+                final_review_reason = _review_reason(findings, review_incomplete)
                 self._settle_reply(run_id, conversation_id, agent, recorded,
-                                   reason or review_incomplete or _review_reason(findings),
+                                   reason or final_review_reason,
                                    unproven=await self._unproven(run_id, unverified,
                                                                  confirm_shared_checks=confirm_shared) if reason
-                                   else review_incomplete or _review_reason(findings))
+                                   else final_review_reason)
                 return assistant_message["content"]
             for call in tool_calls:
                 activity_id = f"tool-{uuid4().hex}"
@@ -891,17 +895,22 @@ class ConversationLoop:
                 else:
                     reason, unverified, _ = await self._recheck(run_id, conversation_id, agent, toolbox, policy, confirm_shared)
                 if reason is None and reviews < review_limit:
-                    result = await self._review_work(run_id, provider, config, agent, findings, final_message["content"])
+                    result = await self._review_work(run_id, provider, config, agent, findings, final_message["content"],
+                                                     review_rules)
                     found = None if result is None else result["findings"]
                     if result is not None:
-                        findings, review_incomplete = found, result["incomplete"]
+                        review_rules = result["rules"]
+                        findings = list({(item["requirement"], item["where"], item["proof"]): item
+                                         for item in (findings + found if result["incomplete"] else found)}.values())[:MAX_FINDINGS]
+                        review_incomplete = result["incomplete"]
                     reason, unverified, _ = await self._recheck(run_id, conversation_id, agent, toolbox, policy,
                                                                          confirm_shared)
+                final_review_reason = _review_reason(findings, review_incomplete)
                 self._settle_reply(run_id, conversation_id, agent, final_message,
-                                   reason or review_incomplete or _review_reason(findings),
+                                   reason or final_review_reason,
                                    unproven=await self._unproven(run_id, unverified,
                                                                  confirm_shared_checks=confirm_shared) if reason
-                                   else review_incomplete or _review_reason(findings))
+                                   else final_review_reason)
                 return final_message["content"]
 
 

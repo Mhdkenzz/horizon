@@ -221,6 +221,17 @@ def test_problem_duplicate_of_broken_verdict_is_reported_once():
     assert len(findings) == 1 and not missing
 
 
+def test_parse_review_ignores_bad_types_and_conflicts_but_keeps_broken_finding():
+    rules = [{"id": "R1", "text": "Use floats"}, {"id": "R2", "text": "Return sums"}]
+    values = {"verdicts": [
+        {"id": [], "verdict": "holds", "where": "x", "example": "x"},
+        {"id": "R1", "verdict": "broken", "where": "calc.py add", "example": "0.5 + 0.5 gives 1"},
+        {"id": "R1", "verdict": "holds", "where": "calc.py add", "example": "ordinary sum works"},
+        {"id": "R2", "verdict": "holds", "where": [], "example": "bad evidence"}], "problems": []}
+    findings, missing = parse_review(json.dumps(values), rules)
+    assert len(findings) == 1 and missing == ["R1", "R2"]
+
+
 def test_rules_split_markdown_and_skip_code():
     rules = split_rules("# Heading\nThis paragraph wraps at the\ncent. line and keeps going.\n"
                         "The list requires:\n- A bullet split across\n  physical lines.\n"
@@ -229,6 +240,19 @@ def test_rules_split_markdown_and_skip_code():
     assert rules == ["Heading: This paragraph wraps at the cent. line and keeps going.",
                      "Heading: The list requires: A bullet split across physical lines.",
                      "Heading: Text: Only ASCII; One part: 160; Each part of several: 153"]
+
+
+def test_split_rules_keeps_nested_items_tables_leadins_and_distinct_context():
+    text = ("# H\r\nThe options are:\r\n- first\r\n- second\r\n    - nested wraps\r\n      over lines\r\n"
+            "| Name | Rule |\r\n|---|---|\r\n| A\\|B | keep e.g. X together. Next sentence. |\r\n"
+            "Args:\r\n    x: an input\r\n    y: another input\r\n"
+            "```py\r\nnot a rule\r\n````\r\n    hidden code\r\n")
+    rules = split_rules(text)
+    assert rules == ["H: The options are: first", "H: The options are: second",
+                     "H: The options are: nested wraps over lines",
+                     "H: Name: A|B; Rule: keep e.g. X together. Next sentence.",
+                     "H: Args: x: an input y: another input"]
+    assert split_rules("# First\nSame.\n# Second\nSame.") == ["First: Same.", "Second: Same."]
 
 
 @pytest.mark.parametrize("entry", [
@@ -284,6 +308,31 @@ def test_python_docstrings_are_rules_but_test_docstrings_are_not(repo):
     assert "Do not include this test rule" not in text
 
 
+def test_named_rule_sources_resolve_paths_and_respect_private_symlinks(repo):
+    from horizon.completion_review import _rules, _safe_path
+
+    (repo / "docs").mkdir()
+    (repo / "docs/RULES.md").write_text("Named rule that is too large to show.\n" * 20_000)
+    (repo / "private").mkdir()
+    (repo / "private/x.py").write_text('"""Secret docstring."""\n')
+    (repo / "linked").symlink_to(repo / "private", target_is_directory=True)
+    assert not _safe_path(repo, "linked/x.py")
+    changed = {"docs/RULES.md": "diff --git a/docs/RULES.md b/docs/RULES.md\n"}
+    rules = _rules(repo, "Read ./docs/RULES.md and private/x.py and linked/x.py", [], changed)
+    assert any("could not read docs/RULES.md" in item["text"] for item in rules)
+    assert not any("Secret" in item["text"] for item in rules)
+
+
+def test_changed_comment_does_not_name_documents_as_rules(repo):
+    from horizon.completion_review import _rules
+
+    (repo / "docs").mkdir()
+    (repo / "docs/EXTRA.md").write_text("Do this extra thing.\n")
+    changed = {"calc.py": "diff --git a/calc.py b/calc.py\n+++ b/calc.py\n@@ -0,0 +1 @@\n+# Follow docs/EXTRA.md\n"}
+    rules = _rules(repo, "Fix calc.py", [], changed)
+    assert not any("Do this extra thing" in item["text"] for item in rules)
+
+
 def review_harness(repo, replies, budget=48_000):
     (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef extra():\n    return 17\n")
     task = {"path": str(repo)}
@@ -337,7 +386,7 @@ def test_missing_rules_retry_only_missing_then_full_coverage_cleans(repo):
                                       "problems": []})}
     holder._complete = complete
     result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
-    assert result == {"findings": [], "incomplete": None}, (events, prompts)
+    assert result["findings"] == [] and result["incomplete"] is None, (events, prompts)
     assert len(prompts) == 3 and "R2." in prompts[1] and "R1." not in prompts[1]
     assert "R3." in prompts[2] and "R1." not in prompts[2] and "R2." not in prompts[2]
     assert events[0]["outcome"] == "clean" and events[0]["rules_checked"] == events[0]["rules_total"]
@@ -352,7 +401,7 @@ def test_empty_problems_without_verdicts_requests_coverage_instead_of_skipping(r
         return {"content": full_reply(prompt[1]["content"])}
     holder._complete = complete
     result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
-    assert result == {"findings": [], "incomplete": None}
+    assert result["findings"] == [] and result["incomplete"] is None
     assert len(prompts) == 2 and events[0]["outcome"] == "clean"
 
 
@@ -364,7 +413,7 @@ def test_unproven_problem_does_not_skip_review(repo):
         return {"content": reply}
     holder._complete = complete
     result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
-    assert result == {"findings": [], "incomplete": None}
+    assert result["findings"] == [] and result["incomplete"] is None
     assert events[0]["outcome"] == "clean" and len(prompts) == 2
 
 
@@ -375,7 +424,8 @@ def test_missing_after_retry_is_incomplete_and_keeps_proven_finding(repo):
         repo, [first, json.dumps({"verdicts": [], "problems": []}), json.dumps({"verdicts": [], "problems": []})])
     result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
     assert result["findings"][0]["proof"] == "add(0, 0) gives 1"
-    assert "Unchecked rules after three review calls: R2, R3" == result["incomplete"]
+    assert "R2 (Task: Handle zero values.)" in result["incomplete"]
+    assert "R3 (Acceptance criterion 1: Return the sum.)" in result["incomplete"]
     assert events[0]["outcome"] == "incomplete" and len(prompts) == 3
 
 
@@ -387,10 +437,25 @@ def test_retry_outage_is_incomplete_but_keeps_findings(repo):
     assert result["findings"] and result["incomplete"] and events[0]["outcome"] == "incomplete"
 
 
+def test_worktree_change_discards_all_review_verdicts(repo, monkeypatch):
+    import horizon.runtime_verification as verification
+
+    holder, config, provider, events, prompts = review_harness(repo, [])
+    digest_calls = iter(["before", "after"])
+    monkeypatch.setattr(verification, "worktree_digest", lambda _: next(digest_calls))
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        prompts.append(prompt[1]["content"])
+        return {"content": full_reply(prompt[1]["content"])}
+    holder._complete = complete
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert result["findings"] == [] and "worktree changed" in result["incomplete"]
+    assert events[0]["outcome"] == "incomplete"
+
+
 def test_initial_review_outage_still_skips(repo):
     holder, config, provider, events, _ = review_harness(repo, [RuntimeError("offline")])
     result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
-    assert result is None and events[0]["outcome"] == "skipped"
+    assert result["rules"] and not result["findings"] and events[0]["outcome"] == "skipped"
 
 
 def test_post_fix_review_uses_full_rule_list_across_followups(repo):
@@ -406,7 +471,7 @@ def test_post_fix_review_uses_full_rule_list_across_followups(repo):
     assert result["incomplete"] is None and events[0]["outcome"] == "clean", (len(prompts),
                                                                                 [re.findall(r"(?m)^(R\d+)\. ", p)
                                                                                  for p in prompts], events)
-    assert len(prompts) == 3 and all("Earlier review" in prompt and "fixed" in prompt for prompt in prompts)
+    assert len(prompts) <= 3 and all("Earlier review" in prompt and "fixed" in prompt for prompt in prompts)
     assert events[0]["rules_checked"] == events[0]["rules_total"]
 
 
