@@ -123,13 +123,16 @@ class Workbench(Toolbox):
             copy, after = Toolbox(scratch), _files(Path(scratch))
             wrote.extend(sorted(name for name, state in after.items() if before.get(name) != state))
             for name in names if not result["returncode"] else ():
-                if name not in wrote:
-                    problems.append(f"The code did not write {name}")
-                    continue
                 try:
-                    contents[name] = copy._read_bytes(copy.workspace / name, MAX_SAVED_BYTES)
+                    content = copy._read_bytes(copy.workspace / name, MAX_SAVED_BYTES) if name in after else None
                 except (OSError, ValueError) as exc:
                     problems.append(f"{name} was not saved: {exc}")
+                    continue
+                # A write can leave a file's size and time as they were, so what it holds decides.
+                if content is None or name not in wrote and content_digest(content) == started.get(name):
+                    problems.append(f"The code did not write {name}")
+                else:
+                    contents[name] = content
 
         sandbox = CodingTools(self.workspace, None, private_roots=self.protected,
                               sandbox={"workspace": "scratch", **CODE_LIMITS})
@@ -164,13 +167,13 @@ class Workbench(Toolbox):
                 if _digest(self, name) != started.get(name):
                     return {"error": f"{name} was changed while the code ran, so nothing was saved. Read it and run again"}
             for name, content in contents.items():
-                self._save_bytes(name, content)
+                self._save_bytes(name, content, started.get(name))
                 saved.append(name)
         except (OSError, ValueError) as exc:
             return {**({"saved": saved} if saved else {}), "error": f"{name} was not saved: {exc}"}
         return {"saved": saved}
 
-    def _save_bytes(self, name: str, content: bytes) -> None:
+    def _save_bytes(self, name: str, content: bytes, expected: str | None) -> None:
         path = self._path(name, allow_missing=True)  # Again: the workspace may have changed while the code ran.
         if path != self.workspace / name or path.exists() and not path.is_file():
             raise ValueError(f"{name} is not a regular file in the workspace")
@@ -186,6 +189,8 @@ class Workbench(Toolbox):
             fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=directory)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(content)
+            if _digest(self, name) != expected:  # Again: the files before it took time to save.
+                raise ValueError("it was changed meanwhile")
             os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             with contextlib.suppress(OSError):

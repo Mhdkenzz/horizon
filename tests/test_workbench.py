@@ -172,9 +172,24 @@ def test_code_cannot_reach_the_host_past_its_network(box, bubblewrap):
     code = ("import ctypes, socket\nopened = []\nfor family in range(1, 46):\n    for kind in (1, 2, 3, 5):\n        try:\n"
             "            socket.socket(family, kind).close()\n            opened.append(family)\n"
             "        except OSError:\n            pass\n"
+            "try:\n    socket.socketpair(30)\nexcept OSError as exc:\n    print(exc.errno)\n"  # TIPC has pairs, where it is on.
             "libc = ctypes.CDLL(None, use_errno=True)\nring = libc.syscall(425, 1, ctypes.create_string_buffer(200))\n"
             "print(sorted(set(opened)), ring, ctypes.get_errno())")
-    assert run(box, "python", code)["stdout"] == f"[1, 2, 10, 16] -1 {errno.ENOSYS}\n"
+    assert run(box, "python", code)["stdout"] == f"{errno.EAFNOSUPPORT}\n[1, 2, 10, 16] -1 {errno.ENOSYS}\n"
+
+
+def test_code_cannot_use_the_servers_keyring(box, bubblewrap):
+    code = ("import ctypes, platform\nlibc = ctypes.CDLL(None, use_errno=True)\n"
+            "for call in {'x86_64': (248, 249, 250), 'aarch64': (217, 218, 219)}[platform.machine()]:\n"
+            "    print(libc.syscall(call, 0, 0, 0, 0, 0), ctypes.get_errno())")
+    assert run(box, "python", code)["stdout"] == f"-1 {errno.ENOSYS}\n" * 3
+    assert run(box, "shell", "cat /proc/keys")["stdout"] == ""
+
+
+def test_a_state_folder_in_usr_is_hidden_with_files_still_to_come():
+    from horizon.coding import _usr_masks
+    assert _usr_masks(["/usr/share/doc/horizon.db-wal", "/usr/share/doc/no/such/folder", "/usr/bin/env", "/home"]) == [
+        ("directory", "/usr/bin"), ("directory", "/usr/share/doc")]
 
 
 def test_code_does_not_get_the_servers_input(box, bubblewrap):
@@ -207,6 +222,7 @@ def test_code_sees_only_links_it_may_follow(box, tmp_path, bubblewrap):
     (box.workspace / "python").symlink_to("/usr/bin/python3")
     (box.workspace / "outside").symlink_to(tmp_path / "a private name")
     (box.workspace / "folder").symlink_to(tmp_path)
+    (box.workspace / "loop").symlink_to("loop")
     assert run(box, "shell", "ls; cat good")["stdout"] == "good\npython\nreal.txt\nfine"
 
 
@@ -230,14 +246,34 @@ def test_a_save_does_not_undo_a_change_made_meanwhile(box, bubblewrap, monkeypat
 def test_a_save_that_fails_names_what_was_saved(box, bubblewrap, monkeypatch):
     save_bytes = Workbench._save_bytes
 
-    def full_disk(self, name, content):
+    def full_disk(self, name, content, expected):
         if name == "b.txt":
             raise OSError("No space left")
-        save_bytes(self, name, content)
+        save_bytes(self, name, content, expected)
 
     monkeypatch.setattr(Workbench, "_save_bytes", full_disk)
     result = run(box, "shell", "echo 1 > a.txt; echo 2 > b.txt", save=["a.txt", "b.txt"])
     assert result["saved"] == ["a.txt"] and "b.txt was not saved: No space left" in result["error"]
+
+
+def test_a_change_made_during_the_save_is_kept(box, bubblewrap, monkeypatch):
+    save_bytes = Workbench._save_bytes
+
+    def edited_between(self, name, *args):
+        save_bytes(self, name, *args)
+        (self.workspace / "b.txt").write_text("the owner's")
+
+    monkeypatch.setattr(Workbench, "_save_bytes", edited_between)
+    result = run(box, "shell", "echo 1 > a.txt; echo 2 > b.txt", save=["a.txt", "b.txt"])
+    assert result["saved"] == ["a.txt"] and "b.txt was not saved: it was changed meanwhile" in result["error"]
+    assert (box.workspace / "b.txt").read_text() == "the owner's"
+
+
+def test_a_write_that_keeps_size_and_time_is_saved(box, bubblewrap):
+    (box.workspace / "a.txt").write_text("old")
+    code = "import os\nwas = os.stat('a.txt')\nopen('a.txt', 'r+').write('new')\nos.utime('a.txt', ns=(was.st_atime_ns, was.st_mtime_ns))"
+    assert run(box, "python", code, save=["a.txt"])["saved"] == ["a.txt"]
+    assert (box.workspace / "a.txt").read_text() == "new"
 
 
 def test_a_file_too_large_to_save_does_not_hide_the_output(box, bubblewrap, monkeypatch):
