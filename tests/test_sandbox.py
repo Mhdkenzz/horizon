@@ -90,16 +90,42 @@ def test_coding_scratch_copy_skips_protected_directories_and_keeps_ordinary_hard
     (workspace / "one.txt").write_text("ordinary hardlink")
     os.link(workspace / "one.txt", workspace / "two.txt")
     # The workspace may sit below a protected ancestor, while a protected directory inside it is omitted.
-    private = workspace / "private"
-    private.mkdir()
-    (private / "secret.txt").write_text("nested hidden")
-    tools = CodingTools(workspace, [], sandbox={"workspace": "scratch"}, private_roots=(protected, private))
+    cache_data = workspace / "cache-data"
+    (cache_data / "one" / "two").mkdir(parents=True)
+    (cache_data / "one" / "two" / "secret.txt").write_text("nested hidden")
+    tools = CodingTools(workspace, [], sandbox={"workspace": "scratch"}, private_roots=(protected, cache_data))
     assert asyncio.run(tools.execute("read_file", {"path": "secret.txt"}))["content"] == "hidden"
-    assert "error" in asyncio.run(tools.execute("read_file", {"path": "private/secret.txt"}))
+    assert "error" in asyncio.run(tools.execute("read_file", {"path": "cache-data/one/two/secret.txt"}))
     result = asyncio.run(tools._sandboxed(
         ["/usr/bin/python3", "-c", "from pathlib import Path; print(Path('secret.txt').exists(), "
-         "Path('private/secret.txt').exists(), Path('one.txt').read_text(), Path('two.txt').read_text())"], 30))
+         "Path('cache-data/one/two/secret.txt').exists(), Path('one.txt').read_text(), "
+         "Path('two.txt').read_text())"], 30))
     assert result["returncode"] == 0 and result["stdout"] == "True False ordinary hardlink ordinary hardlink\n", result
+
+
+def test_scratch_copy_clears_subdirectories_when_protected_directory_is_swapped_in(tmp_path, monkeypatch,
+                                                                                   bubblewrap):  # noqa: F811
+    import horizon.coding as coding
+    workspace = tmp_path / "work"
+    ordinary = workspace / "ordinary"
+    protected = tmp_path / "protected"
+    ordinary.mkdir(parents=True)
+    (protected / "nested").mkdir(parents=True)
+    (protected / "nested" / "secret.txt").write_text("protected content")
+    tools = CodingTools(workspace, [], sandbox={"workspace": "scratch"}, private_roots=(protected,))
+    fwalk = coding.os.fwalk
+
+    def swapping_walk(*args, **kwargs):
+        walk = fwalk(*args, **kwargs)
+        yield next(walk)
+        ordinary.rename(workspace / "ordinary-old")
+        protected.rename(workspace / "ordinary")
+        yield from walk
+
+    monkeypatch.setattr(coding.os, "fwalk", swapping_walk)
+    result = asyncio.run(tools._sandboxed(
+        ["/usr/bin/python3", "-c", "from pathlib import Path; print(Path('ordinary/nested/secret.txt').exists())"], 30))
+    assert result["returncode"] == 0 and result["stdout"] == "False\n", result
 
 
 def test_mounts_are_visible_read_only(tmp_path, outside_tmp, bubblewrap):  # noqa: F811

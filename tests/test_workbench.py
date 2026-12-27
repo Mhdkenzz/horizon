@@ -37,25 +37,27 @@ def test_code_reads_the_workspace_and_only_named_files_come_back(box, bubblewrap
 
 def test_code_cannot_read_protected_directories_or_links_into_them(box, bubblewrap):
     protected = box.workspace / "nested" / "hidden-cache"
-    protected.mkdir(parents=True)
-    (protected / "secret.txt").write_text("folder secret")
+    (protected / "one" / "two").mkdir(parents=True)
+    (protected / "one" / "two" / "secret.txt").write_text("folder secret")
     box.protect(protected)
     (box.workspace / "alias").symlink_to("nested/hidden-cache")
+    (box.workspace / "ordinary.txt").write_text("ordinary readable")
     kept = box.workspace / "kept"
     kept.mkdir()
     (kept / "old.txt").write_text("kept secret")
     box.keep_replaced(kept)
-    for path in ("nested/hidden-cache/secret.txt", "alias/secret.txt"):
+    for path in ("nested/hidden-cache/one/two/secret.txt", "alias/one/two/secret.txt"):
         assert "error" in asyncio.run(box.execute("read_file", {"path": path}))
     assert "error" in asyncio.run(box.execute("read_file", {"path": "kept/old.txt"}))
+    assert asyncio.run(box.execute("read_file", {"path": "ordinary.txt"}))['content'] == "ordinary readable"
     result = run(box, "python", "from pathlib import Path\n"
-                 "print(Path('nested/hidden-cache/secret.txt').exists(), Path('alias').is_symlink(), "
-                 "Path('alias/secret.txt').exists(), Path('kept/old.txt').exists())")
-    assert result["stdout"] == "False True False False\n"
+                 "print(Path('nested/hidden-cache/one/two/secret.txt').exists(), Path('alias').is_symlink(), "
+                 "Path('alias/one/two/secret.txt').exists(), Path('kept/old.txt').exists(), "
+                 "Path('ordinary.txt').read_text())")
+    assert result["stdout"] == "False True False False ordinary readable\n"
 
 
 def test_code_cannot_read_a_hard_link(box, tmp_path, bubblewrap):
-    import os
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     state = state_dir / "state.db"
@@ -65,6 +67,19 @@ def test_code_cannot_read_a_hard_link(box, tmp_path, bubblewrap):
     assert "error" in asyncio.run(box.execute("read_file", {"path": "alias.txt"}))
     result = run(box, "python", "from pathlib import Path\nprint(Path('alias.txt').exists())")
     assert result["stdout"] == "False\n"
+
+
+def test_saving_a_hard_link_refuses_without_changing_either_name(box, tmp_path, bubblewrap):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    state = state_dir / "state.db"
+    state.write_text("state secret")
+    alias = box.workspace / "alias.txt"
+    os.link(state, alias)
+    result = run(box, "python", "open('alias.txt', 'w').write('sandbox change')", save=["alias.txt"])
+    assert result.get("error")
+    assert state.read_text() == alias.read_text() == "state secret"
+    assert os.path.samefile(state, alias)
 
 
 def test_code_respects_protected_files_private_names_and_protected_workspace(box, bubblewrap):

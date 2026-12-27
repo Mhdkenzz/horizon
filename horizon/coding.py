@@ -275,7 +275,7 @@ def sandbox_profile(value, *, private_roots=()):
     return profile
 
 
-def _scratch_copy(source, target, protected_inodes=(), toolbox=None, refuse_aliased=False):
+def _scratch_copy(source, target, toolbox=None, refuse_aliased=False):
     """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
     disposable directory. The walk holds a descriptor for each directory and opens entries relative to
     it without following links, so swapping a file or a parent directory mid-copy cannot pull in host
@@ -286,20 +286,22 @@ def _scratch_copy(source, target, protected_inodes=(), toolbox=None, refuse_alia
     def fail(error):
         raise error
 
-    protected_inodes = set(protected_inodes)
-    if toolbox is None:
-        toolbox = Toolbox(source)
-    protected_inodes.update(toolbox._protected_inodes())
-    try:
-        toolbox._path(".")
-    except ValueError:
-        return
+    toolbox = toolbox or Toolbox(source)
+    protected_inodes = toolbox._protected_inodes()
 
     for directory, subdirectories, files, dir_fd in os.fwalk(source, follow_symlinks=False, onerror=fail):
         relative = Path(directory).relative_to(source)
         opened_dir = os.fstat(dir_fd)
-        if (opened_dir.st_dev, opened_dir.st_ino) in protected_inodes:
+        try:
+            toolbox._path(relative.as_posix())
+        except ValueError:
+            subdirectories.clear()
             continue
+        if (opened_dir.st_dev, opened_dir.st_ino) in protected_inodes:
+            subdirectories.clear()
+            continue
+        if relative != Path("."):
+            (target / relative).mkdir(exist_ok=True)
         subdirectories[:] = [name for name in subdirectories
                              if name != ".git" and not Toolbox._private_part(name)]
         files = [name for name in files if name != ".git" and not Toolbox._private_part(name)]
@@ -308,23 +310,6 @@ def _scratch_copy(source, target, protected_inodes=(), toolbox=None, refuse_alia
             if stat.S_ISLNK(info.st_mode):
                 (target / relative / name).symlink_to(os.readlink(name, dir_fd=dir_fd))
                 subdirectories.remove(name)
-            else:
-                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-                try:
-                    opened = os.fstat(child)
-                    child_relative = (relative / name).as_posix()
-                    protected = (opened.st_dev, opened.st_ino) in protected_inodes
-                    if not protected:
-                        try:
-                            toolbox._path(child_relative)
-                        except ValueError:
-                            protected = True
-                finally:
-                    os.close(child)
-                if protected:
-                    subdirectories.remove(name)
-                    continue
-                (target / relative / name).mkdir()
         for name in files:
             destination = target / relative / name
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -927,7 +912,7 @@ class CodingTools(Toolbox):
         return self._write_file(path, content, expected=expected, create_mode=0o644)
 
     async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None, prepared=None,
-                         finished=None, scratch_toolbox=None, scratch_refuse_aliased=False):
+                         finished=None, scratch_refuse_aliased=False):
         """Run an approved check in the sandbox. ``overlay`` (file, workspace path) shows that file in place of the
         workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times.
         ``prepared`` and ``finished`` get the scratch copy before the command starts and after it has ended."""
@@ -937,8 +922,7 @@ class CodingTools(Toolbox):
         with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
                 tempfile.TemporaryFile() as status_file:
             if self.sandbox.get("workspace") == "scratch":
-                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes(),
-                                        scratch_toolbox or self, scratch_refuse_aliased)
+                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self, scratch_refuse_aliased)
                 if prepared:
                     await asyncio.to_thread(prepared, scratch)
                 workspace_mount = ["--bind", scratch, "/workspace"]
