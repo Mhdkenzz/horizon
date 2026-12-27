@@ -682,7 +682,7 @@ class ConversationLoop:
                     reviews += 1
                     looked = True
                     result = await self._review_work(run_id, provider, config, agent, findings,
-                                                     assistant_message["content"], review_rules)
+                                                     assistant_message["content"], review_rules, review_incomplete)
                     found = None if result is None else result["findings"]
                     if result is not None:
                         review_rules = result["rules"]
@@ -896,7 +896,7 @@ class ConversationLoop:
                     reason, unverified, _ = await self._recheck(run_id, conversation_id, agent, toolbox, policy, confirm_shared)
                 if reason is None and reviews < review_limit:
                     result = await self._review_work(run_id, provider, config, agent, findings, final_message["content"],
-                                                     review_rules)
+                                                     review_rules, review_incomplete)
                     found = None if result is None else result["findings"]
                     if result is not None:
                         review_rules = result["rules"]

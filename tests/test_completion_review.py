@@ -74,7 +74,8 @@ def test_clean_review_completes_with_one_extra_call(tmp_path, repo, bubblewrap):
     assert detail["run"]["status"] == "completed", detail["run"]
     assert detail["outcomes"] == ["clean"] and detail["replies"] == ["Answer 2."]
     [prompt] = provider.reviews
-    assert "Complete the task." in prompt and "1. Task is done" in prompt and "+" in prompt and "calc.py" in prompt
+    assert "Complete the task." in prompt and "R2. Acceptance criterion 1: Task is done" in prompt
+    assert "+" in prompt and "calc.py" in prompt
     assert "Answer 2." not in prompt  # The reviewer judges the work, not the author's claim.
 
 
@@ -437,19 +438,29 @@ def test_retry_outage_is_incomplete_but_keeps_findings(repo):
     assert result["findings"] and result["incomplete"] and events[0]["outcome"] == "incomplete"
 
 
-def test_worktree_change_discards_all_review_verdicts(repo, monkeypatch):
+def test_worktree_change_restarts_review_with_new_snapshot(repo, monkeypatch):
     import horizon.runtime_verification as verification
 
     holder, config, provider, events, prompts = review_harness(repo, [])
-    digest_calls = iter(["before", "after"])
+    digest_calls = iter(["before", "after", "after", "after"])
     monkeypatch.setattr(verification, "worktree_digest", lambda _: next(digest_calls))
     async def complete(run_id, provider, prompt, tools, config, phase, agent):
         prompts.append(prompt[1]["content"])
         return {"content": full_reply(prompt[1]["content"])}
     holder._complete = complete
     result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
-    assert result["findings"] == [] and "worktree changed" in result["incomplete"]
-    assert events[0]["outcome"] == "incomplete"
+    assert result["findings"] == [] and result["incomplete"] is None
+    assert events[0]["outcome"] == "clean" and len(prompts) == 2
+
+
+def test_skipped_second_review_keeps_prior_unchecked_rules(repo):
+    holder, config, provider, events, _ = review_harness(repo, [RuntimeError("offline")])
+    rules = [{"id": "R1", "text": "Task: Keep the API."}]
+    earlier = "A prior review left R1 (Task: Keep the API.) unchecked"
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], "fixed",
+                                                        rules, earlier))
+    assert result["incomplete"] == earlier and result["rules"] == rules
+    assert events[0]["outcome"] == "skipped"
 
 
 def test_initial_review_outage_still_skips(repo):
@@ -466,7 +477,9 @@ def test_post_fix_review_uses_full_rule_list_across_followups(repo):
         prompts.append(prompt[1]["content"])
         return {"content": full_reply(prompt[1]["content"])}
     holder._complete = complete
-    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [PROBLEM], "fixed"))
+    earlier = "A prior review left a rule unchecked"
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [PROBLEM], "fixed",
+                                                        incomplete=earlier))
     assert all(f"R{i}." in prompts[0] for i in range(1, 4)) and "Earlier review" in prompts[0]
     assert result["incomplete"] is None and events[0]["outcome"] == "clean", (len(prompts),
                                                                                 [re.findall(r"(?m)^(R\d+)\. ", p)

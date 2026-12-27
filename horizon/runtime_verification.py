@@ -313,7 +313,7 @@ class TaskVerification:
         return ("One or more acceptance criteria lack successful verification" if unverified else None), unverified
 
 
-    async def _review_work(self, run_id, provider, config, agent, previous, reply, rules=None):
+    async def _review_work(self, run_id, provider, config, agent, previous, reply, rules=None, incomplete=None):
         """Review one saved rule list against one unchanged worktree snapshot."""
         def event(outcome, findings=(), **extra):
             self._event(run_id, "completion_review", {"agent": agent, "outcome": outcome,
@@ -342,7 +342,8 @@ class TaskVerification:
             prompt, shown, omitted = built
             all_rules = list(rules) if rules is not None else shown + omitted
             pending, findings, calls, rule_limit, reason = all_rules, [], 0, MAX_RULES, None
-            while calls < 3 and (pending or calls == 0):
+            review_again, snapshot_pending = False, False
+            while calls < 3 and (pending or calls == 0 or review_again):
                 if calls:
                     try:
                         prepared = await asyncio.to_thread(prepare, pending, rule_limit)
@@ -356,15 +357,17 @@ class TaskVerification:
                         break
                     built, current, task_path = prepared
                     if current != snapshot:
-                        findings, pending, reason = [], all_rules, "The worktree changed during review"
-                        break
+                        snapshot, findings, pending, reason = current, [], all_rules, None
+                        review_again, snapshot_pending = True, True
+                        continue
                     prompt, shown, omitted = built
+                review_again = False
                 left = config["_deadline"] - asyncio.get_running_loop().time() - 10
                 if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
                     reason = "No time or model turns remained to review the pending rules"
                     if calls == 0:
                         event("skipped", reason=reason)
-                        return {"findings": list(previous), "incomplete": None, "rules": all_rules}
+                        return {"findings": list(previous), "incomplete": incomplete, "rules": all_rules}
                     break
                 call_rules = shown + omitted
                 calls += 1
@@ -384,7 +387,7 @@ class TaskVerification:
                 except Exception as exc:
                     if calls == 1:
                         event("skipped", reason=_safe_error(exc))
-                        return {"findings": list(previous), "incomplete": None, "rules": all_rules}
+                        return {"findings": list(previous), "incomplete": incomplete, "rules": all_rules}
                     pending, reason = call_rules, "A follow-up review call failed"
                     break
                 try:
@@ -392,8 +395,14 @@ class TaskVerification:
                 except OSError:
                     current = None
                 if current != snapshot:
-                    findings, pending, reason = [], all_rules, "The worktree changed during review"
+                    findings, pending = [], all_rules
+                    snapshot_pending = True
+                    if calls < 3:
+                        snapshot, reason, review_again = current, None, True
+                        continue
+                    reason = "The worktree changed during the final review call"
                     break
+                snapshot_pending = False
                 for finding in new_findings:
                     if finding not in findings and len(findings) < MAX_FINDINGS:
                         findings.append(finding)
@@ -409,14 +418,14 @@ class TaskVerification:
         except Exception as exc:
             event("skipped", reason=_safe_error(exc))
             return None
-        outcome = "incomplete" if pending else "problems" if findings else "clean"
+        outcome = "incomplete" if pending or snapshot_pending else "problems" if findings else "clean"
         if pending and not reason:
             reason = f"Review stopped with {len(pending)} unchecked rules"
         if pending:
             reason = (reason + ": " if reason else "Unchecked rules: ") + "; ".join(missing)
         event(outcome, findings, reason=reason, rules_total=len(all_rules), rules_checked=len(all_rules) - len(pending),
               rules_missing=missing, rules_omitted=len(omitted), review_calls=calls)
-        return {"findings": findings, "incomplete": reason if pending else None, "rules": all_rules}
+        return {"findings": findings, "incomplete": reason if pending or snapshot_pending else None, "rules": all_rules}
 
 
     async def _test_gaps(self, run_id, conversation_id, agent, toolbox, config) -> str | None:
