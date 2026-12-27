@@ -1,14 +1,18 @@
 """Finished coding work gets a second look before it is marked complete."""
 import asyncio
 import json
+import re
+import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from horizon.coding import git
-from horizon.completion_review import MAX_REVIEW_CHARS, _split_diff, parse_review, review_prompt
+from horizon.completion_review import MAX_REVIEW_CHARS, _split_diff, parse_review, review_prompt, split_rules
 from horizon.profiles import resolve_profile
+from horizon.runtime_verification import TaskVerification
 
 from test_ade import PATCH, ScriptedProvider, application, finish, start, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
@@ -17,8 +21,8 @@ ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
 PROBLEM = {"requirement": "add keeps floats", "where": "calc.py add", "proof": "add(0.5, 0.5) must be 1.0, gives 1"}
 
 
-def verdict(*problems):
-    return text(json.dumps({"problems": list(problems)}))
+def verdict(*problems, verdicts=None):
+    return text(json.dumps({"problems": list(problems), **({"verdicts": verdicts} if verdicts is not None else {})}))
 
 
 class Reviewed(ScriptedProvider):
@@ -36,6 +40,12 @@ class Reviewed(ScriptedProvider):
             answer = self.verdicts.pop(0)
             if isinstance(answer, Exception):
                 raise answer
+            data = json.loads(answer["content"])
+            if "verdicts" not in data:
+                ids = re.findall(r"(?m)^(R\d+)\. ", messages[1]["content"])
+                data["verdicts"] = [{"id": ident, "verdict": "holds", "where": "calc.py add",
+                                     "example": "add(2, 3): returns the required 5"} for ident in ids]
+                answer = text(json.dumps(data))
             return answer
         return await super().complete(messages, tools)
 
@@ -160,7 +170,7 @@ def test_slow_review_ends_at_the_profile_limit(tmp_path, repo, bubblewrap):  # n
 def prompt_for(root, budget=100_000, **kw):
     git(root, "add", "-N", ".")
     messages = review_prompt(root, lambda lines: git(root, "diff", "--binary", f"--unified={lines}", "HEAD"),
-                             "Fix it as docs/RULES.md says.", ["It works"], budget, **kw)
+                             kw.pop("goal", "Fix it as docs/RULES.md says."), ["It works"], budget, **kw)
     return messages and messages[1]["content"]
 
 
@@ -189,11 +199,147 @@ def test_prompt_stays_in_budget_and_says_what_was_cut(repo):
 
 
 def test_parse_review_reads_fenced_json_and_refuses_anything_else():
-    assert parse_review('```json\n{"problems": []}\n```') == []
-    assert parse_review("Here it is: " + json.dumps({"problems": [PROBLEM, {"where": "no proof"}, "x"]})) == [PROBLEM]
+    rules = [{"id": "R1", "text": "Rule one"}]
+    holds = {"id": "R1", "verdict": "holds", "where": "x f", "example": "input gives required result"}
+    assert parse_review('```json\n{"verdicts": [{"id":"R1","verdict":"holds","where":"x f",'
+                        '"example":"input gives required result"}], "problems": []}\n```', rules) == ([], [])
+    assert parse_review("Here it is: " + json.dumps({"verdicts": [holds], "problems": [PROBLEM,
+                        {"where": "no proof"}, "x"]}), rules) == ([PROBLEM], [])
     for bad in ("", None, "fine", "[]", '{"ok": true}', '{"problems": "none"}', '{"problems": [1'):
         with pytest.raises(ValueError):
-            parse_review(bad)
+            parse_review(bad, rules)
+
+
+def test_rules_split_markdown_and_skip_code():
+    rules = split_rules("# Heading\nA first sentence. A second sentence.\n- A bullet\n| left | right |\n"
+                        "```py\nignore this\n```", "Doc")
+    assert rules == ["Heading: A first sentence.", "Heading: A second sentence.", "Heading: A bullet",
+                     "Heading: left", "Heading: right"]
+
+
+@pytest.mark.parametrize("entry", [
+    {"id": "R1", "verdict": "holds", "where": "x f", "example": "input gives required result"},
+    {"id": "R1", "verdict": "broken", "where": "x f", "example": "input gives wrong result"},
+])
+def test_rule_verdicts_need_complete_proof_and_broken_verdict_is_a_finding(entry):
+    findings, missing = parse_review(json.dumps({"verdicts": [entry], "problems": []}),
+                                     [{"id": "R1", "text": "Rule one"}])
+    assert missing == []
+    assert bool(findings) == (entry["verdict"] == "broken")
+    for incomplete in ({**entry, "where": ""}, {**entry, "example": ""},
+                       {**entry, "verdict": "not_applicable", "reason": ""}):
+        _, missing = parse_review(json.dumps({"verdicts": [incomplete], "problems": []}),
+                                  [{"id": "R1", "text": "Rule one"}])
+        assert missing == ["R1"]
+
+
+def test_retry_prompt_lists_only_missing_rules(repo):
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    prompt = prompt_for(repo, only_rules=["R2"])
+    assert "R2." in prompt and "R1." not in prompt
+
+
+def review_harness(repo, replies, budget=48_000):
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef extra():\n    return 17\n")
+    task = {"path": str(repo)}
+    events, prompts = [], []
+
+    class Harness:
+        _turns = {}
+        ledger = SimpleNamespace(baseline=lambda _: {}, inputs=lambda _: {"task_id": "t", "goal": "Keep the API. "
+                                  "Handle zero values."}, criteria=lambda _: [{"description": "Return the sum."}])
+        workspaces = SimpleNamespace(task=lambda _: task,
+                                     changes=lambda _task, lines=100_000: git(repo, "diff", f"--unified={lines}", "HEAD"))
+
+        def _event(self, run_id, kind, data):
+            events.append(data)
+
+        def _context_budget(self, *args):
+            return budget
+
+        async def _complete(self, run_id, provider, prompt, tools, config, phase, agent):
+            prompts.append(prompt[1]["content"])
+            answer = replies.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return {"content": answer}
+
+    config = {"_deadline": time.monotonic() + 120,
+              "budgets": {"model_turns": 5}, "run_budget_caps": {"model_turns": 5}}
+    provider = SimpleNamespace(profile=SimpleNamespace(review_seconds=30))
+    return Harness(), config, provider, events, prompts
+
+
+def full_reply(prompt, broken=None):
+    ids = re.findall(r"(?m)^(R\d+)\. ", prompt)
+    vals = [{"id": ident, "verdict": "broken" if broken and ident == "R2" else "holds",
+             "where": "calc.py add", "example": "add(0, 0) must return zero and does"} for ident in ids]
+    return json.dumps({"verdicts": vals, "problems": []})
+
+
+def test_missing_rules_retry_only_missing_then_full_coverage_cleans(repo):
+    first = json.dumps({"verdicts": [{"id": "R1", "verdict": "holds", "where": "calc.py add",
+                                      "example": "add(0, 0) returns zero"}], "problems": []})
+    holder, config, provider, events, prompts = review_harness(repo, [first, None])
+    # Generate the retry answer from the exact missing-only prompt.
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        prompts.append(prompt[1]["content"])
+        if len(prompts) == 1:
+            return {"content": first}
+        ids = re.findall(r"(?m)^(R\d+)\. ", prompt[1]["content"])
+        return {"content": json.dumps({"verdicts": [{"id": ident, "verdict": "holds", "where": "calc.py add",
+                                                       "example": "sum returns the required value"} for ident in ids],
+                                      "problems": []})}
+    holder._complete = complete
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert result == {"findings": [], "incomplete": None}, (events, prompts)
+    assert "R2." in prompts[1] and "R1." not in prompts[1]
+    assert events[0]["outcome"] == "clean" and events[0]["rules_checked"] == events[0]["rules_total"]
+
+
+def test_missing_after_retry_is_incomplete_and_keeps_proven_finding(repo):
+    broken = {"id": "R1", "verdict": "broken", "where": "calc.py add", "example": "add(0, 0) gives 1"}
+    first = json.dumps({"verdicts": [broken], "problems": []})
+    holder, config, provider, events, prompts = review_harness(repo, [first, json.dumps({"verdicts": [], "problems": []})])
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert result["findings"][0]["proof"] == "add(0, 0) gives 1"
+    assert "Unchecked rules after the review retry: R2, R3" == result["incomplete"]
+    assert events[0]["outcome"] == "incomplete" and len(prompts) == 2
+
+
+def test_retry_outage_is_skipped_but_keeps_findings(repo):
+    broken = {"id": "R1", "verdict": "broken", "where": "calc.py add", "example": "zero gives one"}
+    holder, config, provider, events, _ = review_harness(
+        repo, [json.dumps({"verdicts": [broken], "problems": []}), RuntimeError("offline")])
+    from horizon.runtime_verification import TaskVerification
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert result["findings"] and result["incomplete"] is None and events[0]["outcome"] == "skipped"
+
+
+def test_initial_review_outage_still_skips(repo):
+    holder, config, provider, events, _ = review_harness(repo, [RuntimeError("offline")])
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [], ""))
+    assert result is None and events[0]["outcome"] == "skipped"
+
+
+def test_post_fix_review_uses_full_rule_list_and_overflow_is_reported(repo):
+    holder, config, provider, events, prompts = review_harness(repo, [], budget=6_000)
+    holder.ledger = SimpleNamespace(baseline=lambda _: {}, inputs=lambda _: {"task_id": "t", "goal": "\n".join(
+        f"Rule {i} must be upheld." for i in range(100))}, criteria=lambda _: [])
+    async def complete(run_id, provider, prompt, tools, config, phase, agent):
+        prompts.append(prompt[1]["content"])
+        return {"content": full_reply(prompt[1]["content"])}
+    holder._complete = complete
+    result = asyncio.run(TaskVerification._review_work(holder, "run", provider, config, "agent", [PROBLEM], "fixed"))
+    assert all(f"R{i}." in prompts[0] for i in range(1, 4)) and "Earlier review" in prompts[0]
+    assert result["incomplete"] and "rules did not fit" in result["incomplete"]
+    assert events[0]["rules_omitted"] > 0 and events[0]["outcome"] == "incomplete"
+
+
+def test_prompt_reports_rules_that_do_not_fit(repo):
+    (repo / "calc.py").write_text("value = 1\n")
+    prompt = prompt_for(repo, budget=6_000, goal="\n".join(f"Rule {i} must hold." for i in range(100)))
+    assert "RULE LIST LIMIT:" in prompt
 
 
 def test_every_changed_file_is_found_whatever_its_name(tmp_path):

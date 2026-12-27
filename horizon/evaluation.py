@@ -644,7 +644,8 @@ def _token_phases(events) -> dict[str, dict[str, int | None]]:
     reviewed = False
     for event in events:
         if event["kind"] == "completion_review":
-            reviewed = reviewed or event["data"].get("outcome") == "problems"
+            data = event["data"]
+            reviewed = reviewed or data.get("outcome") in {"problems", "incomplete"} or bool(data.get("findings"))
         if event["kind"] != "model_step":
             continue
         usage = event["data"].get("usage") or {}

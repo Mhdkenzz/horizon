@@ -314,21 +314,27 @@ class TaskVerification:
 
 
     async def _review_work(self, run_id, provider, config, agent, previous, reply):
-        """Ask a fresh model call what the passing checks missed. Returns its findings, or None if it did not run.
+        """Ask for a verdict on each harness-built rule; retry once for missing coverage.
 
-        A review can only hold a run back. Its failure never fails work whose checks passed, so it is recorded
-        and the run goes on."""
-        def skip(why):
-            self._event(run_id, "completion_review", {"agent": agent, "outcome": "skipped", "reason": why})
+        Provider failures retain the existing skipped behaviour."""
+        def skip(why, findings=()):
+            self._event(run_id, "completion_review", {"agent": agent, "outcome": "skipped", "reason": why,
+                                                      "findings": list(findings)})
 
         def prepare():
             if self.ledger.baseline(run_id) is None:
                 return None  # The run may not edit, or its changes cannot be told from earlier ones.
             inputs = self.ledger.inputs(run_id)
             task = self.workspaces.task(inputs["task_id"])
-            return review_prompt(task["path"], lambda lines: self.workspaces.changes(task, lines), inputs["goal"],
+            prompt = review_prompt(task["path"], lambda lines: self.workspaces.changes(task, lines), inputs["goal"],
                                  [item["description"] for item in self.ledger.criteria(run_id)],
                                  self._context_budget(run_id, config, provider), previous=previous, reply=reply)
+            if prompt is None:
+                return None
+            rules = [{"id": ident, "text": text} for ident, text in
+                     re.findall(r"(?m)^(R\d+)\. (.+)$", prompt[1]["content"])]
+            overflow_match = re.search(r"RULE LIST LIMIT: (\d+) rules?", prompt[1]["content"])
+            return prompt, rules, int(overflow_match.group(1)) if overflow_match else 0
 
         left = config["_deadline"] - asyncio.get_running_loop().time() - 10
         turns = min(config.get("run_budget_caps", config["budgets"])["model_turns"], config["budgets"]["model_turns"])
@@ -336,22 +342,47 @@ class TaskVerification:
             skip("The run has no time or model turns left for a review")
             return None
         longest = getattr(getattr(provider, "profile", None), "review_seconds", 300)
+        findings = []
         try:
-            prompt = await asyncio.to_thread(prepare)
-            if prompt is None:
+            prepared = await asyncio.to_thread(prepare)
+            if prepared is None:
                 skip("No change could be reviewed")
                 return None
+            prompt, rules, overflow = prepared
             response = await asyncio.wait_for(
                 self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
-            findings = parse_review(response.get("content") if isinstance(response, dict) else None)
+            findings, missing = parse_review(response.get("content") if isinstance(response, dict) else None, rules)
+            if missing and not overflow:
+                left = config["_deadline"] - asyncio.get_running_loop().time() - 10
+                if left >= MIN_REVIEW_SECONDS and self._turns.get(run_id, 0) < turns:
+                    retry = await asyncio.wait_for(self._complete(
+                        run_id, provider, review_prompt(
+                            self.workspaces.task(self.ledger.inputs(run_id)["task_id"])["path"],
+                            lambda lines: self.workspaces.changes(
+                                self.workspaces.task(self.ledger.inputs(run_id)["task_id"]), lines),
+                            self.ledger.inputs(run_id)["goal"],
+                            [item["description"] for item in self.ledger.criteria(run_id)],
+                            self._context_budget(run_id, config, provider), only_rules=missing),
+                        None, config, "review", agent), min(longest, left))
+                    retry_findings, remaining = parse_review(
+                        retry.get("content") if isinstance(retry, dict) else None,
+                        [item for item in rules if item["id"] in missing])
+                    findings = (findings + retry_findings)[:10]
+                    missing = remaining
         except RunInactive:
             raise  # Another worker has this run now, so nothing more may be said in it.
         except Exception as exc:
-            skip(_safe_error(exc))
-            return None
-        self._event(run_id, "completion_review", {"agent": agent, "outcome": "problems" if findings else "clean",
-                                                  "findings": findings})
-        return findings
+            skip(_safe_error(exc), findings)
+            return {"findings": findings, "incomplete": None} if findings else None
+        outcome = "incomplete" if missing or overflow else "problems" if findings else "clean"
+        reason = ("Unchecked rules after the review retry: " + ", ".join(missing) if missing else
+                  f"{overflow} rules did not fit in the review prompt" if overflow else None)
+        self._event(run_id, "completion_review", {"agent": agent, "outcome": outcome, "findings": findings,
+                                                  "rules_total": len(rules) + overflow,
+                                                  "rules_checked": len(rules) - len(missing),
+                                                  "rules_missing": missing, "rules_omitted": overflow,
+                                                  **({"reason": reason} if reason else {})})
+        return {"findings": findings, "incomplete": reason}
 
 
     async def _test_gaps(self, run_id, conversation_id, agent, toolbox, config) -> str | None:
