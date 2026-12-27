@@ -997,7 +997,8 @@ class CodingTools(Toolbox):
                     "--ro-bind", "/usr", "/usr",
                     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                     "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
-                    "--ro-bind", "/dev/null", "/proc/keys",  # It names the keys of the server's session.
+                    # It names the keys of the server's session. A kernel without keyrings lacks it.
+                    *(("--ro-bind", "/dev/null", "/proc/keys") if os.path.exists("/proc/keys") else ()),
                     "--tmpfs", "/tmp", *workspace_mount]
             for kind, destination in [*workspace_masks, *_usr_masks((self.workspace, *self.protected))]:
                 if kind == "directory":
