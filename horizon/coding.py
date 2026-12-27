@@ -275,19 +275,31 @@ def sandbox_profile(value, *, private_roots=()):
     return profile
 
 
-def _scratch_copy(source, target, protected_inodes=()):
+def _scratch_copy(source, target, protected_inodes=(), toolbox=None, refuse_aliased=False):
     """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
     disposable directory. The walk holds a descriptor for each directory and opens entries relative to
     it without following links, so swapping a file or a parent directory mid-copy cannot pull in host
-    files. Protected inodes are omitted, ordinary hard links are copied, and bytes are counted as copied
-    so growing files cannot pass the size cap."""
+    files. Protected paths and inodes are omitted, and bytes are counted as copied so growing files
+    cannot pass the size cap. Hard links are omitted only when ``refuse_aliased`` is set."""
     total = 0
     target = Path(target)
     def fail(error):
         raise error
 
+    protected_inodes = set(protected_inodes)
+    if toolbox is None:
+        toolbox = Toolbox(source)
+    protected_inodes.update(toolbox._protected_inodes())
+    try:
+        toolbox._path(".")
+    except ValueError:
+        return
+
     for directory, subdirectories, files, dir_fd in os.fwalk(source, follow_symlinks=False, onerror=fail):
         relative = Path(directory).relative_to(source)
+        opened_dir = os.fstat(dir_fd)
+        if (opened_dir.st_dev, opened_dir.st_ino) in protected_inodes:
+            continue
         subdirectories[:] = [name for name in subdirectories
                              if name != ".git" and not Toolbox._private_part(name)]
         files = [name for name in files if name != ".git" and not Toolbox._private_part(name)]
@@ -297,12 +309,31 @@ def _scratch_copy(source, target, protected_inodes=()):
                 (target / relative / name).symlink_to(os.readlink(name, dir_fd=dir_fd))
                 subdirectories.remove(name)
             else:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                try:
+                    opened = os.fstat(child)
+                    child_relative = (relative / name).as_posix()
+                    protected = (opened.st_dev, opened.st_ino) in protected_inodes
+                    if not protected:
+                        try:
+                            toolbox._path(child_relative)
+                        except ValueError:
+                            protected = True
+                finally:
+                    os.close(child)
+                if protected:
+                    subdirectories.remove(name)
+                    continue
                 (target / relative / name).mkdir()
         for name in files:
             destination = target / relative / name
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
                 destination.symlink_to(os.readlink(name, dir_fd=dir_fd))
+                continue
+            try:
+                toolbox._path((relative / name).as_posix())
+            except ValueError:
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue  # FIFOs, sockets and devices are not copied.
@@ -313,6 +344,11 @@ def _scratch_copy(source, target, protected_inodes=()):
                     continue
                 if (opened.st_dev, opened.st_ino) in protected_inodes:
                     continue  # Do not copy aliases of protected Horizon state.
+                if refuse_aliased:
+                    try:
+                        toolbox._refuse_aliased(opened)
+                    except ValueError:
+                        continue
                 with open(destination, "wb") as writer:
                     while chunk := reader.read(1 << 20):
                         total += len(chunk)
@@ -891,7 +927,7 @@ class CodingTools(Toolbox):
         return self._write_file(path, content, expected=expected, create_mode=0o644)
 
     async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None, prepared=None,
-                         finished=None):
+                         finished=None, scratch_toolbox=None, scratch_refuse_aliased=False):
         """Run an approved check in the sandbox. ``overlay`` (file, workspace path) shows that file in place of the
         workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times.
         ``prepared`` and ``finished`` get the scratch copy before the command starts and after it has ended."""
@@ -901,7 +937,8 @@ class CodingTools(Toolbox):
         with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
                 tempfile.TemporaryFile() as status_file:
             if self.sandbox.get("workspace") == "scratch":
-                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes())
+                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes(),
+                                        scratch_toolbox or self, scratch_refuse_aliased)
                 if prepared:
                     await asyncio.to_thread(prepared, scratch)
                 workspace_mount = ["--bind", scratch, "/workspace"]

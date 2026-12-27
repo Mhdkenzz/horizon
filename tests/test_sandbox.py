@@ -80,6 +80,28 @@ def test_scratch_workspace_allows_build_output_without_touching_the_worktree(tmp
     assert not (tmp_path / "build").exists() and result["sandbox"] == {"workspace": "scratch"}
 
 
+def test_coding_scratch_copy_skips_protected_directories_and_keeps_ordinary_hardlinks(tmp_path, bubblewrap):  # noqa: F811
+    import os
+    protected = tmp_path / "repo" / "cache"
+    protected.mkdir(parents=True)
+    workspace = protected / "task"
+    workspace.mkdir()
+    (workspace / "secret.txt").write_text("hidden")
+    (workspace / "one.txt").write_text("ordinary hardlink")
+    os.link(workspace / "one.txt", workspace / "two.txt")
+    # The workspace may sit below a protected ancestor, while a protected directory inside it is omitted.
+    private = workspace / "private"
+    private.mkdir()
+    (private / "secret.txt").write_text("nested hidden")
+    tools = CodingTools(workspace, [], sandbox={"workspace": "scratch"}, private_roots=(protected, private))
+    assert asyncio.run(tools.execute("read_file", {"path": "secret.txt"}))["content"] == "hidden"
+    assert "error" in asyncio.run(tools.execute("read_file", {"path": "private/secret.txt"}))
+    result = asyncio.run(tools._sandboxed(
+        ["/usr/bin/python3", "-c", "from pathlib import Path; print(Path('secret.txt').exists(), "
+         "Path('private/secret.txt').exists(), Path('one.txt').read_text(), Path('two.txt').read_text())"], 30))
+    assert result["returncode"] == 0 and result["stdout"] == "True False ordinary hardlink ordinary hardlink\n", result
+
+
 def test_mounts_are_visible_read_only(tmp_path, outside_tmp, bubblewrap):  # noqa: F811
     deps = outside_tmp / "deps"
     deps.mkdir()

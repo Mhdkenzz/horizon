@@ -118,7 +118,8 @@ class Workbench(Toolbox):
 
         sandbox = CodingTools(self.workspace, None, private_roots=self.protected,
                               sandbox={"workspace": "scratch", **CODE_LIMITS})
-        result = await sandbox._sandboxed([*RUNNERS[language], code], CODE_SECONDS, prepared=look, finished=collect)
+        result = await sandbox._sandboxed([*RUNNERS[language], code], CODE_SECONDS, prepared=look, finished=collect,
+                                           scratch_toolbox=self, scratch_refuse_aliased=True)
         for key in ("argv", "sandbox", "command_completed"):  # The model knows its own code.
             result.pop(key, None)
         if result.get("error"):

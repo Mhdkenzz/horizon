@@ -35,6 +35,76 @@ def test_code_reads_the_workspace_and_only_named_files_come_back(box, bubblewrap
     assert (box.workspace / "in.csv").read_text() == "1\n2\n"
 
 
+def test_code_cannot_read_protected_directories_or_links_into_them(box, bubblewrap):
+    protected = box.workspace / "nested" / "hidden-cache"
+    protected.mkdir(parents=True)
+    (protected / "secret.txt").write_text("folder secret")
+    box.protect(protected)
+    (box.workspace / "alias").symlink_to("nested/hidden-cache")
+    kept = box.workspace / "kept"
+    kept.mkdir()
+    (kept / "old.txt").write_text("kept secret")
+    box.keep_replaced(kept)
+    for path in ("nested/hidden-cache/secret.txt", "alias/secret.txt"):
+        assert "error" in asyncio.run(box.execute("read_file", {"path": path}))
+    assert "error" in asyncio.run(box.execute("read_file", {"path": "kept/old.txt"}))
+    result = run(box, "python", "from pathlib import Path\n"
+                 "print(Path('nested/hidden-cache/secret.txt').exists(), Path('alias').is_symlink(), "
+                 "Path('alias/secret.txt').exists(), Path('kept/old.txt').exists())")
+    assert result["stdout"] == "False True False False\n"
+
+
+def test_code_cannot_read_a_hard_link(box, tmp_path, bubblewrap):
+    import os
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    state = state_dir / "state.db"
+    state.write_text("hard link secret")
+    box.protect(state_dir)
+    os.link(state, box.workspace / "alias.txt")
+    assert "error" in asyncio.run(box.execute("read_file", {"path": "alias.txt"}))
+    result = run(box, "python", "from pathlib import Path\nprint(Path('alias.txt').exists())")
+    assert result["stdout"] == "False\n"
+
+
+def test_code_respects_protected_files_private_names_and_protected_workspace(box, bubblewrap):
+    (box.workspace / "secret.txt").write_text("protected file")
+    box.protect(box.workspace / "secret.txt")
+    (box.workspace / ".env.local").write_text("private name")
+    for path in ("secret.txt", ".env.local"):
+        assert "error" in asyncio.run(box.execute("read_file", {"path": path}))
+    result = run(box, "python", "from pathlib import Path\n"
+                 "print(Path('secret.txt').exists(), Path('.env.local').exists())")
+    assert result["stdout"] == "False False\n"
+
+    blocked = Workbench(box.workspace, protected=[box.workspace])
+    assert "error" in asyncio.run(blocked.execute("read_file", {"path": "secret.txt"}))
+    result = run(blocked, "python", "from pathlib import Path\nprint(list(Path('.').iterdir()))")
+    assert result["stdout"] == "[]\n"
+
+    (box.workspace / "visible.txt").write_text("visible")
+    below_protected = Workbench(box.workspace, protected=[box.workspace.parent])
+    assert asyncio.run(below_protected.execute("read_file", {"path": "visible.txt"}))['content'] == "visible"
+    result = run(below_protected, "python", "print(open('visible.txt').read())")
+    assert result["stdout"] == "visible\n"
+
+
+def test_code_can_read_ordinary_large_binary_and_ignored_files(box, bubblewrap):
+    from horizon.tools import MAX_FILE_BYTES
+    (box.workspace / "normal.txt").write_text("ordinary")
+    (box.workspace / "large.bin").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+    (box.workspace / "binary.bin").write_bytes(b"\xff")
+    (box.workspace / ".gitignore").write_text("ignored.txt\n")
+    (box.workspace / "ignored.txt").write_text("still readable")
+    assert asyncio.run(box.execute("read_file", {"path": "normal.txt"}))['content'] == "ordinary"
+    assert "error" in asyncio.run(box.execute("read_file", {"path": "large.bin"}))
+    assert "error" in asyncio.run(box.execute("read_file", {"path": "binary.bin"}))
+    result = run(box, "python", "from pathlib import Path\n"
+                 "print(Path('normal.txt').read_text(), Path('large.bin').stat().st_size, "
+                 "Path('binary.bin').read_bytes().hex(), Path('ignored.txt').read_text())")
+    assert result["stdout"] == f"ordinary {MAX_FILE_BYTES + 1} ff still readable\n"
+
+
 def test_a_saved_file_keeps_what_it_replaces(box, tmp_path, bubblewrap):
     (box.workspace / "report.txt").write_text("old")
     os.chmod(box.workspace / "report.txt", 0o600)
