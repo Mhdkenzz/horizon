@@ -720,7 +720,8 @@ def test_a_text_about_binary_patches_is_reviewed(tmp_path):
     from horizon.coding import git
     git(tmp_path, "init", "-q")
     diff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Old\n+See GIT binary patch\n"
-    assert review_prompt(tmp_path, lambda _: diff, "Goal", ["Done"], 20_000)
+    messages, shown, omitted = review_prompt(tmp_path, lambda _: diff, "Goal", ["Done"], 20_000)
+    assert messages and shown and not omitted
 
 
 # Found by Hermes in the last review

@@ -14,7 +14,7 @@ from uuid import uuid4
 from .autonomy import candidate_checks, usable_check
 from .coding import CLOSE_GAPS, FAULT_SECONDS, CodingTools, git, worktree_digest
 from .common import utc_stamp
-from .completion_review import _split_diff, parse_review, review_prompt
+from .completion_review import MAX_FINDINGS, _split_diff, parse_review, review_prompt
 from .ledger import ALREADY_PASSING, NOTHING_CHANGED, RunInactive, _may_edit, encode
 from .providers import prepare_provider
 from .runtime_compression import MAX_CONTEXT_CHARS, _clip_message_content, _serialized_size
@@ -314,73 +314,88 @@ class TaskVerification:
 
 
     async def _review_work(self, run_id, provider, config, agent, previous, reply):
-        """Ask for a verdict on each harness-built rule; retry once for missing coverage.
+        """Ask for every rule, following up with pending rules up to three calls total.
 
-        Provider failures retain the existing skipped behaviour."""
+        A failed first call is skipped. A failed follow-up leaves its rules unchecked."""
         def skip(why, findings=()):
             self._event(run_id, "completion_review", {"agent": agent, "outcome": "skipped", "reason": why,
                                                       "findings": list(findings)})
 
-        def prepare():
+        def prepare(pending=None):
             if self.ledger.baseline(run_id) is None:
                 return None  # The run may not edit, or its changes cannot be told from earlier ones.
             inputs = self.ledger.inputs(run_id)
             task = self.workspaces.task(inputs["task_id"])
-            prompt = review_prompt(task["path"], lambda lines: self.workspaces.changes(task, lines), inputs["goal"],
+            return review_prompt(task["path"], lambda lines: self.workspaces.changes(task, lines), inputs["goal"],
                                  [item["description"] for item in self.ledger.criteria(run_id)],
-                                 self._context_budget(run_id, config, provider), previous=previous, reply=reply)
-            if prompt is None:
-                return None
-            rules = [{"id": ident, "text": text} for ident, text in
-                     re.findall(r"(?m)^(R\d+)\. (.+)$", prompt[1]["content"])]
-            overflow_match = re.search(r"RULE LIST LIMIT: (\d+) rules?", prompt[1]["content"])
-            return prompt, rules, int(overflow_match.group(1)) if overflow_match else 0
+                                 self._context_budget(run_id, config, provider), previous=previous, reply=reply,
+                                 rules=pending)
 
-        left = config["_deadline"] - asyncio.get_running_loop().time() - 10
         turns = min(config.get("run_budget_caps", config["budgets"])["model_turns"], config["budgets"]["model_turns"])
-        if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
-            skip("The run has no time or model turns left for a review")
-            return None
         longest = getattr(getattr(provider, "profile", None), "review_seconds", 300)
-        findings = []
         try:
             prepared = await asyncio.to_thread(prepare)
             if prepared is None:
                 skip("No change could be reviewed")
                 return None
-            prompt, rules, overflow = prepared
-            response = await asyncio.wait_for(
-                self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
-            findings, missing = parse_review(response.get("content") if isinstance(response, dict) else None, rules)
-            if missing and not overflow:
+            if not isinstance(prepared, tuple):
+                skip("No change could be reviewed")
+                return None
+            prompt, shown, omitted = prepared
+            all_rules = shown + omitted
+            initially_omitted = len(omitted)
+            pending = all_rules
+            findings = []
+            calls = 0
+            while pending and calls < 3:
+                if calls:
+                    prepared = await asyncio.to_thread(prepare, pending)
+                    if prepared is None:
+                        break
+                    prompt, shown, omitted = prepared
+                    if not shown:
+                        pending = omitted or pending
+                        break
                 left = config["_deadline"] - asyncio.get_running_loop().time() - 10
-                if left >= MIN_REVIEW_SECONDS and self._turns.get(run_id, 0) < turns:
-                    retry = await asyncio.wait_for(self._complete(
-                        run_id, provider, review_prompt(
-                            self.workspaces.task(self.ledger.inputs(run_id)["task_id"])["path"],
-                            lambda lines: self.workspaces.changes(
-                                self.workspaces.task(self.ledger.inputs(run_id)["task_id"]), lines),
-                            self.ledger.inputs(run_id)["goal"],
-                            [item["description"] for item in self.ledger.criteria(run_id)],
-                            self._context_budget(run_id, config, provider), only_rules=missing),
-                        None, config, "review", agent), min(longest, left))
-                    retry_findings, remaining = parse_review(
-                        retry.get("content") if isinstance(retry, dict) else None,
-                        [item for item in rules if item["id"] in missing])
-                    findings = (findings + retry_findings)[:10]
-                    missing = remaining
+                if left < MIN_REVIEW_SECONDS or self._turns.get(run_id, 0) >= turns:
+                    if calls == 0:
+                        skip("The run has no time or model turns left for a review")
+                        return None
+                    break
+                call_rules = shown + omitted
+                calls += 1
+                try:
+                    response = await asyncio.wait_for(
+                        self._complete(run_id, provider, prompt, None, config, "review", agent), min(longest, left))
+                    new_findings, missing = parse_review(
+                        response.get("content") if isinstance(response, dict) else None, shown)
+                except RunInactive:
+                    raise
+                except Exception as exc:
+                    if calls == 1:
+                        raise
+                    pending = call_rules
+                    break
+                for finding in new_findings:
+                    if finding not in findings and len(findings) < MAX_FINDINGS:
+                        findings.append(finding)
+                missing_ids = set(missing)
+                pending = [item for item in shown if item["id"] in missing_ids] + omitted
+            if not all_rules:
+                pending = []
         except RunInactive:
             raise  # Another worker has this run now, so nothing more may be said in it.
         except Exception as exc:
-            skip(_safe_error(exc), findings)
-            return {"findings": findings, "incomplete": None} if findings else None
-        outcome = "incomplete" if missing or overflow else "problems" if findings else "clean"
-        reason = ("Unchecked rules after the review retry: " + ", ".join(missing) if missing else
-                  f"{overflow} rules did not fit in the review prompt" if overflow else None)
+            skip(_safe_error(exc))
+            return None
+        missing = [item["id"] for item in pending]
+        outcome = "incomplete" if missing else "problems" if findings else "clean"
+        reason = "Unchecked rules after three review calls: " + ", ".join(missing) if missing else None
         self._event(run_id, "completion_review", {"agent": agent, "outcome": outcome, "findings": findings,
-                                                  "rules_total": len(rules) + overflow,
-                                                  "rules_checked": len(rules) - len(missing),
-                                                  "rules_missing": missing, "rules_omitted": overflow,
+                                                  "rules_total": len(all_rules),
+                                                  "rules_checked": len(all_rules) - len(missing),
+                                                  "rules_missing": missing, "rules_omitted": initially_omitted,
+                                                  "review_calls": calls,
                                                   **({"reason": reason} if reason else {})})
         return {"findings": findings, "incomplete": reason}
 
