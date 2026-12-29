@@ -54,6 +54,9 @@ def test_a_second_message_of_the_owner_does_not_look_like_a_new_version_of_the_f
     added = _live_context((GUIDE, first), (GUIDE, first, second))
     assert added.startswith("Current Horizon context (replaces") and first in added and second in added
     assert _live_context((GUIDE, first), (GUIDE, second)) == f"Horizon context update:\n{second}"
+    # Said once more, it is the last word again.
+    again = _live_context((GUIDE, first, second), (GUIDE, first, second, first))
+    assert again.startswith("Current Horizon context (replaces") and again.endswith(first)
     # The same holds for lines of the status.
     before, after = status("one", extra="\nNote: a"), status("one", extra="\nNote: a\nNote: b")
     assert _live_context((GUIDE, before), (GUIDE, after)).startswith("Current Horizon context (replaces")
@@ -113,6 +116,28 @@ def test_a_trim_keeps_what_a_review_asked_for():
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
     assert trimmed and any("REGION_TAX_EU" in item["content"] for item in prompt if item["role"] == "user")
     assert prompt[-1]["tool_call_id"] == "call_1" and len(json.dumps(prompt)) <= 8_000
+
+
+def test_findings_that_did_not_fit_come_back_when_they_do():
+    notice = said("user", "A review found problems.\n" + "Detail. " * 150 + "\nThe case REGION_TAX_EU is missing.", notice=True)
+    messages = [said("system", "S" * 200), said("user", "Fix the report"), *exchange(0, 4_100), said("assistant", "Fixed."),
+                notice]
+    trimmed, shown = set(), []
+    for more in ([], exchange(1, 4_600), exchange(2, 200)):
+        messages += more
+        prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
+        shown.append(any("REGION_TAX_EU" in item["content"] for item in prompt if item["role"] == "user"))
+    assert shown == [True, False, True]
+
+
+def test_older_turns_make_room_before_the_work_on_the_current_request():
+    messages = [said("system", "S"), said("user", "Tell me about tea"), said("assistant", "Tea. " * 520),
+                said("user", "Compare the two files")]
+    trimmed = set()
+    for more in ([], exchange(1, 1_900), exchange(2, 1_900)):
+        messages += more
+        prompt = _bound_protocol_messages(messages, 8_000, status=status("one" * 300), trimmed=trimmed)
+    assert [item["tool_call_id"] for item in prompt if item["role"] == "tool"] == ["call_1", "call_2"]
 
 
 def test_text_that_quotes_the_status_heading_is_not_the_status():

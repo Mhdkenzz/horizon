@@ -1018,6 +1018,8 @@ def _live_context(before, after):
              + ("\n\n".join(after) or "[none]"))
     old = [block for block in before if block not in after]
     new = [block for block in after if block not in before]
+    if [block for block in before if block in after] != [block for block in after if block in before]:
+        return whole  # One was said again, or their order changed, and the last word of the owner counts.
     named = Counter(map(_label, after))
     parts, ended = [], []
     for block in new:

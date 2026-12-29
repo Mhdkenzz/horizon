@@ -433,16 +433,20 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     room = selection_budget
     turns = reversed(list(zip(boundaries, boundaries[1:])))
     if trimmed is not None and (too_long or len(body) > message_cap):
+        # What Horizon last told the model to do, such as a review's findings, goes only when it does not fit at all.
+        asked = max((i for i, group in enumerate(groups) if group[0].get("role") == "user"), default=None)
+        if asked is not None and (candidate := fitting(selected_indexes | {asked})) is not None:
+            selected_indexes.add(asked)
+            current = candidate
         kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
         if trimmed and (candidate := fitting(kept)) is not None:
             selected_indexes, current, turns = kept, candidate, ()
         elif body[-1].get("role") == "tool":  # The first prompt of a run still gets all that fits.
             room = selection_budget * 7 // 10
-            # What Horizon last told the model to do, such as a review's findings, goes only when it does not fit at all.
-            asked = max((i for i, group in enumerate(groups) if group[0].get("role") == "user"), default=None)
-            if asked is not None and (candidate := fitting(selected_indexes | {asked})) is not None:
-                selected_indexes.add(asked)
-                current = candidate
+            # Work on the current request makes room only when it does not fit by itself. Older turns go first.
+            work = selected_indexes | set(range(latest_user_index or 0, len(groups)))
+            if (candidate := fitting(work)) is not None:
+                selected_indexes, current = work, candidate
     for start, end in turns:
         pending = [i for i in range(start, end) if i not in selected_indexes]
         candidate = fitting(selected_indexes.union(pending), room)
