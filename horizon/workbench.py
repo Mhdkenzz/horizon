@@ -90,10 +90,22 @@ def _digest_at(name: str, directory: int) -> str | None:
 class Workbench(Toolbox):
     """The workspace tools of a chat, with a sandbox to run code in and a browser for its own pages."""
 
+    def __init__(self, workspace, allow_terminal: bool = False, protected=(), *, allow_run_code: bool = False):
+        super().__init__(workspace, allow_terminal=allow_terminal, protected=protected)
+        self.allow_run_code = bool(allow_run_code)
+
+    @property
+    def run_code_available(self) -> bool:
+        return self.allow_run_code and trusted_executable("bwrap") is not None
+
     def schemas(self) -> list[dict[str, Any]]:
-        return [*super().schemas(), *([RUN_CODE_SCHEMA] if trusted_executable("bwrap") else []), VIEW_PAGE_SCHEMA]
+        return [*super().schemas(), *([RUN_CODE_SCHEMA] if self.run_code_available else []),
+                VIEW_PAGE_SCHEMA]
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == RUN_CODE and not self.allow_run_code:
+            return {"error": "Code execution is off on this server (HORIZON_ALLOW_RUN_CODE). Do the work with the other "
+                             "tools, or say that the code was not run."}
         work = {RUN_CODE: self._run_code, VIEW_PAGE: self._view_page}.get(name)
         if work is None or not isinstance(arguments, dict):
             return await super().execute(name, arguments)

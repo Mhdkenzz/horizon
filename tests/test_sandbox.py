@@ -80,6 +80,54 @@ def test_scratch_workspace_allows_build_output_without_touching_the_worktree(tmp
     assert not (tmp_path / "build").exists() and result["sandbox"] == {"workspace": "scratch"}
 
 
+@pytest.mark.parametrize("profile", [{}, {"workspace": "scratch"}])
+def test_coding_check_keeps_sandbox_protections_when_chat_code_is_off(tmp_path, monkeypatch, bubblewrap, profile):  # noqa: F811
+    import os
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "0")
+    captured = {}
+    run_command = CodingTools._run_command
+
+    async def capture(self, argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return {"returncode": 0, "stdout": "ok\n", "stderr": "", "timed_out": False}
+
+    monkeypatch.setattr(CodingTools, "_run_command", capture)
+    tools = CodingTools(tmp_path, ["true"], sandbox=profile)
+    result = asyncio.run(tools.execute("run_verification", {"criteria": []}))
+    argv = captured["argv"]
+    assert result["returncode"] == 0
+    assert "--unshare-all" in argv and "--seccomp" in argv
+    if os.path.exists("/proc/keys"):
+        assert ("--ro-bind", "/dev/null", "/proc/keys") == tuple(
+            argv[argv.index("/dev/null") - 1:argv.index("/dev/null") + 2])
+    assert captured["pass_fds"] and "stdin" not in captured
+
+    process_args = {}
+
+    class Stream:
+        async def read(self, _):
+            return b""
+
+    class Process:
+        returncode = 0
+        stdout = stderr = Stream()
+
+        async def communicate(self):
+            return b"", b""
+
+        async def wait(self):
+            return 0
+
+    async def launch(*args, **kwargs):
+        process_args.update(kwargs)
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    asyncio.run(run_command(tools, ["true"], timeout=1))
+    assert process_args["stdin"] == asyncio.subprocess.DEVNULL
+
+
 def test_coding_scratch_copy_skips_protected_directories_and_keeps_ordinary_hardlinks(tmp_path, bubblewrap):  # noqa: F811
     import os
     protected = tmp_path / "repo" / "cache"

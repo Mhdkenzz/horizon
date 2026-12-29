@@ -204,6 +204,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
     terminal = switched_on("HORIZON_ALLOW_TERMINAL", default=False)
+    run_code = switched_on("HORIZON_ALLOW_RUN_CODE", default=False)
     store = Store(database, embedder=default_embedder())
     ledger = Ledger(store)
     monitor = AgentMonitor(store)
@@ -215,7 +216,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     if any(resolved_workdir == item or resolved_workdir.is_relative_to(item) or item.is_relative_to(resolved_workdir)
            for item in guarded):
         raise ValueError("The workspace must not contain or sit inside Horizon's database or worktrees")
-    toolbox = Workbench(workdir, allow_terminal=terminal, protected=guarded)
+    toolbox = Workbench(workdir, allow_terminal=terminal, protected=guarded, allow_run_code=run_code)
     toolbox.keep_replaced(database.resolve().parent / "replaced-files")
     if registry is None:
         try:

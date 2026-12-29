@@ -12,6 +12,7 @@ from horizon.ledger import Ledger
 from horizon.providers import ProviderError
 from horizon.runtime import RunBusyError
 from horizon.store import Store
+from horizon.tools import trusted_executable
 
 
 class FakeRegistry:
@@ -46,6 +47,18 @@ def setup_client(tmp_path):
     app = create_app(database, tmp_path / "workspace", registry=FakeRegistry(), runtime=runtime)
     client = TestClient(app, base_url="http://127.0.0.1:8787")
     return client, app
+
+
+@pytest.mark.parametrize(("setting", "enabled"), [(None, False), ("1", True), ("0", False)])
+def test_run_code_switch_is_read_by_create_app(tmp_path, monkeypatch, setting, enabled):
+    if setting is None:
+        monkeypatch.delenv("HORIZON_ALLOW_RUN_CODE", raising=False)
+    else:
+        monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", setting)
+    _, app = setup_client(tmp_path)
+    assert app.state.toolbox.allow_run_code is enabled
+    names = {item["function"]["name"] for item in app.state.toolbox.schemas()}
+    assert ("run_code" in names) is (enabled and trusted_executable("bwrap") is not None)
 
 
 def test_config_and_conversation_round_trip(tmp_path):

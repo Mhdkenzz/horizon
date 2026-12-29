@@ -17,7 +17,7 @@ from test_webtools import mock_net  # noqa: F401
 
 @pytest.fixture
 def box(tmp_path):
-    bench = Workbench(tmp_path / "work", protected=[tmp_path / "state"])
+    bench = Workbench(tmp_path / "work", protected=[tmp_path / "state"], allow_run_code=True)
     bench.workspace.mkdir()
     bench.keep_replaced(tmp_path / "kept")
     return bench
@@ -25,6 +25,15 @@ def box(tmp_path):
 
 def run(box, language, code, **args):
     return asyncio.run(box.execute("run_code", {"language": language, "code": code, **args}))
+
+
+def test_run_code_is_off_by_default_and_refuses_direct_calls(tmp_path, monkeypatch):
+    box = Workbench(tmp_path / "work")
+    monkeypatch.setattr(box, "_run_code", lambda **_: pytest.fail("code was started"))
+    assert "run_code" not in names(box.schemas())
+    result = asyncio.run(box.execute("run_code", {"language": "python", "code": "open('saved', 'w')"}))
+    assert "HORIZON_ALLOW_RUN_CODE" in result["error"] and "other tools" in result["error"]
+    assert not box.workspace.exists()
 
 
 def test_code_reads_the_workspace_and_only_named_files_come_back(box, bubblewrap):
@@ -95,13 +104,13 @@ def test_code_respects_protected_files_private_names_and_protected_workspace(box
                  "print(Path('secret.txt').exists(), Path('.env.local').exists())")
     assert result["stdout"] == "False False\n"
 
-    blocked = Workbench(box.workspace, protected=[box.workspace])
+    blocked = Workbench(box.workspace, protected=[box.workspace], allow_run_code=True)
     assert "error" in asyncio.run(blocked.execute("read_file", {"path": "secret.txt"}))
     result = run(blocked, "python", "from pathlib import Path\nprint(list(Path('.').iterdir()))")
     assert result["stdout"] == "[]\n"
 
     (box.workspace / "visible.txt").write_text("visible")
-    below_protected = Workbench(box.workspace, protected=[box.workspace.parent])
+    below_protected = Workbench(box.workspace, protected=[box.workspace.parent], allow_run_code=True)
     assert asyncio.run(below_protected.execute("read_file", {"path": "visible.txt"}))['content'] == "visible"
     result = run(below_protected, "python", "print(open('visible.txt').read())")
     assert result["stdout"] == "visible\n"
@@ -241,7 +250,8 @@ def test_code_cannot_read_a_workspace_or_protected_path_in_usr(bubblewrap):
     if len(found) < 2:
         pytest.skip("No folders to try it on")
     # The fixture folders are the system's own, only read. The first is the workspace, the second is protected.
-    result = run(Workbench(found[0], protected=[found[1]]), "shell", f"ls -A {found[0]} {found[1]}; ls -A . | wc -l")
+    result = run(Workbench(found[0], protected=[found[1]], allow_run_code=True), "shell",
+                 f"ls -A {found[0]} {found[1]}; ls -A . | wc -l")
     assert result["stdout"].splitlines()[:4] == [f"{found[0]}:", "", f"{found[1]}:", str(len(list(found[0].iterdir())))]
 
 
@@ -352,8 +362,9 @@ def names(tools):
     return {item["function"]["name"] for item in tools}
 
 
-def test_a_chat_uses_it(tmp_path, bubblewrap):
+def test_a_chat_uses_it(tmp_path, bubblewrap, monkeypatch):
     offered = []
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
 
     def respond(turn, messages, tools):
         offered.append(names(tools))
@@ -363,6 +374,23 @@ def test_a_chat_uses_it(tmp_path, bubblewrap):
     step = next(item for item in detail["steps"] if item["name"] == "run_code")
     assert step["status"] == "succeeded" and step["result"]["stdout"] == "42\n" and shown == ["42"]
     assert {"run_code", "view_page"} <= offered[0]
+
+
+def test_chat_refuses_unoffered_run_code_and_continues(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "0")
+    offered = []
+
+    def respond(turn, messages, tools):
+        offered.append(names(tools))
+        return use("run_code", language="python", code="open('saved', 'w').write('x')") if turn == 1 else text("not run")
+
+    provider, detail, _, shown = chat(tmp_path, respond)
+    assert "run_code" not in offered[0]
+    tool_reply = next(item for item in provider.requests[1] if item.get("role") == "tool")
+    assert "not exposed in this run" in tool_reply["content"]
+    assert len(provider.requests) == 2
+    assert shown == ["not run"]
+    assert not (tmp_path / "workspace" / "saved").exists()
 
 
 def test_a_read_only_chat_can_look_but_not_run(tmp_path):
