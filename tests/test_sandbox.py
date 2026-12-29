@@ -81,51 +81,33 @@ def test_scratch_workspace_allows_build_output_without_touching_the_worktree(tmp
 
 
 @pytest.mark.parametrize("profile", [{}, {"workspace": "scratch"}])
-def test_coding_check_keeps_sandbox_protections_when_chat_code_is_off(tmp_path, monkeypatch, bubblewrap, profile):  # noqa: F811
+def test_a_coding_check_stays_closed_while_chat_code_is_off(tmp_path, monkeypatch, bubblewrap, profile):  # noqa: F811
+    import errno
     import os
+    import socket
     monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "0")
-    captured = {}
-    run_command = CodingTools._run_command
-
-    async def capture(self, argv, **kwargs):
-        captured["argv"] = argv
-        captured.update(kwargs)
-        return {"returncode": 0, "stdout": "ok\n", "stderr": "", "timed_out": False}
-
-    monkeypatch.setattr(CodingTools, "_run_command", capture)
-    tools = CodingTools(tmp_path, ["true"], sandbox=profile)
-    result = asyncio.run(tools.execute("run_verification", {"criteria": []}))
-    argv = captured["argv"]
-    assert result["returncode"] == 0
-    assert "--unshare-all" in argv and "--seccomp" in argv
-    if os.path.exists("/proc/keys"):
-        assert ("--ro-bind", "/dev/null", "/proc/keys") == tuple(
-            argv[argv.index("/dev/null") - 1:argv.index("/dev/null") + 2])
-    assert captured["pass_fds"] and "stdin" not in captured
-
-    process_args = {}
-
-    class Stream:
-        async def read(self, _):
-            return b""
-
-    class Process:
-        returncode = 0
-        stdout = stderr = Stream()
-
-        async def communicate(self):
-            return b"", b""
-
-        async def wait(self):
-            return 0
-
-    async def launch(*args, **kwargs):
-        process_args.update(kwargs)
-        return Process()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
-    asyncio.run(run_command(tools, ["true"], timeout=1))
-    assert process_args["stdin"] == asyncio.subprocess.DEVNULL
+    code = ("import ctypes, os, platform, socket, sys\n"
+            "def reach(family, address):\n"
+            "    try: socket.socket(family).connect(address)\n"
+            "    except OSError as exc: return exc.errno\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "keyctl = {'x86_64': 250, 'aarch64': 219}[platform.machine()]\n"
+            "print(reach(socket.AF_INET, ('127.0.0.1', int(sys.argv[1]))), reach(socket.AF_VSOCK, (2, 1)),\n"
+            "      libc.syscall(keyctl, 0, 0, 0, 0, 0), ctypes.get_errno(), repr(sys.stdin.read()))\n"
+            "print(not os.path.exists('/proc/keys') or os.stat('/proc/keys').st_rdev == os.stat('/dev/null').st_rdev)")
+    reading, writing = os.pipe()
+    os.write(writing, b"the server's input")
+    os.close(writing)
+    kept = os.dup(0)
+    os.dup2(reading, 0)
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            result = verify(tmp_path, ["/usr/bin/python3", "-c", code, str(server.getsockname()[1])], profile)
+    finally:
+        os.dup2(kept, 0)
+        os.close(kept)
+        os.close(reading)
+    assert result["stdout"] == f"{errno.ECONNREFUSED} {errno.EAFNOSUPPORT} -1 {errno.ENOSYS} ''\nTrue\n", result
 
 
 def test_coding_scratch_copy_skips_protected_directories_and_keeps_ordinary_hardlinks(tmp_path, bubblewrap):  # noqa: F811
