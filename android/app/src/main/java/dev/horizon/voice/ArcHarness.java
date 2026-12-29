@@ -273,6 +273,12 @@ final class ArcHarness {
         return ArcRoutingLearning.sensitiveText(text) || CREDENTIAL_LIKE.matcher(text).find();
     }
 
+    /** Formats the phone's local clock for the planner. */
+    static String clock(java.time.ZonedDateTime now) {
+        return now.format(java.time.format.DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm", Locale.ENGLISH))
+                + " in " + now.getZone().getId() + " (UTC" + (now.getOffset().getTotalSeconds() == 0 ? "" : now.getOffset().getId()) + ")";
+    }
+
     private static boolean containsPhrase(String original, String phrase) {
         return Pattern.compile("(?<![\\p{L}\\p{N}])" + Pattern.quote(phrase) + "(?![\\p{L}\\p{N}])").matcher(original).find();
     }

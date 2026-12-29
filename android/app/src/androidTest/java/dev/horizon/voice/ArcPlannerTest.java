@@ -48,6 +48,39 @@ public final class ArcPlannerTest extends AndroidTestCase {
         assertTrue(answer.contains("couldn't confirm"));
     }
 
+    public void testTheModelKnowsTheDate() throws Exception {
+        OpenRouterClient.planner(body -> {
+            String policy = body.getJSONArray("messages").getJSONObject(0).getString("content");
+            String year = String.valueOf(java.time.LocalDate.now().getYear());
+            assertTrue(policy, policy.startsWith("You are Arc. It is ") && policy.substring(0, 100).contains(year));
+            assertTrue(policy, policy.contains("require Boris to provide cited source evidence with relevant dates"));
+            assertTrue(policy, policy.contains("Use only words from the current user message in query arguments"));
+            return new JSONObject().put("content", "Hi.");
+        }, "test-model", "Hello", null, Collections.emptySet(), "").decide(Collections.emptyList());
+    }
+
+    public void testABusyModelIsAskedOnceMore() throws Exception {
+        for (Exception busy : new Exception[]{new OpenRouterClient.Rejected(408), new OpenRouterClient.Rejected(429),
+                new OpenRouterClient.Rejected(503), new java.net.SocketException("reset")}) {
+            AtomicInteger asked = new AtomicInteger();
+            JSONObject reply = OpenRouterClient.patiently(body -> {
+                if (asked.getAndIncrement() == 0) throw busy;
+                return new JSONObject().put("content", "Hi.");
+            }, new JSONObject(), 1);
+            assertEquals("Hi.", reply.getString("content"));
+            assertEquals(2, asked.get());
+        }
+        AtomicInteger asked = new AtomicInteger();
+        try {
+            OpenRouterClient.patiently(body -> { asked.incrementAndGet(); throw new OpenRouterClient.Rejected(401); }, new JSONObject(), 1);
+            fail("A wrong key is reported at once");
+        } catch (OpenRouterClient.Rejected refused) { assertEquals(1, asked.get()); }
+        assertEquals("Hi.", OpenRouterClient.patiently(body -> {
+            if (body.has("reasoning")) throw new OpenRouterClient.Rejected(400);
+            return new JSONObject().put("content", "Hi.");
+        }, new JSONObject().put("reasoning", new JSONObject()), 1).getString("content"));
+    }
+
     public void testAppNotesComeBeforeTheConversation() throws Exception {
         OpenRouterClient.planner(body -> {
             JSONArray messages = body.getJSONArray("messages");

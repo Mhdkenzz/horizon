@@ -62,15 +62,30 @@ final class OpenRouterClient {
 
     static ArcHarness.Planner planner(String apiKey, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
                                       Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
-        return planner(body -> {
-            try { return complete(apiKey, body); }
+        return planner(body -> patiently(sent -> complete(apiKey, sent), body, RETRY_MS), model, prompt, context, available, memory, style);
+    }
+
+    private static final long RETRY_MS = 1_500;
+
+    /** Asks again once when the model was busy or the connection dropped. */
+    static JSONObject patiently(Completion completion, JSONObject body, long pause) throws Exception {
+        boolean again = true;
+        while (true) {
+            try { return completion.complete(body); }
             catch (Rejected rejected) {
-                // Some models can't answer without reasoning first.
-                if (!body.has("reasoning") || rejected.code != 400 && rejected.code != 404) throw rejected;
-                body.remove("reasoning");
-                return complete(apiKey, body);
+                if (rejected.code == 400 || rejected.code == 404) {
+                    // Some models can't answer without reasoning first.
+                    if (!body.has("reasoning")) throw rejected;
+                    body.remove("reasoning");
+                    continue;
+                }
+                if (!again || rejected.code != 408 && rejected.code != 429 && rejected.code < 500) throw rejected;
+            } catch (java.net.SocketException | java.net.UnknownHostException | java.io.EOFException | javax.net.ssl.SSLException dropped) {
+                if (!again) throw dropped;
             }
-        }, model, prompt, context, available, memory, style);
+            again = false;
+            Thread.sleep(pause);
+        }
     }
 
     interface Completion { JSONObject complete(JSONObject body) throws Exception; }
@@ -84,7 +99,7 @@ final class OpenRouterClient {
     static ArcHarness.Planner planner(Completion completion, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
                                       Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
         JSONArray messages = new JSONArray().put(new JSONObject().put("role", "system").put("content",
-                "You are Arc. Solve the user's goal with the available tools and skills. Choose the next step: answer, "
+                "You are Arc. It is " + ArcHarness.clock(java.time.ZonedDateTime.now()) + ". Work out dates and times elsewhere from that. Solve the user's goal with the available tools and skills. Choose the next step: answer, "
                         + "ask a focused question, or call one or several useful tools. Split mixed tasks when helpful. "
                         + "Answer from your own knowledge by default: general knowledge, definitions, how things work, advice, maths, writing, jokes and small talk never need a tool. "
                         + "Prefer recent saved specs; never guess live laptop state. Use only words from the current user message "
@@ -194,7 +209,7 @@ final class OpenRouterClient {
         }
     }
 
-    private static final class Rejected extends IOException {
+    static final class Rejected extends IOException {
         final int code;
         Rejected(int code) {
             super("OpenRouter request failed (HTTP " + code + ")");

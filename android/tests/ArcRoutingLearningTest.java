@@ -16,10 +16,21 @@ public final class ArcRoutingLearningTest {
         scoresBorisAnswersRatherThanDelivery();
         keepsCurrentResearchSeparateFromTechnicalTopics();
         currentAnswerNeedsSupportedEvidence();
+        onlyChangingFactsNeedALookup();
         citedDatedAnswerIsNotFailedForUnopenableLinks();
         persistsBoundedBorisQualityGrades();
         rejectsBadGradesAndSensitiveText();
         System.out.println("Boris research quality tests passed");
+    }
+
+    private static void onlyChangingFactsNeedALookup() {
+        for (String changing : List.of("what's the weather in Chicago", "latest Python release", "who won the match", "any news today",
+                "bitcoin price", "who is the current president of France")) {
+            require(ArcRoutingLearning.needsLookup(changing), "Needs changing facts: " + changing);
+        }
+        for (String known : List.of("what should I cook today", "what day is it today", "I'm tired today", "how do I boil an egg")) {
+            require(!ArcRoutingLearning.needsLookup(known), "Does not need changing facts: " + known);
+        }
     }
 
     private static void noArcWebToolExists() {

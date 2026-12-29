@@ -628,6 +628,7 @@ public final class ArcTaskService extends Service {
         // Judged on everything the turn ended up answering, not only what it began with.
         String question = ArcInbox.research(asked);
         boolean currentResearch = ArcRoutingLearning.isCurrentResearch(question)
+                && (!lookups.isEmpty() || ArcRoutingLearning.needsLookup(question))
                 && !ArcHarness.privateRequest(question) && !ArcHarness.liveLaptopRequest(question);
         // Grading scores the first eligible answer, so time-sensitive lookups go first: a background answer such as
         // "who wrote Hamlet" must not take the only grade from "the time in Paris". The sort is stable.
