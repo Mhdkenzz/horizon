@@ -155,9 +155,10 @@ public final class ArcChatFlowTest extends InstrumentationTestCase {
                 onMain(() -> texts(transcript.getChildAt(transcript.getChildCount() - 2))));
     }
 
-    public void testTodayAdviceIsAnsweredButCurrentWeatherWithoutBorisIsWithheld() throws Exception {
+    public void testTodayAdviceIsAnsweredButCurrentClaimsWithoutBorisAreWithheld() throws Exception {
         assertTrue(ask("what should I cook today").contains("Got it."));
         assertEquals(ArcDelivery.UNSUPPORTED_CURRENT, ask("what's the weather in Chicago"));
+        assertEquals(ArcDelivery.UNSUPPORTED_CURRENT, ask("is the Louvre open today"));
     }
 
     public void testArcRunsItsOwnApp() throws Exception {

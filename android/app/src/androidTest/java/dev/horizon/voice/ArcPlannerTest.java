@@ -59,9 +59,20 @@ public final class ArcPlannerTest extends AndroidTestCase {
         }, "test-model", "Hello", null, Collections.emptySet(), "").decide(Collections.emptyList());
     }
 
+    public void testPlannerClockRefreshesBeforeEachRequest() throws Exception {
+        JSONArray messages = new JSONArray().put(new JSONObject().put("role", "system")
+                .put("content", "You are Arc. It is old. Work out dates and times elsewhere from that. Rest."));
+        OpenRouterClient.refreshClock(messages, java.time.ZonedDateTime.of(2026, 1, 2, 9, 5, 0, 0, java.time.ZoneId.of("Europe/Paris")));
+        String first = messages.getJSONObject(0).getString("content");
+        OpenRouterClient.refreshClock(messages, java.time.ZonedDateTime.of(2026, 1, 2, 9, 6, 0, 0, java.time.ZoneId.of("Europe/Paris")));
+        String second = messages.getJSONObject(0).getString("content");
+        assertTrue(first.contains("09:05") && second.contains("09:06"));
+        assertTrue(second.endsWith("Rest."));
+    }
+
     public void testABusyModelIsAskedOnceMore() throws Exception {
         for (Exception busy : new Exception[]{new OpenRouterClient.Rejected(408), new OpenRouterClient.Rejected(429),
-                new OpenRouterClient.Rejected(503), new java.net.SocketException("reset")}) {
+                new OpenRouterClient.Rejected(503), new java.net.SocketException("reset"), new java.net.ProtocolException("unexpected end of stream")}) {
             AtomicInteger asked = new AtomicInteger();
             JSONObject reply = OpenRouterClient.patiently(body -> {
                 if (asked.getAndIncrement() == 0) throw busy;
@@ -69,12 +80,25 @@ public final class ArcPlannerTest extends AndroidTestCase {
             }, new JSONObject(), 1);
             assertEquals("Hi.", reply.getString("content"));
             assertEquals(2, asked.get());
+            asked.set(0);
+            try {
+                OpenRouterClient.patiently(body -> { asked.incrementAndGet(); throw busy; }, new JSONObject(), 1);
+                fail("The second failure is reported");
+            } catch (Exception failed) { assertSame(busy, failed); }
+            assertEquals(2, asked.get());
         }
         AtomicInteger asked = new AtomicInteger();
         try {
             OpenRouterClient.patiently(body -> { asked.incrementAndGet(); throw new OpenRouterClient.Rejected(401); }, new JSONObject(), 1);
             fail("A wrong key is reported at once");
         } catch (OpenRouterClient.Rejected refused) { assertEquals(1, asked.get()); }
+        AtomicInteger noTime = new AtomicInteger();
+        OpenRouterClient.Rejected original = new OpenRouterClient.Rejected(429);
+        try {
+            OpenRouterClient.patiently((body, remainingMs) -> { noTime.incrementAndGet(); throw original; }, new JSONObject(), 50, 20);
+            fail("No retry starts when the pause exceeds the remaining deadline");
+        } catch (OpenRouterClient.Rejected failed) { assertSame(original, failed); }
+        assertEquals(1, noTime.get());
         assertEquals("Hi.", OpenRouterClient.patiently(body -> {
             if (body.has("reasoning")) throw new OpenRouterClient.Rejected(400);
             return new JSONObject().put("content", "Hi.");

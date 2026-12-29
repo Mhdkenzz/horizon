@@ -62,28 +62,47 @@ final class OpenRouterClient {
 
     static ArcHarness.Planner planner(String apiKey, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
                                       Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
-        return planner(body -> patiently(sent -> complete(apiKey, sent), body, RETRY_MS), model, prompt, context, available, memory, style);
+        return planner(body -> patiently((sent, remainingMs) -> complete(apiKey, sent,
+                (int) Math.min(20_000, Math.max(1, remainingMs / 6)),
+                (int) Math.max(1, remainingMs - Math.min(20_000, Math.max(1, remainingMs / 6)))), body, RETRY_MS, 110_000),
+                model, prompt, context, available, memory, style);
     }
 
     private static final long RETRY_MS = 1_500;
 
     /** Asks again once when the model was busy or the connection dropped. */
     static JSONObject patiently(Completion completion, JSONObject body, long pause) throws Exception {
-        boolean again = true;
+        return patiently((sent, remainingMs) -> completion.complete(sent), body, pause, 110_000);
+    }
+
+    interface TimedCompletion { JSONObject complete(JSONObject body, long remainingMs) throws Exception; }
+
+    static JSONObject patiently(TimedCompletion completion, JSONObject body, long pause, long timeoutMs) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        Exception firstFailure = null;
+        boolean retried = false;
         while (true) {
-            try { return completion.complete(body); }
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remainingMs <= 0) throw firstFailure;
+            try { return completion.complete(body, remainingMs); }
             catch (Rejected rejected) {
                 if (rejected.code == 400 || rejected.code == 404) {
                     // Some models can't answer without reasoning first.
                     if (!body.has("reasoning")) throw rejected;
+                    if (firstFailure == null) firstFailure = rejected;
                     body.remove("reasoning");
                     continue;
                 }
-                if (!again || rejected.code != 408 && rejected.code != 429 && rejected.code < 500) throw rejected;
-            } catch (java.net.SocketException | java.net.UnknownHostException | java.io.EOFException | javax.net.ssl.SSLException dropped) {
-                if (!again) throw dropped;
+                if (retried || rejected.code != 408 && rejected.code != 429 && rejected.code < 500) throw rejected;
+                if (firstFailure == null) firstFailure = rejected;
+            } catch (java.net.SocketException | java.net.UnknownHostException | java.io.EOFException
+                    | java.net.ProtocolException | javax.net.ssl.SSLException dropped) {
+                if (retried) throw dropped;
+                if (firstFailure == null) firstFailure = dropped;
             }
-            again = false;
+            remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remainingMs <= pause) throw firstFailure;
+            retried = true;
             Thread.sleep(pause);
         }
     }
@@ -134,6 +153,7 @@ final class OpenRouterClient {
             @Override public void heard(List<String> added) { heard.addAll(added); }
 
             @Override public ArcHarness.Step decide(List<ArcHarness.Result> results) throws Exception {
+                refreshClock(messages, java.time.ZonedDateTime.now());
                 // Calls dropped because the user added something have no results, which the API would reject.
                 JSONObject last = messages.getJSONObject(messages.length() - 1);
                 if (appended[0] == results.size() && last.optJSONArray("tool_calls") != null) {
@@ -191,6 +211,14 @@ final class OpenRouterClient {
                 return ArcHarness.Step.call(step);
             }
         };
+    }
+
+    static void refreshClock(JSONArray messages, java.time.ZonedDateTime now) throws Exception {
+        JSONObject system = messages.getJSONObject(0);
+        String policy = system.getString("content");
+        String marker = ". Work out dates and times elsewhere from that.";
+        int suffix = policy.indexOf(marker);
+        if (suffix >= 0) system.put("content", "You are Arc. It is " + ArcHarness.clock(now) + policy.substring(suffix));
     }
 
     private static String text(JSONObject message) {

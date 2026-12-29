@@ -20,10 +20,9 @@ final class ArcRoutingLearning {
     // and advice are never newly gated. Wider wording only labels Boris lookups, which then get their own evidence
     // result through the unchecked-label path.
     private static final Pattern CURRENT = Pattern.compile("(?i)\\b(?:today|latest|current|weather|forecast|news|recent)\\b");
-    // Facts that change from day to day. "Today" alone is not one: "what should I cook today" needs no source.
-    private static final Pattern CHANGING = Pattern.compile("(?i)\\b(?:latest|weather|forecast|(?<!(?:good|bad|great|some|have|is|was) )news|headlines|(?:stock|share|gold|oil|petrol|fuel|bitcoin) prices?"
-            + "|price of|exchange rate|who won|(?:final |live )?scores? (?:of|in|for|today|tonight)|current (?:version|price|president|prime minister|ceo|champions?|record|rate)"
-            + "|recent (?:news|events|releases?|studies|research)|sunrise|sunset)\\b");
+    // Complete everyday clauses whose date wording is incidental to the question.
+    private static final Pattern EVERYDAY_TODAY = Pattern.compile("(?i)\\b(?:what (?:should|could|can|shall) (?:i|we) (?:cook|eat|bake|make(?! of\\b)|drink|do)(?: for (?:breakfast|lunch|dinner|supper))? today"
+            + "|what day is it today|what(?:'s| is) today'?s date|what(?:'s| is) the date today)\\b");
     // A Boris lookup is always a fact request, so wider time-sensitive wording, including any explicit as-of date,
     // is safe for labelling it and asking Boris for dated sources.
     // A clock query in the forms Slack's public lookup accepts ("look up time in Paris", "the time in Paris") or asks
@@ -72,8 +71,10 @@ final class ArcRoutingLearning {
 
     static boolean isCurrentResearch(String text) { return CURRENT.matcher(text).find(); }
 
-    /** Whether a current-sounding question asks for facts likely to change, for the no-Boris answer gate. */
-    static boolean needsLookup(String text) { return CHANGING.matcher(text).find(); }
+    /** Whether current wording remains after removing complete everyday questions the phone can answer. */
+    static boolean needsCurrentEvidence(String text) {
+        return isCurrentResearch(EVERYDAY_TODAY.matcher(text).replaceAll(" "));
+    }
 
     // Wording that, anywhere in a prompt, asks for present facts; unlike "yesterday" or "as of", it is rarely incidental.
     private static final Pattern PRESENT_FACTS = Pattern.compile("(?i)\\b(?:right now|currently|at the moment)\\b"

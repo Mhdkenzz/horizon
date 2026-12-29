@@ -16,20 +16,22 @@ public final class ArcRoutingLearningTest {
         scoresBorisAnswersRatherThanDelivery();
         keepsCurrentResearchSeparateFromTechnicalTopics();
         currentAnswerNeedsSupportedEvidence();
-        onlyChangingFactsNeedALookup();
+        everydayTodayQuestionsDoNotOpenTheEvidenceGate();
         citedDatedAnswerIsNotFailedForUnopenableLinks();
         persistsBoundedBorisQualityGrades();
         rejectsBadGradesAndSensitiveText();
         System.out.println("Boris research quality tests passed");
     }
 
-    private static void onlyChangingFactsNeedALookup() {
-        for (String changing : List.of("what's the weather in Chicago", "latest Python release", "who won the match", "any news today",
-                "bitcoin price", "who is the current president of France")) {
-            require(ArcRoutingLearning.needsLookup(changing), "Needs changing facts: " + changing);
+    private static void everydayTodayQuestionsDoNotOpenTheEvidenceGate() {
+        for (String everyday : List.of("what should I cook today", "what could we eat for dinner today", "what can I bake today",
+                "what shall we drink for supper today", "what day is it today", "what's today's date", "what is the date today", "what's the date today")) {
+            require(!ArcRoutingLearning.needsCurrentEvidence(everyday), "Everyday wording is exempt: " + everyday);
         }
-        for (String known : List.of("what should I cook today", "what day is it today", "I'm tired today", "how do I boil an egg")) {
-            require(!ArcRoutingLearning.needsLookup(known), "Does not need changing facts: " + known);
+        for (String current : List.of("is the Louvre open today", "who is the current governor of California",
+                "what should I cook today and is the Louvre open today", "what's the weather in Chicago",
+                "what should I make of the Nvidia results today", "what should I cook today given the latest food recalls")) {
+            require(ArcRoutingLearning.needsCurrentEvidence(current), "Current facts remain gated: " + current);
         }
     }
 
