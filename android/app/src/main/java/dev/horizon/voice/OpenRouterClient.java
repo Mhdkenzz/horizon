@@ -276,6 +276,8 @@ final class OpenRouterClient {
         FutureTask<JSONObject> request = new FutureTask<>(() -> complete(connection, bytes));
         Thread worker = new Thread(request, "arc-openrouter");
         worker.setDaemon(true);
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException("OpenRouter request interrupted");
+        timeoutMillis(deadlineNanos);
         worker.start();
         try {
             // Bound the entire exchange, not just time spent waiting for an individual read.
