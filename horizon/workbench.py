@@ -230,6 +230,8 @@ class Workbench(Toolbox):
                     os.link(pending, last, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
                 except FileExistsError:
                     raise ValueError("it was changed meanwhile") from None
+                except OSError:  # A disk without hard links, such as exFAT.
+                    os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)
             else:
                 os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)
         finally:

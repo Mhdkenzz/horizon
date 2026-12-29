@@ -225,8 +225,9 @@ def test_a_state_folder_in_usr_is_hidden_with_files_still_to_come():
     from horizon.coding import _usr_masks
     assert _usr_masks(["/usr/share/doc/horizon.db-wal", "/usr/share/doc/no/such/folder", "/usr/share", "/home"]) == [
         ("directory", "/usr/share"), ("directory", "/usr/share/doc")]
-    loader = next(path for path in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1") if os.path.exists(path))
-    for path in ("/usr/bin/env", "/usr/horizon.db", "/usr/lib", Path(loader).resolve().with_name("horizon.db")):  # Hidden, nothing could run. Shown, it would leak.
+    loaders = [Path(path).resolve().with_name("horizon.db")
+               for path in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1") if os.path.exists(path)]
+    for path in ("/usr/bin/env", "/usr/horizon.db", "/usr/lib", *loaders):  # Hidden, nothing could run. Shown, it would leak.
         with pytest.raises(ValueError, match="a folder of their own"):
             _usr_masks([path])
 
@@ -334,19 +335,29 @@ def test_a_save_looks_at_the_folder_it_writes_to(box, bubblewrap, monkeypatch, h
 
 
 def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblewrap, monkeypatch):
-    walk = Workbench._walk_dir
+    import horizon.workbench as workbench
+    look = workbench._digest_at
 
-    def came(self, parts, make_dirs=False):
-        if not make_dirs:  # The last look before the file gets its name.
-            (box.workspace / "a.txt").write_text("the owner's")
-        return walk(self, parts, make_dirs=make_dirs)
+    def came(name, directory):
+        found = look(name, directory)
+        (box.workspace / "a.txt").write_text("the owner's")
+        return found
 
-    monkeypatch.setattr(Workbench, "_walk_dir", came)
-    monkeypatch.setattr("horizon.workbench._digest", lambda *_: None)
+    monkeypatch.setattr(workbench, "_digest_at", came)
     result = run(box, "shell", "echo new > a.txt", save=["a.txt"])
     assert "a.txt was not saved: it was changed meanwhile" in result["error"] and "saved" not in result
     assert (box.workspace / "a.txt").read_text() == "the owner's"
     assert [path.name for path in box.workspace.iterdir()] == ["a.txt"]
+
+
+def test_a_new_file_is_saved_on_a_disk_without_hard_links(box, bubblewrap, monkeypatch):
+    def refused(*args, **kwargs):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refused)
+    assert run(box, "shell", "echo new > a.txt", save=["a.txt"])["saved"] == ["a.txt"]
+    assert [path.name for path in box.workspace.iterdir()] == ["a.txt"]
+    assert (box.workspace / "a.txt").read_text() == "new\n"
 
 
 def test_a_file_written_as_it_was_must_still_be_so(box, bubblewrap, monkeypatch):
