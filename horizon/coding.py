@@ -422,6 +422,10 @@ def _horizon_package_data_mask(package_dir, readonly_roots=("/usr",)):
     return str(evals) if any(evals.is_relative_to(root) for root in roots) else None
 
 
+# The last two load every program, from a folder below /usr/lib on some systems.
+_SANDBOX_NEEDS = ("/usr/bin", "/usr/lib", "/usr/lib64", "/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1")
+
+
 def _usr_masks(paths):
     """Hide workspaces and protected paths that lie in /usr, which the sandbox shows whole. For a file, or a path
     that does not exist yet, its folder is hidden: a database's side files come and go while the code runs."""
@@ -430,7 +434,7 @@ def _usr_masks(paths):
         if path.is_relative_to("/usr"):
             while not path.is_dir():
                 path = path.parent
-            if any(Path(needed).resolve().is_relative_to(path) for needed in ("/usr/bin", "/usr/lib", "/usr/lib64")):
+            if any(Path(needed).resolve().is_relative_to(path) for needed in _SANDBOX_NEEDS):
                 raise ValueError(f"The sandbox needs {path}, so it cannot hide the private files there. "
                                  "Give Horizon's workspace and data a folder of their own")
             folders.add(str(path))

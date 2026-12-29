@@ -192,8 +192,10 @@ class Workbench(Toolbox):
                 if _digest(self, name) != started.get(name):
                     return {"error": f"{name} was changed while the code ran, so nothing was saved. Read it and run again"}
             for name, content in contents.items():
-                if content_digest(content) != started.get(name):  # The code may have written what was there.
+                if content_digest(content) != started.get(name):
                     self._save_bytes(name, content, started.get(name))
+                elif _digest(self, name) != started.get(name):  # The code wrote what was there. It still has to be.
+                    raise ValueError("it was changed meanwhile")
                 saved.append(name)
         except (OSError, ValueError) as exc:
             return {**({"saved": saved} if saved else {}), "error": f"{name} was not saved: {exc}"}
@@ -223,7 +225,13 @@ class Workbench(Toolbox):
                     raise ValueError("its folder was moved meanwhile")
             finally:
                 os.close(there)
-            os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)
+            if expected is None:  # A link never replaces a file that came just now.
+                try:
+                    os.link(pending, last, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                except FileExistsError:
+                    raise ValueError("it was changed meanwhile") from None
+            else:
+                os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(pending, dir_fd=directory)

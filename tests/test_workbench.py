@@ -225,7 +225,8 @@ def test_a_state_folder_in_usr_is_hidden_with_files_still_to_come():
     from horizon.coding import _usr_masks
     assert _usr_masks(["/usr/share/doc/horizon.db-wal", "/usr/share/doc/no/such/folder", "/usr/share", "/home"]) == [
         ("directory", "/usr/share"), ("directory", "/usr/share/doc")]
-    for path in ("/usr/bin/env", "/usr/horizon.db", "/usr/lib"):  # Hidden, nothing could run. Shown, it would leak.
+    loader = next(path for path in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1") if os.path.exists(path))
+    for path in ("/usr/bin/env", "/usr/horizon.db", "/usr/lib", Path(loader).resolve().with_name("horizon.db")):  # Hidden, nothing could run. Shown, it would leak.
         with pytest.raises(ValueError, match="a folder of their own"):
             _usr_masks([path])
 
@@ -330,6 +331,36 @@ def test_a_save_looks_at_the_folder_it_writes_to(box, bubblewrap, monkeypatch, h
     result = run(box, "shell", "echo new > docs/a.txt", save=["docs/a.txt"])
     assert f"docs/a.txt was not saved: {problem} meanwhile" in result["error"] and "saved" not in result
     assert (moved / "a.txt").read_text() == held and (folder / "a.txt").read_text() == "old"
+
+
+def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblewrap, monkeypatch):
+    walk = Workbench._walk_dir
+
+    def came(self, parts, make_dirs=False):
+        if not make_dirs:  # The last look before the file gets its name.
+            (box.workspace / "a.txt").write_text("the owner's")
+        return walk(self, parts, make_dirs=make_dirs)
+
+    monkeypatch.setattr(Workbench, "_walk_dir", came)
+    monkeypatch.setattr("horizon.workbench._digest", lambda *_: None)
+    result = run(box, "shell", "echo new > a.txt", save=["a.txt"])
+    assert "a.txt was not saved: it was changed meanwhile" in result["error"] and "saved" not in result
+    assert (box.workspace / "a.txt").read_text() == "the owner's"
+    assert [path.name for path in box.workspace.iterdir()] == ["a.txt"]
+
+
+def test_a_file_written_as_it_was_must_still_be_so(box, bubblewrap, monkeypatch):
+    for name in ("a.txt", "b.txt"):
+        (box.workspace / name).write_text("old")
+    save = Workbench._save_bytes
+
+    def edited(self, name, *args):
+        (box.workspace / "b.txt").write_text("the owner's")
+        save(self, name, *args)
+
+    monkeypatch.setattr(Workbench, "_save_bytes", edited)
+    result = run(box, "shell", "echo new > a.txt; touch b.txt", save=["a.txt", "b.txt"])
+    assert result["saved"] == ["a.txt"] and "b.txt was not saved: it was changed meanwhile" in result["error"]
 
 
 def test_a_file_written_as_it_was_stays_the_same_file(box, bubblewrap):

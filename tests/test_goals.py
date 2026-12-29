@@ -24,11 +24,14 @@ ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
 
 @pytest.mark.parametrize("prompt", [PLAN_PROMPT, REVIEW_PROMPT])
 def test_goal_guidance_names_run_code_only_when_offered(prompt):
-    off = goal_work._prompt_with_run_code(prompt, False)
-    on = goal_work._prompt_with_run_code(prompt, True)
-    assert RUN_CODE_ABILITY not in off
-    assert RUN_CODE_ABILITY in on
-    assert "and open web pages it built there" in off
+    from types import SimpleNamespace
+    driver = object.__new__(goal_work.GoalDriver)
+    chat, coding = {"task_id": None}, {"task_id": "task"}
+    driver.runtime = SimpleNamespace(toolbox=SimpleNamespace(run_code_available=False))
+    assert driver._with_abilities(chat, prompt) == prompt and "run Python" not in prompt
+    driver.runtime.toolbox.run_code_available = True
+    assert driver._with_abilities(chat, prompt).endswith(RUN_CODE_ABILITY)
+    assert driver._with_abilities(coding, prompt) == prompt  # Its steps have the coding tools.
 
 
 def test_goal_step_tools_allow_tracks_chat_code_setting():

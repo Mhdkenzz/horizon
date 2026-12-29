@@ -129,10 +129,6 @@ REVIEW_PROMPT = (
 RUN_CODE_ABILITY = "The assistant can also run Python or shell code on a copy of the workspace files, without internet."
 
 
-def _prompt_with_run_code(prompt: str, offered: bool) -> str:
-    return prompt + ("\n" + RUN_CODE_ABILITY if offered else "")
-
-
 STEP_GUIDANCE = (
     "The owner gave you the goal below and is away. The current message is one step of it, written by Horizon. Do the "
     "whole step now with your tools, then report in a few sentences what you did, where the result is and what is "
@@ -581,6 +577,11 @@ class GoalDriver:
             return {}
         return {"left": [line for item in reply["left"] if (line := _line(item, 300))][:5]}
 
+    def _with_abilities(self, goal, prompt: str) -> str:
+        """A coding task has its own tools, so only a chat's goal can run code."""
+        offered = not goal["task_id"] and getattr(self.runtime.toolbox, "run_code_available", False)
+        return f"{prompt}\n{RUN_CODE_ABILITY}" if offered else prompt
+
     # Steps
 
     async def _call(self, goal, system: str, brief: dict[str, Any]) -> dict[str, Any] | None:
@@ -612,8 +613,8 @@ class GoalDriver:
         if goal["task_id"] and not goal["options"].get("criteria"):
             drafted = await self.runtime.draft_criteria(goal["text"], goal["provider"], goal["model"])
             goal = self.goals.update(goal["id"], options={"criteria": drafted["criteria"]}) or goal
-        prompt = _prompt_with_run_code(PLAN_PROMPT, getattr(self.runtime.toolbox, "run_code_available", False))
-        reply = await self._call(goal, prompt, {**self._brief(goal), "files": await asyncio.to_thread(self._files, goal)})
+        reply = await self._call(goal, self._with_abilities(goal, PLAN_PROMPT),
+                                 {**self._brief(goal), "files": await asyncio.to_thread(self._files, goal)})
         reply = reply or {}
         if ask := self._needs_owner(goal, reply):
             self._commit(goal, ask, options=self._left(reply))
@@ -745,8 +746,7 @@ class GoalDriver:
         asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
         plan = [item["text"] for item in self.goals.steps(goal["id"])
                 if item["status"] == "pending" and item["kind"] == "work"]
-        reply = await self._call(goal, _prompt_with_run_code(REVIEW_PROMPT,
-                                                            getattr(self.runtime.toolbox, "run_code_available", False)), {
+        reply = await self._call(goal, self._with_abilities(goal, REVIEW_PROMPT), {
             **self._brief(goal),
             "earlier_steps": [{"step": item["text"][:300], "ended": item["status"], "learned": item["learned"]}
                               for item in self.goals.steps(goal["id"]) if item["status"] not in ("pending", "running")][-12:],
