@@ -334,15 +334,8 @@ def test_a_save_looks_at_the_folder_it_writes_to(box, bubblewrap, monkeypatch, h
     assert (moved / "a.txt").read_text() == held and (folder / "a.txt").read_text() == "old"
 
 
-@pytest.mark.parametrize("links", [True, False])
-def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblewrap, monkeypatch, links):
+def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblewrap, monkeypatch):
     import horizon.workbench as workbench
-
-    def refused(*args, **kwargs):
-        raise PermissionError(errno.EPERM, "Operation not permitted")
-
-    if not links:
-        monkeypatch.setattr(os, "link", refused)
     look = workbench._digest_at
 
     def came(name, directory):
@@ -357,16 +350,14 @@ def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblew
     assert [path.name for path in box.workspace.iterdir()] == ["a.txt"]
 
 
-@pytest.mark.parametrize("problem, there", [(errno.EPERM, ["a.txt"]), (errno.EOPNOTSUPP, ["a.txt"]), (errno.ENOSPC, []), (errno.EIO, [])])
-def test_a_new_file_is_saved_on_a_disk_without_hard_links_but_not_on_a_failing_one(box, bubblewrap, monkeypatch, problem, there):
+def test_a_new_file_that_cannot_be_linked_leaves_nothing_behind(box, bubblewrap, monkeypatch):
     def refused(*args, **kwargs):
-        raise OSError(problem, os.strerror(problem))
+        raise PermissionError(errno.EPERM, "Operation not permitted")
 
     monkeypatch.setattr(os, "link", refused)
     result = run(box, "shell", "echo new > a.txt", save=["a.txt"])
-    assert result.get("saved", []) == there and ("error" in result) is not bool(there)
-    assert [path.name for path in box.workspace.iterdir()] == there
-    assert not there or (box.workspace / "a.txt").read_text() == "new\n"
+    assert "a.txt was not saved" in result["error"] and "saved" not in result
+    assert not list(box.workspace.iterdir())
 
 
 def test_a_file_written_as_it_was_must_still_be_so(box, bubblewrap, monkeypatch):
@@ -387,7 +378,8 @@ def test_a_file_written_as_it_was_stays_the_same_file(box, bubblewrap):
     (box.workspace / "a.txt").write_text("old")
     before = (box.workspace / "a.txt").stat()
     assert run(box, "shell", "touch a.txt", save=["a.txt"])["saved"] == ["a.txt"]
-    assert (box.workspace / "a.txt").stat() == before
+    after = (box.workspace / "a.txt").stat()  # Reading it may move the time it was last read.
+    assert (after.st_ino, after.st_mtime_ns, after.st_mode) == (before.st_ino, before.st_mtime_ns, before.st_mode)
 
 
 def test_a_write_that_keeps_size_and_time_is_saved(box, bubblewrap):

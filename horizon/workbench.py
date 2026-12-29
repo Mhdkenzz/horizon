@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import mimetypes
 import os
 import socket
@@ -86,17 +85,6 @@ def _digest_at(name: str, directory: int) -> str | None:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("it is not a regular file")
         return content_digest(handle.read(SCRATCH_MAX_BYTES + 1))
-
-
-def _write_new(name: str, content: bytes, mode: int, directory: int) -> None:
-    """Write a file that is not there yet, whole or not at all."""
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=directory)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content)
-    except BaseException:
-        os.unlink(name, dir_fd=directory)
-        raise
 
 
 class Workbench(Toolbox):
@@ -226,7 +214,9 @@ class Workbench(Toolbox):
             mode = 0o666
             with contextlib.suppress(FileNotFoundError):
                 mode = os.stat(last, dir_fd=directory, follow_symlinks=False).st_mode & 0o777
-            _write_new(pending, content, mode, directory)
+            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=directory)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content)
             if _digest_at(last, directory) != expected:  # Again: the files before it took time to save.
                 raise ValueError("it was changed meanwhile")
             there = self._walk_dir(folders)
@@ -235,14 +225,9 @@ class Workbench(Toolbox):
                     raise ValueError("its folder was moved meanwhile")
             finally:
                 os.close(there)
-            if expected is None:  # Neither way replaces a file that came just now.
+            if expected is None:  # A link never replaces a file that came just now. A disk without links gets no new file.
                 try:
-                    try:
-                        os.link(pending, last, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-                    except OSError as exc:  # A disk without hard links, such as exFAT, says one of these.
-                        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
-                            raise
-                        _write_new(last, content, mode, directory)
+                    os.link(pending, last, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
                 except FileExistsError:
                     raise ValueError("it was changed meanwhile") from None
             else:
