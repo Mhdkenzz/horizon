@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from horizon import goals as goal_work
 from horizon.common import first_json
-from horizon.goals import Goals, says_met, suggested_goal
+from horizon.goals import Goals, PLAN_PROMPT, REVIEW_PROMPT, RUN_CODE_ABILITY, says_met, suggested_goal
 from horizon.ledger import Ledger
 from horizon.providers import ProviderError
 from horizon.runtime import Runtime
@@ -20,6 +20,30 @@ from test_ade import PATCH, ScriptedProvider, application, finish, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
 
 ADD = ["python3", "-c", "import calc; assert calc.add(2, 3) == 5"]
+
+
+@pytest.mark.parametrize("prompt", [PLAN_PROMPT, REVIEW_PROMPT])
+def test_goal_guidance_names_run_code_only_when_offered(prompt):
+    from types import SimpleNamespace
+    driver = object.__new__(goal_work.GoalDriver)
+    chat, coding = {"task_id": None}, {"task_id": "task"}
+    driver.runtime = SimpleNamespace(toolbox=SimpleNamespace(run_code_available=False))
+    assert driver._with_abilities(chat, prompt) == prompt and "run Python" not in prompt
+    driver.runtime.toolbox.run_code_available = True
+    assert driver._with_abilities(chat, prompt).endswith(RUN_CODE_ABILITY)
+    assert driver._with_abilities(coding, prompt) == prompt  # Its steps have the coding tools.
+
+
+def test_goal_step_tools_allow_tracks_chat_code_setting():
+    from types import SimpleNamespace
+    driver = object.__new__(goal_work.GoalDriver)
+    driver.runtime = SimpleNamespace(toolbox=SimpleNamespace(run_code_available=False))
+    driver.goals = SimpleNamespace(steps=lambda _: [])
+    goal = {"options": {}, "task_id": None, "text": "goal", "answers": [], "revision": 1}
+    config = driver._config({**goal, "id": "goal"}, {"kind": "work", "id": "step"})
+    assert "run_code" not in config["tools_allow"]
+    driver.runtime.toolbox.run_code_available = True
+    assert "run_code" in driver._config({**goal, "id": "goal"}, {"kind": "work", "id": "step"})["tools_allow"]
 
 
 @pytest.fixture(autouse=True)

@@ -93,7 +93,7 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = EDIT_TOOLS | {"run_command", "remember_memory", "start_coding_task", "start_thread", "message_thread"}
+MUTATING_TOOLS = EDIT_TOOLS | {"run_command", "run_code", "remember_memory", "start_coding_task", "start_thread", "message_thread"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",

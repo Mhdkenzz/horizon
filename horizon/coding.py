@@ -4,14 +4,18 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import errno
 import fcntl
 import glob
 import hashlib
 import json
 import os
+import platform
 import signal
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -275,34 +279,64 @@ def sandbox_profile(value, *, private_roots=()):
     return profile
 
 
-def _scratch_copy(source, target, protected_inodes=()):
+def _scratch_copy(source, target, toolbox=None, refuse_aliased=False):
     """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
     disposable directory. The walk holds a descriptor for each directory and opens entries relative to
     it without following links, so swapping a file or a parent directory mid-copy cannot pull in host
-    files. Protected inodes are omitted, ordinary hard links are copied, and bytes are counted as copied
-    so growing files cannot pass the size cap."""
+    files. Protected paths and inodes are omitted, and bytes are counted as copied so growing files
+    cannot pass the size cap. ``refuse_aliased`` also omits what only a chat's file tools refuse: hard links,
+    and symlinks that lead to a refused place, whose name alone can be private."""
     total = 0
     target = Path(target)
     def fail(error):
         raise error
 
+    toolbox = toolbox or Toolbox(source)
+    protected_inodes = toolbox._protected_inodes()
+
+    def refused_link(path):
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            toolbox._path(path.as_posix())
+            return False
+        with contextlib.suppress(OSError, RuntimeError):
+            # The sandbox shows /usr anyway, and a virtual environment needs its link to Python.
+            end = (toolbox.workspace / path).resolve(strict=True)
+            if end.is_relative_to("/usr") and not any(end.is_relative_to(item) for item in toolbox.protected):
+                return False
+        return refuse_aliased
+
     for directory, subdirectories, files, dir_fd in os.fwalk(source, follow_symlinks=False, onerror=fail):
         relative = Path(directory).relative_to(source)
+        opened_dir = os.fstat(dir_fd)
+        try:
+            toolbox._path(relative.as_posix())
+        except ValueError:
+            subdirectories.clear()
+            continue
+        if (opened_dir.st_dev, opened_dir.st_ino) in protected_inodes:
+            subdirectories.clear()
+            continue
+        if relative != Path("."):
+            (target / relative).mkdir(exist_ok=True)
         subdirectories[:] = [name for name in subdirectories
                              if name != ".git" and not Toolbox._private_part(name)]
         files = [name for name in files if name != ".git" and not Toolbox._private_part(name)]
         for name in list(subdirectories):
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
-                (target / relative / name).symlink_to(os.readlink(name, dir_fd=dir_fd))
+                if not refused_link(relative / name):
+                    (target / relative / name).symlink_to(os.readlink(name, dir_fd=dir_fd))
                 subdirectories.remove(name)
-            else:
-                (target / relative / name).mkdir()
         for name in files:
             destination = target / relative / name
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
-                destination.symlink_to(os.readlink(name, dir_fd=dir_fd))
+                if not refused_link(relative / name):
+                    destination.symlink_to(os.readlink(name, dir_fd=dir_fd))
+                continue
+            try:
+                toolbox._path((relative / name).as_posix())
+            except ValueError:
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue  # FIFOs, sockets and devices are not copied.
@@ -313,6 +347,11 @@ def _scratch_copy(source, target, protected_inodes=()):
                     continue
                 if (opened.st_dev, opened.st_ino) in protected_inodes:
                     continue  # Do not copy aliases of protected Horizon state.
+                if refuse_aliased:
+                    try:
+                        toolbox._refuse_aliased(opened)
+                    except ValueError:
+                        continue
                 with open(destination, "wb") as writer:
                     while chunk := reader.read(1 << 20):
                         total += len(chunk)
@@ -381,6 +420,53 @@ def _horizon_package_data_mask(package_dir, readonly_roots=("/usr",)):
     evals = package / "evals"
     roots = (Path(root).resolve(strict=False) for root in readonly_roots)
     return str(evals) if any(evals.is_relative_to(root) for root in roots) else None
+
+
+# The last two load every program, from a folder below /usr/lib on some systems.
+_SANDBOX_NEEDS = ("/usr/bin", "/usr/lib", "/usr/lib64", "/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1")
+
+
+def _usr_masks(paths):
+    """Hide workspaces and protected paths that lie in /usr, which the sandbox shows whole. For a file, or a path
+    that does not exist yet, its folder is hidden: a database's side files come and go while the code runs."""
+    folders = set()
+    for path in (Path(path).resolve() for path in paths):
+        if path.is_relative_to("/usr"):
+            while not path.is_dir():
+                path = path.parent
+            if any(Path(needed).resolve().is_relative_to(path) for needed in _SANDBOX_NEEDS):
+                raise ValueError(f"The sandbox needs {path}, so it cannot hide the private files there. "
+                                 "Give Horizon's workspace and data a folder of their own")
+            folders.add(str(path))
+    return [("directory", folder) for folder in sorted(folders)]  # Parents come first.
+
+
+# By machine: the kernel's number for its call convention, those of socket and socketpair, and those of add_key,
+# request_key, keyctl and io_uring_setup.
+_SYSTEM_CALLS = {"x86_64": (0xC000003E, (41, 53), (248, 249, 250, 425)),
+                 "aarch64": (0xC00000B7, (198, 199), (217, 218, 219, 425))}
+_SOCKET_FAMILIES = (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6, socket.AF_NETLINK)
+
+
+def _call_filter(machine=None):
+    """A seccomp program against what no namespace confines. Only socket families that a network namespace holds are
+    allowed: others, such as VSOCK, reach the host from inside one. The kernel's keyrings are closed, because the
+    server's own is inherited, and so is io_uring, which opens sockets without a call that seccomp sees."""
+    machine = machine or platform.machine()
+    if machine not in _SYSTEM_CALLS:
+        raise ValueError(f"The sandbox cannot be closed on this kind of computer ({machine})")
+    convention, (single, pair), closed = _SYSTEM_CALLS[machine]
+    load, equal, at_least, end = 0x20, 0x15, 0x35, 0x06
+    allow, kill, refuse = 0x7FFF0000, 0x80000000, 0x00050000
+    program = [
+        (load, 0, 0, 4), (equal, 1, 0, convention), (end, 0, 0, kill),
+        (load, 0, 0, 0), (at_least, 0, 1, 0x40000000), (end, 0, 0, refuse | errno.ENOSYS),  # The x32 calls.
+        *(step for number in closed for step in ((equal, 0, 1, number), (end, 0, 0, refuse | errno.ENOSYS))),
+        (equal, 2, 0, single), (equal, 1, 0, pair), (end, 0, 0, allow),
+        (load, 0, 0, 16),  # The first argument, the family. A match jumps to the last line.
+        *((equal, len(_SOCKET_FAMILIES) - index, 0, family) for index, family in enumerate(_SOCKET_FAMILIES)),
+        (end, 0, 0, refuse | errno.EAFNOSUPPORT), (end, 0, 0, allow)]
+    return b"".join(struct.pack("=HBBI", *step) for step in program)
 
 
 def command_args(value, longest=2000):
@@ -890,16 +976,22 @@ class CodingTools(Toolbox):
             expected = (None, None)
         return self._write_file(path, content, expected=expected, create_mode=0o644)
 
-    async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None):
+    async def _sandboxed(self, command, timeout, *, overlay=None, masks=None, memory_mb=None, prepared=None,
+                         finished=None, scratch_refuse_aliased=False):
         """Run an approved check in the sandbox. ``overlay`` (file, workspace path) shows that file in place of the
-        workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times."""
+        workspace's own. ``masks`` are a scan made just before, for a caller that runs the check many times.
+        ``prepared`` gets the scratch copy before the command starts, and ``finished`` gets it with the result."""
         bubblewrap = trusted_executable("bwrap")
         if not bubblewrap:
             return {"error": "Bubblewrap is required for repository verification"}
         with tempfile.TemporaryDirectory(prefix="horizon-scratch-") as scratch, \
-                tempfile.TemporaryFile() as status_file:
+                tempfile.TemporaryFile() as status_file, tempfile.TemporaryFile() as call_filter:
+            call_filter.write(_call_filter())
+            call_filter.seek(0)
             if self.sandbox.get("workspace") == "scratch":
-                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self._protected_inodes())
+                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self, scratch_refuse_aliased)
+                if prepared:
+                    await asyncio.to_thread(prepared, scratch)
                 workspace_mount = ["--bind", scratch, "/workspace"]
                 workspace_masks = []
                 command_cwd = scratch
@@ -912,8 +1004,10 @@ class CodingTools(Toolbox):
                     "--ro-bind", "/usr", "/usr",
                     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
                     "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
+                    # It names the keys of the server's session. A kernel without keyrings lacks it.
+                    *(("--ro-bind", "/dev/null", "/proc/keys") if os.path.exists("/proc/keys") else ()),
                     "--tmpfs", "/tmp", *workspace_mount]
-            for kind, destination in workspace_masks:
+            for kind, destination in [*workspace_masks, *_usr_masks((self.workspace, *self.protected))]:
                 if kind == "directory":
                     argv.extend(["--tmpfs", destination])
                 else:
@@ -938,7 +1032,7 @@ class CodingTools(Toolbox):
                 argv.extend(["--ro-bind", mount, mount])
             # Bubblewrap reports a command's exit separately from setup and exec failures.
             fd = status_file.fileno()
-            argv.extend(["--json-status-fd", str(fd), "--", *command])
+            argv.extend(["--seccomp", str(call_filter.fileno()), "--json-status-fd", str(fd), "--", *command])
             limits = {**({"memory_mb": memory_mb} if memory_mb else {}),
                       **{name: self.sandbox[name] for name in SANDBOX_LIMITS if name in self.sandbox}}
             # Recheck immediately before process launch. A concurrent host change after this scan
@@ -952,8 +1046,10 @@ class CodingTools(Toolbox):
                 await asyncio.to_thread(self.workspace_guard)
             result = await self._run_command(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                                         "PYTHONDONTWRITEBYTECODE": "1"},
-                                             timeout=timeout, pass_fds=(fd, *self.extra_fds),
+                                             timeout=timeout, pass_fds=(fd, call_filter.fileno(), *self.extra_fds),
                                              limits=limits, cwd=command_cwd)
+            if finished:
+                await asyncio.to_thread(finished, scratch, result)
             status_file.seek(0)
             try:
                 reports = [json.loads(line) for line in status_file.read(8192).splitlines()]

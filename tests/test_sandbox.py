@@ -80,6 +80,84 @@ def test_scratch_workspace_allows_build_output_without_touching_the_worktree(tmp
     assert not (tmp_path / "build").exists() and result["sandbox"] == {"workspace": "scratch"}
 
 
+@pytest.mark.parametrize("profile", [{}, {"workspace": "scratch"}])
+def test_a_coding_check_stays_closed_while_chat_code_is_off(tmp_path, monkeypatch, bubblewrap, profile):  # noqa: F811
+    import errno
+    import os
+    import socket
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "0")
+    code = ("import ctypes, os, platform, socket, sys\n"
+            "def reach(family, address):\n"
+            "    try: socket.socket(family).connect(address)\n"
+            "    except OSError as exc: return exc.errno\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "keyctl = {'x86_64': 250, 'aarch64': 219}[platform.machine()]\n"
+            "print(reach(socket.AF_INET, ('127.0.0.1', int(sys.argv[1]))), reach(socket.AF_VSOCK, (2, 1)),\n"
+            "      libc.syscall(keyctl, 0, 0, 0, 0, 0), ctypes.get_errno(), repr(sys.stdin.read()))\n"
+            "print(not os.path.exists('/proc/keys') or os.stat('/proc/keys').st_rdev == os.stat('/dev/null').st_rdev)")
+    reading, writing = os.pipe()
+    os.write(writing, b"the server's input")
+    os.close(writing)
+    kept = os.dup(0)
+    os.dup2(reading, 0)
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            result = verify(tmp_path, ["/usr/bin/python3", "-c", code, str(server.getsockname()[1])], profile)
+    finally:
+        os.dup2(kept, 0)
+        os.close(kept)
+        os.close(reading)
+    assert result["stdout"] == f"{errno.ECONNREFUSED} {errno.EAFNOSUPPORT} -1 {errno.ENOSYS} ''\nTrue\n", result
+
+
+def test_coding_scratch_copy_skips_protected_directories_and_keeps_ordinary_hardlinks(tmp_path, bubblewrap):  # noqa: F811
+    import os
+    protected = tmp_path / "repo" / "cache"
+    protected.mkdir(parents=True)
+    workspace = protected / "task"
+    workspace.mkdir()
+    (workspace / "secret.txt").write_text("hidden")
+    (workspace / "one.txt").write_text("ordinary hardlink")
+    os.link(workspace / "one.txt", workspace / "two.txt")
+    # The workspace may sit below a protected ancestor, while a protected directory inside it is omitted.
+    cache_data = workspace / "cache-data"
+    (cache_data / "one" / "two").mkdir(parents=True)
+    (cache_data / "one" / "two" / "secret.txt").write_text("nested hidden")
+    tools = CodingTools(workspace, [], sandbox={"workspace": "scratch"}, private_roots=(protected, cache_data))
+    assert asyncio.run(tools.execute("read_file", {"path": "secret.txt"}))["content"] == "hidden"
+    assert "error" in asyncio.run(tools.execute("read_file", {"path": "cache-data/one/two/secret.txt"}))
+    result = asyncio.run(tools._sandboxed(
+        ["/usr/bin/python3", "-c", "from pathlib import Path; print(Path('secret.txt').exists(), "
+         "Path('cache-data/one/two/secret.txt').exists(), Path('one.txt').read_text(), "
+         "Path('two.txt').read_text())"], 30))
+    assert result["returncode"] == 0 and result["stdout"] == "True False ordinary hardlink ordinary hardlink\n", result
+
+
+def test_scratch_copy_clears_subdirectories_when_protected_directory_is_swapped_in(tmp_path, monkeypatch,
+                                                                                   bubblewrap):  # noqa: F811
+    import horizon.coding as coding
+    workspace = tmp_path / "work"
+    ordinary = workspace / "ordinary"
+    protected = tmp_path / "protected"
+    ordinary.mkdir(parents=True)
+    (protected / "nested").mkdir(parents=True)
+    (protected / "nested" / "secret.txt").write_text("protected content")
+    tools = CodingTools(workspace, [], sandbox={"workspace": "scratch"}, private_roots=(protected,))
+    fwalk = coding.os.fwalk
+
+    def swapping_walk(*args, **kwargs):
+        walk = fwalk(*args, **kwargs)
+        yield next(walk)
+        ordinary.rename(workspace / "ordinary-old")
+        protected.rename(workspace / "ordinary")
+        yield from walk
+
+    monkeypatch.setattr(coding.os, "fwalk", swapping_walk)
+    result = asyncio.run(tools._sandboxed(
+        ["/usr/bin/python3", "-c", "from pathlib import Path; print(Path('ordinary/nested/secret.txt').exists())"], 30))
+    assert result["returncode"] == 0 and result["stdout"] == "False\n", result
+
+
 def test_mounts_are_visible_read_only(tmp_path, outside_tmp, bubblewrap):  # noqa: F811
     deps = outside_tmp / "deps"
     deps.mkdir()
