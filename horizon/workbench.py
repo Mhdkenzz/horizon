@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import mimetypes
 import os
 import socket
@@ -230,7 +231,9 @@ class Workbench(Toolbox):
                     os.link(pending, last, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
                 except FileExistsError:
                     raise ValueError("it was changed meanwhile") from None
-                except OSError:  # A disk without hard links, such as exFAT.
+                except OSError as exc:  # A disk without hard links, such as exFAT, says one of these.
+                    if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                        raise
                     os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)
             else:
                 os.rename(pending, last, src_dir_fd=directory, dst_dir_fd=directory)

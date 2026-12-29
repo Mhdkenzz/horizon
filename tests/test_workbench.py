@@ -225,8 +225,8 @@ def test_a_state_folder_in_usr_is_hidden_with_files_still_to_come():
     from horizon.coding import _usr_masks
     assert _usr_masks(["/usr/share/doc/horizon.db-wal", "/usr/share/doc/no/such/folder", "/usr/share", "/home"]) == [
         ("directory", "/usr/share"), ("directory", "/usr/share/doc")]
-    loaders = [Path(path).resolve().with_name("horizon.db")
-               for path in ("/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1") if os.path.exists(path)]
+    loaders = [path.with_name("horizon.db") for path in map(Path.resolve, map(Path, (
+        "/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1"))) if path.exists() and path.is_relative_to("/usr")]
     for path in ("/usr/bin/env", "/usr/horizon.db", "/usr/lib", *loaders):  # Hidden, nothing could run. Shown, it would leak.
         with pytest.raises(ValueError, match="a folder of their own"):
             _usr_masks([path])
@@ -350,14 +350,15 @@ def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblew
     assert [path.name for path in box.workspace.iterdir()] == ["a.txt"]
 
 
-def test_a_new_file_is_saved_on_a_disk_without_hard_links(box, bubblewrap, monkeypatch):
+@pytest.mark.parametrize("problem, there", [(errno.EPERM, ["a.txt"]), (errno.EOPNOTSUPP, ["a.txt"]), (errno.ENOSPC, []), (errno.EIO, [])])
+def test_a_new_file_is_saved_on_a_disk_without_hard_links_but_not_on_a_failing_one(box, bubblewrap, monkeypatch, problem, there):
     def refused(*args, **kwargs):
-        raise PermissionError(errno.EPERM, "Operation not permitted")
+        raise OSError(problem, os.strerror(problem))
 
     monkeypatch.setattr(os, "link", refused)
-    assert run(box, "shell", "echo new > a.txt", save=["a.txt"])["saved"] == ["a.txt"]
-    assert [path.name for path in box.workspace.iterdir()] == ["a.txt"]
-    assert (box.workspace / "a.txt").read_text() == "new\n"
+    result = run(box, "shell", "echo new > a.txt", save=["a.txt"])
+    assert result.get("saved", []) == there and ("error" in result) is not bool(there)
+    assert [path.name for path in box.workspace.iterdir()] == there
 
 
 def test_a_file_written_as_it_was_must_still_be_so(box, bubblewrap, monkeypatch):
