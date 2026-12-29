@@ -107,8 +107,10 @@ class AfterRun:
 
     async def wait_background(self) -> None:
         """Wait for after-run work (tests and shutdown)."""
-        while self._after_run_tasks:
-            await asyncio.gather(*list(self._after_run_tasks), return_exceptions=True)
+        while tasks := list(self._after_run_tasks):
+            await asyncio.gather(*tasks, return_exceptions=True)
+            # Finished tasks can still be here: gather() may return before their done callbacks run.
+            self._after_run_tasks.difference_update(tasks)
 
     async def _after_run(self, run_id, conversation_id, provider, content, result, repository_id, status, remember):
         if self._after_run_slots is None:
