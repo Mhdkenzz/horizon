@@ -334,8 +334,15 @@ def test_a_save_looks_at_the_folder_it_writes_to(box, bubblewrap, monkeypatch, h
     assert (moved / "a.txt").read_text() == held and (folder / "a.txt").read_text() == "old"
 
 
-def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblewrap, monkeypatch):
+@pytest.mark.parametrize("links", [True, False])
+def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblewrap, monkeypatch, links):
     import horizon.workbench as workbench
+
+    def refused(*args, **kwargs):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    if not links:
+        monkeypatch.setattr(os, "link", refused)
     look = workbench._digest_at
 
     def came(name, directory):
@@ -359,6 +366,7 @@ def test_a_new_file_is_saved_on_a_disk_without_hard_links_but_not_on_a_failing_o
     result = run(box, "shell", "echo new > a.txt", save=["a.txt"])
     assert result.get("saved", []) == there and ("error" in result) is not bool(there)
     assert [path.name for path in box.workspace.iterdir()] == there
+    assert not there or (box.workspace / "a.txt").read_text() == "new\n"
 
 
 def test_a_file_written_as_it_was_must_still_be_so(box, bubblewrap, monkeypatch):
