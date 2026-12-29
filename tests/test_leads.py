@@ -749,6 +749,41 @@ def test_a_run_that_goes_on_meanwhile_is_not_settled(tmp_path):
     assert leads.thread(thread["id"])["status"] == "working"
 
 
+@pytest.mark.parametrize("goal_after_run, expected", [(False, "done"), (True, "stopped")])
+def test_stopped_goal_order_with_same_timestamp_settles_correctly(tmp_path, goal_after_run, expected):
+    leads, supervisor, _, thread = offline(tmp_path)
+    goals = leads.runtime.goals = goal_work.Goals(leads.store)
+    if goal_after_run:
+        run_id = ran(leads, thread, "completed")
+        goal = goals.create("Unrelated goal", "ollama", "test-model", conversation_id=thread["conversation_id"])
+    else:
+        goal = goals.create("Unrelated goal", "ollama", "test-model", conversation_id=thread["conversation_id"])
+        run_id = ran(leads, thread, "completed")
+    run = leads.store.get_run(run_id)
+    leads.store._transaction(lambda conn: conn.execute(
+        "UPDATE goals SET created_at=? WHERE id=?", (run["created_at"], goal["id"])))
+    goals.update(goal["id"], status="stopped", decided=True)
+
+    supervisor._settle(leads.thread(thread["id"]))
+
+    assert leads.thread(thread["id"])["status"] == expected
+
+
+def test_stopped_goal_linked_to_run_still_stops_an_older_goal(tmp_path):
+    leads, supervisor, _, thread = offline(tmp_path)
+    goals = leads.runtime.goals = goal_work.Goals(leads.store)
+    goal = goals.create("Linked goal", "ollama", "test-model", conversation_id=thread["conversation_id"])
+    goals.update(goal["id"], status="stopped", decided=True)
+    run_id = ran(leads, thread, "completed", goal_id=goal["id"])
+    run = leads.store.get_run(run_id)
+    leads.store._transaction(lambda conn: conn.execute(
+        "UPDATE goals SET created_at=? WHERE id=?", (run["created_at"], goal["id"])))
+
+    supervisor._settle(leads.thread(thread["id"]))
+
+    assert leads.thread(thread["id"])["status"] == "stopped"
+
+
 def test_work_resumed_by_hand_is_not_sent_again(tmp_path):
     leads, supervisor, _, thread = offline(tmp_path, "hermes")
     run = ran(leads, thread, "interrupted")

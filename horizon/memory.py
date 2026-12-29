@@ -396,9 +396,10 @@ def _rests_on(text: str, claim: set[str], clause: str) -> bool:
 
 
 def _only_numbers_differ(text: str, other: str) -> bool:
-    """"Rent is 900 euros" and "Rent is 1050 euros now": the same statement with a new amount."""
-    mine, theirs = (" ".join(w for w in _claim_frame(t).split() if w not in {"now", "currently"}) for t in (text, other))
-    return (mine != theirs and _NUMBER.sub("#", mine) == _NUMBER.sub("#", theirs)
+    """"Rent is 900 euros" and "Rent is 1050 euros now": the same statement with a new amount, or a new sign."""
+    mine, theirs = (" ".join(w for w in _claim_frame(_signed(t)).split() if w not in {"now", "currently"}) for t in (text, other))
+    signs = [set(_SIGNED.findall(_signed(value))) for value in (text, other)]  # A frame has no signs left.
+    return ((mine != theirs or signs[0] != signs[1]) and _NUMBER.sub("#", mine) == _NUMBER.sub("#", theirs)
             and len(_stems(_NUMBER.sub(" ", mine))) >= 1)
 
 

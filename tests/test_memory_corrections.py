@@ -58,6 +58,14 @@ def test_a_correction_is_found_without_the_model_naming_the_old_memory(mia):
     assert _live(mia) == ["Daughter Mia turns 6 on March 15"]
 
 
+@pytest.mark.parametrize("old,new", [("2 hours", "-2 hours"), ("-2 hours", "2 hours"), ("2 hours", "minus 2 hours")])
+def test_a_correction_can_change_only_the_sign(store, old, new):
+    _save(store, f"The offset is {old}", f"The offset is {old}.")
+    assert _save(store, f"The offset is {new}", f"No, the offset is {new}.")
+    assert _live(store) == [f"The offset is {new}"]
+    assert not _save(store, f"The offset is {new}", f"The offset is {new}.")  # Said again, it is a duplicate.
+
+
 @pytest.mark.parametrize("text,said", [
     ("Daughter Mia turns 6 on March 16", "Small update: Mia's birthday is actually March 15."),  # the model's own number
     ("Daughter Mia turns 6 on March 15", "Is Mia's birthday actually March 15?"),

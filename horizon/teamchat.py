@@ -25,6 +25,7 @@ from .common import switched_on, utc_stamp
 from .errors import RunBusyError
 from .leadtools import READ_ROOM
 from .memory import UNTRUSTED_TOOLS
+from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 
@@ -81,6 +82,16 @@ def _brief(text: Any, limit: int = DETAIL_CHARS) -> str:
     """The start of a text on one line, cut at a word."""
     line = _sanitize_text(" ".join(str(text or "").split()))
     return line if len(line) <= limit else line[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+
+
+def _gist(report: Any) -> str:
+    """A report without its tables, code blocks and headings, which make no sense on one line."""
+    text = re.sub(r"^\s*(```|~~~).*?(^\s*\1.*?$|\Z)", "", str(report or ""), flags=re.M | re.S)
+    return "\n".join(line for line in text.splitlines() if not re.match(r"\s*(\||#{1,6}\s)", line)).strip() or str(report or "")
+
+
+class NobodyWorksError(ValueError):
+    """A message to everyone that no agent would read."""
 
 
 def _name(title: str) -> str:
@@ -158,8 +169,8 @@ class TeamChat:
                 if status in lead_work.OPEN:
                     return state("thread", status, thread["message"] or (leads.task_of(mark) if mark else thread["title"]), mark, thread["worker"])
                 if status == "review":
-                    return state("thread", "done", f"{_brief(thread['report'], 200)} Its changes wait for your review.", mark, thread["worker"])
-                return state("thread", status, thread["question"] or thread["report"], mark, thread["worker"])
+                    return state("thread", "done", f"{_brief(_gist(thread['report']), 200)} Its changes wait for your review.", mark, thread["worker"])
+                return state("thread", status, thread["question"] or _gist(thread["report"]), mark, thread["worker"])
         if run is None or run["created_at"] < self.since:
             run = None
         inputs = (ledger.inputs(run["id"]) if run else None) or {"config": {}, "goal": "", "task_id": None}
@@ -171,7 +182,7 @@ class TeamChat:
                           or inputs["config"].get("goal_id") == found[0]["id"] or run["created_at"] <= found[0]["updated_at"]):
                 goal = found[0]
                 status = {"active": "working", "waiting": "needs_you"}.get(goal["status"], goal["status"])
-                detail = {"working": goal["text"], "needs_you": goal["question"], "done": goal["result"]}.get(status)
+                detail = {"working": goal["text"], "needs_you": goal["question"], "done": _gist(goal["result"])}.get(status)
                 return state("goal", status, detail or goal["text"], goal["id"])
         if run is None:
             return None
@@ -185,7 +196,7 @@ class TeamChat:
         if run["status"] == "completed":
             if asked := [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]:
                 return state(kind, "needs_you", asked[-1], run["id"])
-            report = self._report(run["id"]) or inputs["goal"]
+            report = _gist(self._report(run["id"])) or inputs["goal"]
             waits = coding and (self.runtime.workspaces.task(inputs["task_id"]) or {}).get("status") == "open"
             return state(kind, "done", f"{_brief(report, 200)} Its changes wait for your review." if waits else report, run["id"])
         if run["status"] == "cancelled":
@@ -296,7 +307,7 @@ class TeamChat:
             raise ValueError("This agent is not in the team chat")
         # A lead does not read along, so it does not count.
         if target is None and not self._rows("SELECT 1 FROM team_agents WHERE status IN ('working','queued') AND kind!='lead' LIMIT 1"):
-            raise ValueError("Nobody is working right now, so nobody would read this. Pick an agent with @")
+            raise NobodyWorksError("Nobody is working right now, so nobody would read this. Pick an agent with @")
         ident = self.store._transaction(lambda conn: self._insert(conn, "message", None, OWNER, text, target=target))
         self.wake()
         return self._rows("SELECT * FROM team_messages WHERE id=?", (ident,))[0]
@@ -526,9 +537,9 @@ def install(app, room: TeamChat, guard, body, valid_id) -> None:
     """HTTP entry points for the page."""
 
     @app.get("/api/team-chat")
-    def show(before: int | None = None):
+    def show(request: Request, before: int | None = None):
         found = room.messages(before=before)
-        return {**room.describe(), "messages": found, "more": len(found) == PAGE}
+        return json_reply({**room.describe(), "messages": found, "more": len(found) == PAGE}, request)
 
     @app.put("/api/team-chat")
     async def change(request: Request):
@@ -548,5 +559,7 @@ def install(app, room: TeamChat, guard, body, valid_id) -> None:
         to = valid_id(data["to"]) if data.get("to") is not None else None
         try:
             return {"message": await asyncio.to_thread(room.write, data.get("text", ""), to)}
+        except NobodyWorksError as exc:
+            raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None

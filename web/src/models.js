@@ -17,7 +17,7 @@ function windowLabel(minutes) {
 }
 
 export function createModelPicker({ onSelect, onManage }) {
-  let providers = [], choice = {}, active = "";
+  let providers = [], choice = {}, active = "", drawn = [];
   const panel = el("section", { id: "model-picker", class: "model-picker-panel", popover: "auto",
     role: "dialog", "aria-labelledby": "model-picker-title" });
   const trigger = el("button", { class: "model-picker-trigger", type: "button", popovertarget: panel.id,
@@ -115,6 +115,9 @@ export function createModelPicker({ onSelect, onManage }) {
   });
 
   return { node, update(config, providerId, model, disabled) {
+    const next = [config, providerId, model, disabled];
+    if (drawn.length && next.every((value, index) => value === drawn[index])) return;
+    drawn = next;
     providers = config?.providers ?? [];
     choice = { provider: providerId, model };
     const provider = providers.find(p => p.id === providerId);

@@ -33,6 +33,7 @@ from .leadtools import ROOM_TOOLS
 from .ledger import encode
 from .memory import same_words
 from .providers import ProviderError, prepare_provider
+from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 
@@ -80,13 +81,14 @@ CHAT_BUDGETS = {"tool_calls": 24, "model_turns": 30, "seconds": 900}
 STEP_PREFIX = "[Goal step] "
 CHECK_PREFIX = "[Goal check] "
 WORK_TOOLS = ("list_files", "read_file", "search_code", "write_file", "replace_text", "move_file", "delete_file", "restore_file",
-              "apply_patch", "run_verification",
+              "apply_patch", "run_code", "view_page", "run_verification",
               "check_tests", "check_criterion", "workspace_status", "tool_status", "load_skill", "read_artifact", *ROOM_TOOLS)
 WEB = ("web_search", "web_fetch", "browser_search", "browser_open")
 
 # Without this, models ask for permission, or for web access, to do things that no tool can do.
 ABILITIES = (
-    "What the assistant can do: read and write files in the workspace; with \"web\" also read public web pages; with "
+    "What the assistant can do: read and write files in the workspace, and open web pages it built there; with \"web\" "
+    "also read public web pages; with "
     "\"commands\" also run terminal commands. It has no tool to send email or messages, post, buy, book or sign in "
     "anywhere, and web access does not change that.\n"
     "left: the parts of the goal that it has no tool for, each as an instruction to the owner such as 'Email plan.md to "
@@ -124,6 +126,9 @@ REVIEW_PROMPT = (
     "access: only what the goal cannot go on without and is not allowed yet: \"web\" or \"commands\".\n"
     "followups: at most one thing worth doing that is outside this goal, as {\"noticed\": \"...\", \"suggest\": "
     "\"...\"}. It is only suggested to the owner.")
+
+RUN_CODE_ABILITY = "The assistant can also run Python or shell code on a copy of the workspace files, without internet."
+
 
 STEP_GUIDANCE = (
     "The owner gave you the goal below and is away. The current message is one step of it, written by Horizon. Do the "
@@ -246,6 +251,7 @@ class Goals:
                 if "goals.conversation_id" in str(exc):
                     raise ValueError("This conversation already has a goal; finish or stop it first") from None
                 raise
+            conn.execute("INSERT INTO creation_order(kind,entity_id) VALUES ('goal',?)", (ident,))
             return ident
         return self.get(self.store._transaction(add))
 
@@ -274,8 +280,13 @@ class Goals:
         """Whether the latest run of a chat belongs to a goal that the owner stopped, as one of its steps or as the run
         that began it, or came before a goal that was stopped without any run."""
         with self.store._connection() as conn:
-            return conn.execute("SELECT 1 FROM goals WHERE status='stopped' AND (id=? OR run_id=? OR conversation_id=? AND created_at>?)",
-                                (goal_id, run["id"], run["conversation_id"], run["created_at"])).fetchone() is not None
+            return conn.execute(
+                "SELECT 1 FROM goals g WHERE g.status='stopped' AND (g.id=? OR g.run_id=? OR "
+                "g.conversation_id=? AND (g.created_at>? OR (g.created_at=? AND "
+                "(SELECT sequence FROM creation_order WHERE kind='goal' AND entity_id=g.id) > "
+                "(SELECT sequence FROM creation_order WHERE kind='run' AND entity_id=?))))",
+                (goal_id, run["id"], run["conversation_id"], run["created_at"], run["created_at"], run["id"])
+            ).fetchone() is not None
 
     def cut_off(self) -> list[dict[str, Any]]:
         """Steps that still run although their goal was stopped."""
@@ -392,13 +403,23 @@ class Goals:
     def release(self, owner: str) -> None:
         self.store._transaction(lambda conn: conn.execute("DELETE FROM goal_driver WHERE owner=?", (owner,)))
 
-    def describe(self, goal: dict[str, Any]) -> dict[str, Any]:
+    def board(self, *, open_only=False) -> list[dict[str, Any]]:
+        """The goals as the page shows them, with all their steps read at once."""
+        found = self.list(open_only=open_only)
+        steps: dict[str, list[dict[str, Any]]] = {goal["id"]: [] for goal in found}
+        with self.store._connection() as conn:
+            for row in conn.execute(f"SELECT * FROM goal_steps WHERE goal_id IN ({','.join('?' for _ in steps)}) ORDER BY rowid",
+                                    tuple(steps)):
+                steps[row["goal_id"]].append(dict(row))
+        return [self.describe(goal, steps[goal["id"]]) for goal in found]
+
+    def describe(self, goal: dict[str, Any], steps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         return {key: goal[key] for key in (
             "id", "conversation_id", "text", "status", "waiting_for", "question", "note", "result", "provider", "model",
             "task_id", "answers", "max_steps", "created_at", "updated_at", "revision")} | {
             "access": goal["options"].get("access", []), "wants": goal["options"].get("wants", []),
             "steps": [{key: step[key] for key in ("id", "kind", "text", "status", "run_id", "learned")}
-                      for step in self.steps(goal["id"])]}
+                      for step in (self.steps(goal["id"]) if steps is None else steps)]}
 
 
 class GoalDriver:
@@ -573,6 +594,11 @@ class GoalDriver:
             return {}
         return {"left": [line for item in reply["left"] if (line := _line(item, 300))][:5]}
 
+    def _with_abilities(self, goal, prompt: str) -> str:
+        """A coding task has its own tools, so only a chat's goal can run code."""
+        offered = not goal["task_id"] and getattr(self.runtime.toolbox, "run_code_available", False)
+        return f"{prompt}\n{RUN_CODE_ABILITY}" if offered else prompt
+
     # Steps
 
     async def _call(self, goal, system: str, brief: dict[str, Any]) -> dict[str, Any] | None:
@@ -604,7 +630,8 @@ class GoalDriver:
         if goal["task_id"] and not goal["options"].get("criteria"):
             drafted = await self.runtime.draft_criteria(goal["text"], goal["provider"], goal["model"])
             goal = self.goals.update(goal["id"], options={"criteria": drafted["criteria"]}) or goal
-        reply = await self._call(goal, PLAN_PROMPT, {**self._brief(goal), "files": await asyncio.to_thread(self._files, goal)})
+        reply = await self._call(goal, self._with_abilities(goal, PLAN_PROMPT),
+                                 {**self._brief(goal), "files": await asyncio.to_thread(self._files, goal)})
         reply = reply or {}
         if ask := self._needs_owner(goal, reply):
             self._commit(goal, ask, options=self._left(reply))
@@ -617,6 +644,8 @@ class GoalDriver:
         options, check, coding = goal["options"], step["kind"] == "check", bool(goal["task_id"])
         access = options.get("access", [])
         tools = [*WORK_TOOLS, *(WEB if "web" in access else ()), *(("run_command",) if "commands" in access else ())]
+        if not getattr(self.runtime.toolbox, "run_code_available", False):
+            tools.remove("run_code")
         lines = [STEP_GUIDANCE if not check else CHECK_GUIDANCE + (CODING_VERDICT if coding else CHAT_VERDICT),
                  "", "Goal:", goal["text"]]
         if check and not coding and "web" in access:
@@ -681,7 +710,7 @@ class GoalDriver:
         done = set().union(*(used(step["run_id"]) for step in self.goals.steps(goal["id"])
                              if step["run_id"] and step["run_id"] != run_id))
         looked = used(run_id)
-        if not done & {*EDIT_TOOLS, "run_command"} or looked & {"read_file", "search_code"}:
+        if not done & {*EDIT_TOOLS, "run_command", "run_code"} or looked & {"read_file", "search_code", "view_page"}:
             return True
         return "list_files" in looked and (bool(done & {"run_command", "move_file", "delete_file"}) or self._removed(goal))
 
@@ -734,7 +763,7 @@ class GoalDriver:
         asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
         plan = [item["text"] for item in self.goals.steps(goal["id"])
                 if item["status"] == "pending" and item["kind"] == "work"]
-        reply = await self._call(goal, REVIEW_PROMPT, {
+        reply = await self._call(goal, self._with_abilities(goal, REVIEW_PROMPT), {
             **self._brief(goal),
             "earlier_steps": [{"step": item["text"][:300], "ended": item["status"], "learned": item["learned"]}
                               for item in self.goals.steps(goal["id"]) if item["status"] not in ("pending", "running")][-12:],
@@ -847,8 +876,8 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
         return sorted(set(value))
 
     @app.get("/api/goals")
-    def list_goals(all: bool = False):
-        return {"goals": [goals.describe(goal) for goal in goals.list(open_only=not all)]}
+    def list_goals(request: Request, all: bool = False):
+        return json_reply({"goals": goals.board(open_only=not all)}, request)
 
     @app.get("/api/goals/{goal_id}")
     def show_goal(goal_id: str):

@@ -41,6 +41,7 @@ LOCAL_BUDGETS = {"chat": {"seconds": 900}, "coding": {"seconds": 1800, "model_tu
 # Every tool name a run can expose; tools_allow may only name these.
 KNOWN_TOOLS = frozenset({
     "list_files", "read_file", "search_code", "replace_text", "write_file", "move_file", "delete_file", "restore_file",
+    "run_code", "view_page",
     "apply_patch", "run_verification",
     "check_tests", "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
     "remember_memory", "start_goal", "continue_goal", "start_coding_task", "start_thread",
@@ -204,6 +205,8 @@ def resolve_profile(provider: str, model: str, env: Mapping[str, str] | None = N
     for entry in load_overrides(env or {}):
         if entry["provider"] == provider and fnmatch.fnmatchcase(model or "", entry.get("model", "*")):
             settings = {key: entry[key] for key in FIELDS if key in entry}
+            if isinstance(settings.get("keep_alive"), str):
+                settings["keep_alive"] = settings["keep_alive"].strip()
             if isinstance(settings.get("tools_allow"), list):
                 settings["tools_allow"] = tuple(settings["tools_allow"])
             if "budgets" in entry:  # Merged by mode and budget, so one override keeps the other defaults.

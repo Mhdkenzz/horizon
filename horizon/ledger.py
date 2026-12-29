@@ -93,7 +93,7 @@ CREATE INDEX IF NOT EXISTS conversation_commitments_open
 ON conversation_commitments(conversation_id,status,task_id,run_id);
 """
 
-MUTATING_TOOLS = EDIT_TOOLS | {"run_command", "remember_memory", "start_coding_task", "start_thread", "message_thread"}
+MUTATING_TOOLS = EDIT_TOOLS | {"run_command", "run_code", "remember_memory", "start_coding_task", "start_thread", "message_thread"}
 TERMINAL = {
     "completed": "run_completed", "incomplete": "run_incomplete", "failed": "run_failed",
     "cancelled": "run_cancelled", "interrupted": "run_failed",
@@ -245,6 +245,7 @@ class Ledger:
                 raise ValueError("The planned resume was cancelled")
             conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?, 'running', NULL, ?, ?)",
                          (run_id, conversation_id, model, mode, now, now))
+            conn.execute("INSERT INTO creation_order(kind,entity_id) VALUES ('run',?)", (run_id,))
             conn.execute("INSERT INTO run_inputs VALUES (?, ?, ?, ?, ?, ?)",
                          (run_id, provider, goal, encode(config), parent_id, task_id))
             if request_id:
