@@ -62,9 +62,7 @@ final class OpenRouterClient {
 
     static ArcHarness.Planner planner(String apiKey, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
                                       Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
-        return planner(body -> patiently((sent, remainingMs) -> complete(apiKey, sent,
-                (int) Math.min(20_000, Math.max(1, remainingMs / 6)),
-                (int) Math.max(1, remainingMs - Math.min(20_000, Math.max(1, remainingMs / 6)))), body, RETRY_MS, 110_000),
+        return planner(body -> patiently((sent, deadlineNanos) -> complete(apiKey, sent, deadlineNanos), body, RETRY_MS, 110_000),
                 model, prompt, context, available, memory, style);
     }
 
@@ -75,37 +73,44 @@ final class OpenRouterClient {
         return patiently((sent, remainingMs) -> completion.complete(sent), body, pause, 110_000);
     }
 
-    interface TimedCompletion { JSONObject complete(JSONObject body, long remainingMs) throws Exception; }
+    interface TimedCompletion { JSONObject complete(JSONObject body, long deadlineNanos) throws Exception; }
 
     static JSONObject patiently(TimedCompletion completion, JSONObject body, long pause, long timeoutMs) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        Exception firstFailure = null;
+        Exception lastFailure = null;
         boolean retried = false;
         while (true) {
-            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
-            if (remainingMs <= 0) throw firstFailure;
-            try { return completion.complete(body, remainingMs); }
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException("OpenRouter request interrupted");
+            if (deadline - System.nanoTime() <= 0) throw lastFailure == null ? deadlineExceeded() : lastFailure;
+            try { return completion.complete(body, deadline); }
             catch (Rejected rejected) {
                 if (rejected.code == 400 || rejected.code == 404) {
                     // Some models can't answer without reasoning first.
                     if (!body.has("reasoning")) throw rejected;
-                    if (firstFailure == null) firstFailure = rejected;
+                    lastFailure = rejected;
                     body.remove("reasoning");
                     continue;
                 }
                 if (retried || rejected.code != 408 && rejected.code != 429 && rejected.code < 500) throw rejected;
-                if (firstFailure == null) firstFailure = rejected;
+                lastFailure = rejected;
             } catch (java.net.SocketException | java.net.UnknownHostException | java.io.EOFException
                     | java.net.ProtocolException | javax.net.ssl.SSLException dropped) {
                 if (retried) throw dropped;
-                if (firstFailure == null) firstFailure = dropped;
+                lastFailure = dropped;
+            } catch (IOException dropped) {
+                if (!(dropped.getCause() instanceof java.io.EOFException) || retried
+                        || dropped instanceof Rejected || dropped instanceof java.net.SocketTimeoutException
+                        || "OpenRouter request deadline exceeded".equals(dropped.getMessage())) throw dropped;
+                lastFailure = dropped;
             }
-            remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
-            if (remainingMs <= pause) throw firstFailure;
+            if (deadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(pause)) throw lastFailure;
             retried = true;
-            Thread.sleep(pause);
+            try { Thread.sleep(pause); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw interrupted; }
         }
     }
+
+    private static IOException deadlineExceeded() { return new IOException("OpenRouter request deadline exceeded"); }
 
     interface Completion { JSONObject complete(JSONObject body) throws Exception; }
 
@@ -118,7 +123,8 @@ final class OpenRouterClient {
     static ArcHarness.Planner planner(Completion completion, String model, String prompt, ChatMemoryStore.ContextSnapshot context,
                                       Set<ArcHarness.Tool> available, String memory, String style) throws Exception {
         JSONArray messages = new JSONArray().put(new JSONObject().put("role", "system").put("content",
-                "You are Arc. It is " + ArcHarness.clock(java.time.ZonedDateTime.now()) + ". Work out dates and times elsewhere from that. Solve the user's goal with the available tools and skills. Choose the next step: answer, "
+                "You are Arc. It is " + ArcHarness.clock(java.time.ZonedDateTime.now()) + ". Work out dates and times elsewhere from that. "
+                        + "Solve the user's goal with the available tools and skills. Choose the next step: answer, "
                         + "ask a focused question, or call one or several useful tools. Split mixed tasks when helpful. "
                         + "Answer from your own knowledge by default: general knowledge, definitions, how things work, advice, maths, writing, jokes and small talk never need a tool. "
                         + "Prefer recent saved specs; never guess live laptop state. Use only words from the current user message "
@@ -245,11 +251,17 @@ final class OpenRouterClient {
         }
     }
 
-    private static JSONObject complete(String apiKey, JSONObject body) throws Exception {
-        return complete(apiKey, body, 20_000, 90_000);
+    private static JSONObject complete(String apiKey, JSONObject body, int connectTimeout, int readTimeout) throws Exception {
+        return complete(apiKey, body, connectTimeout, readTimeout,
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos((long) connectTimeout + readTimeout));
     }
 
-    private static JSONObject complete(String apiKey, JSONObject body, int connectTimeout, int readTimeout) throws Exception {
+    private static JSONObject complete(String apiKey, JSONObject body, long deadlineNanos) throws Exception {
+        int remaining = timeoutMillis(deadlineNanos);
+        return complete(apiKey, body, Math.min(20_000, remaining), Math.min(90_000, remaining), deadlineNanos);
+    }
+
+    private static JSONObject complete(String apiKey, JSONObject body, int connectTimeout, int readTimeout, long deadlineNanos) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL("https://openrouter.ai/api/v1/chat/completions").openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("POST");
@@ -267,7 +279,7 @@ final class OpenRouterClient {
         worker.start();
         try {
             // Bound the entire exchange, not just time spent waiting for an individual read.
-            return request.get((long) connectTimeout + readTimeout, TimeUnit.MILLISECONDS);
+            return request.get(timeoutMillis(deadlineNanos), TimeUnit.MILLISECONDS);
         } catch (TimeoutException expired) {
             throw new IOException("OpenRouter request deadline exceeded", expired);
         } catch (ExecutionException failed) {
@@ -286,6 +298,12 @@ final class OpenRouterClient {
                 abort.start();
             }
         }
+    }
+
+    private static int timeoutMillis(long deadlineNanos) throws IOException {
+        long left = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+        if (left <= 0) throw deadlineExceeded();
+        return (int) Math.min(Integer.MAX_VALUE, left);
     }
 
     private static JSONObject complete(HttpURLConnection connection, byte[] bytes) throws Exception {

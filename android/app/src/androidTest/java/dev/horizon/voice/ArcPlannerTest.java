@@ -72,7 +72,8 @@ public final class ArcPlannerTest extends AndroidTestCase {
 
     public void testABusyModelIsAskedOnceMore() throws Exception {
         for (Exception busy : new Exception[]{new OpenRouterClient.Rejected(408), new OpenRouterClient.Rejected(429),
-                new OpenRouterClient.Rejected(503), new java.net.SocketException("reset"), new java.net.ProtocolException("unexpected end of stream")}) {
+                new OpenRouterClient.Rejected(503), new java.net.SocketException("reset"), new java.net.ProtocolException("unexpected end of stream"),
+                new java.io.IOException("wrapped", new java.io.EOFException("truncated"))}) {
             AtomicInteger asked = new AtomicInteger();
             JSONObject reply = OpenRouterClient.patiently(body -> {
                 if (asked.getAndIncrement() == 0) throw busy;
@@ -95,10 +96,30 @@ public final class ArcPlannerTest extends AndroidTestCase {
         AtomicInteger noTime = new AtomicInteger();
         OpenRouterClient.Rejected original = new OpenRouterClient.Rejected(429);
         try {
-            OpenRouterClient.patiently((body, remainingMs) -> { noTime.incrementAndGet(); throw original; }, new JSONObject(), 50, 20);
+            OpenRouterClient.patiently((body, deadline) -> { noTime.incrementAndGet(); throw original; }, new JSONObject(), 50, 20);
             fail("No retry starts when the pause exceeds the remaining deadline");
         } catch (OpenRouterClient.Rejected failed) { assertSame(original, failed); }
         assertEquals(1, noTime.get());
+        try {
+            OpenRouterClient.patiently((body, deadline) -> { throw new AssertionError("No attempt should start"); }, new JSONObject(), 1, 0);
+            fail("An expired deadline reports an IOException");
+        } catch (java.io.IOException expired) { assertEquals("OpenRouter request deadline exceeded", expired.getMessage()); }
+        OpenRouterClient.Rejected latest = new OpenRouterClient.Rejected(429);
+        AtomicInteger failures = new AtomicInteger();
+        try {
+            OpenRouterClient.patiently((body, deadline) -> {
+                if (failures.getAndIncrement() == 0) throw new OpenRouterClient.Rejected(400);
+                throw latest;
+            }, new JSONObject().put("reasoning", new JSONObject()), 150, 100);
+            fail("The latest failure is reported when there is no room for a pause");
+        } catch (OpenRouterClient.Rejected failed) { assertSame(latest, failed); }
+        assertEquals(2, failures.get());
+        Thread.currentThread().interrupt();
+        try {
+            OpenRouterClient.patiently(body -> new JSONObject(), new JSONObject(), 1);
+            fail("An interrupted planner does not start");
+        } catch (InterruptedException expected) { assertTrue(Thread.currentThread().isInterrupted()); }
+        finally { Thread.interrupted(); }
         assertEquals("Hi.", OpenRouterClient.patiently(body -> {
             if (body.has("reasoning")) throw new OpenRouterClient.Rejected(400);
             return new JSONObject().put("content", "Hi.");

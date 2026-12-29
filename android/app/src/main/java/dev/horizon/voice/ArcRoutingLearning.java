@@ -20,9 +20,9 @@ final class ArcRoutingLearning {
     // and advice are never newly gated. Wider wording only labels Boris lookups, which then get their own evidence
     // result through the unchecked-label path.
     private static final Pattern CURRENT = Pattern.compile("(?i)\\b(?:today|latest|current|weather|forecast|news|recent)\\b");
-    // Complete everyday clauses whose date wording is incidental to the question.
-    private static final Pattern EVERYDAY_TODAY = Pattern.compile("(?i)\\b(?:what (?:should|could|can|shall) (?:i|we) (?:cook|eat|bake|make(?! of\\b)|drink|do)(?: for (?:breakfast|lunch|dinner|supper))? today"
-            + "|what day is it today|what(?:'s| is) today'?s date|what(?:'s| is) the date today)\\b");
+    // Whole everyday questions whose date wording is incidental to the question.
+    private static final Pattern EVERYDAY_TODAY = Pattern.compile("(?i)^(?:(?:(?:hey|hi|ok|okay)\\s*,?\\s*)?(?:arc\\s*,?\\s*)?)?(?:what (?:should|could|can|shall) (?:i|we) (?:cook|eat|bake|make(?! of\\b)|drink)(?: for (?:breakfast|lunch|dinner|supper))? today(?: for (?:breakfast|lunch|dinner|supper))?"
+            + "|what day is it today|what(?:['’]s| is) today['’]?s date|what(?:['’]s| is) the date today)$");
     // A Boris lookup is always a fact request, so wider time-sensitive wording, including any explicit as-of date,
     // is safe for labelling it and asking Boris for dated sources.
     // A clock query in the forms Slack's public lookup accepts ("look up time in Paris", "the time in Paris") or asks
@@ -73,7 +73,11 @@ final class ArcRoutingLearning {
 
     /** Whether current wording remains after removing complete everyday questions the phone can answer. */
     static boolean needsCurrentEvidence(String text) {
-        return isCurrentResearch(EVERYDAY_TODAY.matcher(text).replaceAll(" "));
+        StringBuilder rest = new StringBuilder();
+        for (String sentence : text.split("[.!?\\r\\n]+")) {
+            if (!EVERYDAY_TODAY.matcher(sentence.trim()).matches()) rest.append(sentence).append(' ');
+        }
+        return isCurrentResearch(rest.toString());
     }
 
     // Wording that, anywhere in a prompt, asks for present facts; unlike "yesterday" or "as of", it is rarely incidental.
