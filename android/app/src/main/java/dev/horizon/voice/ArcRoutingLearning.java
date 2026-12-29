@@ -74,7 +74,7 @@ final class ArcRoutingLearning {
     /** Whether current wording remains after removing complete everyday questions the phone can answer. */
     static boolean needsCurrentEvidence(String text) {
         StringBuilder rest = new StringBuilder();
-        for (String sentence : text.split("[.!?\\r\\n]+")) {
+        for (String sentence : text.split("[!?]|(?<!\\.)\\.(?!\\.)")) {
             if (!EVERYDAY_TODAY.matcher(sentence.trim()).matches()) rest.append(sentence).append(' ');
         }
         return isCurrentResearch(rest.toString());

@@ -27,14 +27,17 @@ public final class ArcRoutingLearningTest {
         for (String everyday : List.of("what should I cook today", "what could we eat for dinner today", "what can I bake today",
                 "what should I cook today for dinner", "what should I cook for dinner today", "what shall we drink for supper today", "what day is it today",
                 "what's today's date", "what is the date today", "what's the date today", "What’s today’s date?",
-                "Hey Arc, what should I cook today? I have chicken.")) {
+                "Hey Arc, what should I cook today? I have chicken.", "What should I cook today?\nI have chicken.")) {
             require(!ArcRoutingLearning.needsCurrentEvidence(everyday), "Everyday wording is exempt: " + everyday);
         }
         for (String current : List.of("is the Louvre open today", "who is the current governor of California",
                 "what should I cook today and is the Louvre open today", "what's the weather in Chicago",
                 "what should I make of the Nvidia results today", "what should I cook today given the latest food recalls",
                 "What can I do today in Paris?", "What should I eat today at restaurants that are open in Paris?",
-                "What should I cook today? Is the Louvre open today?")) {
+                "What should I cook today? Is the Louvre open today?",
+                "What should I eat today\nat restaurants that are open in Paris?",
+                "What should I eat today... at restaurants that are open in Paris?",
+                "What should I eat today… at restaurants that are open in Paris?")) {
             require(ArcRoutingLearning.needsCurrentEvidence(current), "Current facts remain gated: " + current);
         }
     }
