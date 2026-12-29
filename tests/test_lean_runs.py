@@ -42,10 +42,27 @@ def test_a_thread_hears_that_the_saved_check_no_longer_applies():
 def test_context_that_is_gone_is_replaced_as_a_whole():
     recalled = "Memories: the owner likes tabs"
     assert _live_context((GUIDE, recalled), (GUIDE,)).startswith("Current Horizon context (replaces")
+    assert _live_context(None, ()).endswith("\n[none]") and _live_context((), ()) == ""
     gone = _live_context((GUIDE, status("one", extra="\nOpen question: which port?")), (GUIDE, status("one")))
     assert gone.startswith("Current Horizon context (replaces") and "which port" not in gone
     new_block = _live_context((GUIDE,), (GUIDE, recalled))
     assert new_block == f"Horizon context update:\n{recalled}"
+
+
+def test_a_second_message_of_the_owner_does_not_look_like_a_new_version_of_the_first():
+    first, second = (f"The user wrote to you in the team chat while you were working:\n- {text}" for text in ("No writes", "Be brief"))
+    added = _live_context((GUIDE, first), (GUIDE, first, second))
+    assert added.startswith("Current Horizon context (replaces") and first in added and second in added
+    assert _live_context((GUIDE, first), (GUIDE, second)) == f"Horizon context update:\n{second}"
+    # The same holds for lines of the status.
+    before, after = status("one", extra="\nNote: a"), status("one", extra="\nNote: a\nNote: b")
+    assert _live_context((GUIDE, before), (GUIDE, after)).startswith("Current Horizon context (replaces")
+
+
+def test_a_receipt_keeps_a_file_name_with_an_unusual_line_separator():
+    names = [json.dumps({"path": f"{name}\u2028report.html"}, ensure_ascii=False) for name in ("first", "second")]
+    assert _live_context((GUIDE, status(names[0])), (GUIDE, status(names[1], names[0]))) == (
+        f"Horizon context update:\n{RECEIPT}{names[1]}")
 
 
 def exchange(number, size=900):
@@ -69,6 +86,43 @@ def test_a_long_run_does_not_change_the_start_of_its_prompt_on_every_step():
         return sum(later[:len(earlier)] != earlier for earlier, later in zip(prompts, prompts[1:]))
     assert starts(None) > 25
     assert starts(set()) < 12
+
+
+def said(role, content, **more):
+    return {"role": role, "content": content, **more}
+
+
+def test_a_question_asked_twice_keeps_its_newer_answer():
+    question = said("user", "What is the deployment status?")
+    messages = [said("system", "S"), said("user", "We check deployments"), said("assistant", "I will."),
+                question, said("assistant", "Old status " + "details " * 1_100),
+                question, said("assistant", "It passed."), said("user", "Read the file and compare.")]
+    trimmed = set()
+    for prompt in (_bound_protocol_messages(messages, 6_000, trimmed=trimmed),
+                   _bound_protocol_messages([*messages, *exchange(1)], 6_000, trimmed=trimmed)):
+        texts = [item["content"] for item in prompt]
+        assert texts.index("It passed.") == texts.index(question["content"]) + 1 and texts.count(question["content"]) == 1
+
+
+def test_a_trim_keeps_what_a_review_asked_for():
+    notice = said("user", "A review found problems.\n" + "Detail. " * 150 + "\nThe case REGION_TAX_EU is missing.", notice=True)
+    messages = [said("system", "S" * 200), said("user", "Fix the report"), *exchange(0, 4_050), said("assistant", "Fixed.")]
+    trimmed = set()
+    for more in ([], [notice], exchange(1, 3_550)):
+        messages += more
+        prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
+    assert trimmed and any("REGION_TAX_EU" in item["content"] for item in prompt if item["role"] == "user")
+    assert prompt[-1]["tool_call_id"] == "call_1" and len(json.dumps(prompt)) <= 8_000
+
+
+def test_text_that_quotes_the_status_heading_is_not_the_status():
+    finding = said("developer", f"Current [Scout] findings (reference):\nThe guide says '{STATUS_HEADING}'.")
+    messages = [said("system", "S"), finding, said("user", "Go"), *exchange(1)]
+    prompt = Provider("ollama", env={})._prompt_messages(messages)
+    assert prompt[-1]["role"] == "tool" and "Scout" in prompt[1]["content"]
+    # A new version of it goes to Codex whole, not as the lines that changed.
+    assert _live_context((GUIDE, finding["content"]), (GUIDE, finding["content"] + "\nMore.")) == (
+        f"Horizon context update:\n{finding['content']}\nMore.")
 
 
 def test_a_local_server_reads_only_what_is_new():
@@ -122,6 +176,8 @@ def test_a_local_server_gets_the_task_line_once_ahead_of_the_results():
 def test_a_new_message_brings_the_whole_context_and_a_tool_result_only_the_changes():
     from horizon.codex import RUN_ID, THREAD_BINDING, Codex, _instructions_hash
 
+    RULES = "Owner capability guidance:\n" + "- Say what blocks you.\n" * 40  # Unlike a project's guidance, no reason for a new thread.
+
     class Server:
         closed = False
 
@@ -162,7 +218,7 @@ def test_a_new_message_brings_the_whole_context_and_a_tool_result_only_the_chang
         history = [{"role": "user", "content": "Go"}]
 
         async def step(*receipts):
-            live = [{"role": "system", "content": "S"}, {"role": "developer", "content": GUIDE},
+            live = [{"role": "system", "content": "S"}, {"role": "developer", "content": RULES},
                     {"role": "developer", "content": status(*receipts)}]
             reply = await asyncio.wait_for(codex._native_turn(server, [*live, *history], [], "m"), 5)
             history.append({"role": "assistant", **{key: reply[key] for key in ("content", "tool_calls") if reply.get(key)}})
@@ -172,7 +228,10 @@ def test_a_new_message_brings_the_whole_context_and_a_tool_result_only_the_chang
         await step("one")
         history.append({"role": "user", "content": "A review found a problem"})
         await step("two", "one")
+        history.append({"role": "user", "content": "Now without any context"})
+        await codex._native_turn(server, [{"role": "system", "content": "S"}, *history], [], "m")
         return server.told
-    first, result, review = asyncio.run(talk())
-    assert GUIDE.strip() in first and GUIDE.strip() in review and RECEIPT + "one" in review
-    assert GUIDE.strip() not in result and RECEIPT + "one" in result
+    first, result, review, bare = asyncio.run(talk())
+    assert "[none]" in bare  # Else Codex goes on with what no longer holds.
+    assert RULES.strip() in first and RULES.strip() in review and RECEIPT + "one" in review
+    assert RULES.strip() not in result and RECEIPT + "one" in result

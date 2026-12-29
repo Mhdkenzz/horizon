@@ -11,12 +11,13 @@ import os
 import shutil
 import tempfile
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING
+from .common import CHECK_REFERENCE, RECEIPT, is_status
 from .providers import (MAX_CONTENT_CHARS, MAX_RESPONSE_BYTES, ProviderAllowance, ProviderError, ProviderUnavailable,
                         _normalize_openai_call, _usage)
 from .runtime_compression import tool_failed
@@ -32,7 +33,8 @@ HEALTH_CHECK_TIMEOUT = 2
 MAX_SESSIONS = 8
 # After Codex asks for a tool, wait this long for calls sent with it. It sends the calls of a reply one at a time,
 # each once the one before is answered (seen with a real CLI), so a longer wait would only slow down every call. A call
-# that comes later is not lost: it stays queued and becomes Horizon's next step.
+# that still comes later does not run, and Codex is told to ask again: it was made before the model saw what Horizon
+# says next, such as the owner's word to leave the file alone.
 TOOL_CALL_GRACE = 0.02
 # Keep shutdown bounded even when a killed child does not reap promptly.
 PROCESS_WAIT_TIMEOUT = 1
@@ -667,7 +669,7 @@ class Codex:
         try:
             # A message to the model, such as a review of its work, starts a new turn and gets the whole context once more.
             # Only tool results come with just the changes.
-            told = session.context if anchor is not None and (session.pending or session.context == context) else ()
+            told = session.context if session.pending or session.context == context else None
             update = _live_context(told, context)
             if anchor is None:
                 await self._start_turn(server, session, history, replay=True, update=update)
@@ -749,6 +751,10 @@ class Codex:
         extra = [item for item in new if item["role"] not in {"tool", "assistant"}]
         note = "\n\n".join(part for part in (
             update, extra and "New Horizon messages: " + json.dumps(extra, ensure_ascii=False)) if part)
+        for request in self._catch_up(session):
+            await server.respond(request["id"], {"contentItems": [{"type": "inputText", "text": (
+                "Horizon did not run this tool call, because it came late. If you still need it once you have read the "
+                "other results and messages, ask for it again.")}], "success": False})
         sent = 0
         try:
             for index, request in enumerate(session.pending):
@@ -764,6 +770,39 @@ class Codex:
                 sent += 1
         finally:
             del session.pending[:sent]  # Cleanup still needs any calls whose results were not sent.
+
+    @staticmethod
+    def _catch_up(session):
+        """Count the tokens and take out the tool calls that came after the last reply. Nothing has answered those calls."""
+        late, kept = [], []
+        while not session.queue.empty():
+            message = session.queue.get_nowait()
+            fields = message if isinstance(message, dict) else {}  # The queue also carries exceptions.
+            params = fields.get("params") or {}
+            ours = params.get("turnId", session.turn_id) == session.turn_id
+            if ours and fields.get("method") == "item/tool/call" and "id" in fields:
+                late.append(message)
+            elif ours and fields.get("method") == "thread/tokenUsage/updated":
+                _absorb_usage(session, params.get("tokenUsage") or {})
+            else:
+                kept.append(message)
+        for message in kept:
+            session.queue.put_nowait(message)
+        return late
+
+    def _waiting(self, run_id, binding=None):
+        """The threads this run left waiting for tool results."""
+        return [item for item in self._sessions if item.pending and not item.busy and item.run_id == run_id
+                and binding in (None, item.binding)]
+
+    def late_calls(self, run_id, binding):
+        """How many calls came too late for the last step. For a run that takes no more calls: they stay undone."""
+        count = 0
+        for session in self._waiting(run_id, binding):
+            late = self._catch_up(session)
+            session.pending.extend(late)  # Answered when the thread is released.
+            count += len(late)
+        return count
 
     async def _collect(self, session, continuing=False, clip=True):
         answer, commentary, prompt = "", "", None
@@ -831,7 +870,11 @@ class Codex:
 
     async def _single_turn(self, server, messages, model):
         """One self-contained turn for a final answer without tools."""
+        spent = []
         if RUN_ID.get() and (binding := THREAD_BINDING.get()):
+            for waiting in self._waiting(RUN_ID.get(), binding[:3]):
+                waiting.pending.extend(self._catch_up(waiting))
+                spent.append(_take_usage(waiting, None))  # The numbers of its last reply often come after that reply.
             self.release_run(RUN_ID.get(), binding[:3])  # This answer replaces the turn that waits for tool results.
         instructions = _system(messages)
         had_tools = any(item.get("role") == "tool" or item.get("tool_calls") for item in messages)
@@ -848,7 +891,7 @@ class Codex:
             turn_params = {"threadId": thread_id, "input": [{"type": "text", "text": text}]}
             session.turn_id = (await server.request("turn/start", turn_params))["turn"]["id"]
             reply = await self._collect(session)
-            return _reply(reply["content"], reply["usage"])
+            return _reply(reply["content"], _add_usage(reply["usage"], spent))
         finally:
             self._forget(server, session)
 
@@ -862,8 +905,7 @@ class Codex:
 
     def release_run(self, run_id, binding=None):
         """End the turns this run left waiting for tool results that will never come."""
-        for session in [item for item in self._sessions if item.pending and not item.busy and item.run_id == run_id
-                        and binding in (None, item.binding)]:
+        for session in self._waiting(run_id, binding):
             self._drop(session)
 
     def _drop(self, session):
@@ -957,7 +999,7 @@ def _protected_context(context_blocks):
 
 def _label(text):
     """What names a context block or a status line, so that a newer version can say what it replaces."""
-    line = next((line for line in text.splitlines() if line.strip()), "")
+    line = next((line for line in text.split("\n") if line.strip()), "")
     return line.split(": ", 1)[0][:160]
 
 
@@ -965,28 +1007,35 @@ def _live_context(before, after):
     """What to tell a thread about Horizon's live context: all of it at first, then only what changed.
 
     Most of it is guidance that stays the same for a whole run. Sent again with every tool result, it would fill the
-    thread and the owner's allowance with copies. Whatever cannot be told as a change is sent whole."""
+    thread and the owner's allowance with copies. Whatever cannot be told as a change is sent whole, and so is all of it
+    when ``before`` is None."""
     if before == after:
         return ""
+    before = before or ()
     whole = ("Current Horizon context (replaces prior Horizon context; use as reference). Later updates hold only what "
              "changed: a receipt adds to the earlier ones, anything else is new or replaces the part or line with the same "
              "label, and the rest still applies.\n"
              + ("\n\n".join(after) or "[none]"))
     old = [block for block in before if block not in after]
     new = [block for block in after if block not in before]
+    named = Counter(map(_label, after))
     parts, ended = [], []
     for block in new:
         earlier = [item for item in old if _label(item) == _label(block)]
-        if len(earlier) > 1:
+        if len(earlier) > 1 or named[_label(block)] > 1:  # A second message of the owner is no new version of the first.
             return whole
         if earlier:
             old.remove(earlier[0])
-        if not earlier or STATUS_HEADING not in block:
+        if not earlier or not is_status(block):
             parts.append(block)
             continue
-        lines, seen = block.splitlines(), set(earlier[0].splitlines())
-        labels = {_label(line) for line in lines}
-        parts.append("\n".join(line for line in lines if line not in seen))
+        # Only a line feed ends a line here: a file name in a receipt can hold the other separators Unicode has.
+        lines, seen = block.split("\n"), set(earlier[0].split("\n"))
+        labels = Counter(_label(line) for line in lines if not line.startswith(RECEIPT))
+        fresh = [line for line in lines if line not in seen]
+        if any(labels[_label(line)] > 1 for line in fresh if line.strip()):
+            return whole
+        parts.append("\n".join(fresh))
         for line in seen.difference(lines):
             if line.startswith(CHECK_REFERENCE) and CHECK_REFERENCE not in block:
                 ended.append(CHECK_REFERENCE)
@@ -1093,6 +1142,15 @@ def _take_usage(session, prompt):
     if prompt is not None:
         usage["prompt_tokens"] = prompt
     return _usage(usage)
+
+
+def _add_usage(usage, others):
+    """One reply's usage with what earlier threads spent. The prompt's size stays that of the reply."""
+    total = dict(usage)
+    for item in others:
+        for key, value in item.items():
+            total[key] = total.get(key, 0) + value
+    return total
 
 
 def _reply(answer, usage):

@@ -18,7 +18,7 @@ from .runtime_support import _sanitize_text
 from .session_context import read_guidance_document, read_session_documents
 
 # What a model can use of a saved check. The ids and hashes are only for Horizon, which has already compared them.
-REFERENCE_FIELDS = ("content", "checked_at", "expires_at")
+REFERENCE_FIELDS = ("criteria", "content", "checked_at", "expires_at")
 
 SYSTEM_PROMPT = (
     "You are Horizon, a helpful assistant. Follow the current user's request and owner controls. "

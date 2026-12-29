@@ -141,7 +141,11 @@ class TaskVerification:
         """Reuse fresh saved results for criteria's own checks. These are looked up, never run here."""
         planned = self.ledger.criteria(run_id) or [item for item in config.get("criteria") or []
                                                     if isinstance(item, dict)]
-        commands = {encode(item["check"]): item["check"] for item in planned if item.get("check")}
+        commands, criteria = {}, {}
+        for item in planned:
+            if item.get("check"):
+                commands[encode(item["check"])] = item["check"]
+                criteria.setdefault(encode(item["check"]), []).append(item.get("description"))
         if (config.get("sandbox") or {}).get("mounts"):
             return []  # Mounted dependencies can change in place, so their past results are not reused.
         commands.pop(encode(config.get("verification")), None)
@@ -150,9 +154,10 @@ class TaskVerification:
         revision, clean = await self._verification_snapshot(task)
         if not clean:
             return []
-        identities = [self._verification_identity(task["repository_id"], argv, config.get("sandbox"))[0]
-                      for argv in commands.values()]
-        return [saved for ident in identities if (saved := self._fresh_fact(task["repository_id"], ident, revision))]
+        identities = {name: self._verification_identity(task["repository_id"], argv, config.get("sandbox"))[0]
+                      for name, argv in commands.items()}
+        return [{**saved, "criteria": criteria[name]} for name, ident in identities.items()
+                if (saved := self._fresh_fact(task["repository_id"], ident, revision))]  # Named, as they all read alike.
 
 
     def _fresh_fact(self, repository_id, command_id, revision):

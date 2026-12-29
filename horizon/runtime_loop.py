@@ -822,6 +822,8 @@ class ConversationLoop:
                         "Finish what is left of the request; do not redo what is done.")})
                     continue
                 self._event(run_id, "tool_budget_exhausted", {"agent": agent, "limit": max_calls})
+                if callable(late_calls := getattr(provider, "late_calls", None)):
+                    dropped_calls += late_calls(run_id, self._thread_binding(run_id, config, agent))
                 if any(reason == OVER_LIMIT for _, reason in rejected_text):
                     limit_refused = True
                     rejection.update(_rejection_notice(rejected_text, more=False))
@@ -842,7 +844,7 @@ class ConversationLoop:
                         final_messages = _omit_tool_exchanges(messages, {
                             call_id for call_id, ids in skill_responses.items() if not ids <= visible_ids})
                     final = await self._complete(run_id, provider,
-                                                 await self._context(run_id, final_messages, config, provider, trimmed=trimmed),
+                                                 await self._context(run_id, final_messages, config, provider),
                                                  None, config, "summarize_budget", agent, instructions_hash)
                 except (ProviderUnavailable, ProviderAllowance):
                     raise  # Not the budget's fault. The run can be continued once the provider is back.
@@ -929,11 +931,15 @@ class ConversationLoop:
                 self._member_turns.get(member_key, 0) < config["budgets"]["model_turns"])
 
 
+    def _thread_binding(self, run_id, config, agent):
+        """Whose Codex thread a model call belongs to."""
+        profile_identity = config.get("bound_agent") or config.get("agent_profile") or agent or "default"
+        return (self.store.get_run(run_id) or {}).get("conversation_id"), str(profile_identity), agent
+
+
     async def _complete(self, run_id, provider, messages, tools, config, phase, agent=None,
                         instructions_hash=None):
-        run_record = self.store.get_run(run_id)
-        profile_identity = config.get("bound_agent") or config.get("agent_profile") or agent or "default"
-        binding = ((run_record or {}).get("conversation_id"), str(profile_identity), agent)
+        binding = self._thread_binding(run_id, config, agent)
         if instructions_hash is not None:
             binding = (*binding, instructions_hash)
         member_key = (run_id, agent or "__run__")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Any
 
 from .providers import ProviderLimit
@@ -235,11 +236,17 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         return _bounded(messages, budget, reserve=False, **options)
 
 
-def _group_key(group):
-    """Tells a turn or tool exchange from the others of a run, however its position changes."""
-    first = group[0]
-    calls = first.get("tool_calls") or [{}]
-    return first.get("role"), str(first.get("content")), str(calls[0].get("id") if isinstance(calls[0], dict) else "")
+def _group_keys(groups):
+    """Tells each turn or tool exchange from the others of a run, however its position changes."""
+    seen = Counter()
+    keys = []
+    for group in groups:
+        first = group[0]
+        calls = first.get("tool_calls") or [{}]
+        key = first.get("role"), str(first.get("content")), str(calls[0].get("id") if isinstance(calls[0], dict) else "")
+        seen[key] += 1  # The same words can be said twice. New ones come at the end, so the count stays the same.
+        keys.append((*key, seen[key]))
+    return keys
 
 
 def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed=None) -> list[dict[str, Any]]:
@@ -310,7 +317,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                 continue
         groups.append(group)
 
-    keys = [_group_key(group) for group in groups]
+    keys = _group_keys(groups)
     message_cap = max(MAX_HISTORY_MESSAGES, MAX_HISTORY_MESSAGES * budget // MAX_CONTEXT_CHARS)
     too_long = size(system + preamble + body) > budget
     needs_summary = saved or too_long or len(body) > message_cap
@@ -431,6 +438,11 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             selected_indexes, current, turns = kept, candidate, ()
         elif body[-1].get("role") == "tool":  # The first prompt of a run still gets all that fits.
             room = selection_budget * 7 // 10
+            # What Horizon last told the model to do, such as a review's findings, goes only when it does not fit at all.
+            asked = max((i for i, group in enumerate(groups) if group[0].get("role") == "user"), default=None)
+            if asked is not None and (candidate := fitting(selected_indexes | {asked})) is not None:
+                selected_indexes.add(asked)
+                current = candidate
     for start, end in turns:
         pending = [i for i in range(start, end) if i not in selected_indexes]
         candidate = fitting(selected_indexes.union(pending), room)

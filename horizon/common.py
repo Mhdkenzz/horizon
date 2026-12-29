@@ -16,6 +16,11 @@ TASK_LINE = "Active coding task: "
 CHECK_REFERENCE = "Prior repository check reference"
 
 
+def is_status(text: str) -> bool:
+    """Whether a message is Horizon's live status. It has to open it: other agents' text can quote the heading."""
+    return text.lstrip("\n").startswith(STATUS_HEADING)
+
+
 def switched_on(name: str, *, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
     """An on/off setting from the environment. A value that is neither on nor off leaves the default."""
     value = str((os.environ if env is None else env).get(name, "")).strip().lower()

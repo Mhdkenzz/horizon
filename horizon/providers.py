@@ -16,7 +16,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from .common import STATUS_HEADING, TASK_LINE
+from .common import TASK_LINE, is_status
 from .profiles import LOCAL_OUTPUT_TOKENS, ModelProfile, resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
@@ -641,6 +641,10 @@ class Provider:
         profile["api_key_configured"] = bool(self.api_key)
         return profile
 
+    def late_calls(self, run_id, binding):
+        """Tool calls the model made that came too late to run. Only Codex sends calls apart from the reply."""
+        return self._codex.late_calls(run_id, binding) if self._codex else 0
+
     def _prompt_messages(self, messages):
         endpoint = getattr(self, "endpoint", None)
         if self.provider_id == "ollama":
@@ -903,7 +907,7 @@ def _split_status(messages):
     the tool results it would make the server read all of them again each time."""
     if not messages or messages[-1].get("role") != "tool":
         return messages, []
-    status = [item for item in messages if item.get("role") == "developer" and STATUS_HEADING in item["content"][:200]]
+    status = [item for item in messages if item.get("role") == "developer" and is_status(item["content"])]
     return [item for item in messages if item not in status], status
 
 

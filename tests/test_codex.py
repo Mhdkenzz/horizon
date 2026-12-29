@@ -935,7 +935,7 @@ async def test_identical_runs_never_share_a_codex_thread():
     assert provider._resume(history, tools, "m", binding[:3], binding[3]) == (None, None, None)
 
 
-async def test_a_tool_call_that_comes_late_is_the_next_step_and_is_not_lost():
+async def test_a_tool_call_that_comes_late_does_not_run_and_codex_is_told_to_ask_again():
     from horizon.codex import Codex
 
     class Server:
@@ -943,21 +943,104 @@ async def test_a_tool_call_that_comes_late_is_the_next_step_and_is_not_lost():
             self.responses = []
 
         async def respond(self, ident, result):
-            self.responses.append((ident, result["success"]))
+            self.responses.append((ident, result["success"], result["contentItems"][-1]["text"]))
+            if ident == 1:  # The next call of the reply comes once the one before is answered.
+                session.queue.put_nowait(call(3, "c.py"))
 
     def call(ident, path):
         return {"id": ident, "method": "item/tool/call", "params": {
-            "turnId": "turn-1", "callId": f"c{ident}", "tool": "horizon_read_file", "arguments": {"path": path}}}
+            "turnId": "turn-1", "callId": f"c{ident}", "tool": "horizon_write_file", "arguments": {"path": path}}}
     session, server, provider = _queued_session([call(1, "a.py")]), Server(), Codex({})
     first = await provider._collect(session)
     assert [item["function"]["arguments"] for item in first["tool_calls"]] == ['{"path": "a.py"}']
-    session.queue.put_nowait(call(2, "b.py"))  # While Horizon works on the first.
+    session.queue.put_nowait(call(2, "b.py"))  # While Horizon works on the first, and the owner says to stop.
     anchor = {"role": "assistant", "tool_calls": [{"id": "call_run_chat_0"}]}
     result = {"role": "tool", "tool_call_id": "call_run_chat_0", "content": "{}"}
-    await provider._advance(server, session, [result], session.system, anchor, "")
+    await provider._advance(server, session, [result], session.system, anchor, "Do not write b.py")
     second = await provider._collect(session, continuing=True)
-    assert server.responses == [(1, True)]
-    assert [item["function"]["arguments"] for item in second["tool_calls"]] == ['{"path": "b.py"}']
+    assert [item[:2] for item in server.responses] == [(2, False), (1, True)]
+    assert "ask for it again" in server.responses[0][2] and server.responses[1][2] == "Do not write b.py"
+    assert [item["function"]["arguments"] for item in second["tool_calls"]] == ['{"path": "c.py"}']
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left_undone(tmp_path, late):
+    from horizon.codex import Codex
+    from horizon.providers import Provider
+    from horizon.runtime import Runtime
+    from horizon.store import Store
+    from horizon.tools import Toolbox
+
+    class Server:
+        closed = False
+
+        def __init__(self):
+            self.queues, self.told, self.answers = {}, [], []
+
+        def subscribe(self, thread_id):
+            return self.queues.setdefault(thread_id, asyncio.Queue())
+
+        def unsubscribe(self, thread_id):
+            pass
+
+        async def respond(self, ident, result):
+            self.answers.append((ident, result["success"]))
+
+        def send(self, thread, method, **params):
+            self.queues[thread].put_nowait({"method": method, "params": {"turnId": thread, **params}})
+
+        def call(self, ident, name, **arguments):
+            self.queues["1"].put_nowait({"id": ident, "method": "item/tool/call", "params": {
+                "turnId": "1", "callId": str(ident), "tool": "horizon_" + name, "arguments": arguments}})
+
+        def spend(self, thread, tokens):
+            self.send(thread, "thread/tokenUsage/updated", tokenUsage={"last": {
+                "inputTokens": tokens - 5, "outputTokens": 5, "totalTokens": tokens}})
+
+        async def request(self, method, params):
+            if method == "thread/start":
+                return {"thread": {"id": str(len(self.queues) + 1)}}
+            if method == "turn/start":
+                thread = params["threadId"]
+                self.told.append(params["input"][-1]["text"])
+                if thread == "1":
+                    self.call(1, "read_file", path="a.txt")
+                else:
+                    self.spend(thread, 100)
+                    self.send(thread, "item/completed", item={"type": "agentMessage", "text": "I read it."})
+                    self.send(thread, "turn/completed", turn={"id": thread, "status": "completed"})
+                return {"turn": {"id": thread}}
+            return {}
+
+    class Box(Toolbox):
+        async def execute(self, name, arguments):
+            if late:
+                server.call(2, "write_file", path="b.txt", content="b")
+            server.spend("1", 1_000)
+            return await super().execute(name, arguments)
+
+    server, codex = Server(), Codex({})
+
+    async def shared():
+        return server
+    codex._shared = shared
+    box = Box(tmp_path / "files")
+    box.workspace.mkdir(exist_ok=True)
+    (box.workspace / "a.txt").write_text("a")
+    store = Store(tmp_path / "db.sqlite3")
+    runtime = Runtime(store, box, Provider("codex", model="m", env={}, codex=codex, timeout=5),
+                      auto_memory=False, post_task_check=False)
+    run_id = runtime.start(store.create_conversation()["id"], "Read a.txt and write b.txt",
+                           config={"budgets": {"tool_calls": 1}, "allow_web": False})["id"]
+    await asyncio.wait_for(runtime.tasks[run_id], 5)
+    await asyncio.gather(*codex._background)
+    assert store.get_run(run_id)["status"] == ("incomplete" if late else "completed")
+    assert ("did not run, and no more calls are allowed" in server.told[-1]) is late
+    assert not (box.workspace / "b.txt").exists()
+    assert server.answers == ([(1, False), (2, False)] if late else [(1, False)])
+    # The numbers of the first reply came after it. They count all the same.
+    usage = [step["result"]["usage"] for step in runtime.ledger.steps(run_id) if step["kind"] == "model"]
+    assert sum(item.get("total_tokens", 0) for item in usage) == 1_100 and usage[-1]["prompt_tokens"] == 95
 
 
 def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_threads_may_not():
