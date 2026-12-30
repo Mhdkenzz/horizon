@@ -294,9 +294,10 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         item.pop("team", None)
     body = [message for message in messages if message.get("role") not in {"system", "developer"}]
     # Horizon's own notices to the model travel as user messages. They must not pass for the owner's request.
-    notices = {index for index, message in enumerate(body) if message.get("notice")}
+    notices = {index: message["notice"] for index, message in enumerate(body) if message.get("notice")}
     body = [{key: value for key, value in message.items() if key != "notice"} for message in body]
     owner_groups: set[int] = set()
+    review = -1  # The group with the last review's findings, which later notices leave open.
     groups: list[list[dict[str, Any]]] = []
     index = 0
     while index < len(body):
@@ -306,6 +307,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             continue
         if message.get("role") == "user" and index not in notices:
             owner_groups.add(len(groups))
+        if notices.get(index) == "review":
+            review = len(groups)
         group = [message]
         index += 1
         calls = message.get("tool_calls") or []
@@ -355,7 +358,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     while newest in selected_indexes and newest != latest_user_index and newest > 0:
         newest -= 1  # Behind the notice about it.
     noticed = newest < len(groups) - 1
-    asked = None
+    asked: list[int] = []
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
@@ -365,16 +368,17 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
         # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
         user = _serialized_size(groups[latest_user_index] if latest_user_index is not None else [])
-        # What Horizon told the model to do after that, such as a review's findings, is what these calls are for. It
-        # stays whole when every result can still show some of its text.
-        asked = next((i for i in range(newest - 1, latest_user_index or 0, -1) if groups[i][0].get("role") == "user"), None)
-        told = None if asked is None else user + _serialized_size(groups[asked])
+        # What Horizon told the model to do after that is what these calls are for: a review's findings, and whatever
+        # it said last. It stays whole when every result can still show some of its text.
+        since = [i for i in range((latest_user_index or 0) + 1, newest) if groups[i][0].get("role") == "user"]
+        asked = [i for i in dict.fromkeys((review, *since[-1:])) if i in since]
+        told = user + sum(_serialized_size(groups[i]) for i in asked)
         envelopes = [_serialized_size([dict(message, content="")]) for message in results]
         lengths = [_serialized_size([message]) for message in results]
         needed = sum(envelopes) + 64 * len(results)
         first, best, most = exchange[0], None, ()
         # What the model said next to its calls matters less than the request and the results it asked for.
-        ways = (False,) if told is None else (True,) if summary_reserve else (True, False)
+        ways = (False,) if not asked else (True,) if summary_reserve else (True, False)
         steps = ("nothing", "arguments", selection_budget // 8, 0)
         for whole, shorten, even in itertools.product(ways, steps, (True, False)):
             if shorten == "nothing":
@@ -412,6 +416,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                 break
         # When of some result no more than its receipt fits, it is tried again without the reserve.
         exchange = None if best is None or summary_reserve and most[0] < len(results) else best
+        if noticed and results and most and not most[2] and most[3] < user:
+            exchange = None  # Nothing of it can be read, and the request is cut for it.
         if exchange is not None and size(system + preamble + opening_group + exchange + notice_group) > selection_budget:
             exchange = None
         if exchange is not None:
@@ -469,13 +475,11 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     enough = selection_budget  # Nothing older is taken once this much is.
     turns = reversed(list(zip(boundaries, boundaries[1:])))
     if trimmed is not None and (too_long or len(body) > message_cap):
-        # That goes only when it does not fit at all. It comes with the reply it is about, if possible.
-        for words in ({asked - 1, asked}, {asked}) if asked else ():
-            if groups[min(words)][0].get("tool_calls") or (candidate := fitting(selected_indexes | words)) is None:
-                continue
-            selected_indexes |= words
-            current = candidate
-            break
+        # That goes only when it does not fit at all. The replies it is about come next, if possible.
+        for i in (*asked, *(i - 1 for i in asked if not groups[i - 1][0].get("tool_calls"))):
+            if (candidate := fitting(selected_indexes | {i})) is not None:
+                selected_indexes.add(i)
+                current = candidate
         kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
         target = selection_budget * 7 // 10
         # Below the target something large was left out, which may fit by now.

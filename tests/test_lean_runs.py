@@ -269,6 +269,27 @@ def test_long_results_get_the_room_of_short_ones_only_when_they_could_show_nothi
     assert shown(4_000) < 600
 
 
+def test_a_retry_keeps_the_request_rather_than_results_nobody_can_read():
+    asked = "Compare the files. " * 215 + "Do not translate the names."
+    messages = [said("system", "S"), said("user", "Earlier " + "e" * 600), said("assistant", "Fine."), said("user", asked),
+                *batch(7, 1_300), said("user", "Your last reply was cut off.", notice=True)]
+    for number, item in enumerate(messages[5:-1]):
+        item["content"] = json.dumps({"path": "folder/" * 12 + "file.txt", "step_id": f"{number:036d}", "content": "x" * 1_300})
+    for budget in range(2_400, 6_000, 50):
+        prompt = _bound_protocol_messages(messages, budget)
+        assert any(item["content"].endswith("Do not translate the names.") for item in prompt), budget
+
+
+def test_a_later_nudge_leaves_the_findings_of_a_review_in_the_prompt():
+    finding = said("user", "A review found: " + "r" * 3_000, notice="review")
+    nudge = said("user", "You stopped, but a criterion is not verified.", notice=True)
+    messages = [said("system", "S"), said("user", "Fix the parser"), *exchange(1, 6_000), said("assistant", "Done."), finding,
+                *exchange(2, 2_500), *exchange(3, 2_500), said("assistant", "Draft. " * 110), nudge, *exchange(4, 2_700)]
+    for budget in range(5_500, 16_000, 100):
+        kept = [item["content"] for item in _bound_protocol_messages(messages, budget, trimmed={})]
+        assert finding["content"] in kept and nudge["content"] in kept, budget
+
+
 def test_what_a_review_asked_for_stays_next_to_the_results_the_model_reads_for_it():
     finding = "The totals round the wrong way. " * 20 + "Correct ROUNDING first."
     messages = [said("system", "S"), said("user", "Fix the parser"), *exchange(1, 6_000), said("assistant", "Done."),

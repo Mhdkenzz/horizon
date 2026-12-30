@@ -687,7 +687,7 @@ class ConversationLoop:
                     if found and reviews < review_limit:
                         # The fix needs its own check, so the harness may verify once more and nudge again.
                         auto_checked, nudges = False, 0
-                        messages.append({"role": "user", "notice": True, "content": (
+                        messages.append({"role": "user", "notice": "review", "content": (
                             "The checks pass, but a separate review of your changes reported these problems:\n"
                             + findings_text(found) + "\nCompare each with the files and the requirement. Fix those that "
                             "are right, and every other place with the same fault, then run the verification again. If "
