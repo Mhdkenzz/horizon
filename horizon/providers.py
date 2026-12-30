@@ -925,8 +925,8 @@ def _portable_context(messages):
                 break
         else:
             body.append({"role": "user", "content": reference})
-    # The same templates refuse two user turns without a reply between them, and tool calls do not count as one. That
-    # is what is left when an answer was trimmed, or came to nothing after the last results.
+    # The same templates want user and assistant to take turns, and tool calls do not count as one. A trimmed prompt
+    # can lack a turn, and so can a run whose last reply came to nothing.
     joined, turn = [], None
     for item in body:
         last = joined[-1] if joined else {}
@@ -934,10 +934,14 @@ def _portable_context(messages):
                 and isinstance(last.get("content"), str):
             joined[-1] = {**last, "content": last["content"] + "\n\n" + item["content"]}
             continue
-        if item.get("role") == "user" and turn != "assistant" and last.get("role") in {"user", "tool"}:
-            joined.append({"role": "assistant", "content": "[no reply]"})
-        if item.get("role") == "user" or item.get("role") == "assistant" and not item.get("tool_calls"):
-            turn = item["role"]
+        if item.get("role") == "user":
+            if turn != "assistant" and last.get("role") in {"user", "tool"}:
+                joined.append({"role": "assistant", "content": "[no reply]"})
+            turn = "user"
+        elif item.get("role") == "assistant" and not item.get("tool_calls"):
+            if turn != "user":
+                joined.append({"role": "user", "content": "[earlier message left out]"})
+            turn = "assistant"
         joined.append(item)
     return joined
 

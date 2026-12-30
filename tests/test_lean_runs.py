@@ -301,6 +301,22 @@ def test_what_a_review_asked_for_stays_next_to_the_results_the_model_reads_for_i
         assert any(item["content"] == finding for item in prompt), budget
 
 
+@pytest.mark.parametrize("name", ["ollama", "lmstudio"])
+def test_a_trimmed_review_does_not_leave_two_replies_in_a_row(name):
+    provider = Provider(name, env={"LMSTUDIO_MODEL": "m"})
+    messages = [said("system", "S"), said("user", "Fix it"), *exchange(1, 3_000), said("assistant", "First draft."),
+                said("user", "A review found: " + "r" * 3_000, notice="review"), *exchange(2, 2_000), said("assistant", "Second draft."),
+                said("user", "One criterion is not verified.", notice=True), *batch(2, 1_900)]
+    for budget in range(2_600, 14_000, 100):
+        prompt = _bound_protocol_messages(messages, budget, measure=provider.prompt_size, trimmed={})
+        turns = [item["role"] for item in provider._prompt_messages(prompt)
+                 if item["role"] == "user" or item["role"] == "assistant" and not item.get("tool_calls")]
+        assert turns == ["user", "assistant"] * (len(turns) // 2) + ["user"] * (len(turns) % 2), budget
+    # Whatever a trim leaves, each side has its turn.
+    prompt = provider._prompt_messages([said("system", "S"), said("user", "Go"), said("assistant", "One"), *exchange(1), said("assistant", "Two")])
+    assert [item["role"] for item in prompt] == ["system", "user", "assistant", "assistant", "tool", "user", "assistant"]
+
+
 def test_results_keep_their_text_before_a_summary_gets_its_room():
     messages = [said("system", "S"), said("user", "Old " + "o" * 900), said("assistant", "a" * 9_000), said("user", "Read them"),
                 *batch(6, 1_800)]

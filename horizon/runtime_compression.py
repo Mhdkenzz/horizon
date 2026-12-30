@@ -477,7 +477,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     if trimmed is not None and (too_long or len(body) > message_cap):
         # That goes only when it does not fit at all. The replies it is about come next, if possible.
         for i in (*asked, *(i - 1 for i in asked if not groups[i - 1][0].get("tool_calls"))):
-            if (candidate := fitting(selected_indexes | {i})) is not None:
+            if (i in asked or i + 1 in selected_indexes) and (candidate := fitting(selected_indexes | {i})) is not None:
                 selected_indexes.add(i)
                 current = candidate
         kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
