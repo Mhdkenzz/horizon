@@ -1013,7 +1013,7 @@ def _live_context(before, after):
         fresh = [line for line in lines if line not in seen]
         if any(labels[_label(line)] > 1 for line in fresh if line.strip()):
             return whole
-        parts.append("\n".join(fresh))
+        parts.append("\n".join("Action receipt: " + line if line.startswith(RECEIPT) else line for line in fresh))
         for line in seen.difference(lines):
             if line.startswith(CHECK_REFERENCE) and CHECK_REFERENCE not in block:
                 ended.append(CHECK_REFERENCE)

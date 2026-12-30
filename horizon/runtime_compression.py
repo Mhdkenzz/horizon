@@ -380,11 +380,11 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                 clipped = [{**message, "content": _clip_tool_content(message, share - 2)}
                            for message in results] if share - 10 > max(envelopes) else None
                 readable = clipped is not None and all(
-                    _is_record(short["content"]) or not _is_record(whole["content"])
+                    _is_record(short["content"], bare=not summary_reserve) or not _is_record(whole["content"])
                     for whole, short in zip(results, clipped))
             if allowance >= needed and (readable or summary_reserve):
                 break
-        # When not even the receipts fit, it is tried again without the reserve.
+        # When of some result no more than its receipt fits, it is tried again without the reserve.
         exchange = None if clipped is None or summary_reserve and not readable else [exchange[0], *clipped]
         if exchange is not None and size(system + preamble + opening_group + exchange + notice_group) > selection_budget:
             exchange = None
@@ -518,11 +518,13 @@ def _clip_message_content(message: dict[str, Any], serialized_budget: int) -> st
     return best
 
 
-def _is_record(content) -> bool:
+def _is_record(content, bare=True) -> bool:
+    """Whether a result can be read as JSON. A ``bare`` one has lost its text and is only a receipt."""
     try:
-        return isinstance(json.loads(content), dict)
+        value = json.loads(content)
     except (TypeError, ValueError):
         return False
+    return isinstance(value, dict) and (bare or value.get("cut") is not True)
 
 
 def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
