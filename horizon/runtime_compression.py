@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from collections import Counter
@@ -179,6 +180,9 @@ MAX_CONTEXT_CHARS = 24_000
 MAX_HISTORY_MESSAGES = 48
 
 
+CUT = "...[cut to fit]"
+
+
 def _omit_tool_exchanges(messages, excluded):
     """Remove blocked exchanges without breaking other calls in the same assistant message."""
     if not excluded:
@@ -351,6 +355,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     while newest in selected_indexes and newest != latest_user_index and newest > 0:
         newest -= 1  # Behind the notice about it.
     noticed = newest < len(groups) - 1
+    asked = None
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
@@ -359,33 +364,45 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
 
         # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
         # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
-        user = groups[latest_user_index] if latest_user_index is not None else []
+        user = _serialized_size(groups[latest_user_index] if latest_user_index is not None else [])
+        # What Horizon told the model to do after that, such as a review's findings, is what these calls are for. It
+        # stays whole when every result can still show some of its text.
+        asked = next((i for i in range(newest - 1, latest_user_index or 0, -1) if groups[i][0].get("role") == "user"), None)
+        told = None if asked is None else user + _serialized_size(groups[asked])
         envelopes = [_serialized_size([dict(message, content="")]) for message in results]
         needed = sum(envelopes) + 64 * len(results)
-        # What the model said next to its calls matters less than the results it asked for.
-        for shorten in ("nothing", "arguments", selection_budget // 8, 0):
-            if shorten == "arguments":
+        first, best, most = exchange[0], None, ()
+        # What the model said next to its calls matters less than the request and the results it asked for.
+        ways = (False,) if told is None else (True,) if summary_reserve else (True, False)
+        for whole, shorten in itertools.product(ways, ("nothing", "arguments", selection_budget // 8, 0)):
+            if shorten == "nothing":
+                exchange[0] = first
+            elif shorten == "arguments":
                 exchange[0] = _compact_call_arguments(exchange[0])
-            elif shorten != "nothing":
+            else:
                 remark = _clip_system_content({"content": exchange[0].get("content") or ""}, shorten)
                 exchange[0] = {**exchange[0], "content": remark}
             room = selection_budget - around(exchange)
-            allowance = room - min(_serialized_size(user), room // 2)
-            clipped, readable = results, True
+            allowance = room - (told if whole else min(user, room // 2))
+            clipped = results
             if results and _serialized_size(results) > allowance:
                 share = allowance // len(results)
                 # Each result needs room for its envelope and at least a mark that it was cut; below that the
                 # exchange is left to ordinary selection rather than squeezing the user's request. The 2 are for the
                 # comma between two results.
-                clipped = [{**message, "content": _clip_tool_content(message, share - 2)}
-                           for message in results] if share - 10 > max(envelopes) else None
-                readable = clipped is not None and all(
-                    _is_record(short["content"], bare=not summary_reserve) or not _is_record(whole["content"])
-                    for whole, short in zip(results, clipped))
-            if allowance >= needed and (readable or summary_reserve):
+                if share - 10 <= max(envelopes):
+                    continue
+                clipped = [{**message, "content": _clip_tool_content(message, share - 2)} for message in results]
+            with_text, readable = (sum(_is_record(short["content"], bare) or not _is_record(long["content"])
+                                       for long, short in zip(results, clipped)) for bare in (False, True))
+            score = with_text, allowance >= needed, readable, user if whole else min(user, room // 2)
+            if best is None or score > most:
+                best, most = [exchange[0], *clipped], score
+            if score[1] and (score[3] == user or shorten == selection_budget // 8) and (
+                    with_text == len(results) or summary_reserve):
                 break
         # When of some result no more than its receipt fits, it is tried again without the reserve.
-        exchange = None if clipped is None or summary_reserve and not readable else [exchange[0], *clipped]
+        exchange = None if best is None or summary_reserve and most[0] < len(results) else best
         if exchange is not None and size(system + preamble + opening_group + exchange + notice_group) > selection_budget:
             exchange = None
         if exchange is not None:
@@ -422,6 +439,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                                 high = middle - 1
                         if best is not None:
                             break
+                    if summary_reserve and len(best or "") < len(original_content) // 2:
+                        raise ProviderLimit("The request needs the room of the summary")  # Tried again without the reserve.
                     message["content"] = best or ""
                     break
         if size(system + preamble + opening_group + latest + reserved + notice_group) <= selection_budget:
@@ -441,11 +460,13 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     enough = selection_budget  # Nothing older is taken once this much is.
     turns = reversed(list(zip(boundaries, boundaries[1:])))
     if trimmed is not None and (too_long or len(body) > message_cap):
-        # What Horizon last told the model to do, such as a review's findings, goes only when it does not fit at all.
-        asked = max((i for i, group in enumerate(groups) if group[0].get("role") == "user"), default=None)
-        if asked is not None and (candidate := fitting(selected_indexes | {asked})) is not None:
-            selected_indexes.add(asked)
+        # That goes only when it does not fit at all. It comes with the reply it is about, if possible.
+        for words in ({asked - 1, asked}, {asked}) if asked else ():
+            if groups[min(words)][0].get("tool_calls") or (candidate := fitting(selected_indexes | words)) is None:
+                continue
+            selected_indexes |= words
             current = candidate
+            break
         kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
         target = selection_budget * 7 // 10
         # Below the target something large was left out, which may fit by now.
@@ -519,12 +540,13 @@ def _clip_message_content(message: dict[str, Any], serialized_budget: int) -> st
 
 
 def _is_record(content, bare=True) -> bool:
-    """Whether a result can be read as JSON. A ``bare`` one has lost its text and is only a receipt."""
+    """Whether a result can be read as JSON. A ``bare`` one has lost its text, or all but a few words of it."""
     try:
         value = json.loads(content)
     except (TypeError, ValueError):
         return False
-    return isinstance(value, dict) and (bare or value.get("cut") is not True)
+    return isinstance(value, dict) and (bare or value.get("cut") is not True and not any(
+        isinstance(text, str) and text.endswith(CUT) and len(text) < 40 + len(CUT) for text in value.values()))
 
 
 def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
@@ -544,7 +566,7 @@ def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
             if len(text) <= keep or isinstance(item, (int, float, bool, type(None))):
                 result[key] = item
             else:
-                result[key] = text[:keep] + "...[cut to fit]"
+                result[key] = text[:keep] + CUT
                 reading_on.update(_read_on(value, key, keep))
         return json.dumps({**result, **reading_on}, ensure_ascii=False)
 
