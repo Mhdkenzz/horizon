@@ -4,12 +4,13 @@ import asyncio
 import errno
 import os
 import struct
-import time
+import tempfile
+import threading
 from pathlib import Path
 
 import pytest
 
-from horizon import webtools
+from horizon import coding, webtools, workbench
 from horizon.workbench import VIEW_PAGE, Workbench
 from test_ade import bubblewrap, text, use  # noqa: F401
 from test_autonomy import chat, of
@@ -154,37 +155,54 @@ def test_a_saved_file_keeps_its_permissions_whatever_the_umask(box, bubblewrap, 
     assert (box.workspace / "tool.sh").stat().st_mode & 0o777 == mode
 
 
-@pytest.mark.parametrize("slow", ["_scratch_copy", "_files"])
-def test_a_stopped_call_ends_only_when_nothing_writes_to_its_copy(box, tmp_path, bubblewrap, monkeypatch, slow):
+@pytest.mark.parametrize("stage, nth", [("_scratch_copy", 1), ("_files", 1), ("_files", 2)])  # The copy, before, after.
+def test_a_stopped_call_ends_only_when_nothing_writes_to_its_copy(box, tmp_path, bubblewrap, monkeypatch, stage, nth):
     """The copy could not be removed while it was being made. That error took the place of the stop, and the copy stayed."""
-    import tempfile
-    import threading
-    from horizon import coding, workbench
-    module = coding if slow == "_scratch_copy" else workbench
-    work, started, ended, scratches = getattr(module, slow), threading.Event(), threading.Event(), tmp_path / "scratches"
+    module = coding if stage == "_scratch_copy" else workbench
+    work, scratches, calls = getattr(module, stage), tmp_path / "scratches", []
+    started, release, ended = threading.Event(), threading.Event(), threading.Event()
     scratches.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(scratches))
 
-    def slowly(*args, **kwargs):
+    def held(*args, **kwargs):
+        calls.append(stage)
+        if len(calls) != nth:
+            return work(*args, **kwargs)
         started.set()
-        time.sleep(0.3)
-        found = work(*args, **kwargs)
-        ended.set()
-        return found
+        try:
+            assert release.wait(30)
+            return work(*args, **kwargs)
+        finally:
+            ended.set()
 
-    monkeypatch.setattr(module, slow, slowly)
+    monkeypatch.setattr(module, stage, held)
 
     async def stop():
         call = asyncio.create_task(box.execute("run_code", {"language": "shell", "code": "true"}))
-        assert await asyncio.to_thread(started.wait, 10)
-        for _ in range(2):  # Stop, then the time limit.
-            call.cancel()
-            await asyncio.sleep(0.01)
+        try:
+            assert await asyncio.to_thread(started.wait, 30)
+            for _ in range(2):  # Stop, then the time limit. A server that shuts down cancels every task.
+                for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                    task.cancel()
+                assert not (await asyncio.wait({call}, timeout=0.1))[0]
+        finally:
+            release.set()
         with pytest.raises(asyncio.CancelledError):
             await call
         assert ended.is_set() and not list(scratches.iterdir())
 
     asyncio.run(stop())
+
+
+def test_a_stopped_copy_ends_early(tmp_path):
+    (tmp_path / "from").mkdir()
+    (tmp_path / "to").mkdir()
+    (tmp_path / "from" / "a.txt").write_text("x")
+    stopped = threading.Event()
+    stopped.set()
+    with pytest.raises(ValueError, match="Stopped"):
+        coding._scratch_copy(tmp_path / "from", tmp_path / "to", stopped=stopped)
+    assert not list((tmp_path / "to").iterdir())
 
 
 def test_failed_code_saves_nothing(box, bubblewrap):
@@ -381,7 +399,6 @@ def test_a_save_looks_at_the_folder_it_writes_to(box, bubblewrap, monkeypatch, h
 
 
 def test_a_new_file_never_replaces_one_that_came_at_the_last_moment(box, bubblewrap, monkeypatch):
-    import horizon.workbench as workbench
     look = workbench._digest_at
 
     def came(name, directory):
@@ -474,15 +491,24 @@ def test_a_file_name_that_is_not_utf8_does_not_end_the_chat(tmp_path, bubblewrap
     assert step["status"] == "succeeded" and step["result"]["thrown_away"] == ["caf\ufffd.txt"]
 
 
-def test_code_as_long_as_the_tool_allows_reaches_it(tmp_path, bubblewrap, monkeypatch):
+@pytest.mark.parametrize("args", [{"code": "true", "save": ["\udcff.txt"]}, {"code": "echo '\ud83d'"}])
+def test_half_a_character_in_a_call_does_not_end_the_chat(tmp_path, bubblewrap, monkeypatch, args):
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
+    _, detail, events, shown = chat(tmp_path, lambda turn, messages, _: use("run_code", language="shell", **args) if turn == 1
+                                    else text(messages[-1]["content"]))
+    assert detail["run"]["status"] == "completed" and "valid Unicode" in shown[0]
+
+
+@pytest.mark.parametrize("filler", ["\n", "\U0001f600"])  # Two and twelve characters in JSON.
+def test_code_as_long_as_the_tool_allows_reaches_it(tmp_path, bubblewrap, monkeypatch, filler):
     from horizon.workbench import MAX_CODE_CHARS
     monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
-    code = "print(6 * 7)" + "\n" * (MAX_CODE_CHARS - 12)  # Each line end takes two characters in JSON.
+    code = "print(6 * 7)#" + filler * (MAX_CODE_CHARS - 13)
     _, detail, _, _ = chat(tmp_path, lambda turn, *_: use("run_code", language="python", code=code) if turn == 1 else text("ok"))
     assert [item["result"]["stdout"] for item in detail["steps"] if item["name"] == "run_code"] == ["42\n"]
 
 
-@pytest.mark.parametrize("save, sent_back", [(["a.txt"], 0), ([], 1)])
+@pytest.mark.parametrize("save, sent_back", [(["a.txt"], 0), (["a.txt", "missing.txt"], 0), ([], 1)])
 def test_a_question_after_code_saved_a_file_is_about_something_extra(tmp_path, bubblewrap, monkeypatch, save, sent_back):
     monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
 

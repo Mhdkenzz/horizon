@@ -24,6 +24,7 @@ RUN_CODE = "run_code"
 VIEW_PAGE = "view_page"
 CODE_SECONDS = 60
 MAX_CODE_CHARS = 12_000
+MAX_CALL_CHARS = 12 * MAX_CODE_CHARS + 16_000  # JSON may spell one character with twelve. The rest is for save.
 MAX_SAVES = 10
 MAX_SAVED_BYTES = 20_000_000
 MAX_LISTED = 20
@@ -56,7 +57,8 @@ VIEW_PAGE_SCHEMA = schema(
 
 
 def saved_files(step: dict[str, Any]) -> bool:
-    """Whether a recorded step ran code that changed the workspace. Code that saves nothing only gives an answer."""
+    """Whether a recorded step ran code that changed the workspace. Code that saves nothing only gives an answer.
+    A step that failed can have saved some of its files."""
     return step["name"] == RUN_CODE and bool((step["result"] or {}).get("saved"))
 
 

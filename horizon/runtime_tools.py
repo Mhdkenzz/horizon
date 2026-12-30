@@ -215,6 +215,10 @@ def _parse_tool_arguments(value: Any, max_chars=16_000) -> dict[str, Any] | None
 
 
 def _validate_arguments(arguments, definition):
+    try:
+        encode(arguments).encode()
+    except UnicodeEncodeError:  # Half of a surrogate pair, such as "\udcff". The call could not even be recorded.
+        return "Tool arguments must be valid Unicode text"
     properties = definition.get("properties", {})
     if definition.get("additionalProperties") is False and arguments.keys() - properties.keys():
         extra = ", ".join(sorted(str(key)[:40] for key in arguments.keys() - properties.keys())[:5])

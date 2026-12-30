@@ -258,7 +258,8 @@ def test_a_check_that_opened_nothing_does_not_count(tmp_path):
     assert "opened no file" in provider.briefs[-1][1]["report"]
 
 
-@pytest.mark.parametrize("save, status", [([], "done"), (["a.txt"], "waiting")])
+@pytest.mark.parametrize("save, status", [
+    ([], "done"), (["a.txt"], "waiting"), (["a.txt", "missing.txt"], "waiting")])
 def test_only_code_that_saved_a_file_leaves_something_to_open(tmp_path, bubblewrap, monkeypatch, save, status):  # noqa: F811
     monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
 
