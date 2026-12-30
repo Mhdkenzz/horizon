@@ -751,10 +751,11 @@ class Codex:
         extra = [item for item in new if item["role"] not in {"tool", "assistant"}]
         note = "\n\n".join(part for part in (
             update, extra and "New Horizon messages: " + json.dumps(extra, ensure_ascii=False)) if part)
-        for request in self._catch_up(session):
-            await server.respond(request["id"], {"contentItems": [{"type": "inputText", "text": (
-                "Horizon did not run this tool call, because it came late. If you still need it once you have read the "
-                "other results and messages, ask for it again.")}], "success": False})
+        while late := self._catch_up(session):  # Another can come while one is refused.
+            for request in late:
+                await server.respond(request["id"], {"contentItems": [{"type": "inputText", "text": (
+                    "Horizon did not run this tool call, because it came late. If you still need it once you have read "
+                    "the other results and messages, ask for it again.")}], "success": False})
         sent = 0
         try:
             for index, request in enumerate(session.pending):

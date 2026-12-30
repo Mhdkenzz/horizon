@@ -3,6 +3,8 @@ import asyncio
 import json
 import os
 
+import pytest
+
 from horizon.codex import _live_context, _protected_context
 from horizon.common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING, TASK_LINE
 from horizon.providers import Provider
@@ -128,6 +130,19 @@ def test_findings_that_did_not_fit_come_back_when_they_do():
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
         shown.append(any("REGION_TAX_EU" in item["content"] for item in prompt if item["role"] == "user"))
     assert shown == [True, False, True]
+
+
+@pytest.mark.parametrize("turns, size", [(20, 800), (0, 9_000), (4, 6_000)])
+@pytest.mark.parametrize("name", ["ollama", "lmstudio", "openai"])
+def test_a_trimmed_prompt_leaves_room_for_the_status_behind_the_results(name, turns, size):
+    provider = Provider(name, env={"OPENAI_API_KEY": "k", "OPENAI_MODEL": "m"})
+    messages = [said("system", "S"), *(item for number in range(turns) for item in (
+        said("user", f"Question {number} " + "q" * 200), said("assistant", "a" * 300))), said("user", "Read it")]
+    trimmed = set()
+    for number in range(8):  # It used to stop the run: what was measured lacked the words around the status.
+        prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), measure=provider.prompt_size, trimmed=trimmed)
+        assert provider.prompt_size(prompt) <= 8_000 and (not number or prompt[-1]["tool_call_id"] == f"call_{number - 1}")
+        messages += exchange(number, size)
 
 
 def test_older_turns_make_room_before_the_work_on_the_current_request():

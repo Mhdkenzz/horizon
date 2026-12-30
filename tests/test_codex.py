@@ -944,6 +944,8 @@ async def test_a_tool_call_that_comes_late_does_not_run_and_codex_is_told_to_ask
 
         async def respond(self, ident, result):
             self.responses.append((ident, result["success"], result["contentItems"][-1]["text"]))
+            if ident == 2:  # One more comes while this one is refused.
+                session.queue.put_nowait(call(4, "d.py"))
             if ident == 1:  # The next call of the reply comes once the one before is answered.
                 session.queue.put_nowait(call(3, "c.py"))
 
@@ -958,8 +960,8 @@ async def test_a_tool_call_that_comes_late_does_not_run_and_codex_is_told_to_ask
     result = {"role": "tool", "tool_call_id": "call_run_chat_0", "content": "{}"}
     await provider._advance(server, session, [result], session.system, anchor, "Do not write b.py")
     second = await provider._collect(session, continuing=True)
-    assert [item[:2] for item in server.responses] == [(2, False), (1, True)]
-    assert "ask for it again" in server.responses[0][2] and server.responses[1][2] == "Do not write b.py"
+    assert [item[:2] for item in server.responses] == [(2, False), (4, False), (1, True)]
+    assert "ask for it again" in server.responses[0][2] and server.responses[2][2] == "Do not write b.py"
     assert [item["function"]["arguments"] for item in second["tool_calls"]] == ['{"path": "c.py"}']
 
 
