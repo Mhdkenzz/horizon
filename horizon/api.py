@@ -33,6 +33,7 @@ from . import leads as lead_work
 from . import teamchat, teamtalk
 from .ledger import Ledger
 from .monitoring import AgentMonitor
+from .provider_usage import read_usage
 from .providers import PROVIDER_LABELS, ProviderError
 from .replies import json_reply
 from .errors import RunBusyError
@@ -409,6 +410,16 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if any(p["id"] == preferred.get("provider") and p["configured"] for p in providers):
             default_provider = preferred["provider"]
         return {"providers": providers, "default_provider": default_provider, "workspace": str(app.state.workspace), "terminal_enabled": terminal}
+
+    usage_lock = asyncio.Lock()
+
+    @app.post("/api/providers/usage")
+    async def provider_usage(request: Request):
+        _write_guard(request)
+        if usage_lock.locked():
+            raise HTTPException(429, "Usage is already being refreshed. Try again in a moment.")
+        async with usage_lock:
+            return JSONResponse(await read_usage(codex), headers={"Cache-Control": "no-store"})
 
     @app.post("/api/providers/codex/login")
     async def start_codex_login(request: Request):

@@ -6,6 +6,7 @@ import { createLeadPanel } from "./leads.js";
 import { createTaskPanel } from "./tasks.js";
 import { createTeamChat } from "./teamchat.js";
 import { createModelPicker, createProviderSettings } from "./models.js";
+import { createUsagePanel } from "./usage.js";
 import * as motion from "./motion.js";
 
 motion.installSprings();
@@ -51,6 +52,7 @@ const settings = createProviderSettings({
   },
 });
 const picker = createModelPicker({ onSelect: selectModel, onManage: settings.open });
+const usage = createUsagePanel();
 
 function buildShell() {
   const shell = el("div", { class: "app-shell" });
@@ -67,6 +69,7 @@ function buildShell() {
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
   const workspaceToggle = el("button", { class: "workspace-chip", type: "button", id: "workspace-label", "aria-label": "Toggle workspace context" }, el("span", { class: "online-dot" }), el("span", {}, "Workspace"));
   const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
+  sideBottom.append(usage.node);
   sidebar.append(brand, modeSwitch, newChat, teamButton, sidebarHeading, convList, sideBottom);
 
   const main = el("main", { class: "main-column" });
@@ -126,6 +129,7 @@ function buildShell() {
 const ui = buildShell();
 function setSidebarOpen(open) {
   const mobile = window.innerWidth <= 760;
+  if (mobile && !open) usage.close();
   ui.sidebar.classList.toggle("is-open", Boolean(open));
   ui.menuBtn.setAttribute("aria-expanded", String(Boolean(open)));
   ui.menuBtn.setAttribute("aria-label", open ? "Close conversations" : "Open conversations");

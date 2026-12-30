@@ -55,6 +55,7 @@ export const api = {
     return { conversations: listFrom(body, "conversations"), selected: body?.selected ? normalizeConversation(body.selected) : null };
   },
   selection() { return request("/selection"); },
+  providerUsage() { return request("/providers/usage", { method: "POST", cache: "no-store" }); },
   codexLogin() { return request("/providers/codex/login", { method: "POST" }); },
   codexLoginStatus() { return request("/providers/codex/login", { cache: "no-store" }); },
   select(id) { return request("/selection", { method: "PUT", body: JSON.stringify({ conversation_id: id }) }); },
