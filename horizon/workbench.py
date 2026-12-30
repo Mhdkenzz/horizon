@@ -24,7 +24,6 @@ RUN_CODE = "run_code"
 VIEW_PAGE = "view_page"
 CODE_SECONDS = 60
 MAX_CODE_CHARS = 12_000
-MAX_CALL_CHARS = 12 * MAX_CODE_CHARS + 16_000  # JSON may spell one character with twelve. The rest is for save.
 MAX_SAVES = 10
 MAX_SAVED_BYTES = 20_000_000
 MAX_LISTED = 20
@@ -187,8 +186,7 @@ class Workbench(Toolbox):
             if problems:
                 result["error"] = ". ".join(problems)
         if thrown := [name for name in wrote if name not in result.get("saved", ())]:
-            # A name need not be UTF-8, and one that is not could not be stored or sent.
-            result["thrown_away"] = [os.fsencode(name).decode("utf-8", "replace") for name in thrown[:MAX_LISTED]]
+            result["thrown_away"] = thrown[:MAX_LISTED]
         return result
 
     def _save_all(self, contents: dict[str, bytes], started: dict[str, str]) -> dict[str, Any]:

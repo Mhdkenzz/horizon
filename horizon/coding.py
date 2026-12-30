@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import errno
 import fcntl
-import functools
 import glob
 import hashlib
 import json
@@ -19,7 +18,6 @@ import stat
 import struct
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
 import warnings
@@ -281,13 +279,13 @@ def sandbox_profile(value, *, private_roots=()):
     return profile
 
 
-def _scratch_copy(source, target, toolbox=None, refuse_aliased=False, stopped=None):
+def _scratch_copy(source, target, toolbox=None, refuse_aliased=False):
     """Copy a worktree's regular files, directories and symlinks, without Git metadata, into a
     disposable directory. The walk holds a descriptor for each directory and opens entries relative to
     it without following links, so swapping a file or a parent directory mid-copy cannot pull in host
     files. Protected paths and inodes are omitted, and bytes are counted as copied so growing files
     cannot pass the size cap. ``refuse_aliased`` also omits what only a chat's file tools refuse: hard links,
-    and symlinks that lead to a refused place, whose name alone can be private. ``stopped`` is an event that ends it."""
+    and symlinks that lead to a refused place, whose name alone can be private."""
     total = 0
     target = Path(target)
     def fail(error):
@@ -330,8 +328,6 @@ def _scratch_copy(source, target, toolbox=None, refuse_aliased=False, stopped=No
                     (target / relative / name).symlink_to(os.readlink(name, dir_fd=dir_fd))
                 subdirectories.remove(name)
         for name in files:
-            if stopped and stopped.is_set():
-                raise ValueError("Stopped")
             destination = target / relative / name
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
@@ -359,8 +355,6 @@ def _scratch_copy(source, target, toolbox=None, refuse_aliased=False, stopped=No
                 with open(destination, "wb") as writer:
                     while chunk := reader.read(1 << 20):
                         total += len(chunk)
-                        if stopped and stopped.is_set():
-                            raise ValueError("Stopped")
                         if total > SCRATCH_MAX_BYTES:
                             raise ValueError("Worktree is too large for a scratch verification copy")
                         writer.write(chunk)
@@ -473,24 +467,6 @@ def _call_filter(machine=None):
         *((equal, len(_SOCKET_FAMILIES) - index, 0, family) for index, family in enumerate(_SOCKET_FAMILIES)),
         (end, 0, 0, refuse | errno.EAFNOSUPPORT), (end, 0, 0, allow)]
     return b"".join(struct.pack("=HBBI", *step) for step in program)
-
-
-async def _in_scratch(function, *args, on_stop=None):
-    """Run work on a scratch copy in a thread, and return only when it has ended, also when cancelled. A thread goes on
-    after a cancellation, and the copy cannot be removed while files are still being added to it."""
-    # Not a task: a server that shuts down cancels every task, and one would then be done before its thread is.
-    work = asyncio.get_running_loop().run_in_executor(None, functools.partial(function, *args))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        if on_stop:
-            on_stop()
-        while not work.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({work})
-        if not work.cancelled():
-            work.exception()  # Seen, so that asyncio does not log it. The cancellation is what counts.
-        raise
 
 
 def command_args(value, longest=2000):
@@ -1013,11 +989,9 @@ class CodingTools(Toolbox):
             call_filter.write(_call_filter())
             call_filter.seek(0)
             if self.sandbox.get("workspace") == "scratch":
-                stopped = threading.Event()
-                await _in_scratch(_scratch_copy, self.workspace, scratch, self, scratch_refuse_aliased, stopped,
-                                  on_stop=stopped.set)
+                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self, scratch_refuse_aliased)
                 if prepared:
-                    await _in_scratch(prepared, scratch)
+                    await asyncio.to_thread(prepared, scratch)
                 workspace_mount = ["--bind", scratch, "/workspace"]
                 workspace_masks = []
                 command_cwd = scratch
@@ -1075,7 +1049,7 @@ class CodingTools(Toolbox):
                                              timeout=timeout, pass_fds=(fd, call_filter.fileno(), *self.extra_fds),
                                              limits=limits, cwd=command_cwd)
             if finished:
-                await _in_scratch(finished, scratch, result)
+                await asyncio.to_thread(finished, scratch, result)
             status_file.seek(0)
             try:
                 reports = [json.loads(line) for line in status_file.read(8192).splitlines()]

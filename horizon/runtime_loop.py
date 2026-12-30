@@ -29,7 +29,7 @@ from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_argumen
 from .runtime_verification import CONFIRM_WITH
 from .store import _now
 from .textcalls import OVER_LIMIT, UNREADABLE_CALL, parse_text_tool_calls
-from .workbench import MAX_CALL_CHARS, RUN_CODE, saved_files
+from .workbench import saved_files
 
 
 MAX_ASSISTANT_CHARS = 60_000  # Longer than any output limit allows in ordinary text: only a runaway reply is cut.
@@ -741,8 +741,7 @@ class ConversationLoop:
                     elif not talk:
                         self._tool_uses[run_id] = self._tool_uses.get(run_id, 0) + 1
                         self._member_tool_uses[member_key] = self._member_tool_uses.get(member_key, 0) + 1
-                    args = _parse_tool_arguments(raw_arguments, 100_000 if name in EDIT_TOOLS else
-                                                 MAX_CALL_CHARS if name == RUN_CODE else 16_000)
+                    args = _parse_tool_arguments(raw_arguments, 100_000 if name in EDIT_TOOLS else 16_000)
                     if args is not None:
                         args.pop("harness", None)  # Only the harness marks its own steps, out of band.
                     if args is None:
