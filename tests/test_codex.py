@@ -965,7 +965,8 @@ async def test_a_tool_call_that_comes_late_does_not_run_and_codex_is_told_to_ask
     assert [item["function"]["arguments"] for item in second["tool_calls"]] == ['{"path": "c.py"}']
 
 
-@pytest.mark.parametrize("late", ["", "during the tool", "during the last prompt", "and the answer needs a second try"])
+@pytest.mark.parametrize("late", ["", "during the tool", "after the tool", "during the last prompt", "and the answer needs a second try",
+                                  "and many threads are open"])
 async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left_undone(tmp_path, late):
     from horizon.codex import Codex
     from horizon.providers import Provider
@@ -1007,9 +1008,11 @@ async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left
                 self.told.append(params["input"][-1]["text"])
                 if thread == "1":
                     self.call(1, "read_file", path="a.txt")
+                    if late == "after the tool":
+                        asyncio.get_running_loop().call_later(0.12, lambda: self.call(2, "write_file", path="b.txt", content="b"))
                 else:
                     self.spend(thread, 100)
-                    failed = late.startswith("and") and thread == "2"
+                    failed = "second try" in late and thread == "2"
                     self.send(thread, "item/completed", item={"type": "agentMessage", "text": "" if failed else "I read it."})
                     self.send(thread, "turn/completed", turn={"id": thread, "status": "completed"})
                 return {"turn": {"id": thread}}
@@ -1017,8 +1020,10 @@ async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left
 
     class Box(Toolbox):
         async def execute(self, name, arguments):
-            if late and "prompt" not in late:
+            if late.startswith(("during the tool", "and")):
                 server.call(2, "write_file", path="b.txt", content="b")
+            if "threads" in late:  # More than are kept, and this run's is the oldest.
+                codex._sessions += [_queued_session([]) for _ in range(9)]
             server.spend("1", 1_000)
             return await super().execute(name, arguments)
 
@@ -1051,9 +1056,8 @@ async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left
     # The numbers of the first reply came after it. They count all the same.
     usage = [step["result"]["usage"] for step in runtime.ledger.steps(run_id)
              if step["kind"] == "model" and step["status"] == "succeeded"]
-    if not late.startswith("and"):  # A failed try takes its numbers with it.
-        assert sum(item.get("total_tokens", 0) for item in usage) == 1_100 and usage[-1]["prompt_tokens"] == 95
-    assert not codex._undone
+    assert sum(item.get("total_tokens", 0) for item in usage) == 1_100 and usage[-1]["prompt_tokens"] == 95
+    assert not codex._left
 
 
 def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_threads_may_not():

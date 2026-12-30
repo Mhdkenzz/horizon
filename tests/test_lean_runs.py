@@ -90,7 +90,7 @@ def test_a_long_run_does_not_change_the_start_of_its_prompt_on_every_step():
             assert ids == [f"call_{n}" for n in range(number + 1)][-len(ids):]  # One gap, and the newest are all there.
         return sum(later[:len(earlier)] != earlier for earlier, later in zip(prompts, prompts[1:]))
     assert starts(None) > 25
-    assert starts(set()) < 12
+    assert starts({}) < 12
 
 
 def said(role, content, **more):
@@ -102,7 +102,7 @@ def test_a_question_asked_twice_keeps_its_newer_answer():
     messages = [said("system", "S"), said("user", "We check deployments"), said("assistant", "I will."),
                 question, said("assistant", "Old status " + "details " * 1_100),
                 question, said("assistant", "It passed."), said("user", "Read the file and compare.")]
-    trimmed = set()
+    trimmed = {}
     for prompt in (_bound_protocol_messages(messages, 6_000, trimmed=trimmed),
                    _bound_protocol_messages([*messages, *exchange(1)], 6_000, trimmed=trimmed)):
         texts = [item["content"] for item in prompt]
@@ -112,7 +112,7 @@ def test_a_question_asked_twice_keeps_its_newer_answer():
 def test_a_trim_keeps_what_a_review_asked_for():
     notice = said("user", "A review found problems.\n" + "Detail. " * 150 + "\nThe case REGION_TAX_EU is missing.", notice=True)
     messages = [said("system", "S" * 200), said("user", "Fix the report"), *exchange(0, 4_050), said("assistant", "Fixed.")]
-    trimmed = set()
+    trimmed = {}
     for more in ([], [notice], exchange(1, 3_550)):
         messages += more
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
@@ -124,7 +124,7 @@ def test_findings_that_did_not_fit_come_back_when_they_do():
     notice = said("user", "A review found problems.\n" + "Detail. " * 150 + "\nThe case REGION_TAX_EU is missing.", notice=True)
     messages = [said("system", "S" * 200), said("user", "Fix the report"), *exchange(0, 4_100), said("assistant", "Fixed."),
                 notice]
-    trimmed, shown = set(), []
+    trimmed, shown = {}, []
     for more in ([], exchange(1, 4_600), exchange(2, 200)):
         messages += more
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
@@ -138,22 +138,51 @@ def test_a_trimmed_prompt_leaves_room_for_the_status_behind_the_results(name, tu
     provider = Provider(name, env={"OPENAI_API_KEY": "k", "OPENAI_MODEL": "m"})
     messages = [said("system", "S"), *(item for number in range(turns) for item in (
         said("user", f"Question {number} " + "q" * 200), said("assistant", "a" * 300))), said("user", "Read it")]
-    trimmed = set()
+    trimmed = {}
     for number in range(8):  # It used to stop the run: what was measured lacked the words around the status.
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), measure=provider.prompt_size, trimmed=trimmed)
         assert provider.prompt_size(prompt) <= 8_000 and (not number or prompt[-1]["tool_call_id"] == f"call_{number - 1}")
-        # A notice may stand behind the results, and then the status does not.
-        cut = [*messages, said("user", "Your last reply was cut off.", notice=True)]
-        for count in range(1, 30, 4):  # With quotes, which take more room inside another message.
-            live = status("one", checklist=json.dumps([{"id": "c", "text": 'the "x" case', "status": "open"}] * count))
-            assert _bound_protocol_messages(cut, 8_000, status=live, measure=provider.prompt_size, trimmed=set(trimmed))
         messages += exchange(number, size)
+
+
+def batch(count, size):
+    calls = [{"id": f"call_{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}} for n in range(count)]
+    return [said("assistant", "", tool_calls=calls),
+            *(said("tool", json.dumps({"step_id": n, "content": "x" * size}), tool_call_id=f"call_{n}", name="read_file") for n in range(count))]
+
+
+@pytest.mark.parametrize("name", ["ollama", "lmstudio"])
+def test_a_notice_behind_the_results_does_not_push_them_out(name):
+    provider, notice = Provider(name, env={}), said("user", "Your last reply was cut off.", notice=True)
+    # Quotes take more room where the status is part of another message.
+    live = status("one", checklist=json.dumps([{"id": "c", "text": 'the "x" case', "status": "open"}] * 12))
+    messages = [said("system", "S"), said("user", "Read them"), *batch(12, 700), notice]
+    for budget in range(4_000, 9_000, 200):
+        prompt = _bound_protocol_messages(messages, budget, status=live, measure=provider.prompt_size, trimmed={})
+        assert provider.prompt_size(prompt) <= budget and sum(item["role"] == "tool" for item in prompt) == 12
+
+
+def test_a_trim_does_not_stop_short_because_the_next_result_is_large():
+    messages, trimmed = [said("system", "S"), said("user", "Read everything")], {}
+    for number, size in enumerate((900, 900, 900, 900, 900, 1_750, 900)):
+        messages += exchange(number, size)
+        prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
+    assert trimmed and [item["tool_call_id"] for item in prompt if item["role"] == "tool"] == ["call_4", "call_5", "call_6"]
+
+
+def test_what_was_trimmed_comes_back_when_there_is_more_room():
+    messages, trimmed = [said("system", "S"), said("user", "Read everything")], {}
+    for number in range(9):
+        messages += exchange(number)
+        _bound_protocol_messages(messages, 5_000, trimmed=trimmed)
+    prompt = _bound_protocol_messages([*messages, *exchange(9)], 10_000, trimmed=trimmed)
+    assert sum(item["role"] == "tool" for item in prompt) == 6
 
 
 def test_older_turns_make_room_before_the_work_on_the_current_request():
     messages = [said("system", "S"), said("user", "Tell me about tea"), said("assistant", "Tea. " * 520),
                 said("user", "Compare the two files")]
-    trimmed = set()
+    trimmed = {}
     for more in ([], exchange(1, 1_900), exchange(2, 1_900)):
         messages += more
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one" * 300), trimmed=trimmed)

@@ -452,7 +452,7 @@ class ConversationLoop:
         gaps_checked = False  # Tests this run wrote are tried against small faults once, before any review.
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
         repeats = _RepeatedCalls()
-        trimmed: set[Any] = set()  # Older exchanges left out of the prompt, kept steady between steps.
+        trimmed: dict[Any, int] = {}  # Older exchanges left out of the prompt, kept steady between steps.
         cut_replies = 0
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
         confirm_shared = coding_run and policy.verification and getattr(profile, "confirm_shared_checks", False)

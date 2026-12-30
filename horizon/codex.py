@@ -36,6 +36,9 @@ MAX_SESSIONS = 8
 # that still comes later does not run, and Codex is told to ask again: it was made before the model saw what Horizon
 # says next, such as the owner's word to leave the file alone.
 TOOL_CALL_GRACE = 0.02
+# Before a run's last answer, which takes no more calls, wait until this long after the reply before it: a call or a token
+# count that comes then would be lost, and the run would pass for complete.
+LAST_CALL_GRACE = 0.25
 # Keep shutdown bounded even when a killed child does not reap promptly.
 PROCESS_WAIT_TIMEOUT = 1
 # Requests that release a Codex thread give up after this long, so shutdown never hangs on them.
@@ -272,7 +275,7 @@ class Codex:
         self._server_used = 0.0
         self._reaper = None
         self._sessions = []
-        self._undone = {}  # Per run and agent: calls that came too late, until a last answer has said so.
+        self._left = {}  # Per run and agent, from threads that were closed: late calls and token counts nobody saw yet.
         self._background = set()
 
     def executable(self):
@@ -612,6 +615,9 @@ class Codex:
         try:
             async with asyncio.timeout(timeout):
                 server = await self._shared()
+                owner = RUN_ID.get(), (THREAD_BINDING.get() or ())[:3]
+                if not tools and (waiting := self._waiting(*owner)):
+                    await asyncio.sleep(max(item.used_at for item in waiting) + LAST_CALL_GRACE - time.monotonic())
                 self._evict()
                 if tools:
                     return await self._native_turn(server, messages, tools, model)
@@ -662,6 +668,7 @@ class Codex:
             params["dynamicTools"] = [_dynamic_tool(tool) for tool in tools]
             thread = await server.request("thread/start", params)
             thread_id = thread["thread"]["id"]
+            self._left.pop((RUN_ID.get(), binding), None)  # This thread can ask for those calls again.
             session = _Session(thread_id, model, _tools_key(tools), server.subscribe(thread_id), system,
                                busy=True, server=server, run_id=RUN_ID.get(), binding=binding,
                                instructions_hash=instructions_hash, scope=THREAD_SCOPE.get())
@@ -863,16 +870,11 @@ class Codex:
 
     async def _single_turn(self, server, messages, model):
         """One self-contained turn for a final answer without tools."""
-        spent, owner = [], None
-        if RUN_ID.get() and (binding := THREAD_BINDING.get()):
-            owner = (RUN_ID.get(), binding[:3])
-            for waiting in self._waiting(*owner):
-                late = self._catch_up(waiting)
-                waiting.pending.extend(late)  # Answered when the thread is released.
-                self._undone[owner] = self._undone.get(owner, 0) + len(late)
-                spent.append(_take_usage(waiting, None))  # The numbers of its last reply often come after that reply.
+        owner = RUN_ID.get(), (THREAD_BINDING.get() or ())[:3]
+        if all(owner):
             self.release_run(*owner)  # This answer replaces the turn that waits for tool results.
-        if undone := self._undone.get(owner, 0):  # Kept until the model has answered, as this turn may be tried again.
+        undone, spent = self._left.get(owner, (0, []))  # Kept until the model has answered, as this turn may be tried again.
+        if undone:
             messages = [*messages, {"role": "developer", "content": (
                 f"The last {undone} tool calls you asked for did not run, and no more calls are allowed. Say what is left to do.")}]
         instructions = _system(messages)
@@ -891,14 +893,15 @@ class Codex:
             session.turn_id = (await server.request("turn/start", turn_params))["turn"]["id"]
             reply = await self._collect(session)
             answer = _reply(reply["content"], _add_usage(reply["usage"], spent))
-            self._undone.pop(owner, None)
+            self._left.pop(owner, None)
             return {**answer, "undone_calls": undone} if undone else answer
         finally:
             self._forget(server, session)
 
     def _evict(self):
         now = time.monotonic()
-        idle = sorted((item for item in self._sessions if not item.busy), key=lambda item: item.used_at)
+        idle = sorted((item for item in self._sessions if not item.busy
+                       and not (item.pending and now - item.used_at < LAST_CALL_GRACE)), key=lambda item: item.used_at)
         excess = len(self._sessions) - MAX_SESSIONS
         for index, session in enumerate(idle):
             if index < excess or now - session.used_at >= SESSION_TTL:
@@ -909,11 +912,16 @@ class Codex:
         for session in self._waiting(run_id, binding):
             self._drop(session)
         if binding is None:  # The run is over.
-            self._undone = {owner: count for owner, count in self._undone.items() if owner[0] != run_id}
+            self._left = {owner: left for owner, left in self._left.items() if owner[0] != run_id}
 
     def _drop(self, session):
         if session in self._sessions:
             self._sessions.remove(session)
+        if session.pending and session.run_id:
+            late = self._catch_up(session)
+            session.pending.extend(late)  # Answered below, with the others.
+            undone, spent = self._left.get((session.run_id, session.binding), (0, []))
+            self._left[session.run_id, session.binding] = undone + len(late), [*spent, _take_usage(session, None)]
         if session.server is not None:
             self._forget(session.server, session)
 

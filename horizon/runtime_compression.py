@@ -250,8 +250,8 @@ def _group_keys(groups):
 
 
 def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed=None) -> list[dict[str, Any]]:
-    """``trimmed`` is a set the caller keeps between the steps of a run: what was left out stays out until the rest no
-    longer fits, and then enough goes to last for a while. Leaving out a little more on every step would change the
+    """``trimmed`` is a dict the caller keeps between the steps of a run, of what was left out and the budget then. That
+    stays out until the rest no longer fits, and then enough goes to last for a while, or until there is clearly more room. Leaving out a little more on every step would change the
     start of the prompt each time, and the provider would have to read all of it again."""
     size = measure or _serialized_size
     # System identity is stable. Session files and authoritative changing status are separate
@@ -367,16 +367,18 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             exchange[0] = _compact_call_arguments(exchange[0])
             room = selection_budget - around(exchange)
             allowance = room - min(_serialized_size(user), room // 2)
-            if allowance < needed:  # What the model said next to its calls matters less than the results it asked for.
-                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, selection_budget // 8)
+            for cap in (selection_budget // 8, 0):  # What the model said next to its calls matters less than the results it asked for.
+                if allowance >= needed:
+                    break
+                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, cap)
                 exchange[0] = {**exchange[0], "content": remark}
                 room = selection_budget - around(exchange)
                 allowance = room - min(_serialized_size(user), room // 2)
         if results and _serialized_size(exchange[1:]) > allowance:
             share = allowance // len(results)
-            # Each result needs room for its envelope and some content; below that the exchange is left
-            # to ordinary selection rather than squeezing the user's request.
-            if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results) + 40:
+            # Each result needs room for its envelope and at least a mark that it was cut; below that the
+            # exchange is left to ordinary selection rather than squeezing the user's request.
+            if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results):
                 for message in results:
                     message["content"] = _clip_tool_content(message, share - 10)
             else:
@@ -428,12 +430,12 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     # Take previous turns as units. A short reply is not useful without its question; an
     # oversized turn contributes to the summary instead of leaving orphaned text or tool calls.
     boundaries = [0] + [i for i, group in enumerate(groups) if i and group[0].get("role") == "user"] + [len(groups)]
-    def fitting(indexes, room=selection_budget):
+    def fitting(indexes):
         candidate = system + preamble + [message for index, group in enumerate(groups) if index in indexes
                                         for message in group]
-        return candidate if len(candidate) <= message_cap and size(candidate) <= room else None
+        return candidate if len(candidate) <= message_cap and size(candidate) <= selection_budget else None
 
-    room = selection_budget
+    enough = selection_budget  # Nothing older is taken once this much is.
     turns = reversed(list(zip(boundaries, boundaries[1:])))
     if trimmed is not None and (too_long or len(body) > message_cap):
         # What Horizon last told the model to do, such as a review's findings, goes only when it does not fit at all.
@@ -442,17 +444,19 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             selected_indexes.add(asked)
             current = candidate
         kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
-        if trimmed and (candidate := fitting(kept)) is not None:
+        if trimmed and budget <= 1.1 * max(trimmed.values()) and (candidate := fitting(kept)) is not None:
             selected_indexes, current, turns = kept, candidate, ()
         elif body[-1].get("role") == "tool":  # The first prompt of a run still gets all that fits.
-            room = selection_budget * 7 // 10
+            enough = selection_budget * 7 // 10
             # Work on the current request makes room only when it does not fit by itself. Older turns go first.
             work = selected_indexes | set(range(latest_user_index or 0, len(groups)))
             if (candidate := fitting(work)) is not None:
                 selected_indexes, current = work, candidate
     for start, end in turns:
+        if size(current) > enough:
+            break
         pending = [i for i in range(start, end) if i not in selected_indexes]
-        candidate = fitting(selected_indexes.union(pending), room)
+        candidate = fitting(selected_indexes.union(pending))
         if candidate is not None:
             selected_indexes.update(pending)
             current = candidate
@@ -462,7 +466,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         # A long run is one turn, and dropping all of it would make the model repeat its work. Keep its request and
         # as many of the newest exchanges as fit. Nothing older is taken, so the history has a single gap.
         for index in ([start] if start in pending else []) + [i for i in reversed(pending) if i != start]:
-            candidate = fitting(selected_indexes | {index}, room)
+            candidate = fitting(selected_indexes | {index}) if size(current) <= enough else None
             if candidate is None:
                 break
             selected_indexes.add(index)
@@ -470,7 +474,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         break
     if trimmed is not None and turns != ():
         trimmed.clear()
-        trimmed.update(key for index, key in enumerate(keys) if index not in selected_indexes)
+        trimmed.update((key, budget) for index, key in enumerate(keys) if index not in selected_indexes)
     entries = saved + summarize_omitted_turns(groups, selected_indexes, {
         i for i, group in enumerate(groups) if group[0].get("role") == "user" and i not in owner_groups})
     if entries:
