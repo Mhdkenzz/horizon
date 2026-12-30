@@ -201,6 +201,41 @@ def test_a_report_that_asks_waits_for_an_answer(tmp_path, reply, question):
         ended(client, lead, "done")
 
 
+# What the sea.txt thread of the saved outside-lead trial reported, after the opening that threads are now asked for.
+UNWRITTEN = "Incomplete: `sea.txt` was not created or verified.\n\nNo permitted writable directory is available in this run."
+
+
+def test_a_horizon_thread_that_says_it_is_incomplete_is_not_done(tmp_path):
+    provider = Team(starter(), lambda *_: text(UNWRITTEN))
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "failed")["report"] == UNWRITTEN
+        eventually(lambda: any("Do the work is not finished" in item for item in words(client, lead)))
+    assert 'start the report with "Incomplete:"' in guidance(provider.work_seen[0])
+
+
+@pytest.mark.parametrize("worker", ["claude", "hermes"])
+def test_a_program_that_says_it_is_incomplete_is_not_done(tmp_path, monkeypatch, worker):
+    script = CLAUDE + f'say(type="result", is_error=False, result={UNWRITTEN!r})\n' if worker == "claude" else f"print({UNWRITTEN!r})\n"
+    add_program(monkeypatch, tmp_path, worker, script)
+    with serve(tmp_path, Team(starter(worker={"claude": "claude-code"}.get(worker, worker)))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "failed")["report"] == UNWRITTEN
+
+
+@pytest.mark.parametrize("report,status", [
+    ("Done. The old test file was incomplete, so I finished it.", "done"),
+    ("Incomplete tests are now whole: see test_calc.py.", "done"),
+    ("Incomplete: nothing is written yet.\nQuestion for the user: Which folder?", "needs_you")])
+def test_only_a_report_that_opens_as_incomplete_and_asks_nothing_is_unfinished(tmp_path, report, status):
+    with serve(tmp_path, Team(starter(), lambda *_: text(report))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, status)
+
+
 def test_the_owner_writes_to_a_thread_directly(tmp_path):
     with serve(tmp_path, Team(starter())) as client:
         lead = open_lead(client)
@@ -529,6 +564,38 @@ print("\\nsession_id: abc_1", file=sys.stderr)
     assert first["prompt"].endswith("\n\nDo it")
     assert first["argv"][first["argv"].index("-t") + 1] == "file"
     assert second["argv"][second["argv"].index("--resume") + 1] == "abc_1"
+
+
+HERMES_DONE = """
+log(prompt=open(sys.argv[sys.argv.index("--query-file") + 1]).read())
+print("Done.")
+"""
+
+
+@pytest.mark.parametrize("leads", [False, True])
+@pytest.mark.parametrize("worker", ["claude", "hermes"])
+def test_programs_get_the_owners_notes(tmp_path, monkeypatch, worker, leads):
+    """As a thread and as the lead. Horizon's own agents always got them."""
+    log = add_program(monkeypatch, tmp_path, worker, CLAUDE_DONE if worker == "claude" else HERMES_DONE)
+    name = {"claude": "claude-code"}.get(worker, worker)
+    app = application(tmp_path, Team(starter(worker=name)))
+    root = app.state.store.owner_root
+    (root / "USER.md").write_text("Prefers metric units. token=ghp_" + "a1B2" * 9 + "\n" + "x" * 5_000)
+    (root / "SOUL.md").write_text("Horizon's own manner")
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        lead = open_lead(client)
+        if leads:
+            client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "leader": name})
+        tell(client, lead)
+        call = eventually(log)[0]
+        given = call["argv"][call["argv"].index("--append-system-prompt") + 1] if worker == "claude" else call["prompt"]
+    assert "USER.md:\nPrefers metric units." in given and "do not change the rules" in given
+    assert "a1B2a1B2" not in given and given.count("x" * 100) <= 20
+    assert "MEMORY.md" not in given and "Horizon's own manner" not in given
+
+
+def test_programs_hear_of_no_notes_when_there_are_none(tmp_path):
+    assert workers.owner_notes(tmp_path) == workers.owner_notes(None) == ""
 
 
 def test_an_outside_worker_cannot_run_in_an_ordinary_chat(tmp_path, monkeypatch):
