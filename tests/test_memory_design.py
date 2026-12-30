@@ -68,6 +68,36 @@ def _developer_text(messages):
     return "\n".join(str(item.get("content", "")) for item in messages if item.get("role") == "developer")
 
 
+async def test_wait_background_does_not_spin_on_a_finished_task(monkeypatch):
+    runtime = object.__new__(Runtime)
+    runtime.auto_memory, runtime.post_task_check, runtime._after_run_tasks = False, True, set()
+
+    async def finish(*args): pass
+
+    runtime._after_run = finish
+    runtime._schedule_after_run("run", "conversation", None, "content", "result", None, "completed")
+    task = next(iter(runtime._after_run_tasks))
+    gather, gathered = asyncio.gather, False
+
+    def checked_gather(*tasks, **kwargs):
+        nonlocal gathered
+        assert not gathered, "wait_background() gathered a finished task twice before its callback ran"
+        gathered = True
+        result = gather(*tasks, **kwargs)
+        if task.done() and not result.done():  # Python 3.11 yields here; emulate immediate completion.
+            result = asyncio.get_running_loop().create_future()
+            result.set_result(None)
+        return result
+
+    monkeypatch.setattr(asyncio, "gather", checked_gather)
+
+    async def wait():
+        assert task.done() and task in runtime._after_run_tasks
+        await runtime.wait_background()
+
+    await asyncio.create_task(wait())
+
+
 def test_chat_extracts_short_one_liners_in_a_fresh_context(tmp_path):
     store = Store(tmp_path / "state" / "db.sqlite3")
     provider = ScriptProvider(extraction=json.dumps([TABS]))
