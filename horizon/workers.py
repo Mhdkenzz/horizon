@@ -70,7 +70,7 @@ QUESTION = re.compile(r"^[\s>*_#-]*Question for the user:[\s*_]*(\S.*)", re.I | 
 ASK = "do not guess: end your reply with a last line that starts with \"Question for the user:\" and asks that one thing"
 # A report that says in passing that work is missing reads as done, so workers put it first.
 UNFINISHED = "If any part of the task is not done, start the report with \"Incomplete:\" and say what is missing"
-INCOMPLETE = re.compile(r"[\s>*_#-]*incomplete[*_ ]*(?:[:.\n]|\Z)", re.I)
+INCOMPLETE = re.compile(r"[\s*_#-]*incomplete[*_# ]*(?:[:.\r\n]|\Z)", re.I)
 
 GUIDANCE = (
     "You are one worker thread in Horizon. A lead agent gave you the task below, and the user is away. Do the whole task "

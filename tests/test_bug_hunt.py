@@ -79,7 +79,7 @@ def test_a_bold_heading_with_such_a_word_stays(words):
     assert sanitize_text(words) == words
 
 
-@pytest.mark.parametrize("words", ["**Password:** hunter", "**Password**: hunter", "**Password:** hunter (temporary)", "**Password:** hunter for now", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
+@pytest.mark.parametrize("words", ["**Password:** hunter", "**Password**: hunter", "**Password**:hunter", "**Password:** hunter (temporary)", "**Password:** hunter for now", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
 def test_a_value_after_a_heading_is_hidden(words):
     assert "hunter" not in sanitize_text(words) and "String" not in sanitize_text(words) and VALUE not in sanitize_text(words)
 

@@ -172,10 +172,11 @@ final class SlackTaskSession {
     /** What the agent says stopped it. Like its questions this is its own claim: only shown, never acted on. */
     private static String blocker(String body) {
         String said = "The agent reported that it could not complete the task";
+        body = decodeSlackEntities(body);
         Matcher field = REASON.matcher(body);
         // Desktop tasks answer in JSON, sometimes fenced.
         String reason = field.find() ? unescape(field.group(1)) : body.startsWith("{") || body.startsWith("```") ? "" : body;
-        reason = decodeSlackEntities(reason).replaceAll("\\s+", " ").trim();
+        reason = reason.replaceAll("\\s+", " ").trim();
         // Cut between words, so that no link is cut short.
         if (reason.length() > QUESTION_LIMIT) reason = reason.substring(0, reason.lastIndexOf(' ', QUESTION_LIMIT) + 1).trim() + "…";
         return reason.length() < 2 ? said + "." : said + ": " + reason;
