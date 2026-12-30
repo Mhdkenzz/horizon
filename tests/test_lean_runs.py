@@ -7,8 +7,8 @@ import pytest
 
 from horizon.codex import _live_context, _protected_context
 from horizon.common import CHECK_REFERENCE, RECEIPT, STATUS_HEADING, TASK_LINE
-from horizon.providers import Provider
-from horizon.runtime_compression import _bound_protocol_messages
+from horizon.providers import Provider, ProviderLimit
+from horizon.runtime_compression import _bound_protocol_messages, _bounded
 
 GUIDE = "AGENTS.md (project guidance):\n" + "- A rule of the project.\n" * 40
 
@@ -233,6 +233,43 @@ def test_a_local_server_reads_only_what_is_new():
     assert later[1]["content"].endswith("User request:\nFix it")
     # Before the first tool result the request comes last, as the thing to act on.
     assert len(prompt(0)) == 2 and prompt(0)[-1]["content"].endswith("Fix it") and STATUS_HEADING in prompt(0)[-1]["content"]
+
+
+def test_a_server_with_the_model_s_own_chat_template_gets_no_user_message_behind_the_results():
+    # Templates such as Devstral's refuse two user messages with nothing but tool calls and results between them.
+    provider = Provider("lmstudio", env={"LMSTUDIO_MODEL": "m"})
+    live = {"role": "developer", "content": status("one")}
+    prompt = provider._prompt_messages([said("system", "S"), live, said("user", "Go"), *exchange(1)])
+    assert [item["role"] for item in prompt] == ["system", "user", "assistant", "tool"]
+    assert STATUS_HEADING in prompt[1]["content"] and prompt[1]["content"].endswith("User request:\nGo")
+
+
+def test_a_trim_that_fails_leaves_no_trace_for_the_next_try():
+    calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}} for n in range(3)]
+    messages = [said("system", "S" * 980), said("user", "Earlier. " * 120), said("assistant", "Reply. " * 1_100),
+                said("user", "Read them"), {"role": "assistant", "content": "", "tool_calls": calls},
+                *({"role": "tool", "tool_call_id": f"c{n}", "content": '{"step_id": "s", "content": "x"}'} for n in range(3)),
+                said("assistant", "Done."), {**said("user", "Review: " + "r" * 1_000), "notice": True}]
+    options = {"status": f"\n{STATUS_HEADING}\n" + '"x" and "y" ' * 144,
+               "measure": Provider("lmstudio", env={"LMSTUDIO_MODEL": "m"}).prompt_size}
+    trimmed = {}
+    with pytest.raises(ProviderLimit):
+        _bounded(messages, 8_000, trimmed=trimmed, **options)
+    assert trimmed == {}
+    prompt = _bound_protocol_messages(messages, 8_000, trimmed=trimmed, **options)
+    assert sum(item["role"] == "tool" for item in prompt) == 3
+
+
+def test_receipts_matter_more_than_what_the_model_said_next_to_its_calls():
+    calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}} for n in range(12)]
+    results = [{"role": "tool", "tool_call_id": f"c{n}", "name": "read_file", "content": json.dumps(
+        {"content": "row\n" * 450, "step_id": f"12345678-1234-1234-1234-{n:012d}"})} for n in range(12)]
+    messages = [said("system", "S"), said("user", "Read them"),
+                {"role": "assistant", "content": "Observation. " * 60, "tool_calls": calls}, *results,
+                {**said("user", "Your last reply was cut off."), "notice": True}]
+    for budget in range(3_080, 4_000, 40):
+        kept = [item["content"] for item in _bound_protocol_messages(messages, budget) if item["role"] == "tool"]
+        assert len(kept) == 12 and all("step_id" in json.loads(content) for content in kept), budget
 
 
 def test_the_openai_cloud_gets_the_status_after_the_results():

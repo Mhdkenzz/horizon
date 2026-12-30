@@ -359,33 +359,33 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
 
         # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
         # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
-        room = selection_budget - around(exchange)
         user = groups[latest_user_index] if latest_user_index is not None else []
-        allowance = room - min(_serialized_size(user), room // 2)
-        needed = sum(_serialized_size([dict(message, content="")]) + 64 for message in results)
-        if allowance < needed:
-            exchange[0] = _compact_call_arguments(exchange[0])
+        envelopes = [_serialized_size([dict(message, content="")]) for message in results]
+        needed = sum(envelopes) + 64 * len(results)
+        # What the model said next to its calls matters less than the results it asked for.
+        for shorten in ("nothing", "arguments", selection_budget // 8, 0):
+            if shorten == "arguments":
+                exchange[0] = _compact_call_arguments(exchange[0])
+            elif shorten != "nothing":
+                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, shorten)
+                exchange[0] = {**exchange[0], "content": remark}
             room = selection_budget - around(exchange)
             allowance = room - min(_serialized_size(user), room // 2)
-            for cap in (selection_budget // 8, 0):  # What the model said next to its calls matters less than the results it asked for.
-                if allowance >= needed:
-                    break
-                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, cap)
-                exchange[0] = {**exchange[0], "content": remark}
-                room = selection_budget - around(exchange)
-                allowance = room - min(_serialized_size(user), room // 2)
-        if results and _serialized_size(exchange[1:]) > allowance:
-            share = allowance // len(results)
-            # Each result needs room for its envelope and at least a mark that it was cut; below that the
-            # exchange is left to ordinary selection rather than squeezing the user's request.
-            if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results):
-                for message in results:
-                    whole, message["content"] = message["content"], _clip_tool_content(message, share - 10)
-                    if summary_reserve and _is_record(whole) and not _is_record(message["content"]):
-                        exchange = None  # Not even its receipt fits. Tried again without the reserve.
-                        break
-            else:
-                exchange = None
+            clipped, readable = results, True
+            if results and _serialized_size(results) > allowance:
+                share = allowance // len(results)
+                # Each result needs room for its envelope and at least a mark that it was cut; below that the
+                # exchange is left to ordinary selection rather than squeezing the user's request. The 2 are for the
+                # comma between two results.
+                clipped = [{**message, "content": _clip_tool_content(message, share - 2)}
+                           for message in results] if share - 10 > max(envelopes) else None
+                readable = clipped is not None and all(
+                    _is_record(short["content"]) or not _is_record(whole["content"])
+                    for whole, short in zip(results, clipped))
+            if allowance >= needed and (readable or summary_reserve):
+                break
+        # When not even the receipts fit, it is tried again without the reserve.
+        exchange = None if clipped is None or summary_reserve and not readable else [exchange[0], *clipped]
         if exchange is not None and size(system + preamble + opening_group + exchange + notice_group) > selection_budget:
             exchange = None
         if exchange is not None:
@@ -478,9 +478,6 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             selected_indexes.add(index)
             current = candidate
         break
-    if trimmed is not None and turns != ():
-        trimmed.clear()
-        trimmed.update((key, budget) for index, key in enumerate(keys) if index not in selected_indexes)
     entries = saved + summarize_omitted_turns(groups, selected_indexes, {
         i for i, group in enumerate(groups) if group[0].get("role") == "user" and i not in owner_groups})
     if entries:
@@ -493,6 +490,9 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                                  for message in group]
     if size(bounded) > budget or (latest_user_index is not None and latest_user_index not in selected_indexes):
         raise ProviderLimit("The model's context window cannot fit the current request and its context")
+    if trimmed is not None and turns != ():  # Only what is sent counts: a failed try is made again with more room.
+        trimmed.clear()
+        trimmed.update((key, budget) for index, key in enumerate(keys) if index not in selected_indexes)
     return bounded
 
 

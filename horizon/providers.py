@@ -644,7 +644,7 @@ class Provider:
     def _prompt_messages(self, messages):
         endpoint = getattr(self, "endpoint", None)
         if self.provider_id == "ollama":
-            return _ollama_messages(_portable_context(messages))
+            return _ollama_messages(_portable_context(messages, status_last=True))
         if getattr(self, "_codex", None):
             return messages
         if endpoint and not _is_openai_cloud(endpoint):
@@ -907,14 +907,16 @@ def _split_status(messages):
     return [item for item in messages if item not in status], status
 
 
-def _portable_context(messages):
+def _portable_context(messages, status_last=False):
     """Use roles understood by native Ollama and older Chat Completions clones.
 
     Attach reference context to the latest user turn, never between a tool call
-    and its result or inside the stable system message. The live status follows the newest results,
-    without the line about the task: that stays the same for the whole run, so it is read only once.
+    and its result or inside the stable system message. With ``status_last`` the live status follows the newest
+    results, without the line about the task: that stays the same for the whole run, so it is read only once.
+    Only for Ollama: other servers use the model's own chat template, and those of Mistral's models, for one,
+    refuse a user message behind tool results.
     """
-    messages, status = _split_status(messages)
+    messages, status = _split_status(messages) if status_last else (messages, [])
     context, live = [item["content"] for item in messages if item.get("role") == "developer"], []
     for item in status:
         lines = item["content"].strip().split("\n")
