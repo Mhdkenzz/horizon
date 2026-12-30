@@ -965,7 +965,7 @@ async def test_a_tool_call_that_comes_late_does_not_run_and_codex_is_told_to_ask
     assert [item["function"]["arguments"] for item in second["tool_calls"]] == ['{"path": "c.py"}']
 
 
-@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("late", ["", "during the tool", "during the last prompt", "and the answer needs a second try"])
 async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left_undone(tmp_path, late):
     from horizon.codex import Codex
     from horizon.providers import Provider
@@ -1009,14 +1009,15 @@ async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left
                     self.call(1, "read_file", path="a.txt")
                 else:
                     self.spend(thread, 100)
-                    self.send(thread, "item/completed", item={"type": "agentMessage", "text": "I read it."})
+                    failed = late.startswith("and") and thread == "2"
+                    self.send(thread, "item/completed", item={"type": "agentMessage", "text": "" if failed else "I read it."})
                     self.send(thread, "turn/completed", turn={"id": thread, "status": "completed"})
                 return {"turn": {"id": thread}}
             return {}
 
     class Box(Toolbox):
         async def execute(self, name, arguments):
-            if late:
+            if late and "prompt" not in late:
                 server.call(2, "write_file", path="b.txt", content="b")
             server.spend("1", 1_000)
             return await super().execute(name, arguments)
@@ -1032,17 +1033,27 @@ async def test_a_run_out_of_tool_calls_is_not_complete_when_a_late_call_was_left
     store = Store(tmp_path / "db.sqlite3")
     runtime = Runtime(store, box, Provider("codex", model="m", env={}, codex=codex, timeout=5),
                       auto_memory=False, post_task_check=False)
+    context = runtime._context
+
+    async def prompt(run_id, messages, config, provider=None, tools=None, trimmed=None):
+        if "prompt" in late and not tools:
+            server.call(2, "write_file", path="b.txt", content="b")
+        return await context(run_id, messages, config, provider, tools, trimmed)
+    runtime._context, runtime._retry_wait = prompt, lambda config, exc, attempt: None if attempt > 1 else 0
     run_id = runtime.start(store.create_conversation()["id"], "Read a.txt and write b.txt",
                            config={"budgets": {"tool_calls": 1}, "allow_web": False})["id"]
     await asyncio.wait_for(runtime.tasks[run_id], 5)
     await asyncio.gather(*codex._background)
     assert store.get_run(run_id)["status"] == ("incomplete" if late else "completed")
-    assert ("did not run, and no more calls are allowed" in server.told[-1]) is late
+    assert ("did not run, and no more calls are allowed" in server.told[-1]) is bool(late)
     assert not (box.workspace / "b.txt").exists()
     assert server.answers == ([(1, False), (2, False)] if late else [(1, False)])
     # The numbers of the first reply came after it. They count all the same.
-    usage = [step["result"]["usage"] for step in runtime.ledger.steps(run_id) if step["kind"] == "model"]
-    assert sum(item.get("total_tokens", 0) for item in usage) == 1_100 and usage[-1]["prompt_tokens"] == 95
+    usage = [step["result"]["usage"] for step in runtime.ledger.steps(run_id)
+             if step["kind"] == "model" and step["status"] == "succeeded"]
+    if not late.startswith("and"):  # A failed try takes its numbers with it.
+        assert sum(item.get("total_tokens", 0) for item in usage) == 1_100 and usage[-1]["prompt_tokens"] == 95
+    assert not codex._undone
 
 
 def test_thread_ending_on_an_answer_may_continue_in_a_later_run_but_mid_run_threads_may_not():

@@ -326,7 +326,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     selected_indexes: set[int] = set()
     latest_user_index = max(owner_groups, default=None)
     opening = next((i for i, group in enumerate(groups) if group[0].get("role") == "user"), None)
-    opening_group = []
+    opening_group, notice_group = [], []  # They stand before and after everything else that is kept.
     if opening is not None and opening != latest_user_index:
         opening_message = dict(groups[opening][0])
         if needs_summary:
@@ -342,7 +342,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         if too_long:
             notice["content"] = _clip_system_content(notice, max(400, selection_budget // 4))
         groups[-1] = [notice]
-        opening_group = [*opening_group, notice]
+        notice_group = [notice]
         selected_indexes.add(len(groups) - 1)
     # The newest tool exchange is what the model must act on next, so it is kept ahead of everything
     # else: its results are clipped to at most half the budget and the user turn yields the rest.
@@ -354,8 +354,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
-        def around(exchange):  # Measured with the results in place, as a provider can add to a prompt that ends in one.
-            return size(system + preamble + opening_group + exchange) - _serialized_size(exchange[1:])
+        def around(exchange):  # Measured as it is sent: what comes last decides how a provider shapes the prompt.
+            return size(system + preamble + opening_group + exchange + notice_group) - _serialized_size(exchange[1:])
 
         # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
         # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
@@ -381,7 +381,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                     message["content"] = _clip_tool_content(message, share - 10)
             else:
                 exchange = None
-        if exchange is not None and size(system + preamble + opening_group + exchange) > selection_budget:
+        if exchange is not None and size(system + preamble + opening_group + exchange + notice_group) > selection_budget:
             exchange = None
         if exchange is not None:
             groups[newest] = exchange
@@ -391,7 +391,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             raise ProviderLimit("The model's context window cannot fit the newest tool exchange")
     if latest_user_index is not None:
         latest = groups[latest_user_index]
-        if size(system + preamble + opening_group + latest + reserved) > selection_budget:
+        if size(system + preamble + opening_group + latest + reserved + notice_group) > selection_budget:
             latest = [dict(message) for message in latest]
             for message in latest:
                 if message.get("role") == "user":
@@ -410,7 +410,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                         while low <= high:
                             middle = (low + high) // 2
                             message["content"] = shape(source[:middle])
-                            if size(system + preamble + opening_group + latest + reserved) <= selection_budget:
+                            if size(system + preamble + opening_group + latest + reserved + notice_group) <= selection_budget:
                                 best = message["content"]
                                 low = middle + 1
                             else:
@@ -419,7 +419,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
                             break
                     message["content"] = best or ""
                     break
-        if size(system + preamble + opening_group + latest + reserved) <= selection_budget:
+        if size(system + preamble + opening_group + latest + reserved + notice_group) <= selection_budget:
             groups[latest_user_index] = latest
             selected_indexes.add(latest_user_index)
 
@@ -474,7 +474,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     entries = saved + summarize_omitted_turns(groups, selected_indexes, {
         i for i, group in enumerate(groups) if group[0].get("role") == "user" and i not in owner_groups})
     if entries:
-        start = len(system + preamble)  # Where the summary goes. What comes last decides how a provider shapes the prompt.
+        start = len(system + preamble)  # Where the summary goes.
         summary = render_summary(entries, lambda text: size([
             *current[:start], {"role": "developer", "content": text}, *current[start:]]) <= budget)
         if summary:

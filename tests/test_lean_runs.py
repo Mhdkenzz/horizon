@@ -142,6 +142,11 @@ def test_a_trimmed_prompt_leaves_room_for_the_status_behind_the_results(name, tu
     for number in range(8):  # It used to stop the run: what was measured lacked the words around the status.
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), measure=provider.prompt_size, trimmed=trimmed)
         assert provider.prompt_size(prompt) <= 8_000 and (not number or prompt[-1]["tool_call_id"] == f"call_{number - 1}")
+        # A notice may stand behind the results, and then the status does not.
+        cut = [*messages, said("user", "Your last reply was cut off.", notice=True)]
+        for count in range(1, 30, 4):  # With quotes, which take more room inside another message.
+            live = status("one", checklist=json.dumps([{"id": "c", "text": 'the "x" case', "status": "open"}] * count))
+            assert _bound_protocol_messages(cut, 8_000, status=live, measure=provider.prompt_size, trimmed=set(trimmed))
         messages += exchange(number, size)
 
 

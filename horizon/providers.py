@@ -641,10 +641,6 @@ class Provider:
         profile["api_key_configured"] = bool(self.api_key)
         return profile
 
-    def late_calls(self, run_id, binding):
-        """Tool calls the model made that came too late to run. Only Codex sends calls apart from the reply."""
-        return self._codex.late_calls(run_id, binding) if self._codex else 0
-
     def _prompt_messages(self, messages):
         endpoint = getattr(self, "endpoint", None)
         if self.provider_id == "ollama":

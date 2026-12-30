@@ -272,6 +272,7 @@ class Codex:
         self._server_used = 0.0
         self._reaper = None
         self._sessions = []
+        self._undone = {}  # Per run and agent: calls that came too late, until a last answer has said so.
         self._background = set()
 
     def executable(self):
@@ -796,15 +797,6 @@ class Codex:
         return [item for item in self._sessions if item.pending and not item.busy and item.run_id == run_id
                 and binding in (None, item.binding)]
 
-    def late_calls(self, run_id, binding):
-        """How many calls came too late for the last step. For a run that takes no more calls: they stay undone."""
-        count = 0
-        for session in self._waiting(run_id, binding):
-            late = self._catch_up(session)
-            session.pending.extend(late)  # Answered when the thread is released.
-            count += len(late)
-        return count
-
     async def _collect(self, session, continuing=False, clip=True):
         answer, commentary, prompt = "", "", None
         tool_deadline = None
@@ -871,12 +863,18 @@ class Codex:
 
     async def _single_turn(self, server, messages, model):
         """One self-contained turn for a final answer without tools."""
-        spent = []
+        spent, owner = [], None
         if RUN_ID.get() and (binding := THREAD_BINDING.get()):
-            for waiting in self._waiting(RUN_ID.get(), binding[:3]):
-                waiting.pending.extend(self._catch_up(waiting))
+            owner = (RUN_ID.get(), binding[:3])
+            for waiting in self._waiting(*owner):
+                late = self._catch_up(waiting)
+                waiting.pending.extend(late)  # Answered when the thread is released.
+                self._undone[owner] = self._undone.get(owner, 0) + len(late)
                 spent.append(_take_usage(waiting, None))  # The numbers of its last reply often come after that reply.
-            self.release_run(RUN_ID.get(), binding[:3])  # This answer replaces the turn that waits for tool results.
+            self.release_run(*owner)  # This answer replaces the turn that waits for tool results.
+        if undone := self._undone.get(owner, 0):  # Kept until the model has answered, as this turn may be tried again.
+            messages = [*messages, {"role": "developer", "content": (
+                f"The last {undone} tool calls you asked for did not run, and no more calls are allowed. Say what is left to do.")}]
         instructions = _system(messages)
         had_tools = any(item.get("role") == "tool" or item.get("tool_calls") for item in messages)
         thread_id = (await server.request(
@@ -892,7 +890,9 @@ class Codex:
             turn_params = {"threadId": thread_id, "input": [{"type": "text", "text": text}]}
             session.turn_id = (await server.request("turn/start", turn_params))["turn"]["id"]
             reply = await self._collect(session)
-            return _reply(reply["content"], _add_usage(reply["usage"], spent))
+            answer = _reply(reply["content"], _add_usage(reply["usage"], spent))
+            self._undone.pop(owner, None)
+            return {**answer, "undone_calls": undone} if undone else answer
         finally:
             self._forget(server, session)
 
@@ -908,6 +908,8 @@ class Codex:
         """End the turns this run left waiting for tool results that will never come."""
         for session in self._waiting(run_id, binding):
             self._drop(session)
+        if binding is None:  # The run is over.
+            self._undone = {owner: count for owner, count in self._undone.items() if owner[0] != run_id}
 
     def _drop(self, session):
         if session in self._sessions:
