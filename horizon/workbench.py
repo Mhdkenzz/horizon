@@ -55,6 +55,12 @@ VIEW_PAGE_SCHEMA = schema(
     {"path": {"type": "string"}, "actions": {"type": "array", "items": {"type": "object"}, "maxItems": MAX_ACTIONS}}, ["path"])
 
 
+def saved_files(step: dict[str, Any]) -> bool:
+    """Whether a recorded step ran code that changed the workspace. Code that saves nothing only gives an answer.
+    A step that failed can have saved some of its files."""
+    return step["name"] == RUN_CODE and bool((step["result"] or {}).get("saved"))
+
+
 def _files(root: Path) -> dict[str, tuple[int, int, int]]:
     """Every regular file below ``root`` with what changes when it is written."""
     found = {}
@@ -211,12 +217,15 @@ class Workbench(Toolbox):
         directory = self._walk_dir(folders, make_dirs=True)
         pending = f".{last[:64]}.{uuid.uuid4().hex}.tmp"
         try:
-            mode = 0o666
+            mode = None
             with contextlib.suppress(FileNotFoundError):
                 mode = os.stat(last, dir_fd=directory, follow_symlinks=False).st_mode & 0o777
-            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=directory)
+            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o666 if mode is None else 0o600, dir_fd=directory)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(content)
+                if mode is not None:  # The umask takes bits away when a file is created.
+                    os.fchmod(handle.fileno(), mode)
             if _digest_at(last, directory) != expected:  # Again: the files before it took time to save.
                 raise ValueError("it was changed meanwhile")
             there = self._walk_dir(folders)
