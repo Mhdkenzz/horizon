@@ -74,12 +74,12 @@ def test_code_that_holds_no_secret_reads_as_it_is(code):
     assert sanitize_text(code) == code
 
 
-@pytest.mark.parametrize("words", ["**Auth:**", "**Password:** see the vault", "**Auth:**\n- the login", "__Secret:__ none yet"])
+@pytest.mark.parametrize("words", ["**Auth:**", "**Password:** see the vault", "**Password**: see the vault", "**Auth:**\n- the login", "__Secret:__ none yet"])
 def test_a_bold_heading_with_such_a_word_stays(words):
     assert sanitize_text(words) == words
 
 
-@pytest.mark.parametrize("words", ["**Password:** hunter", "**Password:** hunter (temporary)", "**Password:** hunter for now", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
+@pytest.mark.parametrize("words", ["**Password:** hunter", "**Password**: hunter", "**Password:** hunter (temporary)", "**Password:** hunter for now", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
 def test_a_value_after_a_heading_is_hidden(words):
     assert "hunter" not in sanitize_text(words) and "String" not in sanitize_text(words) and VALUE not in sanitize_text(words)
 

@@ -304,6 +304,9 @@ public final class SlackTaskSessionTest {
         check((said + window).equals(blocker("```json\n" + json + "\n```")), "Fences do not hide the reason");
         check((said + "\"Files\" & C:/tmp are gone").equals(blocker("{\"reason\": \"\\\"Files\\\" &amp; C:\\/tmp\\nare gone\"}")),
                 "Read escaped characters");
+        check((said + "Can\u2019t open C:\\new\\reports").equals(blocker("{\"reason\":\"Can\\u2019t open C:\\\\new\\\\reports\"}")),
+                "Keep the backslashes of a path");
+        check((said + "`Calculator` is not running.").equals(blocker("`Calculator` is not running.")), "A quoted name is no fence");
         check((said + "Gmail is not connected.").equals(blocker("Gmail is\nnot connected.")), "Keep a plain reason on one line");
         for (String none : List.of("", "{\"status\":\"unable_to_verify\",\"app\":\"Calculator\"}", "x".repeat(600))) {
             check((unknown + ".").equals(blocker(none)), "Without a readable reason, say only that it was blocked");

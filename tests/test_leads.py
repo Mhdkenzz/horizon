@@ -120,7 +120,8 @@ def add_program(monkeypatch, tmp_path, name, script):
 
 CLAUDE = """
 prompt = sys.stdin.read()
-log(argv=sys.argv[1:], prompt=prompt, cwd=os.getcwd(), env=sorted(os.environ))
+guide = pathlib.Path(sys.argv[sys.argv.index("--append-system-prompt-file") + 1])
+log(argv=sys.argv[1:], prompt=prompt, cwd=os.getcwd(), env=sorted(os.environ), guidance=guide.read_text(), mode=guide.stat().st_mode & 0o777)
 def say(**item): print(json.dumps(item), flush=True)
 say(type="system", subtype="init", session_id="session-1")
 say(type="assistant", message={"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "calc.py"}}]})
@@ -227,6 +228,7 @@ def test_a_program_that_says_it_is_incomplete_is_not_done(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("report,status", [
     ("Done. The old test file was incomplete, so I finished it.", "done"),
+    ("Incomplete, skipped or failed checks: 0. All of it works.", "done"),
     ("Incomplete tests are now whole: see test_calc.py.", "done"),
     ("Incomplete: nothing is written yet.\nQuestion for the user: Which folder?", "needs_you")])
 def test_only_a_report_that_opens_as_incomplete_and_asks_nothing_is_unfinished(tmp_path, report, status):
@@ -588,7 +590,9 @@ def test_programs_get_the_owners_notes(tmp_path, monkeypatch, worker, leads):
             client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "leader": name})
         tell(client, lead)
         call = eventually(log)[0]
-        given = call["argv"][call["argv"].index("--append-system-prompt") + 1] if worker == "claude" else call["prompt"]
+        given = call["guidance"] if worker == "claude" else call["prompt"]
+        assert "metric" not in json.dumps(call.get("argv", []))  # Every user of the computer can see those.
+    assert call.get("mode", 0o600) == 0o600
     assert "USER.md:\nPrefers metric units." in given and "do not change the rules" in given
     assert "a1B2a1B2" not in given and given.count("x" * 100) <= 20
     assert "MEMORY.md" not in given and "Horizon's own manner" not in given
@@ -609,7 +613,7 @@ def test_an_outside_worker_cannot_run_in_an_ordinary_chat(tmp_path, monkeypatch)
 def test_commands_keep_the_programs_in_their_folder(tmp_path, monkeypatch):
     repository = tmp_path / "source"
     monkeypatch.setattr(workers, "shell_available", lambda worker: True)
-    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path, repository=repository, private=("/data/db",)))
+    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path, repository=repository, private=("/data/db",)), "guide.txt")
     settings = json.loads(command[command.index("--settings") + 1])["sandbox"]
     assert settings["enabled"] and settings["failIfUnavailable"] and not settings["allowUnsandboxedCommands"]
     assert settings["filesystem"]["denyWrite"] == [str(repository / ".git")] and "/data/db" in settings["filesystem"]["denyRead"]
@@ -617,7 +621,7 @@ def test_commands_keep_the_programs_in_their_folder(tmp_path, monkeypatch):
     assert "Bash" in tools and not {"WebFetch", "WebSearch", "Agent"} & set(tools)
     assert "--restricted" in command and "--strict-mcp-config" in command
     monkeypatch.setattr(workers, "shell_available", lambda worker: False)
-    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path))
+    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path), "guide.txt")
     assert "--settings" not in command and "Bash" not in command[command.index("--tools") + 1]
     command = hermes_command("/bin/hermes", Job(prompt="x", folder=tmp_path, subagents=True), "p")
     assert command[command.index("-t") + 1] == "file,delegation"
@@ -948,7 +952,7 @@ def board_of(client, ident):
 
 def test_claude_code_leads_all_three_kinds_of_threads(tmp_path, monkeypatch):
     calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
-if "This is a lead chat" not in " ".join(sys.argv):
+if "This is a lead chat" not in guide.read_text():
     say(type="result", is_error=False, result="Claude did: " + prompt); sys.exit()
 """ + CLAUDE_LEAD[len(CLAUDE):] + """
 if message.startswith("[Thread update]"): reply("News: " + message); sys.exit()
@@ -977,7 +981,7 @@ reply("I started three threads.")
     turns = [item for item in logged if "argv" in item and "--mcp-config" in item["argv"]]
     first, later = turns[0], turns[-1]
     assert first["argv"][first["argv"].index("--tools") + 1] == ""  # No tools of its own.
-    assert "This is a lead chat" in first["argv"][first["argv"].index("--append-system-prompt") + 1]
+    assert "This is a lead chat" in first["guidance"]
     assert "--resume" not in first["argv"] and later["argv"][later["argv"].index("--resume") + 1] == "session-1"
 
 

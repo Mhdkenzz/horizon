@@ -40,11 +40,10 @@ from .leadtools import CLAUDE, HERMES, LEAD_TOOLS, MESSAGE, READ, START, STOP
 from .ledger import encode
 from .memory import UNTRUSTED_TOOLS
 from .replies import json_reply
-from .runtime_loop import _SAID_INCOMPLETE
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 from .toollink import Tools
-from .workers import ASK, LABELS, QUESTION, UNFINISHED, ExternalWorker, describe as describe_worker, without_check
+from .workers import ASK, INCOMPLETE, LABELS, QUESTION, UNFINISHED, ExternalWorker, describe as describe_worker, without_check
 
 log = logging.getLogger(__name__)
 
@@ -795,7 +794,7 @@ class Supervisor:
             question = marked[1].strip()[:QUESTION_CHARS] if marked else asked[-1] if asked else asking(words)
             if question:
                 return self._end(thread, "needs_you", report, question, after=run["id"])
-            if _SAID_INCOMPLETE.match(words):
+            if INCOMPLETE.match(words):
                 return self._end(thread, "failed", report, after=run["id"])
             if not thread["task_id"] and ran_out(self.store, run["id"]):
                 # Nothing but its own word says that the work is whole. A coding run has its criteria for that.

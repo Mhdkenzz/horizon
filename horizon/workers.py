@@ -70,6 +70,7 @@ QUESTION = re.compile(r"^[\s>*_#-]*Question for the user:[\s*_]*(\S.*)", re.I | 
 ASK = "do not guess: end your reply with a last line that starts with \"Question for the user:\" and asks that one thing"
 # A report that says in passing that work is missing reads as done, so workers put it first.
 UNFINISHED = "If any part of the task is not done, start the report with \"Incomplete:\" and say what is missing"
+INCOMPLETE = re.compile(r"[\s>*_#-]*incomplete[*_ ]*(?:[:.\n]|\Z)", re.I)
 
 GUIDANCE = (
     "You are one worker thread in Horizon. A lead agent gave you the task below, and the user is away. Do the whole task "
@@ -178,7 +179,7 @@ def owner_notes(root: Path | None) -> str:
     return "\n\n".join([NOTES, *found]) if found else ""
 
 
-def claude_command(path: str, job: Job, server: dict[str, Any] | None = None) -> list[str]:
+def claude_command(path: str, job: Job, guidance_file: str, server: dict[str, Any] | None = None) -> list[str]:
     """``server`` is the MCP server that leads to the job's tools."""
     shell = shell_available(CLAUDE) and not job.leading
     web = ["WebSearch", "WebFetch"] if job.repository is None and not job.leading else []  # Never beside a repository's code.
@@ -187,7 +188,7 @@ def claude_command(path: str, job: Job, server: dict[str, Any] | None = None) ->
     # Nobody can answer a prompt, so whatever would ask is refused.
     command = [path, "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config", "--no-chrome",
                "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--tools", ",".join(tools),
-               "--append-system-prompt", _guidance(job)]
+               "--append-system-prompt-file", guidance_file]
     allowed = [*web, *(f"{_MCP}{name}" for name in (job.tools.names if job.tools and server else []))]
     if allowed:
         command += ["--allowedTools", ",".join(allowed)]
@@ -319,7 +320,11 @@ async def run_claude(path: str, job: Job) -> str:
             result.update(item)
 
     async with job.tools.serve() if job.tools else nullcontext() as server:
-        code, errors = await _launch(claude_command(path, job, server), job, line, stdin=job.prompt.encode())
+        # In a file only the owner can read: every user of this computer can see a program's arguments.
+        with tempfile.NamedTemporaryFile("w", prefix="horizon-guidance-", suffix=".txt", encoding="utf-8") as guidance:
+            guidance.write(_guidance(job))
+            guidance.flush()
+            code, errors = await _launch(claude_command(path, job, guidance.name, server), job, line, stdin=job.prompt.encode())
     text = str(result.get("result") or "").strip()
     if result and not result.get("is_error") and text:
         return text

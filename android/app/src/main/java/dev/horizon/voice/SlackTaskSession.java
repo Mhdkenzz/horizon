@@ -173,13 +173,23 @@ final class SlackTaskSession {
     private static String blocker(String body) {
         String said = "The agent reported that it could not complete the task";
         Matcher field = REASON.matcher(body);
-        // Desktop tasks answer in JSON, sometimes fenced. Escaped line breaks become spaces, as real ones do.
-        String reason = field.find() ? field.group(1).replaceAll("\\\\[nrt]", " ").replaceAll("\\\\([\"\\\\/])", "$1")
-                : body.startsWith("{") || body.startsWith("`") ? "" : body;
+        // Desktop tasks answer in JSON, sometimes fenced.
+        String reason = field.find() ? unescape(field.group(1)) : body.startsWith("{") || body.startsWith("```") ? "" : body;
         reason = decodeSlackEntities(reason).replaceAll("\\s+", " ").trim();
         // Cut between words, so that no link is cut short.
         if (reason.length() > QUESTION_LIMIT) reason = reason.substring(0, reason.lastIndexOf(' ', QUESTION_LIMIT) + 1).trim() + "…";
         return reason.length() < 2 ? said + "." : said + ": " + reason;
+    }
+
+    private static String unescape(String json) {
+        Matcher escapes = Pattern.compile("\\\\(?:u([0-9a-fA-F]{4})|(.))").matcher(json);
+        StringBuffer plain = new StringBuffer();
+        while (escapes.find()) {
+            String kind = escapes.group(2);
+            String meant = kind == null ? String.valueOf((char) Integer.parseInt(escapes.group(1), 16)) : "nrtbf".contains(kind) ? " " : kind;
+            escapes.appendReplacement(plain, Matcher.quoteReplacement(meant));
+        }
+        return escapes.appendTail(plain).toString();
     }
 
     private static String clarification(String body) {
