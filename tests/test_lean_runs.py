@@ -233,6 +233,12 @@ def test_a_local_model_gets_the_results_last_and_never_two_user_messages_in_a_ro
     assert [item["role"] for item in prompt] == ["system", "user", "assistant", "tool"]
     assert prompt[1]["content"].startswith("Opening\n\nHorizon reference context") and STATUS_HEADING in prompt[1]["content"]
     assert prompt[1]["content"].endswith("User request:\nGo") and messages[2]["content"] == "Opening"
+    # Nor behind results the model never replied to, such as after an empty reply.
+    prompt = provider._prompt_messages([*messages, said("user", "Your last reply was empty.")])
+    assert [item["role"] for item in prompt] == ["system", "user", "assistant", "tool", "assistant", "user"]
+    answered = [*messages[:3], said("assistant", "Yes?"), *messages[3:], said("assistant", "Done."), said("user", "Thanks")]
+    assert [item["role"] for item in provider._prompt_messages(answered)] == [
+        "system", "user", "assistant", "user", "assistant", "tool", "assistant", "user"]
 
 
 def test_results_and_the_request_come_before_what_the_model_said_next_to_its_calls():
@@ -248,6 +254,15 @@ def test_results_and_the_request_come_before_what_the_model_said_next_to_its_cal
     messages[4]["content"] = "I checked the layout. " * 200
     for budget in range(9_200, 12_000, 100):
         assert messages[3]["content"] in [item["content"] for item in _bound_protocol_messages(messages, budget)], budget
+
+
+def test_long_results_get_the_room_that_short_ones_do_not_use():
+    messages = [said("system", "S"), said("user", "Read them"), *batch(5, 20), *exchange(9, 6_000)[1:]]
+    messages[2]["tool_calls"] = [*messages[2]["tool_calls"], *exchange(9)[0]["tool_calls"]]
+    prompt = _bound_protocol_messages(messages, 4_000)
+    assert [message["content"] for message in prompt[2:] if message["role"] == "tool"][:5] == [
+        message["content"] for message in messages[3:8]]
+    assert len(json.dumps(prompt)) > 2_900
 
 
 def test_what_a_review_asked_for_stays_next_to_the_results_the_model_reads_for_it():

@@ -925,13 +925,20 @@ def _portable_context(messages):
                 break
         else:
             body.append({"role": "user", "content": reference})
-    joined = []
-    for item in body:  # The same templates refuse two user turns in a row, which are left when an answer is trimmed.
-        if (joined and item.get("role") == joined[-1].get("role") == "user"
-                and isinstance(item.get("content"), str) and isinstance(joined[-1].get("content"), str)):
-            joined[-1] = {**joined[-1], "content": joined[-1]["content"] + "\n\n" + item["content"]}
-        else:
-            joined.append(item)
+    # The same templates refuse two user turns without a reply between them, and tool calls do not count as one. That
+    # is what is left when an answer was trimmed, or came to nothing after the last results.
+    joined, turn = [], None
+    for item in body:
+        last = joined[-1] if joined else {}
+        if item.get("role") == last.get("role") == "user" and isinstance(item.get("content"), str) \
+                and isinstance(last.get("content"), str):
+            joined[-1] = {**last, "content": last["content"] + "\n\n" + item["content"]}
+            continue
+        if item.get("role") == "user" and turn != "assistant" and last.get("role") in {"user", "tool"}:
+            joined.append({"role": "assistant", "content": "[no reply]"})
+        if item.get("role") == "user" or item.get("role") == "assistant" and not item.get("tool_calls"):
+            turn = item["role"]
+        joined.append(item)
     return joined
 
 

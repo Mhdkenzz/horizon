@@ -370,6 +370,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         asked = next((i for i in range(newest - 1, latest_user_index or 0, -1) if groups[i][0].get("role") == "user"), None)
         told = None if asked is None else user + _serialized_size(groups[asked])
         envelopes = [_serialized_size([dict(message, content="")]) for message in results]
+        lengths = [_serialized_size([message]) for message in results]
         needed = sum(envelopes) + 64 * len(results)
         first, best, most = exchange[0], None, ()
         # What the model said next to its calls matters less than the request and the results it asked for.
@@ -386,7 +387,12 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             allowance = room - (told if whole else min(user, room // 2))
             clipped = results
             if results and _serialized_size(results) > allowance:
-                share = allowance // len(results)
+                left = allowance  # What short results do not use goes to the long ones.
+                for others, length in zip(range(len(results), 0, -1), sorted(lengths)):
+                    share = left // others
+                    if length > share:
+                        break
+                    left -= length
                 # Each result needs room for its envelope and at least a mark that it was cut; below that the
                 # exchange is left to ordinary selection rather than squeezing the user's request. The 2 are for the
                 # comma between two results.
