@@ -256,13 +256,17 @@ def test_results_and_the_request_come_before_what_the_model_said_next_to_its_cal
         assert messages[3]["content"] in [item["content"] for item in _bound_protocol_messages(messages, budget)], budget
 
 
-def test_long_results_get_the_room_that_short_ones_do_not_use():
-    messages = [said("system", "S"), said("user", "Read them"), *batch(5, 20), *exchange(9, 6_000)[1:]]
-    messages[2]["tool_calls"] = [*messages[2]["tool_calls"], *exchange(9)[0]["tool_calls"]]
-    prompt = _bound_protocol_messages(messages, 4_000)
-    assert [message["content"] for message in prompt[2:] if message["role"] == "tool"][:5] == [
-        message["content"] for message in messages[3:8]]
-    assert len(json.dumps(prompt)) > 2_900
+def test_long_results_get_the_room_of_short_ones_only_when_they_could_show_nothing_otherwise():
+    messages = [said("system", "S"), said("user", "Read them"), *batch(6, 20)]
+    messages[-1]["content"] = json.dumps({"step_id": 5, "content": "x" * 6_000})
+
+    def shown(budget):
+        results = [json.loads(item["content"]) for item in _bound_protocol_messages(messages, budget) if item["role"] == "tool"]
+        assert [item["content"] for item in results[:5]] == ["x" * 20] * 5
+        return len(results[5]["content"])
+    assert min(map(shown, range(1_550, 4_200, 50))) >= 40
+    # The budget is in characters. Filling it with a script of many tokens could push the request out of a small window.
+    assert shown(4_000) < 600
 
 
 def test_what_a_review_asked_for_stays_next_to_the_results_the_model_reads_for_it():

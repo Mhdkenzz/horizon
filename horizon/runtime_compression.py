@@ -375,7 +375,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         first, best, most = exchange[0], None, ()
         # What the model said next to its calls matters less than the request and the results it asked for.
         ways = (False,) if told is None else (True,) if summary_reserve else (True, False)
-        for whole, shorten in itertools.product(ways, ("nothing", "arguments", selection_budget // 8, 0)):
+        steps = ("nothing", "arguments", selection_budget // 8, 0)
+        for whole, shorten, even in itertools.product(ways, steps, (True, False)):
             if shorten == "nothing":
                 exchange[0] = first
             elif shorten == "arguments":
@@ -387,8 +388,10 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             allowance = room - (told if whole else min(user, room // 2))
             clipped = results
             if results and _serialized_size(results) > allowance:
-                left = allowance  # What short results do not use goes to the long ones.
-                for others, length in zip(range(len(results), 0, -1), sorted(lengths)):
+                # What short results do not use goes to the long ones only when these could show nothing otherwise. The
+                # budget is in characters, and more text of a script with many tokens could overflow a small window.
+                left, share = allowance, allowance // len(results)
+                for others, length in () if even else zip(range(len(results), 0, -1), sorted(lengths)):
                     share = left // others
                     if length > share:
                         break
