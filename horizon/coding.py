@@ -469,6 +469,21 @@ def _call_filter(machine=None):
     return b"".join(struct.pack("=HBBI", *step) for step in program)
 
 
+async def _in_scratch(function, *args):
+    """Run work on a scratch copy in a thread, and return only when it has ended, also when cancelled. A thread goes on
+    after a cancellation, and the copy cannot be removed while files are still being added to it."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()  # Seen, so that asyncio does not log it. The cancellation is what counts.
+        raise
+
+
 def command_args(value, longest=2000):
     if (not isinstance(value, list) or not 1 <= len(value) <= 40
             or any(not isinstance(arg, str) or not arg or "\0" in arg or len(arg) > longest for arg in value)):
@@ -989,9 +1004,9 @@ class CodingTools(Toolbox):
             call_filter.write(_call_filter())
             call_filter.seek(0)
             if self.sandbox.get("workspace") == "scratch":
-                await asyncio.to_thread(_scratch_copy, self.workspace, scratch, self, scratch_refuse_aliased)
+                await _in_scratch(_scratch_copy, self.workspace, scratch, self, scratch_refuse_aliased)
                 if prepared:
-                    await asyncio.to_thread(prepared, scratch)
+                    await _in_scratch(prepared, scratch)
                 workspace_mount = ["--bind", scratch, "/workspace"]
                 workspace_masks = []
                 command_cwd = scratch
@@ -1049,7 +1064,7 @@ class CodingTools(Toolbox):
                                              timeout=timeout, pass_fds=(fd, call_filter.fileno(), *self.extra_fds),
                                              limits=limits, cwd=command_cwd)
             if finished:
-                await asyncio.to_thread(finished, scratch, result)
+                await _in_scratch(finished, scratch, result)
             status_file.seek(0)
             try:
                 reports = [json.loads(line) for line in status_file.read(8192).splitlines()]

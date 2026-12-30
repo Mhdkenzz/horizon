@@ -36,6 +36,7 @@ from .providers import ProviderError, prepare_provider
 from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
+from .workbench import RUN_CODE, saved_files
 
 log = logging.getLogger(__name__)
 
@@ -706,7 +707,8 @@ class GoalDriver:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. A list of
         files shows what exists, so it is enough only where the goal may have moved or deleted something."""
         def used(ident):
-            return {step["name"] for step in self.runtime.ledger.steps(ident) if step["status"] == "succeeded"}
+            return {step["name"] for step in self.runtime.ledger.steps(ident) if step["status"] == "succeeded"
+                    and (step["name"] != RUN_CODE or saved_files(step))}
         done = set().union(*(used(step["run_id"]) for step in self.goals.steps(goal["id"])
                              if step["run_id"] and step["run_id"] != run_id))
         looked = used(run_id)

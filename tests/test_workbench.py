@@ -4,6 +4,7 @@ import asyncio
 import errno
 import os
 import struct
+import time
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ import pytest
 from horizon import webtools
 from horizon.workbench import VIEW_PAGE, Workbench
 from test_ade import bubblewrap, text, use  # noqa: F401
-from test_autonomy import chat
+from test_autonomy import chat, of
 from test_webtools import mock_net  # noqa: F401
 
 
@@ -139,6 +140,51 @@ def test_a_saved_file_keeps_what_it_replaces(box, tmp_path, bubblewrap):
     assert (box.workspace / "report.txt").read_text() == "new\n"
     assert (box.workspace / "report.txt").stat().st_mode & 0o777 == 0o600
     assert [path.read_text() for path in (tmp_path / "kept").rglob("report.txt")] == ["old"]
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o777])
+def test_a_saved_file_keeps_its_permissions_whatever_the_umask(box, bubblewrap, mode):
+    (box.workspace / "tool.sh").write_text("old")
+    os.chmod(box.workspace / "tool.sh", mode)
+    before = os.umask(0o077)
+    try:
+        assert run(box, "shell", "echo new > tool.sh", save=["tool.sh"])["saved"] == ["tool.sh"]
+    finally:
+        os.umask(before)
+    assert (box.workspace / "tool.sh").stat().st_mode & 0o777 == mode
+
+
+@pytest.mark.parametrize("slow", ["_scratch_copy", "_files"])
+def test_a_stopped_call_ends_only_when_nothing_writes_to_its_copy(box, tmp_path, bubblewrap, monkeypatch, slow):
+    """The copy could not be removed while it was being made. That error took the place of the stop, and the copy stayed."""
+    import tempfile
+    import threading
+    from horizon import coding, workbench
+    module = coding if slow == "_scratch_copy" else workbench
+    work, started, ended, scratches = getattr(module, slow), threading.Event(), threading.Event(), tmp_path / "scratches"
+    scratches.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratches))
+
+    def slowly(*args, **kwargs):
+        started.set()
+        time.sleep(0.3)
+        found = work(*args, **kwargs)
+        ended.set()
+        return found
+
+    monkeypatch.setattr(module, slow, slowly)
+
+    async def stop():
+        call = asyncio.create_task(box.execute("run_code", {"language": "shell", "code": "true"}))
+        assert await asyncio.to_thread(started.wait, 10)
+        for _ in range(2):  # Stop, then the time limit.
+            call.cancel()
+            await asyncio.sleep(0.01)
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert ended.is_set() and not list(scratches.iterdir())
+
+    asyncio.run(stop())
 
 
 def test_failed_code_saves_nothing(box, bubblewrap):
@@ -417,6 +463,36 @@ def test_a_chat_uses_it(tmp_path, bubblewrap, monkeypatch):
     step = next(item for item in detail["steps"] if item["name"] == "run_code")
     assert step["status"] == "succeeded" and step["result"]["stdout"] == "42\n" and shown == ["42"]
     assert {"run_code", "view_page"} <= offered[0]
+
+
+def test_a_file_name_that_is_not_utf8_does_not_end_the_chat(tmp_path, bubblewrap, monkeypatch):
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
+    code = "open(b'caf\\xe9.txt', 'w').write('x')"
+    _, detail, _, shown = chat(tmp_path, lambda turn, *_: use("run_code", language="python", code=code) if turn == 1 else text("ok"))
+    step = next(item for item in detail["steps"] if item["name"] == "run_code")
+    assert detail["run"]["status"] == "completed" and shown == ["ok"]
+    assert step["status"] == "succeeded" and step["result"]["thrown_away"] == ["caf\ufffd.txt"]
+
+
+def test_code_as_long_as_the_tool_allows_reaches_it(tmp_path, bubblewrap, monkeypatch):
+    from horizon.workbench import MAX_CODE_CHARS
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
+    code = "print(6 * 7)" + "\n" * (MAX_CODE_CHARS - 12)  # Each line end takes two characters in JSON.
+    _, detail, _, _ = chat(tmp_path, lambda turn, *_: use("run_code", language="python", code=code) if turn == 1 else text("ok"))
+    assert [item["result"]["stdout"] for item in detail["steps"] if item["name"] == "run_code"] == ["42\n"]
+
+
+@pytest.mark.parametrize("save, sent_back", [(["a.txt"], 0), ([], 1)])
+def test_a_question_after_code_saved_a_file_is_about_something_extra(tmp_path, bubblewrap, monkeypatch, save, sent_back):
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
+
+    def respond(turn, *_):
+        if turn == 1:
+            return use("run_code", language="shell", code="echo hi > a.txt", save=save)
+        return text("Here it is. Would you like me to make a PDF of it too?")
+
+    _, _, events, _ = chat(tmp_path, respond)
+    assert len(of(events, "decide_nudge")) == sent_back
 
 
 def test_chat_refuses_unoffered_run_code_and_continues(tmp_path, monkeypatch):
