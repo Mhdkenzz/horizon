@@ -850,8 +850,6 @@ class ConversationLoop:
                     raise IncompleteRun("Tool call budget exhausted before a final answer") from exc
                 if not isinstance(final, dict) or final.get("tool_calls"):
                     raise IncompleteRun("Tool call budget exhausted before a final answer")
-                if final.get("undone_calls"):  # Codex asked for them too late. It was told that they did not run.
-                    limit_refused = True
                 final_content = final.get("content")
                 if (not isinstance(final_content, str) or not final_content.strip()) and isinstance(final.get("refusal"), str):
                     final_content = final["refusal"]

@@ -380,7 +380,10 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             # exchange is left to ordinary selection rather than squeezing the user's request.
             if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results):
                 for message in results:
-                    message["content"] = _clip_tool_content(message, share - 10)
+                    whole, message["content"] = message["content"], _clip_tool_content(message, share - 10)
+                    if summary_reserve and _is_record(whole) and not _is_record(message["content"]):
+                        exchange = None  # Not even its receipt fits. Tried again without the reserve.
+                        break
             else:
                 exchange = None
         if exchange is not None and size(system + preamble + opening_group + exchange + notice_group) > selection_budget:
@@ -444,10 +447,13 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             selected_indexes.add(asked)
             current = candidate
         kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
-        if trimmed and budget <= 1.1 * max(trimmed.values()) and (candidate := fitting(kept)) is not None:
+        target = selection_budget * 7 // 10
+        # Below the target something large was left out, which may fit by now.
+        if (trimmed and budget <= 1.1 * max(trimmed.values()) and (candidate := fitting(kept)) is not None
+                and size(candidate) > target):
             selected_indexes, current, turns = kept, candidate, ()
         elif body[-1].get("role") == "tool":  # The first prompt of a run still gets all that fits.
-            enough = selection_budget * 7 // 10
+            enough = target
             # Work on the current request makes room only when it does not fit by itself. Older turns go first.
             work = selected_indexes | set(range(latest_user_index or 0, len(groups)))
             if (candidate := fitting(work)) is not None:
@@ -510,6 +516,13 @@ def _clip_message_content(message: dict[str, Any], serialized_budget: int) -> st
         else:
             high = middle - 1
     return best
+
+
+def _is_record(content) -> bool:
+    try:
+        return isinstance(json.loads(content), dict)
+    except (TypeError, ValueError):
+        return False
 
 
 def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:

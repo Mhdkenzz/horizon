@@ -162,12 +162,30 @@ def test_a_notice_behind_the_results_does_not_push_them_out(name):
         assert provider.prompt_size(prompt) <= budget and sum(item["role"] == "tool" for item in prompt) == 12
 
 
+def test_many_results_in_a_tight_prompt_keep_their_receipts():
+    provider = Provider("ollama", env={})
+    messages = [said("system", "S"), said("user", "Old " + "o" * 900), said("assistant", "a" * 900), said("user", "Read them"),
+                *batch(10, 700)]
+    live = status("one", checklist=json.dumps([{"id": "c", "text": 'the "x" case', "status": "open"}] * 12))
+    for budget in range(5_000, 9_000, 100):
+        prompt = _bound_protocol_messages(messages, budget, status=live, measure=provider.prompt_size, trimmed={})
+        assert [json.loads(item["content"])["step_id"] for item in prompt if item["role"] == "tool"] == list(range(10)), budget
+
+
 def test_a_trim_does_not_stop_short_because_the_next_result_is_large():
     messages, trimmed = [said("system", "S"), said("user", "Read everything")], {}
     for number, size in enumerate((900, 900, 900, 900, 900, 1_750, 900)):
         messages += exchange(number, size)
         prompt = _bound_protocol_messages(messages, 8_000, status=status("one"), trimmed=trimmed)
     assert trimmed and [item["tool_call_id"] for item in prompt if item["role"] == "tool"] == ["call_4", "call_5", "call_6"]
+
+
+def test_a_large_result_comes_back_when_it_fits_again():
+    messages, trimmed, live = [said("system", "S"), said("user", "Read everything"), *exchange(0, 5_000)], {}, status("one", "r" * 1_500)
+    prompt = _bound_protocol_messages([*messages, *exchange(1, 900)], 8_000, status=live, trimmed=trimmed)
+    assert trimmed and [item["tool_call_id"] for item in prompt if item["role"] == "tool"] == ["call_1"]
+    prompt = _bound_protocol_messages([*messages, *exchange(1, 900), *exchange(2, 100)], 8_000, status="Status", trimmed=trimmed)
+    assert [item["tool_call_id"] for item in prompt if item["role"] == "tool"] == ["call_0", "call_1", "call_2"]
 
 
 def test_what_was_trimmed_comes_back_when_there_is_more_room():
