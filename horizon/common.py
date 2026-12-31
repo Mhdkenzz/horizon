@@ -9,10 +9,13 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
-# After "Incomplete" at the start of a report: a count that says nothing is left, as in "Incomplete, skipped or failed checks: 0".
-NOTHING_OPEN = (r"(?![\s*_]*(?:,(?:[ ,&/]|(?:and|or|skipped|failed|failing|missing|pending|blocked|unverified|open|remaining)\b)+"
-                r"(?:(?:checks?|tests?|criteria|items?|tasks?|steps?|parts?)\b)?[*_]*)?:[\s*_]*(?:0|zero|none|nothing)\b[ \t*_]*"
-                r"(?:[.;)](?!\d)|,(?!\s*(?:but|however|though)\b)|[\r\n]|\Z))")
+# After "Incomplete" at the start of a report: it says that nothing is left. That is a count, as in "Incomplete, skipped or
+# failed checks: 0", or the whole report is "Incomplete: none", because what follows such a line can be more unfinished work.
+_NOTHING = r"[\s*_]*+(?:0|zero|none|nothing)\b[ \t*_]*+"
+NOTHING_OPEN = (r"(?![\s*_]*(?::" + _NOTHING + r"\.?[\s*_]*+\Z"
+                r"|,(?:[ ,&/]|(?:and|or|skipped|failed|failing|missing|pending|blocked|unverified|open|remaining)\b)+"
+                r"(?:(?:checks?|tests?|criteria|items?|tasks?|steps?|parts?)\b)?[*_]*:" + _NOTHING +
+                r"(?:[.;)](?!\d)|,(?!\s*(?:but|however|though)\b)|[\r\n]|\Z)))")
 
 
 def switched_on(name: str, *, default: bool = True, env: Mapping[str, str] | None = None) -> bool:

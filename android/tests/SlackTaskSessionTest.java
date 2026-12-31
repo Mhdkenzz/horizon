@@ -309,6 +309,10 @@ public final class SlackTaskSessionTest {
         check((said + "`Calculator` is not running.").equals(blocker("`Calculator` is not running.")), "A quoted name is no fence");
         check((said + "```Calculator``` is not running.").equals(blocker("```Calculator``` is not running.")), "Nor in triple backticks");
         check((said + "```No window```").equals(blocker("```No window```")), "Keep a reason that is all in backticks");
+        for (String named : List.of("```{project_id}``` is missing.", "{project_id} is missing.")) {
+            check((said + named).equals(blocker(named)), "A name in braces is no structured reply");
+        }
+        check((said + "The parser rejects ``` in titles.").equals(blocker("```\nThe parser rejects ``` in titles.\n```")), "Take off only the fence");
         for (String fence : List.of("```\n", "```text\n", "```\r\n\n")) {
             check((said + "Gmail is off. Turn it on.").equals(blocker(fence + "Gmail is off.\n```\nTurn it on.")), "Read a fenced reason");
         }

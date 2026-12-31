@@ -138,8 +138,9 @@ def sanitize_text(value: str, depth: int = 0) -> str:
 # In notes a password can have several words, and only the end of its line ends it. In code or a command the rest of the
 # line is something else, so this is for notes alone. A value on the next line counts, but not a heading that follows.
 _NOTED_SECRET = re.compile(
-    r"(?i)(?P<label>(?:password|passwd|passphrase|secret|credential)(?:[_-][\w-]{0,40})?[\"'`*_]*[ \t]*[:=][ \t]*(?:(?:\*\*|__)(?=\s))?)"
-    r"(?P<gap>[ \t]*(?=\S)|\s*\n[ \t]*(?=[^\s#]))(?![\s*_]*(?:[\r\n]|\Z))[^\r\n]+")
+    r"(?i)(?P<label>(?:password|passwd|passphrase|secret|credential)(?:[_-][\w-]{0,40})?[\"'`*_]*[ \t]*[:=][ \t]*+(?:(?:\*\*|__)(?=\s))?)"
+    r"(?P<gap>[ \t]*(?=\S)|\s*\n[ \t]*(?=[^\s#]))(?![\s*_]*(?:[\r\n]|\Z))"
+    r"(?:```[\s\S]*?(?:```|\Z))?[^\r\n]*")
 
 
 def sanitize_notes(value: str) -> str:

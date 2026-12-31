@@ -21,7 +21,9 @@ final class SlackTaskSession {
     private static final int RESULT_LIMIT = 8192;
     private static final int QUESTION_LIMIT = 500;
     private static final Pattern REASON = Pattern.compile("\"reason\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*+)\"");
-    private static final Pattern FENCE = Pattern.compile("\\A```(?:\\w*[ \\t]*\\R\\s*|(?:json)?[ \\t]*(?=\\{))");
+    private static final Pattern FENCE = Pattern.compile("\\A```(?:\\w*[ \\t]*\\R\\s*|(?:json)?[ \\t]*(?=\\{\\s*[\"}]))");
+    private static final Pattern FENCE_END = Pattern.compile("^[ \\t]*```[ \\t]*$|```\\s*\\z", Pattern.MULTILINE);
+    private static final Pattern JSON = Pattern.compile("\\A\\s*\\{\\s*[\"}]");
     private static final String TRUNCATED = "\n\n[Result truncated]";
     private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern RESULT_LINK = Pattern.compile(
@@ -177,8 +179,8 @@ final class SlackTaskSession {
         Matcher field = REASON.matcher(body);
         // Desktop tasks answer in JSON, sometimes fenced. A name in triple backticks is no fence.
         String open = FENCE.matcher(body).replaceFirst("");
-        if (!open.equals(body)) body = open.replace("```", "");
-        String reason = field.find() ? unescape(field.group(1)) : body.startsWith("{") ? "" : body;
+        if (!open.equals(body)) body = FENCE_END.matcher(open).replaceFirst("");
+        String reason = field.find() ? unescape(field.group(1)) : JSON.matcher(body).find() ? "" : body;
         reason = reason.replaceAll("\\s+", " ").trim();
         // Cut between words, so that no link is cut short.
         if (reason.length() > QUESTION_LIMIT) reason = reason.substring(0, reason.lastIndexOf(' ', QUESTION_LIMIT) + 1).trim() + "…";

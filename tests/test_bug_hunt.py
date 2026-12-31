@@ -2,22 +2,24 @@
 import asyncio
 import json
 import sqlite3
+import time
 
 import pytest
 
 from horizon.providers import ProviderAllowance, ProviderError, ProviderUnavailable
 from horizon.redaction import sanitize_json_value, sanitize_notes, sanitize_text
-from horizon.workers import owner_notes
 from horizon.runtime import Runtime
 from horizon.autonomy import DECIDE_NUDGE
 from horizon.coding import CodingTools
 from horizon.ledger import Ledger
 from horizon.runtime_compression import _bounded, _bound_protocol_messages, transcript_messages
+from horizon.runtime_loop import _SAID_INCOMPLETE
 from horizon.runtime_recovery import FAILED_CALLS, STUCK_FAILED_CALLS
 from horizon.session_context import read_guidance_document
 from horizon.store import Store
 from horizon.teamchat import OWNER
 from horizon.tools import Toolbox
+from horizon.workers import owner_notes
 
 from test_ade import PATCH, ScriptedProvider, bubblewrap, text, use  # noqa: F401  (fixture)
 from test_completion_review import Reviewed, run as review_run, verdict
@@ -89,12 +91,28 @@ def test_a_value_after_a_heading_is_hidden(words):
     "Password: correct horse battery", "**Password:** correct horse battery", "**Password**: correct horse battery",
     "- Wi-Fi password: correct horse battery", "password=correct horse battery", "DB_PASSWORD = correct horse battery",
     "`Password`: #correct, horse; battery", "**Password: correct horse battery**", "Password: see horse battery", "**Password:** the horse battery",
-    'Password: "correct" horse battery', "Password:\n  correct horse battery", "**Passphrase:**\r\n\r\ncorrect horse battery"])
+    'Password: "correct" horse battery', "Password:\n  correct horse battery", "**Passphrase:**\r\n\r\ncorrect horse battery",
+    "Password:\n```\ncorrect horse\nbattery\n```", "Password: ```correct horse battery```"])
 def test_a_password_of_several_words_leaves_no_word_in_the_notes(tmp_path, note):
     (tmp_path / "USER.md").write_text(f"Prefers tabs.\n{note}\nWrites in English.\n", newline="")
     seen = owner_notes(tmp_path)
     assert not any(word in seen for word in ("correct", "horse", "battery")) and "[redacted]" in seen
     assert "Prefers tabs." in seen and "Writes in English." in seen
+
+
+def test_an_older_chat_stops_showing_the_rest_of_a_password(tmp_path):
+    store = Store(tmp_path / "notes.sqlite3")
+    chat = store.create_conversation()["id"]
+    store.freeze_conversation_context(chat, {"documents": {"USER.md": 'Password: "[redacted]" horse battery\nPrefers tabs.'}, "skills": []})
+    snapshot = Runtime(store, Toolbox(tmp_path / "chat"), None)._session_snapshot(chat, None)
+    assert snapshot["documents"]["USER.md"] == 'Password: "[redacted]"\nPrefers tabs.'
+
+
+def test_long_blank_text_is_read_quickly():
+    started = time.monotonic()
+    sanitize_notes("Password:" + " " * 20_000 + "\n")
+    _SAID_INCOMPLETE.match("Incomplete:" + " " * 20_000 + "0" + " " * 20_000 + "x")
+    assert time.monotonic() - started < 2
 
 
 def test_notes_that_hold_no_password_stay_whole():

@@ -195,7 +195,7 @@ def test_an_older_step_is_refused_with_the_id_of_the_newest(session):
     ("Incomplete, skipped or failed checks: 2", True), ("Incomplete, skipped or failed checks: 0 of 3 ran", True),
     ("Incomplete: none of the tests pass.", True), ("Incomplete: 0, but the docs are missing.", True), ("Incomplete: 0.5 is wrong.", True),
     ("Incomplete, docs are missing. Failed checks: 0", True), ("Incomplete, docs are missing, failed checks: 0", True),
-    ("Incomplete, no tests were added.", True)])
+    ("Incomplete, no tests were added.", True), ("Incomplete: None.\nSkipped: the Android check.", True)])
 def test_only_an_opening_statement_that_the_work_is_incomplete_counts(reply, incomplete):
     assert bool(_SAID_INCOMPLETE.match(reply)) is incomplete
 

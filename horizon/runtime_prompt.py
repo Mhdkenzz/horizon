@@ -15,7 +15,7 @@ from .providers import ProviderLimit
 from .runtime_compression import _bound_protocol_messages, checkpoint_transcript, transcript_messages
 from .redaction import sanitize_notes
 from .runtime_support import _sanitize_text
-from .session_context import read_guidance_document, read_session_documents
+from .session_context import DOCUMENTS, read_guidance_document, read_session_documents
 
 
 SYSTEM_PROMPT = (
@@ -110,6 +110,9 @@ class PromptAssembly:
                     guidance = store.freeze_conversation_project_guidance(conversation_id, str(project), guidance)
             if guidance:
                 snapshot["documents"]["AGENTS.md"] = guidance
+        for name in DOCUMENTS:  # An older chat may have kept them with only the first word of a password hidden.
+            if text := snapshot["documents"].get(name):
+                snapshot["documents"][name] = sanitize_notes(text)
         return snapshot
 
 
