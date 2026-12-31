@@ -258,6 +258,20 @@ def test_a_check_that_opened_nothing_does_not_count(tmp_path):
     assert "opened no file" in provider.briefs[-1][1]["report"]
 
 
+@pytest.mark.parametrize("save, status", [
+    ([], "done"), (["a.txt"], "waiting"), (["a.txt", "missing.txt"], "waiting")])
+def test_only_code_that_saved_a_file_leaves_something_to_open(tmp_path, bubblewrap, monkeypatch, save, status):  # noqa: F811
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
+
+    def act(message, turn, _):
+        if message.startswith("[Goal check]"):
+            return text("It is 42.\nGOAL MET")
+        return use("run_code", language="shell", code="echo 42 | tee a.txt", save=save) if turn == 0 else text("It is 42.")
+
+    with serve(tmp_path, Worker({"steps": ["Work out 6 * 7"]}, act, check=None)) as client:
+        until(client, begin(client, "Work out 6 * 7"), status)
+
+
 def test_owner_answers_a_question_and_the_goal_goes_on(tmp_path):
     provider = Worker({"steps": ["Write a.txt"]}, writes, [
         {"step_done": False, "ask": "Which year is the report for?", "next": ["Write b.txt"]}])

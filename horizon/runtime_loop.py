@@ -29,6 +29,7 @@ from .runtime_tools import (WEB_TOOLS, _normalize_tool_call, _parse_tool_argumen
 from .runtime_verification import CONFIRM_WITH
 from .store import _now
 from .textcalls import OVER_LIMIT, UNREADABLE_CALL, parse_text_tool_calls
+from .workbench import saved_files
 
 
 MAX_ASSISTANT_CHARS = 60_000  # Longer than any output limit allows in ordinary text: only a runaway reply is cut.
@@ -602,7 +603,8 @@ class ConversationLoop:
                 messages.append(_rejection_notice(rejected_text))
                 continue
             if not tool_calls and may_decide and (question := asking(assistant_message["content"])):
-                worked = any(step["mutates"] and step["status"] == "succeeded" for step in self.ledger.steps(run_id))
+                worked = any(step["mutates"] and step["status"] == "succeeded" or saved_files(step)
+                             for step in self.ledger.steps(run_id))
                 if worked:
                     pass  # After real work, a closing question is about something extra.
                 elif held is None and self._can_send_back(run_id, config, calls_used, max_calls):

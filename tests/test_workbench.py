@@ -11,7 +11,7 @@ import pytest
 from horizon import webtools
 from horizon.workbench import VIEW_PAGE, Workbench
 from test_ade import bubblewrap, text, use  # noqa: F401
-from test_autonomy import chat
+from test_autonomy import chat, of
 from test_webtools import mock_net  # noqa: F401
 
 
@@ -139,6 +139,18 @@ def test_a_saved_file_keeps_what_it_replaces(box, tmp_path, bubblewrap):
     assert (box.workspace / "report.txt").read_text() == "new\n"
     assert (box.workspace / "report.txt").stat().st_mode & 0o777 == 0o600
     assert [path.read_text() for path in (tmp_path / "kept").rglob("report.txt")] == ["old"]
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o777])
+def test_a_saved_file_keeps_its_permissions_whatever_the_umask(box, bubblewrap, mode):
+    (box.workspace / "tool.sh").write_text("old")
+    os.chmod(box.workspace / "tool.sh", mode)
+    before = os.umask(0o077)
+    try:
+        assert run(box, "shell", "echo new > tool.sh", save=["tool.sh"])["saved"] == ["tool.sh"]
+    finally:
+        os.umask(before)
+    assert (box.workspace / "tool.sh").stat().st_mode & 0o777 == mode
 
 
 def test_failed_code_saves_nothing(box, bubblewrap):
@@ -417,6 +429,19 @@ def test_a_chat_uses_it(tmp_path, bubblewrap, monkeypatch):
     step = next(item for item in detail["steps"] if item["name"] == "run_code")
     assert step["status"] == "succeeded" and step["result"]["stdout"] == "42\n" and shown == ["42"]
     assert {"run_code", "view_page"} <= offered[0]
+
+
+@pytest.mark.parametrize("save, sent_back", [(["a.txt"], 0), (["a.txt", "missing.txt"], 0), ([], 1)])
+def test_a_question_after_code_saved_a_file_is_about_something_extra(tmp_path, bubblewrap, monkeypatch, save, sent_back):
+    monkeypatch.setenv("HORIZON_ALLOW_RUN_CODE", "1")
+
+    def respond(turn, *_):
+        if turn == 1:
+            return use("run_code", language="shell", code="echo hi > a.txt", save=save)
+        return text("Here it is. Would you like me to make a PDF of it too?")
+
+    _, _, events, _ = chat(tmp_path, respond)
+    assert len(of(events, "decide_nudge")) == sent_back
 
 
 def test_chat_refuses_unoffered_run_code_and_continues(tmp_path, monkeypatch):
