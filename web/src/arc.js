@@ -9,11 +9,15 @@ const ABOUT = { off: "Arc only answers when you write to it.",
   ask: "Arc looks for stopped threads and proposes the next step. You approve each one, and Arc learns from it.",
   auto: "Arc sends routine steps itself. Merges, deploys, deletions, spending, access and product choices still come to you." };
 const EVERY = [[10, "10 min"], [30, "30 min"], [60, "1 h"], [180, "3 h"]];
+const GOAL_FROM = { arc: "Arc put this together from what you wrote. Change it if it is not quite right.",
+  file: "The goal file was changed outside Arc. Until you confirm it, Arc keeps to the goal you confirmed before.",
+  missing: "The goal file is gone. Save it again, or drop this goal." };
 const SHOWN = 1;  // One decision at a time.
 
 /** Arc: the permanent chat above Recents, its proposals, and how it works. The server does the looking. */
 export function createArc({ row, dock, notice, getConversationId, openConversation, changed, keepPlace }) {
   let state = null, pending = false, shown = null;
+  let editing = null;  // The end goal while its owner rewrites it in the workspace panel.
   const cards = new Map();  // Kept between drawings, so a sync never takes away what someone is typing.
   const count = el("span", { class: "tab-count", hidden: true });
   const doing = el("small", {});
@@ -42,7 +46,7 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
     row.setAttribute("aria-pressed", String(here));
     row.title = "One chat that looks after all your stopped threads";
     doing.textContent = state.working ? "Working…" : state.conversation_id && state.mode === "auto" ? "Acts alone" : state.conversation_id && state.mode === "off" ? "Off" : "";
-    count.hidden = !waiting; count.textContent = String(waiting); count.title = waiting === 1 ? "1 thread waits for your decision" : `${waiting} threads wait for your decision`;
+    count.hidden = !waiting; count.textContent = String(waiting); count.title = waiting === 1 ? "1 thing waits for your decision" : `${waiting} things wait for your decision`;
     drawDock();
   }
 
@@ -100,16 +104,37 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
     return node;
   }
 
+  const goalKey = asks => asks && `goal:${asks.from}:${asks.text}`;
+  function goalCard(asks) {
+    const key = goalKey(asks);
+    if (cards.has(key)) return cards.get(key);
+    const draft = el("textarea", { rows: "3", maxlength: "4000", "aria-label": "The end goal" });
+    draft.value = asks.text;
+    const size = () => { draft.style.height = "auto"; draft.style.height = `${Math.min(draft.scrollHeight + 2, 180)}px`; };
+    draft.addEventListener("input", size);
+    requestAnimationFrame(size);
+    const answer = text => act(() => api.setArcGoal(text), "Could not save the end goal");
+    const node = el("article", { class: "arc-step arc-goal-ask", "aria-label": "Is this the end goal?" },
+      el("header", {}, el("strong", {}, "Is this the end goal?")),
+      el("p", { class: "ws-note" }, GOAL_FROM[asks.from]), draft,
+      el("div", { class: "arc-actions" }, el("span", { class: "arc-gap" }),
+        el("button", { class: "text-action", type: "button", onclick: () => void answer("") }, asks.from === "missing" ? "Drop this goal" : "No"),
+        el("button", { class: "small-primary arc-send", type: "button", onclick: () => { if (draft.value.trim()) void answer(draft.value.trim()); else draft.focus(); } }, icon("check", 12), "Yes, save it")));
+    cards.set(key, node);
+    return node;
+  }
+
   function drawDock() {
-    const steps = is(getConversationId()) ? opened().reverse() : [];
-    const nodes = steps.slice(0, SHOWN).map(stepCard);
+    const here = is(getConversationId()), asks = here ? state.goal?.asks : null;
+    const steps = here ? [...(asks ? [asks] : []), ...opened().reverse()] : [];
+    const nodes = steps.slice(0, SHOWN).map(item => item === asks ? goalCard(item) : stepCard(item));
     if (steps.length > SHOWN) nodes.push(el("p", { class: "ws-note arc-more" }, `${steps.length - SHOWN} more after this one.`));
     const focused = dock.contains(document.activeElement) ? document.activeElement : null;
     const sized = [...nodes].some((node, index) => node !== dock.children[index]) || nodes.length !== dock.children.length;
     if (sized || dock.hidden !== !steps.length) keepPlace(() => { dock.hidden = !steps.length; dock.replaceChildren(...nodes); });
     if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
     for (const node of dock.querySelectorAll("button, textarea")) node.disabled = pending;
-    const live = new Set(opened().map(item => `${item.id}:${item.revision}`));
+    const live = new Set([goalKey(state.goal?.asks), ...opened().map(item => `${item.id}:${item.revision}`)]);
     for (const id of cards.keys()) if (!live.has(id)) cards.delete(id);
   }
 
@@ -122,9 +147,33 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
       el("p", {}, el("b", {}, what), item.sent ? `: ${item.sent}` : item.status === "passed" ? "" : `: ${item.reason}`));
   }
 
+  /** The end goal, as its file has it. What is being typed survives every redraw. */
+  function goalSection() {
+    const goal = state.goal, section = card("End goal", {});
+    if (editing) { section.append(editing); return section; }
+    const edit = () => {
+      const draft = el("textarea", { rows: "5", maxlength: "4000", placeholder: "What is all of this work for, and when is it done?", "aria-label": "The end goal" });
+      draft.value = goal.text ?? "";
+      const close = () => { editing = null; changed(false); };
+      editing = el("form", { class: "arc-goal-form" }, draft, el("div", { class: "skill-actions" },
+        el("button", { class: "text-action", type: "button", onclick: close }, "Cancel"), el("button", { class: "small-primary", type: "submit" }, "Save")));
+      editing.addEventListener("submit", event => {
+        event.preventDefault();
+        const text = draft.value.trim();
+        if (text) void act(async () => { const next = await api.setArcGoal(text); editing = null; return next; }, "Could not save the end goal"); else draft.focus();
+      });
+      changed(false);
+      draft.focus();
+    };
+    section.append(el("p", { class: goal.text ? "arc-goal" : "ws-note" }, goal.text ?? "None yet. Tell Arc what all of this is for, or write it here."),
+      el("div", { class: "skill-actions" }, goal.text ? el("small", { class: "ws-note arc-goal-file" }, goal.file) : null, button(goal.text ? "Edit" : "Write it", edit, pending)));
+    return section;
+  }
+
   /** The Arc card under Workspace > Tasks, while its chat is open. */
   function render(container) {
     if (!is(getConversationId())) return;
+    container.append(goalSection());
     const section = card("Arc", {});
     section.classList.add("arc-card");
     const mode = segmented("How Arc works", MODES, state.mode, { disabled: pending });
@@ -150,7 +199,7 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
   }
 
   function empty(onPrompt) {
-    const prompts = ["What has stopped, and what needs me?", "From now on, always run the tests before you report", "Start a thread that tidies up the docs"];
+    const prompts = ["The end goal is that ", "What has stopped, and what needs me?", "From now on, always run the tests before you report"];
     return el("section", { class: "empty-state arc-empty", "aria-labelledby": "arc-title" }, orb(el, "large"),
       el("h1", { id: "arc-title" }, "I look after your threads."),
       el("p", { class: "empty-copy" }, "When one stops, I read it and bring you the next step here. You decide, and I learn how you like it done."),

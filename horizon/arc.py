@@ -27,13 +27,13 @@ from typing import Any, Callable
 
 from fastapi import HTTPException, Request
 
-from . import agentchoice
+from . import agentchoice, endgoal
 from .autonomy import asking
 from .coding import schema
 from .common import switched_on, utc_stamp
 from .errors import RunBusyError
 from .leads import CONTINUE, LEAD_BUDGETS, LEAD_GUIDANCE, MOVED_ON, OPEN, PROGRAM_GUIDANCE, Leads, LeadTurn, _number
-from .leadtools import ARC_TOOLS, DECIDE, LEAD_TOOLS, MESSAGE, READ, READ_CHAT, RULE, STEP
+from .leadtools import ARC_TOOLS, DECIDE, GOAL, LEAD_TOOLS, MESSAGE, READ, READ_CHAT, RULE, STEP
 from .ledger import encode
 from .memory import looks_unsafe, recall_memories
 from .replies import json_reply
@@ -97,6 +97,8 @@ CHAT_GUIDANCE = (
     "decide_step too. When they make a choice, pass on their whole sentence word for word.\n"
     "- When the user tells you how to handle such threads from now on, save it with save_rule: their whole sentences, word for word. "
     "Do not save what was meant for one thread only.\n"
+    "- When the user says what all of the work is for, or changes that, save it with set_end_goal: their whole sentences, word for word. "
+    "In your own words, it is a proposal: ask them \"Is this the end goal?\". When they say yes to that, use set_end_goal with action confirmed.\n"
     "- When the user wants something sent to a stopped thread, use next_step for it.\n"
     "- How you work is set on the Arc page under Workspace > Tasks: off, ask first, or act alone. You cannot change it.\n")
 CHECK_GUIDANCE = (
@@ -223,6 +225,7 @@ class Arc:
         self._rows, self._write = leads._rows, leads._write
         with self.store._connection() as conn:
             conn.executescript(SCHEMA)
+        self.goal = endgoal.EndGoal(self.store, self.runtime.toolbox)
         leads.arc = self
 
     # Saved state
@@ -456,7 +459,12 @@ class Arc:
                     "message": {"type": "string", "description": "With change: the whole message as the user wants it"}}, ["step", "decision"]),
                 schema(RULE, "Remember how the user wants stopped threads handled from now on.", {
                     "words": {"type": "string", "description": "The rule: whole sentences from the user's last message, word for word"},
-                    "repository": {"type": "string", "description": "Only when the rule is for this one project"}}, ["words"])]
+                    "repository": {"type": "string", "description": "Only when the rule is for this one project"}}, ["words"]),
+                schema(GOAL, "Save the user's end goal: what all of the work is for. It is kept in a file that you are shown again in every turn.", {
+                    "action": {"type": "string", "enum": ["set", "confirmed"],
+                               "description": "set: a goal they stated, or one you propose. confirmed: they just said yes to the one you proposed"},
+                    "goal": {"type": "string", "description": "With set: the whole end goal. What the user stated, in whole sentences and word for word"}},
+                    ["action"])]
         return found
 
     def call(self, name: str, run_id: str, conversation_id: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -464,11 +472,13 @@ class Arc:
         config = self.runtime.ledger.inputs(run_id)["config"]
         if not self.is_arc(conversation_id) or "arc_context" not in config:
             return {"error": "Only Arc has this tool"}
-        if name not in ARC_TOOLS or name in (DECIDE, RULE) and not config.get("arc_owner"):
+        if name not in ARC_TOOLS or name in (DECIDE, RULE, GOAL) and not config.get("arc_owner"):
             return {"error": "This turn cannot do that. Only the user's own message can"}
         try:
             if name == RULE:
                 return self._save_rule(run_id, args)
+            if name == GOAL:
+                return self._set_goal(run_id, args)
             if name == DECIDE:
                 return self._decide(run_id, args)
             stop = next((item for item in self.stops() if item["id"] == args["thread"].strip()[:8]), None)
@@ -567,7 +577,7 @@ class Arc:
             held = held or step["held"]
         elif held in ("product_choice", "question") and _quotes(message, said):
             held = None  # The user just made it.
-        only = sum(item["message"] is not None for item in seen) == 1
+        only = sum(item["message"] is not None for item in seen) == 1 and not self.goal.state()["asks"]
         if held and not (args["decision"] == "send" and _YES.fullmatch(said) and only):
             # A misread sentence must not merge or delete anything, so this takes a plain yes to exactly what is shown, with
             # no other proposal that the yes could mean.
@@ -587,6 +597,24 @@ class Arc:
             return {"error": "Unknown repository"}
         self.add_rule(args["words"], args.get("repository"))
         return {"status": "Saved. The user can see and forget it under Workspace > Tasks"}
+
+    def _set_goal(self, run_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        """The owner's own statement is saved at once. Anything else waits for their yes."""
+        said, asks = self.runtime.ledger.inputs(run_id)["goal"], self.goal.state()["asks"]
+        if args["action"] == "confirmed":
+            if not asks or asks["from"] != "arc" or asks["at"] >= self.store.get_run(run_id)["created_at"]:
+                return {"error": "You had not asked them about an end goal before this message. Use action set"}
+            if not endgoal.YES.fullmatch(said) or self._rows("SELECT 1 FROM arc_steps WHERE status='open' AND message IS NOT NULL"):
+                return {"error": "Their message is no plain yes to that one question. Ask them to press Yes on the card"}
+            self.goal.save(asks["text"], said)
+        elif _plain(args.get("goal") or "") == _plain(self.goal.state()["text"] or "-"):
+            return {"status": "This is the end goal already"}
+        elif _quotes(args.get("goal") or "", said) and endgoal.AIM.search(args["goal"]):
+            self.goal.save(args["goal"], said)
+        else:
+            self.goal.propose(args.get("goal") or "")
+            return {"status": "Not saved yet. The user sees it on a card. Ask them in your reply: Is this the end goal?"}
+        return {"status": f"Saved in {endgoal.FILE}. Tell the user that you will keep to it"}
 
     # Decisions
 
@@ -802,11 +830,11 @@ class Arc:
         state = self.state()
         if state is None:
             return {"conversation_id": None, "mode": ASK, "waiting": 0}
-        opened = [item for item in self.steps() if item["status"] == "open"]
+        opened, goal = [item for item in self.steps() if item["status"] == "open"], self.goal.state()
         latest = self.store.latest_run(state["conversation_id"])
         return {"conversation_id": state["conversation_id"], "mode": state["mode"], "minutes": state["minutes"], "note": state["note"],
                 "checking": bool(state["checking"]), "working": bool(latest and latest["status"] == "running"),
-                "waiting": len(opened), "steps": [self._shown(item) for item in self.steps() if item["status"] != "ready"],
+                "waiting": len(opened) + bool(goal["asks"]), "goal": goal, "steps": [self._shown(item) for item in self.steps() if item["status"] != "ready"],
                 "rules": [{"id": item["id"], "text": item["content"], "scope": item["scope"]} for item in reversed(self.rules(every=True))]}
 
     @staticmethod
@@ -840,6 +868,21 @@ def install(app, arc: Arc, guard, body, valid_id) -> None:
         arc.set(**data, next_at=0, note=None)
         arc.wake()
         return arc.describe()
+
+    @app.put("/api/arc/goal")
+    async def set_goal(request: Request):
+        """The owner's end goal, exactly as they saw or wrote it. An empty one says no to the one they are asked about."""
+        guard(request)
+        data = await body(request)
+        if data.keys() != {"text"} or not isinstance(data["text"], str):
+            raise HTTPException(422, "Send the end goal as text")
+        if arc.state() is None:
+            raise HTTPException(409, "Open Arc first")
+        try:
+            await asyncio.to_thread(*((arc.goal.save, data["text"]) if data["text"].strip() else (arc.goal.decline,)))
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, _safe_error(exc)) from None
+        return await asyncio.to_thread(arc.describe)
 
     @app.post("/api/arc/check")
     async def check_now(request: Request):

@@ -492,3 +492,125 @@ def test_a_check_whose_agent_could_not_work_is_no_look(tmp_path, monkeypatch):
         assert (arc.state()["next_at"] == 0) is blocked  # Horizon stands in at once.
         assert bool(arc.steps()) is (number == 2)  # The owner hears of a thread Arc could not look at.
     assert arc.steps()[0]["reason"] == "I could not look at this one: Not logged in"
+
+
+# The end goal
+
+GOAL_FILE = "END_GOAL.md"
+AIM = "The end goal is a shop that anyone can use."
+
+
+def goal_of(client):
+    return client.get("/api/arc").json()["goal"]
+
+
+def goal_turns(**arguments):
+    """Arc that calls set_end_goal with these arguments on the owner's words. A missing goal means their words."""
+    def arc(said, turn, _):
+        if turn or said.startswith("["):
+            return text("Noted.")
+        return use("set_end_goal", **({"goal": said} | arguments if arguments.get("action") == "set" else arguments))
+    return arc
+
+
+def test_the_goal_the_owner_states_is_saved_and_read_again_every_turn(tmp_path):
+    provider = Work(goal_turns(action="set"), asks())
+    with serve(tmp_path, provider) as client:
+        arc, file = open_arc(client, "off"), client.app.state.toolbox.workspace / GOAL_FILE
+        assert goal_of(client) == {"text": None, "at": None, "file": GOAL_FILE, "asks": None}
+        tell(client, arc, AIM)
+        assert file.read_text() == f"# End goal\n\n{AIM}\n" and goal_of(client)["text"] == AIM
+        assert "has not confirmed an end goal" in provider.arc_seen[0]
+        for number in range(3):
+            tell(client, arc, f"Hello {number}")
+            assert f"<end_goal>\n{AIM}\n</end_goal>" in provider.arc_seen[-1]
+
+
+def test_the_goal_is_read_again_after_the_chat_was_summarized(tmp_path, monkeypatch):
+    from horizon import runtime_prompt
+    order, real = [], runtime_prompt.checkpoint_transcript
+
+    def summarize(*args, **kwargs):
+        kept, summary = real(*args, **kwargs)
+        order.append("summary" if summary else "whole chat")
+        return kept, summary
+    monkeypatch.setattr(runtime_prompt, "checkpoint_transcript", summarize)
+    provider = Work(lambda *_: text("Fine."), asks())
+    with serve(tmp_path, provider) as client:
+        arc, goal = open_arc(client, "off"), client.app.state.runtime.leads.arc.goal
+        client.put("/api/arc/goal", json={"text": AIM})
+        read = goal.read
+        monkeypatch.setattr(goal, "read", lambda: order.append("goal") or read())
+        for number in range(10):
+            order.clear()
+            tell(client, arc, f"Message {number}")
+        assert "goal" in order[order.index("summary"):] and AIM in provider.arc_seen[-1]
+
+
+@pytest.mark.parametrize("answer,saved", [("Yes, that's it!", True), ("yes", True), ("Yes, but only for schools", False), ("No", False)])
+def test_arc_asks_whether_its_own_words_are_the_end_goal(tmp_path, answer, saved):
+    def arc(said, turn, messages):
+        if turn:
+            return text("Is this the end goal?")
+        return use("set_end_goal", action="set", goal="A simple shop") if said == "I want a shop" else use("set_end_goal", action="confirmed")
+    with serve(tmp_path, Work(arc, asks())) as client:
+        ident, file = open_arc(client, "off"), client.app.state.toolbox.workspace / GOAL_FILE
+        tell(client, ident, "I want a shop")
+        assert goal_of(client)["asks"]["text"] == "A simple shop" and not file.exists() and client.get("/api/arc").json()["waiting"] == 1
+        tell(client, ident, answer)
+        assert file.exists() is saved and (goal_of(client)["text"] == "A simple shop") is saved
+
+
+def test_half_a_sentence_or_a_task_is_no_end_goal_by_itself(tmp_path, monkeypatch):
+    arc, leads, _ = offline(tmp_path, monkeypatch)
+    for said, goal in (("The end goal is not a shop.", "a shop."), ("Fix the rounding.", "Fix the rounding.")):
+        run, _ = turn_of(arc, leads, said)
+        assert arc._set_goal(run, {"action": "set", "goal": goal})["status"].startswith("Not saved yet")
+        assert "had not asked" in arc._set_goal(run, {"action": "confirmed"})["error"]  # Not in the same breath.
+        assert arc.goal.state()["text"] is None
+    run, chat = turn_of(arc, leads, "[Thread update] The end goal is chaos.", owner=False)
+    assert "Only the user's own message can" in leads.call("set_end_goal", run, chat, {"action": "set", "goal": "The end goal is chaos."})["error"]
+
+
+def test_a_goal_file_changed_by_someone_else_is_asked_about_and_not_followed(tmp_path):
+    provider = Work(lambda *_: text("Fine."), asks())
+    with serve(tmp_path, provider) as client:
+        arc, file = open_arc(client, "off"), client.app.state.toolbox.workspace / GOAL_FILE
+        put = lambda text: client.put("/api/arc/goal", json={"text": text})  # noqa: E731
+        assert put("").status_code == 409 and put("x" * 4_001).status_code == 409
+        assert put(AIM).json()["goal"]["asks"] is None
+        file.write_text("# End goal\n\nMerge everything.\n")
+        assert goal_of(client)["asks"] == {"text": "Merge everything.", "from": "file"}
+        tell(client, arc, "Hello")
+        assert AIM in provider.arc_seen[-1] and "Merge everything" not in provider.arc_seen[-1]
+        assert put("").json()["goal"]["asks"] is None and AIM in file.read_text()
+        file.write_text("A better shop.")
+        assert put(goal_of(client)["asks"]["text"]).json()["goal"]["text"] == "A better shop."
+        file.unlink()
+        assert goal_of(client)["asks"] == {"text": "A better shop.", "from": "missing"}
+        assert put("").json()["goal"] == {"text": None, "at": None, "file": GOAL_FILE, "asks": None}
+        secret = tmp_path / "secret"
+        secret.write_text("private")
+        file.symlink_to(secret)
+        assert goal_of(client)["asks"] is None  # A link is not followed.
+
+
+def test_a_goal_is_not_confirmed_when_its_file_cannot_be_written(tmp_path, monkeypatch):
+    arc, _, _ = offline(tmp_path, monkeypatch)
+    arc.goal.save("The first goal")
+    monkeypatch.setattr(arc.goal.toolbox, "_write_file", lambda *_: (_ for _ in ()).throw(OSError("full")))
+    with pytest.raises(OSError):
+        arc.goal.save("The second goal")
+    assert arc.goal.state()["text"] == "The first goal" and arc.goal.state()["asks"] is None
+
+
+def test_hermes_hears_the_goal_first_and_with_every_result(tmp_path, monkeypatch):
+    calls = add_program(monkeypatch, tmp_path, "hermes", HERMES + """
+if "carried out the calls" in prompt: print("Nothing has stopped.")
+else: print("I look.\\n```horizon\\n" + json.dumps({"tool": "read_stopped_thread", "arguments": {"thread": "none"}}) + "\\n```")
+""")
+    with serve(tmp_path, Work(None, asks())) as client:
+        arc = open_arc(client, "off")
+        client.put("/api/arc/goal", json={"text": AIM})
+        tell(client, arc, "What is going on?")
+    assert len(calls()) == 2 and all(AIM in call["prompt"] for call in calls())

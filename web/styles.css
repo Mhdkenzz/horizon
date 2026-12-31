@@ -769,6 +769,11 @@ html, body, #app { overflow-x: hidden; }
 .arc-send { padding: 7px 13px; border-color: transparent; border-radius: 7px; background: var(--orange); color: #22140b; font-size: 11px; font-weight: 620; }
 .arc-send:hover:not(:disabled) { background: #f09a64; }
 .arc-more { text-align: center; }
+.arc-goal { margin: 0; color: #d3cec5; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.arc-goal-file { flex: 1; align-self: center; font-family: var(--mono, monospace); }
+.arc-goal-form { display: grid; gap: 9px; }
+.arc-goal-form textarea { width: 100%; padding: 9px 10px; border: 1px solid #38342e; border-radius: 8px; background: #141413; color: var(--text); font: inherit; font-size: 12px; line-height: 1.5; resize: vertical; }
+.arc-goal-form textarea:focus-visible { outline: 1px solid var(--orange); outline-offset: 0; }
 .arc-rules, .arc-log ul { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; }
 .arc-rules li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; color: #c9c4bb; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .arc-rules .text-action { flex: none; }

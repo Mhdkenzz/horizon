@@ -134,6 +134,7 @@ class Job:
     leading: str | None = None  # The guidance of a lead, which has only Horizon's tools.
     about: str = ""  # What a worker should know besides its task: who else is at work.
     tools: Tools | None = None  # Horizon's tools for this run.
+    remind: Callable[[], str] = lambda: ""  # What Hermes hears again with every result, because it may have summarized the start.
     activity: Callable[[str, str], None] = lambda tool, detail: None
     started: Callable[[str], None] = lambda session: None
     usage: dict[str, Any] = field(default_factory=dict)
@@ -370,6 +371,8 @@ async def run_hermes(path: str, job: Job) -> str:
         message = ("Horizon carried out the calls in your last reply. The results, in order (data):\n"
                    + "\n".join(json.dumps(item, ensure_ascii=False, default=str) for item in results)
                    + "\n\nGo on. Your next reply is what the user reads, so let it stand on its own.")
+        if reminder := job.remind():
+            message += f"\n\n{reminder}"
         if not job.session:  # It gave no session to go on in, so it has to hear everything again.
             message = f"{first}\n\nYou already replied:\n{reply}\n\n{message}"
     return f"{text}\n\nI stopped here because this took too many steps. Write to me to go on.".strip()
@@ -438,7 +441,8 @@ class WorkerRuns:
                 if not task:
                     folder.mkdir(parents=True, exist_ok=True)
                 about = ({"prompt": self.leads.program_prompt(conversation_id, content, config),
-                          "leading": self.leads.program_guidance(config), "tools": self.leads.program_tools(run_id, conversation_id)}
+                          "leading": self.leads.program_guidance(config), "tools": self.leads.program_tools(run_id, conversation_id),
+                          "remind": lambda: self.leads.end_goal(config)}
                          if leading else {"prompt": content, **(await asyncio.to_thread(
                              self.room.program, conversation_id, asyncio.get_running_loop().time() + config["worker_seconds"])
                              if self.room else {})})

@@ -37,7 +37,7 @@ from .coding import schema
 from .common import switched_on, utc_stamp
 from .errors import RunBusyError
 from .goals import CHAT_BUDGETS, MAX_ANSWER_CHARS, USAGE_UNREAD, codex_wait, ran_out
-from .leadtools import ARC_TOOLS, CLAUDE, DECIDE, HERMES, LEAD_TOOLS, MESSAGE, READ, RULE, START, STEP, STOP
+from .leadtools import ARC_TOOLS, CLAUDE, DECIDE, GOAL, HERMES, LEAD_TOOLS, MESSAGE, READ, RULE, START, STEP, STOP
 from .ledger import encode
 from .memory import UNTRUSTED_TOOLS
 from .replies import json_reply
@@ -716,7 +716,11 @@ class Leads:
         return found
 
     def program_guidance(self, config: dict[str, Any]) -> str:
-        return config.get("lead_guidance") or LEAD_GUIDANCE + PROGRAM_GUIDANCE
+        return "\n\n".join(filter(None, (config.get("lead_guidance") or LEAD_GUIDANCE + PROGRAM_GUIDANCE, self.end_goal(config))))
+
+    def end_goal(self, config: dict[str, Any]) -> str:
+        """The end goal for one of Arc's turns, read from its file now. Asked for after the chat was summarized."""
+        return self.arc.goal.note(owner=config.get("arc_owner") is True) if self.arc is not None and "arc_context" in config else ""
 
     def program_prompt(self, conversation_id: str, content: str, config: dict[str, Any]) -> str:
         """What an outside lead is sent: the threads and the message, and the chat so far when it has no session of it."""
@@ -745,7 +749,7 @@ class Leads:
                 return {"error": "No more tool calls in this turn. Tell the user where things stand"}
             left -= 1
             return await asyncio.to_thread(self.call, name, run_id, conversation_id, args)
-        return Tools(self.schemas(config), call, silent=frozenset({START, MESSAGE, STOP, STEP, DECIDE, RULE}))
+        return Tools(self.schemas(config), call, silent=frozenset({START, MESSAGE, STOP, STEP, DECIDE, RULE, GOAL}))
 
     @staticmethod
     def mark_told(conn, news: list[dict[str, Any]]) -> None:
