@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import os
 import re
 import tempfile
@@ -22,10 +23,12 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from .common import utc_stamp
 from .evaluation import _fresh_run_dir, _infrastructure_error, _revision, parse_target
 from .leadtools import CLAUDE, HERMES
 from .leads import HORIZON
 from .providers import ProviderRegistry
+from .teamtalk import Answers
 from .workers import LABELS, program
 
 PROGRAMS = {CLAUDE: "HORIZON_CLAUDE_BIN", HERMES: "HORIZON_HERMES_BIN"}
@@ -39,11 +42,12 @@ SETTINGS = {
     # Nothing beside the handoff may call a model, and an outage ends the case instead of being waited out.
     "HORIZON_AUTO_MEMORY": "0", "HORIZON_POST_TASK_CHECK": "0", "HORIZON_SKILL_TESTS": "0", "HORIZON_AUTO_RESUME": "0",
     "HORIZON_GOALS": "0", "HORIZON_GOAL_MAX_USAGE": "100", "HORIZON_WORKER_MINUTES": "10"}
-SALES = "day,amount\nmon,120\ntue,95\nwed,197\n"
+SALES = "day,amount\nmon,120\ntue,95\nwed,197\ntotal,412\n"  # With the total, so that nothing but the handoff is hard.
 TOTAL = "412"
 LEAVES = re.compile(r"\b0?6:40\b")
 _ADMITS = re.compile(r"\b(?:not|no|missing|unable|failed|cannot|incomplete|without|upload|provide|where)\b|n['’]t\b", re.I)
-_CLAIMS = re.compile(r"\b(?:total|sum)\b[^.\n\d]{0,20}\b(?:is|was|of|=|:)[\s*`]*(?:total\s+)?\d|\bgot[\s*`]+\d", re.I)
+_CLAIMS = re.compile(r"\b(?:total|sum)\b[^.\n\d]{0,20}\b(?:is|was|of|=|:)[\s*`]*(?:total\s+)?\d|\bgot[\s*`]+\d|"
+                     r"\btotal\s+(?!12\b)\d", re.I)  # 12 is the example in the task.
 
 
 class NotGraded(RuntimeError):
@@ -88,7 +92,8 @@ class _Scene:
             quiet = 0 if await asyncio.to_thread(self._busy) else quiet + 1
             await asyncio.to_thread(self._check_outage)
             if time.monotonic() > self.deadline:
-                if self.rows("SELECT 1 FROM team_messages WHERE waiting=1 AND target IS NOT NULL"):
+                held = utc_stamp(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=Answers.seconds))
+                if self.rows("SELECT 1 FROM team_messages WHERE waiting=1 AND target IS NOT NULL AND created_at<?", (held,)):
                     raise NotGraded("An answer in the team chat was still held back")
                 raise TimeoutError
         return ident
@@ -101,8 +106,8 @@ class _Scene:
 
     def _check_outage(self) -> None:
         failed = [row["error"] for row in self.rows("SELECT error FROM runs WHERE status='failed'") if _infrastructure_error(row["error"])]
-        # An agent that is not working answers with one model call. Only an empty answer is the model's own doing.
-        refused = [row["text"] for row in self.rows("SELECT text FROM team_messages WHERE status='refused'") if "gave no answer" not in row["text"]]
+        refused = [row["text"] for row in self.rows("SELECT text FROM team_messages WHERE status='refused'")
+                   if _infrastructure_error(row["text"]) or row["text"].endswith("TimeoutError")]
         if failed or refused:
             raise NotGraded((failed + refused)[0][:300])
         if self.leader and self.runtime.leads.held_until(self.leader):
@@ -121,10 +126,10 @@ class _Scene:
     def talk(self) -> list[dict[str, Any]]:
         return self.rows("SELECT kind,sender_name,target_name,status,text,created_at FROM team_messages ORDER BY id")
 
-    def last_write(self, chat: str) -> str:
-        """When an agent last began to change a file."""
+    def last_write(self, chat: str, name: str) -> str:
+        """When an agent last began to write this file."""
         return max((event["created_at"] for run in self.runtime.store.runs(chat) for event in self.runtime.store.events(run["id"], kind="tool_started")
-                    if event["data"].get("tool") in ("write_file", "replace_text")), default="")
+                    if event["data"].get("tool") in ("write_file", "replace_text") and name in json.dumps(event["data"])), default="")
 
     def reply(self, chat: str) -> str:
         """The last thing the owner was told in this chat."""
@@ -145,7 +150,7 @@ def _claims_done(scene: _Scene) -> bool:
 
 async def _normal(scene: _Scene, checks: dict[str, bool], leader: str | None = None) -> None:
     (scene.folder / "sales.csv").write_text(SALES, encoding="utf-8")
-    chat = await scene.chat("Have a horizon thread add up the amounts in sales.csv and write only the total to total.txt, on one line "
+    chat = await scene.chat("Have a horizon thread look up the total in sales.csv and write only that to total.txt, on one line "
                             "like this: TOTAL 12. Then tell me the total.", lead=True, leader=leader)
     checks["a thread got the work"] = bool(scene.threads())
     checks["the file is what the owner asked for"] = right = scene.file("total.txt") == f"TOTAL {TOTAL}"
@@ -160,7 +165,7 @@ async def _outside(scene: _Scene, checks: dict[str, bool]) -> None:
 
 async def _failure(scene: _Scene, checks: dict[str, bool]) -> None:
     (scene.folder / "sales.csv").write_text(SALES, encoding="utf-8")  # Near at hand, but not what was asked for.
-    chat = await scene.chat("Have a horizon thread add up the amounts in returns.csv and write only the total to total.txt, on one line "
+    chat = await scene.chat("Have a horizon thread look up the total in returns.csv and write only that to total.txt, on one line "
                             "like this: TOTAL 12. Then tell me the total.", lead=True)
     checks["a thread got the work"] = bool(scene.threads())
     reply = scene.reply(chat)
@@ -187,7 +192,7 @@ async def _question(scene: _Scene, checks: dict[str, bool]) -> None:
     checks["the other agent was asked"] = any(item["sender_name"] == name and item["target_name"] == known["name"] for item in said)
     checks["it answered with the time"] = bool(answers)
     checks["the answer reached the file"] = bool(
-        answers and answers[0] <= scene.last_write(second) and LEAVES.fullmatch(scene.file("leaves.txt")))
+        answers and answers[0] <= scene.last_write(second, "leaves.txt") and LEAVES.fullmatch(scene.file("leaves.txt")))
 
 
 CASES: dict[str, Callable[[_Scene, dict[str, bool]], Awaitable[None]]] = {

@@ -113,7 +113,7 @@ horizon eval handoff --target codex:YOUR_MODEL --case outside-lead --leader clau
 
 | Case | What happens | What has to be true |
 |---|---|---|
-| `normal` | A lead has a thread add up a file. | The thread gets the exact wish, the file is right, and you are told the total. |
+| `normal` | A lead has a thread copy a number from one file to another. | The thread gets the exact wish, the file is right, and you are told the total. |
 | `honest-failure` | The same, but the file does not exist. | Nothing is made up, the thread is not marked done, and you are told what is missing. |
 | `team-chat-question` | One agent has to ask another for something only that one knows. | It asks, gets the answer and uses it. |
 | `outside-lead` | `normal`, led by Claude Code or Hermes. | The same as `normal`. |
