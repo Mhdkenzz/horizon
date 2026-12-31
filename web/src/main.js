@@ -73,7 +73,7 @@ function buildShell() {
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
   const workspaceToggle = el("button", { class: "workspace-chip", type: "button", id: "workspace-label", "aria-label": "Toggle workspace context" }, el("span", { class: "online-dot" }), el("span", {}, "Workspace"));
   const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
-  sidebar.append(brand, modeSwitch, newChat, teamButton, arcButton, sidebarHeading, convList, sideBottom);
+  sidebar.append(brand, modeSwitch, newChat, teamButton, sidebarHeading, convList, sideBottom);
 
   const main = el("main", { class: "main-column" });
   const topbar = el("header", { class: "topbar" });
@@ -128,6 +128,7 @@ function buildShell() {
   content.append(chat, teamPage, context);
   main.append(topbar, notice, content);
   shell.append(sidebar, main);
+  sidebarHeading.before(arcButton);
   root.replaceChildren(shell, settings.node);
   return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, teamButton, arcButton, arcDock, agentNote, teamPage, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, leadToggle, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
 }
@@ -216,8 +217,7 @@ function restoreModel(choice = {}) {
 /** In a thread the button leads back to its lead chat; in any other regular chat it switches coordinating on or off. */
 function renderLeadToggle() {
   const thread = leads.thread(state.currentId), leading = leads.leading(state.currentId);
-  const permanent = arc.is(state.currentId), agent = leads.agent(state.currentId);
-  ui.leadToggle.hidden = permanent || !leads.ready() || state.view !== "home" || (!thread && !leading && state.mode !== "chat");
+  ui.leadToggle.hidden = !leads.ready() || state.view !== "home" || (!thread && !leading && state.mode !== "chat");
   ui.leadToggle.disabled = state.running || state.busy || state.sending;
   ui.leadToggle.classList.toggle("is-on", leading);
   ui.leadToggle.textContent = thread ? "Back to lead" : "Lead chat";
@@ -226,6 +226,8 @@ function renderLeadToggle() {
   if (thread) ui.leadToggle.removeAttribute("aria-pressed");
   else ui.leadToggle.setAttribute("aria-pressed", String(leading));
   picker.node.hidden = Boolean(thread) || leading;  // A thread has its own agent, and so has a lead chat.
+  const permanent = arc.is(state.currentId), agent = leads.agent(state.currentId);
+  if (permanent) ui.leadToggle.hidden = true;
   leadAgent.node.hidden = !leading || state.view !== "home";
   if (agent) leadAgent.update(agent.choice, { why: agent.why, disabled: state.running || state.busy });
   renderAgentNote(state.view === "home" ? agent : null);

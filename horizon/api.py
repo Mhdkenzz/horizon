@@ -329,10 +329,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                       if runtime is not None and hasattr(runtime, "watch_leases") and getattr(runtime, "ledger", None)
                       else None)
         tester_task = asyncio.create_task(skill_tester.run()) if skill_tester and skill_tester.enabled() else None
+        arc_task = asyncio.create_task(arc.run()) if arc else None
         goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
         lead_task = asyncio.create_task(supervisor.run()) if supervisor else None
         room_task = asyncio.create_task(keeper.run()) if keeper else None
-        arc_task = asyncio.create_task(arc.run()) if arc else None
         yield
         await stop(goal_task)  # Before the runs are stopped below, so their steps start again next time.
         await stop(arc_task, lead_task, room_task)
