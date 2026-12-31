@@ -189,7 +189,13 @@ def test_an_older_step_is_refused_with_the_id_of_the_newest(session):
 @pytest.mark.parametrize("reply, incomplete", [
     ("Incomplete: no tests.", True), ("**Incomplete**: no tests.", True), ("The work is incomplete: no tests.", True),
     ("This task is not complete. No tests.", True), ("The parser was incomplete: I finished it.", False),
-    ("The work is complete: incomplete rows are skipped.", False), ("Incomplete rows are now skipped.", False)])
+    ("The work is complete: incomplete rows are skipped.", False), ("Incomplete rows are now skipped.", False),
+    ("Incomplete, skipped or failed checks: 0", False), ("**Incomplete, skipped, or failed checks:** 0. All pass.", False),
+    ("Incomplete, failed tests: none\n\nAll done.", False), ("Incomplete: nothing.", False), ("Not done: 0", False),
+    ("Incomplete, skipped or failed checks: 2", True), ("Incomplete, skipped or failed checks: 0 of 3 ran", True),
+    ("Incomplete: none of the tests pass.", True), ("Incomplete: 0, but the docs are missing.", True), ("Incomplete: 0.5 is wrong.", True),
+    ("Incomplete, docs are missing. Failed checks: 0", True), ("Incomplete, docs are missing, failed checks: 0", True),
+    ("Incomplete, no tests were added.", True)])
 def test_only_an_opening_statement_that_the_work_is_incomplete_counts(reply, incomplete):
     assert bool(_SAID_INCOMPLETE.match(reply)) is incomplete
 
@@ -210,6 +216,14 @@ def test_small_model_can_report_incomplete_even_after_linking_a_pass(session, to
     assert detail["run"]["status"] == "incomplete"
     assert "one requested behavior is still missing" in detail["run"]["error"]
     assert len(session.provider.requests) == 4
+
+
+def test_a_count_of_nothing_left_does_not_fail_a_verified_run(session):
+    def respond(turn, messages, tools):
+        return edit_then_stop(turn) if turn == 1 else verify_and_link(2)(turn, messages, tools) if turn < 4 else text(
+            "Incomplete, skipped or failed checks: 0")
+    detail = session.run(respond)
+    assert detail["criteria"][0]["status"] == "verified" and detail["run"]["status"] == "completed", detail["run"]
 
 
 def test_criterion_with_its_own_check_is_recorded_after_a_change(session):

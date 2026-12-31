@@ -21,6 +21,7 @@ final class SlackTaskSession {
     private static final int RESULT_LIMIT = 8192;
     private static final int QUESTION_LIMIT = 500;
     private static final Pattern REASON = Pattern.compile("\"reason\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*+)\"");
+    private static final Pattern FENCE = Pattern.compile("\\A```(?:\\w*[ \\t]*\\R\\s*|(?:json)?[ \\t]*(?=\\{))");
     private static final String TRUNCATED = "\n\n[Result truncated]";
     private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern RESULT_LINK = Pattern.compile(
@@ -174,8 +175,10 @@ final class SlackTaskSession {
         String said = "The agent reported that it could not complete the task";
         body = decodeSlackEntities(body);
         Matcher field = REASON.matcher(body);
-        // Desktop tasks answer in JSON, sometimes fenced.
-        String reason = field.find() ? unescape(field.group(1)) : body.startsWith("{") || body.startsWith("```") ? "" : body;
+        // Desktop tasks answer in JSON, sometimes fenced. A name in triple backticks is no fence.
+        String open = FENCE.matcher(body).replaceFirst("");
+        if (!open.equals(body)) body = open.replace("```", "");
+        String reason = field.find() ? unescape(field.group(1)) : body.startsWith("{") ? "" : body;
         reason = reason.replaceAll("\\s+", " ").trim();
         // Cut between words, so that no link is cut short.
         if (reason.length() > QUESTION_LIMIT) reason = reason.substring(0, reason.lastIndexOf(' ', QUESTION_LIMIT) + 1).trim() + "…";

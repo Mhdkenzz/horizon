@@ -229,6 +229,7 @@ def test_a_program_that_says_it_is_incomplete_is_not_done(tmp_path, monkeypatch,
 @pytest.mark.parametrize("report,status", [
     ("Done. The old test file was incomplete, so I finished it.", "done"),
     ("Incomplete, skipped or failed checks: 0. All of it works.", "done"),
+    ("Incomplete: none.", "done"), ("Incomplete: 0 of 3 parts work.", "failed"),
     ("> Incomplete: the build is down.\n\nThat was the old report. The build passes now.", "done"),
     ("## Incomplete ##\r\nThe file is not there.", "failed"),
     ("Incomplete tests are now whole: see test_calc.py.", "done"),

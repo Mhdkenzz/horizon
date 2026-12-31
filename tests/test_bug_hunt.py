@@ -6,7 +6,8 @@ import sqlite3
 import pytest
 
 from horizon.providers import ProviderAllowance, ProviderError, ProviderUnavailable
-from horizon.redaction import sanitize_json_value, sanitize_text
+from horizon.redaction import sanitize_json_value, sanitize_notes, sanitize_text
+from horizon.workers import owner_notes
 from horizon.runtime import Runtime
 from horizon.autonomy import DECIDE_NUDGE
 from horizon.coding import CodingTools
@@ -82,6 +83,25 @@ def test_a_bold_heading_with_such_a_word_stays(words):
 @pytest.mark.parametrize("words", ["**Password:** hunter", "**Password**: hunter", "**Password**:hunter", "**Password:** hunter (temporary)", "**Password:** hunter for now", "password:**hunter**", "PASSWORD=String", "**Password:** hunter2", "**API_KEY:** " + VALUE, '**Password:** "hunter two"', "Password: hunter"])
 def test_a_value_after_a_heading_is_hidden(words):
     assert "hunter" not in sanitize_text(words) and "String" not in sanitize_text(words) and VALUE not in sanitize_text(words)
+
+
+@pytest.mark.parametrize("note", [
+    "Password: correct horse battery", "**Password:** correct horse battery", "**Password**: correct horse battery",
+    "- Wi-Fi password: correct horse battery", "password=correct horse battery", "DB_PASSWORD = correct horse battery",
+    "`Password`: #correct, horse; battery", "**Password: correct horse battery**", "Password: see horse battery", "**Password:** the horse battery",
+    'Password: "correct" horse battery', "Password:\n  correct horse battery", "**Passphrase:**\r\n\r\ncorrect horse battery"])
+def test_a_password_of_several_words_leaves_no_word_in_the_notes(tmp_path, note):
+    (tmp_path / "USER.md").write_text(f"Prefers tabs.\n{note}\nWrites in English.\n", newline="")
+    seen = owner_notes(tmp_path)
+    assert not any(word in seen for word in ("correct", "horse", "battery")) and "[redacted]" in seen
+    assert "Prefers tabs." in seen and "Writes in English." in seen
+
+
+def test_notes_that_hold_no_password_stay_whole():
+    notes = ("Auth: use OAuth everywhere\nPassword rules: at least 12 characters\nSecrets: never commit them\nPasswordless: yes\n"
+             "**Password:**\n\n## Style\nTabs, please.\n")
+    assert sanitize_notes(notes).replace('"[redacted]"', "use") == notes
+    assert sanitize_text("PASSWORD=hunter ./run.sh --all") == 'PASSWORD="[redacted]" ./run.sh --all'  # A command keeps its rest.
 
 
 def test_empty_values_keep_their_meaning():

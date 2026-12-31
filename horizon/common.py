@@ -9,6 +9,11 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
+# After "Incomplete" at the start of a report: a count that says nothing is left, as in "Incomplete, skipped or failed checks: 0".
+NOTHING_OPEN = (r"(?![\s*_]*(?:,(?:[ ,&/]|(?:and|or|skipped|failed|failing|missing|pending|blocked|unverified|open|remaining)\b)+"
+                r"(?:(?:checks?|tests?|criteria|items?|tasks?|steps?|parts?)\b)?[*_]*)?:[\s*_]*(?:0|zero|none|nothing)\b[ \t*_]*"
+                r"(?:[.;)](?!\d)|,(?!\s*(?:but|however|though)\b)|[\r\n]|\Z))")
+
 
 def switched_on(name: str, *, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
     """An on/off setting from the environment. A value that is neither on nor off leaves the default."""

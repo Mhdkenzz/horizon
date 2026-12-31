@@ -307,8 +307,14 @@ public final class SlackTaskSessionTest {
         check((said + "Can\u2019t open C:\\new\\reports").equals(blocker("{\"reason\":\"Can\\u2019t open C:\\\\new\\\\reports\"}")),
                 "Keep the backslashes of a path");
         check((said + "`Calculator` is not running.").equals(blocker("`Calculator` is not running.")), "A quoted name is no fence");
+        check((said + "```Calculator``` is not running.").equals(blocker("```Calculator``` is not running.")), "Nor in triple backticks");
+        check((said + "```No window```").equals(blocker("```No window```")), "Keep a reason that is all in backticks");
+        for (String fence : List.of("```\n", "```text\n", "```\r\n\n")) {
+            check((said + "Gmail is off. Turn it on.").equals(blocker(fence + "Gmail is off.\n```\nTurn it on.")), "Read a fenced reason");
+        }
         check((said + "Gmail is not connected.").equals(blocker("Gmail is\nnot connected.")), "Keep a plain reason on one line");
-        for (String none : List.of("", "{\"status\":\"unable_to_verify\",\"app\":\"Calculator\"}", "x".repeat(600))) {
+        for (String none : List.of("", "{\"status\":\"unable_to_verify\",\"app\":\"Calculator\"}",
+                "```json\n{\"status\":\"blocked\"}\n```", "```{\"status\":\"blocked\"}```", "```\n```", "x".repeat(600))) {
             check((unknown + ".").equals(blocker(none)), "Without a readable reason, say only that it was blocked");
         }
         String cut = blocker("word ".repeat(98) + "https://example.com/a/long/path and more");

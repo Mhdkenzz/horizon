@@ -31,8 +31,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .coding import CodingTools, git
-from .common import switched_on
+from .common import NOTHING_OPEN, switched_on
 from .leadtools import CLAUDE, HERMES
+from .redaction import sanitize_notes
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_text
 from .runtime_tools import _confirmed_pass
 from .session_context import DOCUMENTS, read_guidance_document
@@ -70,7 +71,7 @@ QUESTION = re.compile(r"^[\s>*_#-]*Question for the user:[\s*_]*(\S.*)", re.I | 
 ASK = "do not guess: end your reply with a last line that starts with \"Question for the user:\" and asks that one thing"
 # A report that says in passing that work is missing reads as done, so workers put it first.
 UNFINISHED = "If any part of the task is not done, start the report with \"Incomplete:\" and say what is missing"
-INCOMPLETE = re.compile(r"[\s*_#-]*incomplete[*_# ]*(?:[:.\r\n]|\Z)", re.I)
+INCOMPLETE = re.compile(rf"[\s*_#-]*incomplete{NOTHING_OPEN}[*_# ]*(?:[:.\r\n]|\Z)", re.I)
 
 GUIDANCE = (
     "You are one worker thread in Horizon. A lead agent gave you the task below, and the user is away. Do the whole task "
@@ -175,7 +176,7 @@ def _guidance(job: Job) -> str:
 
 def owner_notes(root: Path | None) -> str:
     """MEMORY.md and USER.md, cleaned and cut to the size that Horizon's own agents get."""
-    found = [f"{name}:\n{text}" for name in DOCUMENTS if root and (text := read_guidance_document(root / name, sanitize=_sanitize_text))]
+    found = [f"{name}:\n{text}" for name in DOCUMENTS if root and (text := read_guidance_document(root / name, sanitize=sanitize_notes))]
     return "\n\n".join([NOTES, *found]) if found else ""
 
 
