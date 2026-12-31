@@ -483,11 +483,13 @@ class WorkerRuns:
         except TimeoutError:
             self._finish(run_id, "incomplete", error=f"{worker.label} was stopped after {minutes} minutes, the most one run may take")
         except WorkerLimit as exc:
+            self._event(run_id, "worker_blocked", {"worker": worker.provider_id})
             self.leads.hold_worker(worker.provider_id, exc.until)
             if config.get("lead"):
                 self.leads.put_back(run_id)
             self._finish(run_id, "failed", error=_safe_error(exc))
         except WorkerUnavailable as exc:
+            self._event(run_id, "worker_blocked", {"worker": worker.provider_id})
             self.leads.cannot_run(run_id, worker, _safe_error(exc))
             self._finish(run_id, "failed", error=_safe_error(exc))
         except Exception as exc:

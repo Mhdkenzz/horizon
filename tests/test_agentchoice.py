@@ -1,14 +1,16 @@
 """Which agent works in lead chats and their threads: the start, the owner's choice, and who stands in."""
 
 import json
+import pathlib
 import time
 
 import pytest
 
 from horizon import agentchoice, leads as lead_work, workers
+from horizon.errors import RunBusyError
 from test_ade import text, use
 from test_leads import (CLAUDE_DONE, Team, _quick, add_program, board_of, ended, eventually,  # noqa: F401
-                        lead_with, serve, starter, tell, threads, words)
+                        lead_with, offline, serve, starter, tell, threads, words)
 
 HERMES = """
 import pathlib
@@ -203,3 +205,87 @@ def test_old_lead_chats_keep_who_leads_and_get_no_stand_in(tmp_path, monkeypatch
         leads.hold_worker("hermes", time.time() + 60)
         row = leads.ready(leads.lead(lead))
         assert row["leader"] == "hermes" and "usage limit" in row["why"] and lead_work.HORIZON == agentchoice.HORIZON
+
+
+NOT_SIGNED_IN = HERMES + 'print("Error: not logged in. Run hermes login"); sys.exit(1)\n'
+
+
+def test_the_agent_chosen_after_a_failure_answers_the_message(tmp_path, monkeypatch):
+    add_program(monkeypatch, tmp_path, "hermes", NOT_SIGNED_IN)
+    with serve(tmp_path, Team(lambda message, *_: text("Horizon heard: " + message))) as client:
+        lead = new_lead(client, agent="hermes", fallback="none")
+        assert tell(client, lead, "Hello there")["run"]["status"] == "failed"
+        assert board_of(client, lead)["unanswered"] is True
+        client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "choice": {"agent": "horizon"}})
+        eventually(lambda: any("Horizon heard: " in item and "Hello there" in item for item in words(client, lead)))
+        assert board_of(client, lead)["unanswered"] is False
+
+
+def test_the_programs_own_effort_can_be_chosen():
+    assert agentchoice.checked({"agent": "hermes"})["effort"] == "high"
+    assert agentchoice.checked({"agent": "hermes", "effort": None})["effort"] is None
+
+
+def test_a_projects_choice_stays_when_another_project_gets_the_same_name(tmp_path):
+    leads, *_ = offline(tmp_path)
+    names = {"shop": {"id": "one"}}
+    leads.runtime._repository_names = lambda: names
+    leads.choices.remember(leads.scope("shop"), agentchoice.for_agent("horizon"))
+    names = {"/a/shop": {"id": "one"}, "/b/shop": {"id": "two"}}
+    assert leads.choices.of(leads.scope("/a/shop"))["agent"] == "horizon" and leads.choices.of(leads.scope("/b/shop"))["agent"] == "hermes"
+    assert set(leads.remembered()) == {"thread:/a/shop"}
+
+
+def test_horizon_without_a_model_lets_another_agent_lead(tmp_path, monkeypatch):
+    leads, _, lead, _ = offline(tmp_path)
+    monkeypatch.setattr(agentchoice, "problem", lambda *_: None)
+    leads.switch(lead, True, choice=agentchoice.for_agent("horizon"))
+    assert leads.ready(leads.lead(lead))["leader"] == "horizon"
+    leads.own_model = lambda _: {}
+    assert (now := leads.ready(leads.lead(lead)))["leader"] == "claude-code" and now["why"] == "Horizon has no model that is ready"
+
+
+def test_a_session_stays_with_the_program_it_belongs_to(tmp_path, monkeypatch):
+    leads, _, _, thread = offline(tmp_path, "hermes")
+    run = leads.runtime.ledger.start(thread["conversation_id"], "hermes", "default", "chat", "Do it", {})["id"]
+    stale = leads.thread(thread["id"])
+    leads.assign(stale, agentchoice.for_agent("claude-code"))
+    leads.note_session(thread["conversation_id"], "a Hermes session")
+    assert leads.thread(thread["id"])["session"] is None
+    leads.runtime.ledger.finish(run, "failed")
+    begun = {}
+    monkeypatch.setattr(leads.runtime, "start", lambda *_, within, config, **__: begun.update(config=config) or leads.store._transaction(lambda conn: within(conn, "x")))
+    with pytest.raises(RunBusyError):
+        leads.launch(stale, stale["message"])
+    with pytest.raises(ValueError, match="Another agent"):
+        leads.store._transaction(lambda conn: leads.taken_up(run)(conn, "x"))
+
+
+def test_a_stand_in_works_on_the_same_files(tmp_path, monkeypatch):
+    leads, _, _, thread = offline(tmp_path, "hermes")
+    seen = []
+    monkeypatch.setattr(leads.runtime, "start", lambda *_, config, **__: seen.append(config))
+    leads.launch(leads.thread(thread["id"]), "Do it")
+    folder = seen[0]["worker_folder"]
+    pathlib.Path(folder).mkdir(parents=True)
+    leads.assign(leads.thread(thread["id"]), agentchoice.for_agent("horizon"), model={"provider": "ollama", "model": "test-model"})
+    leads.launch(leads.thread(thread["id"]), "Do it")
+    assert f"threads/{pathlib.Path(folder).name}" in seen[1]["thread_context"]
+
+
+def test_a_stand_in_for_a_lead_does_not_start_the_same_thread_twice(tmp_path):
+    leads, supervisor, lead, thread = offline(tmp_path)
+    leads._write("UPDATE lead_threads SET told=1")
+    ledger = leads.runtime.ledger
+    first = ledger.start(lead, "hermes", "default", "chat", "Get it done", {"lead": True, "worker_seconds": 9})["id"]
+    leads.runtime._event(first, "thread_started", {"thread_id": thread["id"], "number": 1, "conversation_id": thread["conversation_id"]})
+    ledger.finish(first, "failed", error="Hermes reached a usage limit")
+    leads.put_back(first)
+    seen = []
+    leads.turn = lambda lead, text, turn, **_: seen.append(turn.config)
+    supervisor._tell(leads.lead(lead))
+    assert "- started thread 1" in seen[0]["thread_context"]
+    second = ledger.start(lead, "ollama", "test-model", "chat", "Again", seen[0])["id"]
+    again = leads.call("start_thread", second, lead, {"title": thread["title"], "task": "Do it"})
+    assert again["error"].startswith("You started thread 1 for this before")
+    assert len(leads.threads(lead)) == 1

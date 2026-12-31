@@ -24,7 +24,7 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
   /** The program that leads this chat, or null when Horizon does. */
   const program = id => leading(id) && leadOf(id).leader !== "horizon" ? leadOf(id).leader_label : null;
   /** The agent chosen for this lead chat, why it cannot run now, and who stands in. */
-  const agent = id => { const lead = leading(id) ? leadOf(id) : null; return lead && { choice: lead.choice, why: lead.why, standIn: lead.stand_in }; };
+  const agent = id => { const lead = leading(id) ? leadOf(id) : null; return lead && { choice: lead.choice, why: lead.why, standIn: lead.stand_in, unanswered: lead.unanswered }; };
   const waiting = lead => lead.threads.filter(item => ON_OWNER.includes(item.status)).length;
   const news = item => `${item.id}:${item.status}:${item.updated_at}`;
 
@@ -113,10 +113,11 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     if (!picker.ready()) { void picker.load().then(changed).catch(() => {}); return null; }
     const options = JSON.stringify([board.workers.map(worker => worker.available), board.repositories]);
     const kept = starters.get(leadId);
-    if (kept?.options === options) return kept.node;
+    if (kept?.options === options) { kept.refresh(); return kept.node; }
     const task = el("textarea", { rows: "3", maxlength: "20000", placeholder: "What should it do?", "aria-label": "The new thread's task" });
     let choice = null;  // What the owner picks here. Without it the thread starts as the last one in the same project did.
-    const wanted = () => choice ?? picker.startFor(where?.value);
+    let shown = null;  // What the button says is what starts, also when another chat changed the project's choice since.
+    const wanted = () => shown = choice ?? picker.startFor(where?.value);
     const worker = picker.trigger(() => ({ heading: "Agent for the new thread", choice: wanted(), picked: next => { choice = next; worker.update(wanted()); } }));
     const where = board.repositories.length
       ? segmented("Where it works", [["", "No repository"], ...board.repositories.map(name => [name, name])], "") : null;
@@ -132,12 +133,12 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
       event.preventDefault();
       const text = task.value.trim();
       if (!text) { task.focus(); return; }
-      const payload = { task: text, choice: wanted(), subagents: helpers.checked, ...(where?.value ? { repository: where.value } : {}) };
+      const payload = { task: text, choice: shown, subagents: helpers.checked, ...(where?.value ? { repository: where.value } : {}) };
       if (await act(() => api.startThread(leadId, payload), "Could not start the thread")) { task.value = ""; void picker.load().catch(() => {}); }
     });
     const node = el("details", { class: "lead-starter" }, el("summary", {}, "Start a thread yourself"), form);
     if (kept) { node.open = kept.node.open; task.value = kept.node.querySelector("textarea").value; }
-    starters.set(leadId, { options, node });
+    starters.set(leadId, { options, node, refresh: () => worker.update(wanted()) });
     return node;
   }
 

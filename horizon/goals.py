@@ -307,13 +307,14 @@ class Goals:
 
     def update(self, goal_id: str, *, only: tuple[str, ...] = OPEN, options: dict[str, Any] | None = None,
                revision: int | None = None, decided: bool = False, ended: tuple[str, str, str | None] | None = None,
-               plan: list[str] | None = None, driver: str | None = None, **changes) -> dict[str, Any] | None:
+               plan: list[str] | None = None, driver: str | None = None, within=None, **changes) -> dict[str, Any] | None:
         """Change a goal whose status is still one of ``only``, and which nobody decided on since ``revision``. None when
         it changed meanwhile. ``options`` names only those that change. ``decided`` marks a question or a decision.
 
         ``ended`` closes a step, given as its id, status and what it learned, and ``plan`` replaces the steps that have
         not started. All of it is one write, so a crash leaves either the old state or the new one. ``driver`` is who
-        writes, when that is a driver: one that lost its place to another changes nothing."""
+        writes, when that is a driver: one that lost its place to another changes nothing. ``within`` gets the connection, to
+        write or refuse together with it."""
         if "answers" in changes:
             changes["answers"] = encode(changes["answers"])
         changes["updated_at"] = _now()
@@ -333,6 +334,8 @@ class Goals:
                 conn.execute("UPDATE goal_steps SET status=?,learned=coalesce(?,learned) WHERE id=?", (status, learned, ident))
             if plan is not None:
                 self._replace_plan(conn, goal_id, plan)
+            if within:
+                within(conn)
             return self._load(conn.execute("SELECT * FROM goals WHERE id=?", (goal_id,)).fetchone())
         return self.store._transaction(write)
 
@@ -376,7 +379,7 @@ class Goals:
         return self.update(step["goal_id"], only=("active",), ended=(step["id"], ended, None),
                            plan=([step["text"]] if step["kind"] == "work" else []) + waiting, **changes) is not None
 
-    def answer(self, goal: dict[str, Any], text: str = "", allow=()) -> dict[str, Any] | None:
+    def answer(self, goal: dict[str, Any], text: str = "", allow=(), within=None) -> dict[str, Any] | None:
         """Take the owner's answer, or their go-ahead, and carry on. None when the goal, or what it asks, is no longer
         what ``goal`` says, so that no answer reaches another question or replaces another answer."""
         answers = goal["answers"]
@@ -389,7 +392,7 @@ class Goals:
         more = goal["max_steps"] + (MAX_STEPS if goal["waiting_for"] == "steps" else 0)
         return self.update(goal["id"], revision=goal["revision"], decided=True, status="active", waiting_for=None,
                            question=None, note=None, stalls=0, failures=0, hold_until=0, options=options,
-                           answers=answers, max_steps=more)
+                           answers=answers, max_steps=more, within=within)
 
     def claim(self, owner: str) -> bool:
         """Several servers can share a database; one of them at a time drives the goals."""

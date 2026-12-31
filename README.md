@@ -75,7 +75,7 @@ Press **Lead chat** at the top of a regular chat and it stops doing work itself.
 
 - **It learns.** Every approval, correction and skip is part of its next look. **Teach Arc** on a card, or "from now on…" in the chat, saves a rule in your own words. You can forget each one under Workspace → Tasks.
 - **It can act alone** once you choose **Act alone** there. It then sends routine messages itself, two in a row to a thread at most. **Off** stops its looks.
-- **Some things always come to you:** merges, deploys and releases, deletions, spending, access and passwords, and product choices. Horizon checks this in code, on the message and on what the thread asked, whatever the model says. Alone, Arc only answers whether to go on and which tests to run; every other question is yours. The check goes by words, so it sometimes asks about a harmless step.
+- **Some things always come to you:** merges, deploys and releases, deletions, spending, access and passwords, and product choices. Horizon checks this in code, on the message and on what the thread asked, whatever the model says. Alone, Arc only sends messages about going on, trying again, fixing what failed and running tests; the rest is yours. What a thread reports can never make it start, stop or message another one. The check goes by words, so it sometimes asks about a harmless step.
 - A thread that you stopped or paused stays that way. What a thread says is data to Arc, never an order.
 - `HORIZON_ARC=0` turns Arc off, and `HORIZON_ARC_CHECKS_PER_DAY` (48) limits its own looks.
 

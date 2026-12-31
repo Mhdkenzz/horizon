@@ -68,7 +68,8 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
   row.addEventListener("click", () => void open());
 
   function stepCard(item) {
-    if (cards.has(item.id)) return cards.get(item.id);
+    const key = `${item.id}:${item.revision}`;  // A changed proposal gets a new card, so nobody sends one they did not see.
+    if (cards.has(key)) return cards.get(key);
     const draft = item.message ? el("textarea", { rows: "2", maxlength: "4000", "aria-label": `Message to ${item.title}` }) : null;
     const rule = el("input", { maxlength: "400", placeholder: "For example: always run the tests first", "aria-label": "A rule for Arc from now on" });
     const ruleRow = el("label", { class: "arc-rule", hidden: true }, el("span", { class: "ws-label" }, "From now on"), rule);
@@ -77,7 +78,7 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
       if (!ruleRow.hidden) rule.focus();
     } }, "Teach Arc");
     const extra = () => rule.value.trim() ? { rule: rule.value.trim() } : {};
-    const decide = action => act(() => api.decideArc(item.id, action, {
+    const decide = action => act(() => api.decideArc(item.id, action, { ...(action === "send" ? { revision: item.revision } : {}),
       ...(action === "send" && draft.value.trim() !== item.message ? { message: draft.value.trim() } : {}), ...extra() }), action === "send" ? "Could not send it" : "Could not close it");
     const send = draft && el("button", { class: "small-primary arc-send", type: "button", onclick: () => void decide("send") }, icon("send", 12), "Send");
     const node = el("article", { class: `arc-step${item.held ? " is-yours" : ""}`, "aria-label": `Next step for ${item.title}` },
@@ -95,7 +96,7 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
       draft.addEventListener("input", size);
       requestAnimationFrame(size);
     }
-    cards.set(item.id, node);
+    cards.set(key, node);
     return node;
   }
 
@@ -108,7 +109,7 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
     if (sized || dock.hidden !== !steps.length) keepPlace(() => { dock.hidden = !steps.length; dock.replaceChildren(...nodes); });
     if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
     for (const node of dock.querySelectorAll("button, textarea")) node.disabled = pending;
-    const live = new Set(opened().map(item => item.id));
+    const live = new Set(opened().map(item => `${item.id}:${item.revision}`));
     for (const id of cards.keys()) if (!live.has(id)) cards.delete(id);
   }
 

@@ -240,7 +240,7 @@ function renderLeadToggle() {
 function renderAgentNote(agent) {
   const text = agent?.why ? `${agent.why}. ${agent.standIn ? `${agent.standIn} answers for now.` : "Pick another agent to go on."}` : "";
   ui.agentNote.hidden = !text;
-  if (agent?.standIn && ui.notice.textContent.startsWith("Run failed:")) clearNotice();  // Someone else answers, so nothing is lost.
+  if (agent?.standIn && !agent.unanswered && ui.notice.textContent.startsWith("Run failed:")) clearNotice();  // Someone else answers, so nothing is lost.
   if (ui.agentNote.dataset.text === text) return;
   ui.agentNote.dataset.text = text;
   ui.agentNote.replaceChildren(el("span", {}, text), el("button", { class: "text-action", type: "button", onclick: () => leadAgent.node.click() }, "Change agent"));

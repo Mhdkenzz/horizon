@@ -31,7 +31,7 @@ from typing import Any, Callable, NamedTuple
 
 from fastapi import HTTPException, Request
 
-from . import agentchoice, workers as programs
+from . import agentchoice
 from .autonomy import QUESTION_CHARS, asking
 from .coding import schema
 from .common import switched_on, utc_stamp
@@ -218,9 +218,10 @@ class Leads:
                           "'review') DESC,updated_at DESC LIMIT ?", (lead_id, MAX_THREADS))
 
     def _update(self, thread_id: str, *, only: tuple[str, ...] | None = None, after: str | None = None,
-                queued: str | None = None, goal: dict[str, Any] | None = None, **changes) -> bool:
+                queued: str | None = None, goal: dict[str, Any] | None = None, seen: str | None = None, within=None, **changes) -> bool:
         """Change a thread whose status is still one of ``only``, whose latest run is still ``after``, which still waits to
-        send the message ``queued``, and whose goal still stands as in ``goal``."""
+        send the message ``queued``, whose goal still stands as in ``goal``, and which nobody changed since ``seen``. ``within``
+        gets the connection, to write or refuse together with it."""
         changes["updated_at"] = _now()
         names = ",".join(f"{key}=?" for key in changes)
         where = f" AND status IN ({','.join('?' for _ in only)})" if only else ""
@@ -229,11 +230,19 @@ class Leads:
                       "ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1)")
         if queued:
             where += " AND message_id=?"
+        if seen:
+            where += " AND updated_at=?"
         if goal:
             where += " AND EXISTS (SELECT 1 FROM goals g WHERE g.id=? AND g.status=? AND g.revision=?)"
-        return bool(self._write(f"UPDATE lead_threads SET {names} WHERE id=?{where}", (
-            *changes.values(), thread_id, *(only or ()), *([after] if after else ()), *([queued] if queued else ()),
-            *((goal["id"], goal["status"], goal["revision"]) if goal else ()))))
+        values = (*changes.values(), thread_id, *(only or ()), *([after] if after else ()), *([queued] if queued else ()),
+                  *([seen] if seen else ()), *((goal["id"], goal["status"], goal["revision"]) if goal else ()))
+
+        def write(conn):
+            changed = bool(conn.execute(f"UPDATE lead_threads SET {names} WHERE id=?{where}", values).rowcount)
+            if changed and within:
+                within(conn)
+            return changed
+        return self.store._transaction(write)
 
     def switch(self, conversation_id: str, on: bool, leader: str | None = None, choice: dict[str, Any] | None = None) -> None:
         """Turn a chat into a lead chat, or back, and choose who leads. Its threads keep working either way. ``choice``
@@ -263,17 +272,21 @@ class Leads:
         # A program's session misses what is said while another leads, so it starts a new one.
         self._write("INSERT INTO lead_chats(conversation_id,enabled,leader,model,effort,fallback) VALUES (?1,?2,coalesce(?3,'horizon'),?4,?5,?6) "
                     "ON CONFLICT(conversation_id) DO UPDATE SET session=CASE WHEN enabled=1 AND ?2=1 AND leader=?3 AND ?7 THEN session END,"
-                    "enabled=excluded.enabled,leader=coalesce(?3,leader),again=NULL,model=CASE WHEN ?3 IS NULL THEN model ELSE ?4 END,"
+                    "enabled=excluded.enabled,leader=coalesce(?3,leader),again=CASE WHEN enabled=1 AND ?2=1 THEN again END,model=CASE WHEN ?3 IS NULL THEN model ELSE ?4 END,"
                     "effort=CASE WHEN ?3 IS NULL THEN effort ELSE ?5 END,fallback=CASE WHEN ?3 IS NULL THEN fallback ELSE ?6 END",
                     (conversation_id, int(on), agent, *settings, choice is not None and leader is None))
         if choice:
             self._try_again(agent)
+            if latest and latest["status"] == "failed" and self.blocked(latest["id"]):
+                self.put_back(latest["id"])  # Its agent could not work, so the one chosen now answers that message.
+            self.wake()
 
     def note_session(self, conversation_id: str, session: str) -> None:
         """Keep the session of the program that works there now."""
         run = self.store.latest_run(conversation_id)
         program = (self.runtime.ledger.inputs(run["id"]) or {}).get("provider") if run else None
-        self._write("UPDATE lead_threads SET session=? WHERE conversation_id=?", (session[:200], conversation_id))
+        self._write("UPDATE lead_threads SET session=? WHERE conversation_id=? AND worker=coalesce(?,worker)",
+                    (session[:200], conversation_id, program))
         self._write("UPDATE lead_chats SET session=?,session_of=? WHERE conversation_id=?", (session[:200], program, conversation_id))
 
     def note_usage(self, worker: str, usage: dict[str, Any]) -> None:
@@ -296,6 +309,11 @@ class Leads:
                     (worker.provider_id, time.time() + UNAVAILABLE_SECONDS, reason[:300], time.time()))
         if lead and self.ready(lead)["leader"] != worker.provider_id:
             self.put_back(run_id)
+
+    def blocked(self, run_id: str) -> bool:
+        """Whether a run failed because its agent could not work: a usage limit, or nobody signed in. It had done nothing then,
+        except where a limit came in the middle."""
+        return bool(self.store.events(run_id, kind="worker_blocked"))
 
     def _try_again(self, worker: str) -> None:
         """The owner chose this agent now, perhaps with another model or after signing in."""
@@ -328,7 +346,9 @@ class Leads:
         chosen = self.runtime.ledger.conversation_model(conversation_id) or self.store.preferred_model()
         try:
             found = self.runtime._resolve_provider(chosen.get("provider"), chosen.get("model"))
-            configured = not hasattr(found, "get_profile") or found.provider_id == "codex" or found.get_profile().get("configured")
+            profile = found.get_profile() if hasattr(found, "get_profile") else {"configured": True}
+            unread = found.provider_id == "codex" and not profile.get("connection")  # Nobody asked Codex yet whether it is signed in.
+            configured = profile.get("configured") or unread
             return {"provider": found.provider_id, "model": found.model} if configured else {}
         except (ValueError, RuntimeError, AttributeError):
             return {}
@@ -348,6 +368,8 @@ class Leads:
         """A lead with the agent that would take its next turn. ``wanted`` is who should, and ``why`` it does not."""
         wanted = self._wanted(lead)
         why = self.cannot(wanted["agent"], wanted["model"])
+        if wanted["agent"] == HORIZON and not self.own_model(lead["conversation_id"]):
+            why = "Horizon has no model that is ready"
         lead = {**lead, "wanted": wanted["agent"], "why": why}
         if why and (other := self.stand_in(wanted, lead["conversation_id"])):
             lead |= {"leader": other["agent"], "model": other["model"], "effort": other["effort"]}
@@ -386,6 +408,17 @@ class Leads:
 
     # Threads
 
+    def scope(self, repository: str | None) -> str:
+        """Where the choice for a project's threads is kept. By its id, because its name changes when another has the same."""
+        return agentchoice.thread_scope((self.runtime._repository_names().get(repository) or {}).get("id") if repository else None)
+
+    def remembered(self) -> dict[str, dict[str, Any]]:
+        """The owner's last choices, with the projects named as the page names them."""
+        saved = self.choices.all()
+        names = {agentchoice.LEAD_SCOPE: agentchoice.LEAD_SCOPE, agentchoice.thread_scope(None): agentchoice.thread_scope(None),
+                 **{agentchoice.thread_scope(name): self.scope(name) for name in self.runtime._repository_names()}}
+        return {name: saved[scope] for name, scope in names.items() if scope in saved}
+
     def workers(self) -> list[dict[str, Any]]:
         found = [{"id": HORIZON, "label": NAMES[HORIZON], "available": True, "shell": False}]
         usage = {row["worker"]: json.loads(row["usage"] or "{}") for row in self._rows("SELECT worker,usage FROM lead_workers")}
@@ -412,7 +445,7 @@ class Leads:
                 raise ValueError(f"{NAMES.get(worker, 'This worker')} is not available on this computer")
             choice = agentchoice.for_agent(worker, fallback=agentchoice.NONE)
         else:
-            choice = choice or self.choices.of(agentchoice.thread_scope(repository))
+            choice = choice or self.choices.of(self.scope(repository))
             if why := agentchoice.problem(choice["agent"], choice["model"]):
                 other = self.stand_in(choice, lead_id, thread=True)
                 if other is None:
@@ -456,10 +489,12 @@ class Leads:
         self.wake()
         return self.thread(ident)
 
-    def send(self, thread: dict[str, Any], text: str, *, owner: bool = True, shown: Any = False) -> dict[str, Any]:
+    def send(self, thread: dict[str, Any], text: str, *, owner: bool = True, shown: Any = False, seen: str | None = None,
+             within=None) -> dict[str, Any]:
         """Give a thread that has stopped working its next message. ``owner`` is False for the lead's own messages.
-        ``shown`` is the question that the owner saw when they wrote, or None for none."""
-        if shown is not False and shown != thread["question"]:
+        ``shown`` is the question that the owner saw when they wrote, or None for none. ``seen`` and ``within`` are as for
+        ``_update``."""
+        if shown is not False and shown != thread["question"] or seen and seen != thread["updated_at"]:
             raise ValueError(MOVED_ON)
         text = text.strip() if isinstance(text, str) else ""
         if not 1 <= len(text) <= MAX_TASK_CHARS:
@@ -474,13 +509,15 @@ class Leads:
             if len(text) > MAX_ANSWER_CHARS:
                 raise ValueError(f"This thread works on a goal, and an answer to it has at most {MAX_ANSWER_CHARS} characters")
             stands = ("needs_you", goal["question"]) if goal["status"] == "waiting" else ("stopped", None)
-            if goal["status"] == "active" or (thread["status"], thread["question"]) != stands or not goals.answer(goal, text):
+            if goal["status"] == "active" or (thread["status"], thread["question"]) != stands or not goals.answer(goal, text, within=within):
                 raise ValueError(MOVED_ON)
             self._update(thread["id"], only=("needs_you", "stopped"), status="working", note=None, question=None, told=1)
             self.goal_answered()
             return self.thread(thread["id"])
         if not self._update(thread["id"], only=("needs_you", "review", "done", "failed", "stopped"), status="queued", message=text,
-                            message_id=str(uuid.uuid4()), retries=None, note=None, question=None, restarts=0, told=1):
+                            message_id=str(uuid.uuid4()), retries=None, note=None, question=None, restarts=0, told=1, seen=seen, within=within):
+            if seen:
+                raise ValueError(MOVED_ON)
             raise ValueError("This thread is still working; wait for its report or stop it first")
         self.wake()
         return self.thread(thread["id"])
@@ -511,7 +548,13 @@ class Leads:
 
     def taken_up(self, run_id: str):
         """What to write when a run is resumed: whoever was going to send the same work again no longer has to."""
+        provider = (self.runtime.ledger.inputs(run_id) or {}).get("provider")
+
         def write(conn, _):
+            if provider in LABELS and conn.execute(
+                    "SELECT 1 FROM lead_threads WHERE conversation_id=(SELECT conversation_id FROM runs WHERE id=?) AND worker!=?",
+                    (run_id, provider)).fetchone():  # Its session is no use to the agent that has the thread now.
+                raise ValueError("Another agent does this thread's work now. Write to the thread instead")
             conn.execute("UPDATE lead_threads SET status='working',message=NULL,message_id=NULL,retries=NULL,note=NULL,updated_at=? "
                          "WHERE status='queued' AND retries=?", (_now(), run_id))
             conn.execute("UPDATE lead_chats SET again=NULL WHERE again_run=?", (run_id,))
@@ -546,6 +589,8 @@ class Leads:
             task = task and f"{task}\n\n{text}"
             text, owner = f"{thread['message']}\n\n{text}", False
         external, task_id = thread["worker"] != HORIZON, thread["task_id"]
+        slug = re.sub(r"[^a-z0-9]+", "-", thread["title"].lower()).strip("-")[:40] or "thread"
+        folder = f"threads/{slug}-{thread['id'][:8]}"  # An outside program's, when the thread has no repository.
         config: dict[str, Any] = {"thread_id": thread["id"], "subagents": bool(thread["subagents"]), "automatic": not owner}
         if task:
             config["thread_task"] = task
@@ -559,10 +604,12 @@ class Leads:
                     and self.runtime.ledger.inputs(before["id"])["provider"] != thread["worker"]):
                 config["worker_history"] = True
             if not task_id:
-                slug = re.sub(r"[^a-z0-9]+", "-", thread["title"].lower()).strip("-")[:40] or "thread"
-                config["worker_folder"] = str(Path(self.runtime.toolbox.workspace) / "threads" / f"{slug}-{thread['id'][:8]}")
+                config["worker_folder"] = str(Path(self.runtime.toolbox.workspace) / folder)
         else:
             config["thread_context"] = THREAD_GUIDANCE + (HELPER_NOTE if thread["subagents"] else "")
+            if not task_id and (Path(self.runtime.toolbox.workspace) / folder).is_dir():
+                config["thread_context"] += (f" Another agent did this thread's work so far, in the folder {folder}. Its files are there: "
+                                             "read, change and add files in that folder.")
             # The helpers' calls count against the thread's own run, so a thread with subagents starts with more.
             config["budgets"] = {**({} if task_id else CHAT_BUDGETS), **(HELPER_BUDGETS if thread["subagents"] else {})}
             config["fixed_budgets"] = []  # The user chose none of these, so they grow while the work moves.
@@ -576,8 +623,8 @@ class Leads:
         def begin(conn, _):
             # Checked and changed together with the new run, so a stop or a newer message in between is not lost.
             if not conn.execute("UPDATE lead_threads SET status='working',message=NULL,message_id=NULL,retries=NULL,note=NULL,"
-                                "question=NULL,updated_at=? WHERE id=? AND message_id IS ? AND (status='queued' OR ?)",
-                                (_now(), thread["id"], thread["message_id"], not queued)).rowcount:
+                                "question=NULL,updated_at=? WHERE id=? AND message_id IS ? AND worker=? AND model=? AND effort IS ? AND (status='queued' OR ?)",
+                                (_now(), thread["id"], thread["message_id"], thread["worker"], thread["model"], thread["effort"], not queued)).rowcount:
                 raise RunBusyError("The thread changed meanwhile")
         return self.runtime.start(
             thread["conversation_id"], text, model=thread["model"], provider_id=thread["provider"],
@@ -620,6 +667,9 @@ class Leads:
                        **({"effort": lead["effort"]} if lead["effort"] else {})}
         if self.arc is not None and self.arc.is_arc(conversation_id):
             self.arc.add_to(config, owner=owner)
+        if owner and lead.get("again"):
+            config["board" if "board" in config else "thread_context"] += (
+                "\n\nNobody has answered this earlier message yet. Answer it too, unless the new one replaces it:\n" + lead["again"])
         return LeadTurn(config, news, begin, lead)
 
     def turn(self, lead: dict[str, Any], text: str, turn: LeadTurn, **request) -> dict[str, Any]:
@@ -648,6 +698,22 @@ class Leads:
                             (inputs["config"].get("lead_message") or inputs["goal"], run_id, run["conversation_id"], run_id)).rowcount:
                 conn.executemany("UPDATE lead_threads SET told=0 WHERE id=?", [(ident,) for ident in inputs["config"].get("news", [])])
         self.store._transaction(write)
+
+    def sent_out(self, run_id: str | None, conversation_id: str | None = None) -> list[dict[str, Any]]:
+        """The threads that the turns before this one started or messaged for the message it answers again. Without a run,
+        for the message that is about to be answered again."""
+        if run_id:
+            if not self.runtime.ledger.inputs(run_id)["config"].get("lead_message"):
+                return []
+            conversation_id = self.store.get_run(run_id)["conversation_id"]
+        found = []
+        for run in self._rows("SELECT r.id,i.config FROM runs r JOIN run_inputs i ON i.run_id=r.id WHERE r.conversation_id=? AND r.id IS NOT ? "
+                              "ORDER BY r.created_at DESC,r.rowid DESC LIMIT ?", (conversation_id, run_id, MAX_LEAD_TURNS + 1)):
+            found += [{**event["data"], "did": kind.removeprefix("thread_"), "title": (self.thread(event["data"]["thread_id"]) or {}).get("title")}
+                      for kind in ("thread_started", "thread_messaged") for event in self.store.events(run["id"], kind=kind)]
+            if not json.loads(run["config"]).get("lead_message"):
+                break  # The turn that first got this message.
+        return found
 
     def program_guidance(self, config: dict[str, Any]) -> str:
         return config.get("lead_guidance") or LEAD_GUIDANCE + PROGRAM_GUIDANCE
@@ -690,7 +756,10 @@ class Leads:
     def schemas(self, config: dict[str, Any]) -> list[dict[str, Any]]:
         """The tools of a lead's turn."""
         arcs = self.arc.schemas(config) if self.arc is not None and "arc_context" in config else []
-        return arcs if config.get("arc_check") else self._own_schemas() + arcs
+        own = self._own_schemas()
+        if "arc_context" in config and not config.get("arc_owner"):  # What a thread reports starts and stops nothing.
+            own = [item for item in own if item["function"]["name"] == READ]
+        return arcs if config.get("arc_check") else own + arcs
 
     def _own_schemas(self) -> list[dict[str, Any]]:
         """The lead's tools, naming the workers and repositories there are."""
@@ -716,12 +785,14 @@ class Leads:
             return {"error": "This chat no longer leads threads"}
         if name in ARC_TOOLS or self.runtime.ledger.inputs(run_id)["config"].get("arc_check"):
             return self.arc.call(name, run_id, conversation_id, args) if self.arc is not None else {"error": "Arc is off"}
-        thread = None
+        arcs, thread = self.arc is not None and self.arc.is_arc(conversation_id), None
         if name != START:
             thread = next(iter(self._rows("SELECT * FROM lead_threads WHERE lead_id=? AND number=?",
                                           (conversation_id, args["thread"]))), None)
             if thread is None:
                 return {"error": f"There is no thread {args['thread']}"}
+        if arcs and (why := self.arc.refuses(name, run_id, args, thread)):
+            return {"error": why}
         if name == READ:
             found = {"thread": thread["number"], "status": self._status(thread)}
             if thread["status"] in OPEN:  # What it wrote so far answers earlier work.
@@ -734,6 +805,8 @@ class Leads:
                 return {"thread": thread["number"], "status": "stopped"}
             if lead["starts"] >= MAX_STARTS:
                 return {"error": f"You sent out {MAX_STARTS} pieces of work since the user last wrote. Tell the user what is left and wait"}
+            if name == START and (same := next((item for item in self.sent_out(run_id) if item["title"] == _title(args["title"])), None)):
+                return {"error": f"You started thread {same['number']} for this before your turn was cut short. Do not start it twice"}
             if name == MESSAGE:
                 thread = self.send(thread, args["message"], owner=False)
             else:
@@ -782,8 +855,8 @@ class Leads:
         return choice | {"model_label": agentchoice.model_name(choice["model"]) if choice["agent"] != HORIZON or own else "Horizon's model"}
 
     def _describe_lead(self, lead: dict[str, Any]) -> dict[str, Any]:
-        now = self.ready(lead)
-        return {"conversation_id": lead["conversation_id"], "enabled": bool(lead["enabled"]), "leader": lead["leader"],
+        now, latest = self.ready(lead), self.store.latest_run(lead["conversation_id"])
+        return {"unanswered": bool(latest and latest["status"] == "failed" and not lead["again"]), "conversation_id": lead["conversation_id"], "enabled": bool(lead["enabled"]), "leader": lead["leader"],
                 "leader_label": NAMES[lead["leader"]], "choice": self._choice(lead), "why": now["why"],
                 "stand_in": NAMES[now["leader"]] if now["leader"] != lead["leader"] else None,
                 "threads": [self.describe(item) for item in self.threads(lead["conversation_id"])]}
@@ -999,7 +1072,7 @@ class Supervisor:
                                message_id=str(uuid.uuid4()), retries=run["id"],
                                message=self._continue(thread, run, "Your usage limit was reached"))
             return
-        if run["status"] == "failed" and thread["worker"] != HORIZON and programs.unavailable(error) and (
+        if run["status"] == "failed" and thread["worker"] != HORIZON and self.leads.blocked(run["id"]) and (
                 self.leads.cannot(thread["worker"], thread["model"]) and self.leads.stand_in(self.leads._wanted(thread), thread["lead_id"], thread=True)):
             self.leads._update(thread["id"], only=("working",), after=run["id"], status="queued", retries=run["id"],
                                message_id=str(uuid.uuid4()), message=self.leads.task_of(run["id"]))
@@ -1031,6 +1104,11 @@ class Supervisor:
         content = "; ".join(f"{item['number']}. {item['title']} {words.get(item['status'], item['status'])}" for item in turn.news)
         if lead["again"]:
             turn.config["lead_message"] = lead["again"]
+            if did := self.leads.sent_out(None, ident):
+                note = "\n\nYou did this for that message before you were cut short. Never do it twice:\n" + "\n".join(
+                    f"- {item['did']} thread {item['number']}" for item in did)
+                key = "board" if "board" in turn.config else "thread_context"
+                turn.config[key] += note
             content = "; ".join(filter(None, (content, AGAIN + lead["again"].removeprefix(UPDATE_PREFIX))))
         if lead["turns"] >= MAX_LEAD_TURNS:
             self.store._transaction(lambda conn: self.leads.mark_told(conn, turn.news))
@@ -1072,7 +1150,7 @@ def install(app, leads: Leads, guard, body, valid_id, choose_model) -> None:
         return json_reply({"agents": [{**item, **offers.get(item["id"], {"start": agentchoice.for_agent(HORIZON)}),
                                        "why": leads.cannot(item["id"], offers[item["id"]]["start"]["model"]) if item["id"] in offers else None}
                                       for item in sorted(leads.workers(), key=lambda item: agentchoice.AGENTS.index(item["id"]))],
-                           "start": agentchoice.for_agent(HERMES), "remembered": leads.choices.all()}, request)
+                           "start": agentchoice.for_agent(HERMES), "remembered": leads.remembered()}, request)
 
     @app.get("/api/leads")
     def list_leads(request: Request):
@@ -1123,7 +1201,7 @@ def install(app, leads: Leads, guard, body, valid_id, choose_model) -> None:
                 ident, data.get("task", ""), worker=worker, title=data.get("title", ""), repository=data.get("repository"),
                 subagents=data.get("subagents", False), choice=choice, **own))
             if choice:
-                leads.choices.remember(agentchoice.thread_scope(thread["repository"]), choice)
+                leads.choices.remember(leads.scope(thread["repository"]), choice)
         except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(422, _safe_error(exc)) from None
         return {"thread": leads.describe(thread)}
@@ -1143,7 +1221,7 @@ def install(app, leads: Leads, guard, body, valid_id, choose_model) -> None:
                 if not leads.assign(thread, choice, model=await own_model(choice)):
                     raise ValueError("This thread is working; wait for its report or stop it first")
                 leads._try_again(choice["agent"])
-                leads.choices.remember(agentchoice.thread_scope(thread["repository"]), choice)
+                leads.choices.remember(leads.scope(thread["repository"]), choice)
                 leads.wake()
                 thread = thread_or_404(thread_id)
             else:

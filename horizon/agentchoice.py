@@ -35,8 +35,8 @@ MAX_MODEL_CHARS = 200
 _MODEL = re.compile(r"\w[\w.:/@+-]*")
 
 
-def thread_scope(repository: str | None) -> str:
-    return f"thread:{repository or ''}"
+def thread_scope(project: str | None) -> str:
+    return f"thread:{project or ''}"
 
 
 def for_agent(agent: str, *, fallback: str = AUTO) -> dict[str, Any]:
@@ -49,10 +49,10 @@ def for_agent(agent: str, *, fallback: str = AUTO) -> dict[str, Any]:
 
 
 def checked(data: Any) -> dict[str, Any]:
-    """The choice in a request. What it leaves out is what its agent starts with."""
+    """The choice in a request. What it leaves out is what its agent starts with. An effort of None is the program's own default."""
     if not isinstance(data, dict) or data.keys() - {"agent", "model", "effort", "fallback"} or data.get("agent") not in AGENTS:
         raise ValueError("Choose Hermes, Claude Code or Horizon")
-    choice = for_agent(data["agent"]) | {key: value for key, value in data.items() if value is not None}
+    choice = for_agent(data["agent"]) | {key: value for key, value in data.items() if value is not None or key == "effort"}
     model = choice["model"]
     if model is not None and (not isinstance(model, str) or len(model) > MAX_MODEL_CHARS or not _MODEL.fullmatch(model)):
         raise ValueError("Invalid model")

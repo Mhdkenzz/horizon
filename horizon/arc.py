@@ -33,7 +33,7 @@ from .coding import schema
 from .common import switched_on, utc_stamp
 from .errors import RunBusyError
 from .leads import CONTINUE, LEAD_BUDGETS, LEAD_GUIDANCE, MOVED_ON, OPEN, PROGRAM_GUIDANCE, Leads, LeadTurn, _number
-from .leadtools import ARC_TOOLS, DECIDE, LEAD_TOOLS, READ_CHAT, RULE, STEP
+from .leadtools import ARC_TOOLS, DECIDE, LEAD_TOOLS, MESSAGE, READ, READ_CHAT, RULE, STEP
 from .ledger import encode
 from .memory import looks_unsafe, recall_memories
 from .replies import json_reply
@@ -56,8 +56,9 @@ CREATE TABLE IF NOT EXISTS arc_steps (
     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, mark TEXT NOT NULL,
     title TEXT NOT NULL, stopped TEXT NOT NULL, question TEXT, message TEXT, reason TEXT NOT NULL,
     held TEXT,  -- Why only the owner can decide this.
-    status TEXT NOT NULL,  -- open, sending, sent, skipped, seen, left or passed.
-    decided_by TEXT, sent TEXT, words TEXT, run_id TEXT, created_at TEXT NOT NULL, decided_at TEXT
+    status TEXT NOT NULL,  -- open, ready (Arc sends it now), sent, skipped, seen, left or passed.
+    decided_by TEXT, sent TEXT, words TEXT, run_id TEXT, created_at TEXT NOT NULL, decided_at TEXT,
+    revision INTEGER NOT NULL DEFAULT 1, revised_at TEXT NOT NULL  -- Of the message, so that nobody approves one they did not see.
 );
 CREATE INDEX IF NOT EXISTS arc_steps_by_chat ON arc_steps(conversation_id, mark);
 """
@@ -79,7 +80,9 @@ LAST_WORDS = 800  # Of what a thread said when it stopped. A plain "Shall I go o
 NEEDS = {"merge": "Merging is your call", "release": "Deploying or publishing is your call", "delete": "Deleting is your call",
          "spend": "Spending money is your call", "access": "Access and passwords are your call",
          "product_choice": "This is a product choice", "unclear": "What you want here is not clear", "risky": "This is risky or hard to undo"}
-REASONS = NEEDS | {"question": "Only you can answer this"}
+REASONS = NEEDS | {"question": "Only you can answer this", "more": "This is more than going on or testing, so I ask",
+                   "unsure": "An action was cut off, and only you can tell whether it took effect. Open the thread to settle it"}
+CHANGED = "This proposal has changed since you saw it. Look at it again"
 
 GUIDANCE = (
     "This is Arc, the user's one permanent chat for looking after all their threads. You are Arc. You speak in the first person, "
@@ -91,9 +94,9 @@ GUIDANCE = (
     "- Never claim that something is done unless what you were shown says so.\n")
 CHAT_GUIDANCE = (
     "- When the user corrects a proposal, use decide_step with the message as they want it. When they approve or decline it, use "
-    "decide_step too.\n"
-    "- When the user tells you how to handle such threads from now on, save it with save_rule, quoting their exact words. Do not "
-    "save what was meant for one thread only.\n"
+    "decide_step too. When they make a choice, pass on their whole sentence word for word.\n"
+    "- When the user tells you how to handle such threads from now on, save it with save_rule: their whole sentences, word for word. "
+    "Do not save what was meant for one thread only.\n"
     "- When the user wants something sent to a stopped thread, use next_step for it.\n"
     "- How you work is set on the Arc page under Workspace > Tasks: off, ask first, or act alone. You cannot change it.\n")
 CHECK_GUIDANCE = (
@@ -101,6 +104,8 @@ CHECK_GUIDANCE = (
     "- `message`: write the exact message that gets the thread going, as short as it can be. Answer its question only from the "
     "user's rules, their earlier decisions, or the thread itself. For a failure, name the cause and what to try. Do not "
     "send the same thing that has already failed.\n"
+    "- When you act alone, only messages about going on, trying again, fixing what failed and running checks are sent. Keep to that "
+    "in one or two sentences when it is enough.\n"
     "- `leave`: nothing useful can be sent. Say why in the reason. If the user has to do something, set `needs`.\n"
     "- When you are not sure what the user wants, set `needs` to unclear. A wrong guess costs more than a question.\n"
     "- Reply with one or two sentences for the user: what stopped and what you propose or did.\n")
@@ -138,8 +143,13 @@ _CHOICE = re.compile(
     r"\b(?:prefer|rather|which|what|how should|where should|who should|name|colou?r|design|option|choose|pick|or)\b", re.I)
 # What Arc may answer by itself: going on, and which checks to run. The rest is the owner's, however harmless it sounds.
 _CHECKS = r"(?:tests?|suites?|checks?|lint\w*)"
-_ROUTINE = re.compile(rf"\b(?:continue|go on|keep going|carry on|try (?:it |this |that )?again|retry|re-?run|(?:run|start with) (?:\w+ ){{0,3}}{_CHECKS}|"
-                      rf"which {_CHECKS}|{_CHECKS} (?:\w+ ){{0,3}}first|fix (?:it|them|this|these|that))\b", re.I)
+_WHICH_CHECK = (rf"which (?:\w+ )?{_CHECKS} (?:(?:should|shall|do|can) (?:i|we) (?:run|start|do)|(?:comes? |goes )?first)|"
+                rf"{_CHECKS},? or (?:\w+ ){{0,3}}{_CHECKS}")
+_ROUTINE = re.compile(rf"\b(?:continue|go on|keep going|carry on|(?:try|run) (?:it |this |that |them )?(?:again|once more)|retry|re-?run|"
+                      rf"(?:run|start with|repeat) (?:\w+ ){{0,3}}{_CHECKS}|{_WHICH_CHECK}|{_CHECKS} (?:\w+ ){{0,3}}first|"
+                      r"fix (?:it|them|this|these|that|what))\b", re.I)
+# Going on in another way than before is a choice.
+_OTHERWISE = re.compile(r"\b(?:use|using|instead|switch\w*|replac\w*|chang\w*|choos\w*|pick|prefer|rather|install\w*|add|adding|upgrad\w*|skip\w*|disabl\w*|ignor\w*)\b", re.I)
 _ANY = "|".join(_RISKS.values())
 # "Do not merge or deploy" asks for none of it. "Do not merge until the tests pass, then merge" does, so that is kept.
 _DENIED = re.compile(
@@ -160,9 +170,22 @@ def owners_call(message: str, context: str = "", question: str | None = None) ->
         return "unclear"  # These words are not known here, so they are not checked.
     if not question:
         return None
-    if _CHOICE.search(question) and not re.search(rf"\b{_CHECKS}\b", question, re.I):
-        return "product_choice"
-    return None if _ROUTINE.search(question) else "question"
+    for asked in [item for item in _sentences(question) if item.endswith("?")] or [question]:
+        if _CHOICE.search(asked) and not re.search(rf"\b(?:{_WHICH_CHECK})\b", asked, re.I):
+            return "product_choice"
+        if not is_routine(asked):
+            return "question"
+    return None
+
+
+def is_routine(text: str) -> bool:
+    """Whether every sentence is about going on, trying again, fixing what failed or running checks."""
+    said = _sentences(_folded(text))
+    return bool(said) and all(_ROUTINE.search(item) and not _OTHERWISE.search(item) for item in said)
+
+
+def _sentences(text: str) -> list[str]:
+    return [item.strip() for item in re.split(r"(?<=[.!?;])\s+|\n+", text) if re.search(r"\w", item)]
 
 
 def _folded(text: str) -> str:
@@ -176,6 +199,12 @@ _YES = re.compile(r"\W*(?:yes|yep|yeah|ok(?:ay)?|sure|approved?|go ahead|do it|s
 
 def _plain(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def _quotes(part: str, whole: str) -> bool:
+    """Whether ``part`` is one or more whole sentences of ``whole``. Half a sentence can say the opposite."""
+    part, whole = ([_plain(item) for item in _sentences(text)] for text in (part, whole))
+    return bool(part) and any(whole[at:at + len(part)] == part for at in range(len(whole)))
 
 
 def _call(message: str, stop: dict[str, Any]) -> str | None:
@@ -235,20 +264,20 @@ class Arc:
         return [item for item in self.store.list_memories() if item["source"] == "arc" and not item.get("superseded_by")
                 and (every or item["scope"] == "user" or item.get("repository_id") == project)]
 
-    def add_rule(self, rule: str, words: str, repository: str | None = None) -> dict[str, Any]:
-        rule, words = " ".join(_sanitize_text(rule).split()), " ".join(_sanitize_text(words).split())
-        if not 3 <= len(rule) <= MAX_RULE_CHARS or not 1 <= len(words) <= MAX_RULE_CHARS:
+    def add_rule(self, rule: str, repository: str | None = None) -> dict[str, Any]:
+        """Save a rule in the owner's own words."""
+        rule = " ".join(_sanitize_text(rule).split())
+        if not 3 <= len(rule) <= MAX_RULE_CHARS:
             raise ValueError(f"A rule has 3 to {MAX_RULE_CHARS} characters")
-        if looks_unsafe(rule) or looks_unsafe(words):
+        if looks_unsafe(rule):
             raise ValueError("A rule cannot hold links, commands, passwords or personal numbers")
         known = self.rules(every=True)
-        if same := next((item for item in known if _plain(item["content"].partition(" (You said: ")[0]) == _plain(rule)), None):
+        if same := next((item for item in known if _plain(item["content"]) == _plain(rule)), None):
             return same
         if len(known) >= MAX_RULES:
             raise ValueError(f"Arc has {MAX_RULES} rules already. Forget one first")
         project = self.runtime._repository_names().get(repository) if repository else None
-        content = rule if _plain(rule) == _plain(words) else f'{rule} (You said: "{words}")'
-        return self.store.add_memory(content, "project" if project else "user", "arc", project["id"] if project else None,
+        return self.store.add_memory(rule, "project" if project else "user", "arc", project["id"] if project else None,
                                      kind="decision", key=f"arc {uuid.uuid4().hex[:8]}")
 
     # Stopped threads
@@ -260,11 +289,14 @@ class Arc:
         since = utc_stamp(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=STALE_DAYS))
         goals, ledger = self.runtime.goals, self.runtime.ledger
 
-        def add(conversation_id, title, kind, status, at, question=None, report="", repository=None, run_id=""):
+        def add(conversation_id, title, kind, status, at, question=None, report="", repository=None, run=None, goal=None):
+            run_id = f"{goal['id']} {goal['revision']}" if goal else run["run_id"] if run else ""
             if now - datetime.datetime.fromisoformat(at).timestamp() >= quiet:
                 mark = hashlib.sha256(encode([status, run_id, question, report]).encode()).hexdigest()[:16]
                 found.append({"id": conversation_id[:8], "conversation_id": conversation_id, "title": title, "kind": kind, "status": status,
-                              "question": question, "report": report, "repository": repository, "mark": mark, "at": at})
+                              "question": question, "report": report, "repository": repository, "mark": mark, "at": at,
+                              "run_id": run and run["run_id"], "goal": goal and goal["revision"],
+                              "unsure": bool(run and ledger.uncertain_steps(run["run_id"]))})
 
         last = {row["id"]: row for row in self._rows(
             "SELECT c.id,c.title,r.id AS run_id,r.status,r.error,r.updated_at AS at,i.provider,i.task_id,i.config FROM conversations c "
@@ -279,13 +311,15 @@ class Arc:
             if (thread["updated_at"] >= since and thread["status"] in ("needs_you", "failed", "review") and self.leads._status(thread) == thread["status"]
                     and not (goal and goal["waiting_for"] != "answer") and (run is None or run["status"] != "running")):
                 add(thread["conversation_id"], thread["title"], "thread", thread["status"], thread["updated_at"], thread["question"],
-                    thread["report"] or "", thread["repository"], run["run_id"] if run else "")
+                    thread["report"] or "", thread["repository"], run, goal)
+        archived = {row["conversation_id"] for row in self._rows("SELECT conversation_id FROM archived_conversations")}
         for goal in goals.list(open_only=True) if goals is not None else []:
+            if goal["conversation_id"] in archived:
+                continue
             run = last.pop(goal["conversation_id"], None)
             if goal["status"] == "waiting" and goal["waiting_for"] == "answer" and goal["updated_at"] >= since and not any(
                     item["conversation_id"] == goal["conversation_id"] for item in threads) and (run is None or run["status"] != "running"):
-                add(goal["conversation_id"], goal["text"][:80], "goal", "needs_you", goal["updated_at"], goal["question"],
-                    run_id=f"{goal['id']} {goal['revision']}")
+                add(goal["conversation_id"], goal["text"][:80], "goal", "needs_you", goal["updated_at"], goal["question"], run=run, goal=goal)
         for ident, run in last.items():
             if run["status"] in ("running", "cancelled") or self.runtime.auto_resume is not None and ledger.resume_planned(run["run_id"]):
                 continue
@@ -302,9 +336,9 @@ class Arc:
                 asked = [event["data"].get("question") for event in self.store.events(run["run_id"], kind="owner_question")]
                 question = asked[-1] if asked else asking(report) if kind != "chat" else None
                 if question:
-                    add(ident, run["title"], kind, "needs_you", run["at"], question, report, run_id=run["run_id"])
+                    add(ident, run["title"], kind, "needs_you", run["at"], question, report, run=run)
             else:
-                add(ident, run["title"], kind, "failed", run["at"], None, run["error"] or run["status"], run_id=run["run_id"])
+                add(ident, run["title"], kind, "failed", run["at"], None, run["error"] or run["status"], run=run)
         order = {"failed": 0, "needs_you": 0, "review": 1}
         return sorted(found, key=lambda item: (order[item["status"]], item["at"]))
 
@@ -381,7 +415,7 @@ class Arc:
         else:
             board = "" if check else "\n\n" + config["thread_context"].partition("\n\n")[2]
             config["thread_context"] = f"{text}\n{context}{board}"
-            config["tools_allow"] = [*(() if check else LEAD_TOOLS), *(ARC_TOOLS if owner else (STEP, READ_CHAT))]
+            config["tools_allow"] = [*(() if check else LEAD_TOOLS if owner else (READ,)), *(ARC_TOOLS if owner else (STEP, READ_CHAT))]
 
     def _check_turn(self, lead: dict[str, Any], stop: dict[str, Any]) -> LeadTurn:
         config = self.leads.lead_turn(lead["conversation_id"], owner=False, lead=lead).config
@@ -421,9 +455,8 @@ class Arc:
                     "decision": {"type": "string", "enum": ["send", "change", "skip"]},
                     "message": {"type": "string", "description": "With change: the whole message as the user wants it"}}, ["step", "decision"]),
                 schema(RULE, "Remember how the user wants stopped threads handled from now on.", {
-                    "rule": {"type": "string", "description": "The rule in one sentence, with when it applies"},
-                    "words": {"type": "string", "description": "The user's exact words from their last message that say so"},
-                    "repository": {"type": "string", "description": "Only when the rule is for this one project"}}, ["rule", "words"])]
+                    "words": {"type": "string", "description": "The rule: whole sentences from the user's last message, word for word"},
+                    "repository": {"type": "string", "description": "Only when the rule is for this one project"}}, ["words"])]
         return found
 
     def call(self, name: str, run_id: str, conversation_id: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -452,41 +485,73 @@ class Arc:
         except (ValueError, OSError, RuntimeError) as exc:
             return {"error": _safe_error(exc)}
 
+    def refuses(self, name: str, run_id: str, args: dict[str, Any], thread: dict[str, Any] | None) -> str | None:
+        """Why one of Arc's turns cannot use this tool of a lead, or None. What a thread reports starts, stops and sends nothing."""
+        inputs = self.runtime.ledger.inputs(run_id)
+        if name == READ:
+            return None
+        if not inputs["config"].get("arc_owner"):
+            return "This turn comes from a thread's report, not from the user, so it can only read. Use next_step for a stopped thread"
+        if name != MESSAGE or thread is None:
+            return None
+        stop = self.stop_of(thread["conversation_id"])
+        held = _call(args["message"], stop) if stop else owners_call(args["message"])
+        if held in ("product_choice", "question") and _quotes(args["message"], inputs["goal"]):
+            held = None  # The user just made it.
+        return held and f"{REASONS[held]}. Propose it with next_step when the thread has stopped, or ask the user to write it in the thread"
+
     def _next_step(self, run_id: str, stop: dict[str, Any], args: dict[str, Any], *, check: bool) -> dict[str, Any]:
         needs = None if args["needs"] == "nothing" else args["needs"]
         reason = " ".join(_sanitize_text(args["reason"]).split())[:MAX_REASON_CHARS] or "No reason given"
         if check and self._rows("SELECT 1 FROM arc_steps WHERE run_id=?", (run_id,)):
             return {"error": "You already gave the step for this thread"}
         if args["action"] == "leave":
-            self._save(stop, run_id, None, reason, needs, "open" if needs or stop["status"] == "review" else "left")
-            return {"status": "The user is asked to look" if needs else "Noted"}
+            return {"status": "The user is asked to look" if self._look(stop, run_id, reason, needs) else "Noted"}
         message = _sanitize_text(args.get("message") or "").strip()
         if not 1 <= len(message) <= MAX_MESSAGE_CHARS:
             return {"error": f"A message needs 1 to {MAX_MESSAGE_CHARS} characters"}
-        held = _call(message, stop) or needs
+        if stop["unsure"] and stop["goal"] is None:  # Another run could do it twice. A goal asks, and its answer settles it.
+            self._look(stop, run_id, reason, "unsure")
+            return {"status": f"Not sent. {REASONS['unsure']}"}
+        held = _call(message, stop) or needs or ("unsure" if stop["unsure"] else None)
+        alone = (self.state() or {}).get("mode") == AUTO
+        if not held and alone and not is_routine(message):
+            held = "more"
         if not held and self._alone(stop["conversation_id"]) >= IN_A_ROW:
             held = f"It stopped again after {IN_A_ROW} messages from me"
-        step = self._save(stop, run_id, message, reason, held, "open")
-        if held or (self.state() or {}).get("mode") != AUTO:
+        send = alone and not held
+        step = self._save(stop, run_id, message, reason, held, "ready" if send else "open")
+        if not send:
             return {"step": step[:8], "status": "Waits for the user's decision" + (f": {REASONS.get(held, held)}" if held else "")}
-        self.send(step, by="arc")
+        try:
+            self.send(step, by="arc")
+        except BaseException:  # Then its owner decides.
+            self._write("UPDATE arc_steps SET status='open' WHERE id=? AND status='ready'", (step,))
+            raise
         return {"step": step[:8], "status": "Sent"}
 
+    def _look(self, stop, run_id, reason, needs=None) -> bool:
+        """Note that there is nothing to send. A thread with a question, or that needs its owner, stays on a card until they looked."""
+        held = needs or _call("", stop)
+        shown = bool(held) or stop["status"] in ("needs_you", "review")
+        self._save(stop, run_id, None, reason, held, "open" if shown else "left")
+        return shown
+
     def _save(self, stop, run_id, message, reason, held, status) -> str:
-        ident = str(uuid.uuid4())
+        ident, now = str(uuid.uuid4()), _now()
 
         def write(conn):
-            conn.execute("UPDATE arc_steps SET status='passed',decided_at=? WHERE conversation_id=? AND status='open'", (_now(), stop["conversation_id"]))
-            conn.execute("INSERT INTO arc_steps(id,conversation_id,mark,title,stopped,question,message,reason,held,status,run_id,created_at) "
-                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (ident, stop["conversation_id"], stop["mark"], stop["title"], stop["status"],
-                                                              stop["question"], message, reason, held, status, run_id, _now()))
+            conn.execute("UPDATE arc_steps SET status='passed',decided_at=? WHERE conversation_id=? AND status='open'", (now, stop["conversation_id"]))
+            conn.execute("INSERT INTO arc_steps(id,conversation_id,mark,title,stopped,question,message,reason,held,status,run_id,created_at,"
+                         "revised_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (ident, stop["conversation_id"], stop["mark"], stop["title"], stop["status"],
+                                                              stop["question"], message, reason, held, status, run_id, now, now))
         self.store._transaction(write)
         return ident
 
     def _decide(self, run_id: str, args: dict[str, Any]) -> dict[str, Any]:
         run, said = self.store.get_run(run_id), self.runtime.ledger.inputs(run_id)["goal"]
-        step = next((item for item in self._rows("SELECT * FROM arc_steps WHERE status='open' AND created_at<?", (run["created_at"],))
-                     if item["id"].startswith(args["step"].strip()[:8] or "?")), None)
+        seen = self._rows("SELECT * FROM arc_steps WHERE status='open' AND revised_at<?", (run["created_at"],))
+        step = next((item for item in seen if item["id"].startswith(args["step"].strip()[:8] or "?")), None)
         if step is None:
             return {"error": "There is no such open proposal from before the user's message"}
         if args["decision"] == "skip":
@@ -500,46 +565,58 @@ class Arc:
         held = _call(message, stop) if stop else owners_call(message, "", step["question"])
         if args["decision"] == "send":
             held = held or step["held"]
-        elif held in ("product_choice", "question"):
+        elif held in ("product_choice", "question") and _quotes(message, said):
             held = None  # The user just made it.
-        if held and not (args["decision"] == "send" and _YES.fullmatch(said)):
-            # A misread sentence must not merge or delete anything, so this takes a plain yes to exactly what is shown.
-            self._write("UPDATE arc_steps SET message=?,held=?,words=? WHERE id=? AND status='open'", (message, held, said[:KEPT_CHARS], step["id"]))
+        only = sum(item["message"] is not None for item in seen) == 1
+        if held and not (args["decision"] == "send" and _YES.fullmatch(said) and only):
+            # A misread sentence must not merge or delete anything, so this takes a plain yes to exactly what is shown, with
+            # no other proposal that the yes could mean.
+            if (message, held) != (step["message"], step["held"]):
+                self._write("UPDATE arc_steps SET message=?,held=?,words=?,revision=revision+1,revised_at=? WHERE id=? AND status='open'",
+                            (message, held, said[:KEPT_CHARS], _now(), step["id"]))
             return {"error": f"{REASONS.get(held, held)}, so this needs their plain yes to the exact message. It is on the card: ask them to "
-                             "press Send, or to answer just \"yes\""}
-        self.send(step["id"], by="owner", message=message, words=said)
+                             "press Send" + (", or to answer just \"yes\"" if only else "")}
+        self.send(step["id"], by="owner", message=message, words=said, revision=step["revision"])
         return {"status": "Sent"}
 
     def _save_rule(self, run_id: str, args: dict[str, Any]) -> dict[str, Any]:
         said = self.runtime.ledger.inputs(run_id)["goal"]
-        if not _plain(args["words"]) or f" {_plain(args['words'])} " not in f" {_plain(said)} ":
-            return {"error": "`words` must be the user's exact words from their last message"}
+        if not _quotes(args["words"], said):
+            return {"error": "`words` must be whole sentences from the user's last message, word for word"}
         if args.get("repository") and args["repository"] not in self.runtime._repository_names():
             return {"error": "Unknown repository"}
-        self.add_rule(args["rule"], args["words"], args.get("repository"))
+        self.add_rule(args["words"], args.get("repository"))
         return {"status": "Saved. The user can see and forget it under Workspace > Tasks"}
 
     # Decisions
 
-    def send(self, step_id: str, *, by: str, message: str | None = None, words: str | None = None) -> None:
-        """Send a step's message to its thread, once, and only while that still stands where Arc saw it."""
+    def send(self, step_id: str, *, by: str, message: str | None = None, words: str | None = None, revision: int | None = None) -> None:
+        """Send a step's message to its thread, once, and only while that still stands where Arc saw it. ``revision`` is
+        the one its owner saw."""
         step = self.step(step_id)
-        if step is None or not self._write("UPDATE arc_steps SET status='sending' WHERE id=? AND status='open'", (step_id,)):
+        if step is None or step["status"] not in ("open", "ready"):
             raise ValueError("This was already decided")
+        if revision is not None and revision != step["revision"]:
+            raise ValueError(CHANGED)
         text = (step["message"] if message is None else _sanitize_text(message).strip()) or ""
-        try:
-            if not 1 <= len(text) <= MAX_MESSAGE_CHARS:
-                raise ValueError(f"A message needs 1 to {MAX_MESSAGE_CHARS} characters")
-            stop = self.stop_of(step["conversation_id"])
-            if stop is None or stop["mark"] != step["mark"]:
-                self._write("UPDATE arc_steps SET status='passed',decided_at=? WHERE id=?", (_now(), step_id))
-                raise ValueError(MOVED_ON)
-            self._deliver(stop, PREFIX + text)
-        except BaseException:
-            self._write("UPDATE arc_steps SET status='open' WHERE id=? AND status='sending'", (step_id,))
-            raise
-        self._write("UPDATE arc_steps SET status='sent',decided_by=?,sent=?,words=coalesce(?,words),decided_at=? WHERE id=?",
-                    (by, text, words and words[:KEPT_CHARS], _now(), step_id))
+        if not 1 <= len(text) <= MAX_MESSAGE_CHARS:
+            raise ValueError(f"A message needs 1 to {MAX_MESSAGE_CHARS} characters")
+        stop = self.stop_of(step["conversation_id"])
+        if stop is None or stop["mark"] != step["mark"]:
+            self._write("UPDATE arc_steps SET status='passed',decided_at=? WHERE id=? AND status IN ('open','ready')", (_now(), step_id))
+            raise ValueError(MOVED_ON)
+        if stop["unsure"] and stop["goal"] is None:
+            raise ValueError(REASONS["unsure"])
+
+        def receipt(conn, *_):
+            """Saved in the same step as the message itself, so a crash or a second server cannot send it twice."""
+            if not conn.execute(
+                    "UPDATE arc_steps SET status='sent',decided_by=?,sent=?,words=coalesce(?,words),decided_at=? WHERE id=? AND status IN ('open','ready') "
+                    "AND revision=? AND NOT EXISTS (SELECT 1 FROM archived_conversations a WHERE a.conversation_id=arc_steps.conversation_id) "
+                    "AND (?='owner' OR EXISTS (SELECT 1 FROM arc WHERE mode=?))",
+                    (by, text, words and words[:KEPT_CHARS], _now(), step_id, step["revision"], by, AUTO)).rowcount:
+                raise ValueError("This was decided or changed meanwhile, so it was not sent")
+        self._deliver(stop, PREFIX + text, receipt)
         self.soon()
 
     def skip(self, step_id: str, *, words: str | None = None) -> None:
@@ -550,21 +627,36 @@ class Arc:
             raise ValueError("This was already decided")
         self.soon()
 
-    def _deliver(self, stop: dict[str, Any], text: str) -> None:
-        """Give a stopped thread its next message, the way its kind takes one. It is Arc's, so memory learns nothing from it."""
+    def _deliver(self, stop: dict[str, Any], text: str, receipt: Callable[..., None]) -> None:
+        """Give a stopped thread its next message, the way its kind takes one, if it still stands as in ``stop``. It is Arc's,
+        so memory learns nothing from it."""
         ident, goals = stop["conversation_id"], self.runtime.goals
         if thread := self.leads.thread_in(ident):
-            self.leads.send(thread, text, owner=False, shown=thread["question"])
-        elif goals is not None and (goal := goals.open_in(ident)):
-            if goal["waiting_for"] != "answer" or not goals.answer(goal, text):
+            self.leads.send(thread, text, owner=False, shown=stop["question"], seen=stop["at"], within=receipt)
+        elif stop["goal"] is not None:
+            goal = goals.open_in(ident)
+            if goal is None or goal["revision"] != stop["goal"] or not goals.answer(goal, text, within=receipt):
                 raise ValueError(MOVED_ON)
             self.leads.goal_answered()
         else:
-            self._on_loop(lambda: self._start(ident, text))
+            self._on_loop(lambda: self._start(stop, text, receipt))
 
-    def _start(self, ident: str, text: str) -> None:
+    def _start(self, stop: dict[str, Any], text: str, receipt: Callable[..., None]) -> None:
+        ident = stop["conversation_id"]
+
+        def begin(conn, run_id):
+            before = conn.execute("SELECT id FROM runs WHERE conversation_id=? AND id!=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                                  (ident, run_id)).fetchone()
+            if before is None or before["id"] != stop["run_id"]:
+                raise ValueError(MOVED_ON)
+            receipt(conn)
         if lead := self.leads.lead(ident):
-            self.leads.turn(lead, text, self.leads.lead_turn(ident, owner=False))
+            turn = self.leads.lead_turn(ident, owner=False)
+
+            def both(conn, run_id):
+                turn.begin(conn, run_id)
+                begin(conn, run_id)
+            self.leads.turn(lead, text, turn._replace(begin=both))
             return
         latest = self.store.latest_run(ident)
         inputs = self.runtime.ledger.inputs(latest["id"])
@@ -576,7 +668,7 @@ class Arc:
         # What the owner turned off for this chat's last message stays off.
         config.update({key: False for key in ("allow_web", "allow_writes") if before.get(key) is False}, automatic=True)
         self.runtime.start(ident, text, model=latest["model"], provider_id=inputs["provider"], mode="coding" if task_id else "chat",
-                           config=config, task_id=task_id, parent_id=self.runtime.ledger.latest_task_run(task_id) if task_id else None)
+                           config=config, task_id=task_id, parent_id=self.runtime.ledger.latest_task_run(task_id) if task_id else None, within=begin)
 
     def _on_loop(self, work: Callable[[], None]) -> None:
         """Runs start on the event loop, and Arc's tools run beside it."""
@@ -605,7 +697,7 @@ class Arc:
 
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
-        await asyncio.to_thread(self._write, "UPDATE arc_steps SET status='open' WHERE status='sending'")  # A crash cut it off.
+        await asyncio.to_thread(self._write, "UPDATE arc_steps SET status='open' WHERE status='ready'")  # A crash came before the send.
         while True:
             self._wake.clear()
             try:
@@ -634,14 +726,21 @@ class Arc:
         if run and (run["status"] == "running" or self.runtime.auto_resume is not None and self.runtime.ledger.resume_planned(run["id"])):
             return False
         changes: dict[str, Any] = {"checking": None, "next_at": 0}
+        check = self.runtime.ledger.inputs(run["id"])["config"]["arc_check"] if run else {}
+        stop = self.stop_of(check["conversation_id"]) if run else None
+        if stop and stop["mark"] != check["mark"] or run and self._rows("SELECT 1 FROM arc_steps WHERE run_id=?", (run["id"],)):
+            stop = None
         if run and run["status"] != "completed":
             changes |= {"note": f"The last check did not finish: {(run['error'] or run['status'])[:300]}", "next_at": time.time() + state["minutes"] * 60}
-        elif run and not self._rows("SELECT 1 FROM arc_steps WHERE run_id=?", (run["id"],)):
-            check = self.runtime.ledger.inputs(run["id"])["config"]["arc_check"]
-            stop = self.stop_of(check["conversation_id"])
-            if stop and stop["mark"] == check["mark"]:  # It said something but gave no step.
-                self._save(stop, run["id"], None, " ".join(self.leads._report(state["conversation_id"]).split())[:MAX_REASON_CHARS]
-                           or "I found no next step", None, "left")
+            if self.leads.blocked(run["id"]):  # The agent could not work, which says nothing about the thread: it was no look.
+                self._write("UPDATE arc_looks SET times=max(0,times-1) WHERE conversation_id=? AND mark=?", (check["conversation_id"], check["mark"]))
+                if self.leads.ready(self.leads.lead(state["conversation_id"]))["leader"] != self.runtime.ledger.inputs(run["id"])["provider"]:
+                    changes["next_at"] = 0  # Another one stands in now.
+            elif stop and self._rows("SELECT 1 FROM arc_looks WHERE conversation_id=? AND mark=? AND times>=?",
+                                     (stop["conversation_id"], stop["mark"], MOST_LOOKS)):
+                self._save(stop, run["id"], None, f"I could not look at this one: {(run['error'] or run['status'])[:300]}", "unclear", "open")
+        elif stop:  # It said something but gave no step.
+            self._look(stop, run["id"], " ".join(self.leads._report(state["conversation_id"]).split())[:MAX_REASON_CHARS] or "I found no next step")
         self.set(**changes)
         return True
 
@@ -707,13 +806,13 @@ class Arc:
         latest = self.store.latest_run(state["conversation_id"])
         return {"conversation_id": state["conversation_id"], "mode": state["mode"], "minutes": state["minutes"], "note": state["note"],
                 "checking": bool(state["checking"]), "working": bool(latest and latest["status"] == "running"),
-                "waiting": len(opened), "steps": [self._shown(item) for item in self.steps()],
+                "waiting": len(opened), "steps": [self._shown(item) for item in self.steps() if item["status"] != "ready"],
                 "rules": [{"id": item["id"], "text": item["content"], "scope": item["scope"]} for item in reversed(self.rules(every=True))]}
 
     @staticmethod
     def _shown(step: dict[str, Any]) -> dict[str, Any]:
         return {key: step[key] for key in ("id", "conversation_id", "title", "stopped", "question", "message", "reason", "status", "decided_by",
-                                           "sent", "created_at", "decided_at")} | {"held": REASONS.get(step["held"], step["held"])}
+                                           "sent", "created_at", "decided_at", "revision")} | {"held": REASONS.get(step["held"], step["held"])}
 
 
 def install(app, arc: Arc, guard, body, valid_id) -> None:
@@ -755,14 +854,16 @@ def install(app, arc: Arc, guard, body, valid_id) -> None:
         """Send a proposal, as it is or as the owner changed it, or skip it. A ``rule`` holds from now on."""
         guard(request)
         ident, data = valid_id(step_id), await body(request)
-        if action not in ("send", "skip") or data.keys() - {"message", "rule"} or not all(isinstance(value, str) for value in data.values()):
-            raise HTTPException(422, "Send or skip it, with a message and a rule as text")
+        if action not in ("send", "skip") or data.keys() - {"message", "rule", "revision"} or not all(
+                isinstance(data.get(key, ""), str) for key in ("message", "rule")) or action == "send" and type(data.get("revision")) is not int:
+            raise HTTPException(422, "Send it with the revision you saw, or skip it, with a message and a rule as text")
         if arc.step(ident) is None:
             raise HTTPException(404, "Proposal not found")
         rule = data.get("rule", "").strip()
         try:
             if action == "send":
-                await asyncio.to_thread(arc.send, ident, by="owner", message=data.get("message"), words=rule or None)
+                await asyncio.to_thread(arc.send, ident, by="owner", message=data.get("message"), words=rule or None,
+                                        revision=data["revision"])
             else:
                 await asyncio.to_thread(arc.skip, ident, words=rule or None)
         except (ValueError, OSError, RuntimeError) as exc:
@@ -770,7 +871,7 @@ def install(app, arc: Arc, guard, body, valid_id) -> None:
         said = None
         if rule:
             try:
-                await asyncio.to_thread(arc.add_rule, rule, rule)
+                await asyncio.to_thread(arc.add_rule, rule)
             except ValueError as exc:
                 said = f"The rule was not saved: {exc}"
         return {**await asyncio.to_thread(arc.describe), "said": said}
