@@ -44,6 +44,9 @@ function writeSelection(id, navigationToken) {
   selectionWrites = settled;
   return settled;
 }
+const agentPicker = createAgentPicker({ getProviders: () => state.config?.providers ?? [], notice: message => showNotice(message) });
+const leadAgent = agentPicker.trigger(() => ({ heading: arc.is(state.currentId) ? "Agent for Arc" : "Agent for this lead chat",
+  ...leads.agent(state.currentId), picked: choice => void chooseLeadAgent(choice) }));
 const settings = createProviderSettings({
   getConfig: () => state.config,
   refreshConfig: async (refresh = true) => {
@@ -53,9 +56,6 @@ const settings = createProviderSettings({
   },
 });
 const picker = createModelPicker({ onSelect: selectModel, onManage: settings.open });
-const agentPicker = createAgentPicker({ getProviders: () => state.config?.providers ?? [], notice: message => showNotice(message) });
-const leadAgent = agentPicker.trigger(() => ({ heading: arc.is(state.currentId) ? "Agent for Arc" : "Agent for this lead chat",
-  ...leads.agent(state.currentId), picked: choice => void chooseLeadAgent(choice) }));
 
 function buildShell() {
   const shell = el("div", { class: "app-shell" });

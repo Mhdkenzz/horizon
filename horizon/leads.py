@@ -31,7 +31,7 @@ from typing import Any, Callable, NamedTuple
 
 from fastapi import HTTPException, Request
 
-from . import agentchoice
+from . import agentchoice, workers as programs
 from .autonomy import QUESTION_CHARS, asking
 from .coding import schema
 from .common import switched_on, utc_stamp
@@ -44,7 +44,7 @@ from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 from .toollink import Tools
-from .workers import ASK, LABELS, QUESTION, ExternalWorker, describe as describe_worker, unavailable, without_check
+from .workers import ASK, LABELS, QUESTION, ExternalWorker, describe as describe_worker, without_check
 
 log = logging.getLogger(__name__)
 
@@ -999,7 +999,7 @@ class Supervisor:
                                message_id=str(uuid.uuid4()), retries=run["id"],
                                message=self._continue(thread, run, "Your usage limit was reached"))
             return
-        if run["status"] == "failed" and thread["worker"] != HORIZON and unavailable(error) and (
+        if run["status"] == "failed" and thread["worker"] != HORIZON and programs.unavailable(error) and (
                 self.leads.cannot(thread["worker"], thread["model"]) and self.leads.stand_in(self.leads._wanted(thread), thread["lead_id"], thread=True)):
             self.leads._update(thread["id"], only=("working",), after=run["id"], status="queued", retries=run["id"],
                                message_id=str(uuid.uuid4()), message=self.leads.task_of(run["id"]))
