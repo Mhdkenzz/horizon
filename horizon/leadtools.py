@@ -2,6 +2,8 @@
 
 START, MESSAGE, READ, STOP = "start_thread", "message_thread", "read_thread", "stop_thread"
 LEAD_TOOLS = (START, MESSAGE, READ, STOP)
+STEP, DECIDE, RULE, READ_CHAT = "next_step", "decide_step", "save_rule", "read_stopped_thread"
+ARC_TOOLS = (STEP, DECIDE, RULE, READ_CHAT)  # What only Arc has (arc.py).
 TELL, READ_ROOM = "message_agent", "read_team_chat"
 ROOM_TOOLS = (TELL, READ_ROOM)
 

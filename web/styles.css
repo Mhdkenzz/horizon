@@ -744,6 +744,62 @@ html, body, #app { overflow-x: hidden; }
 .update-message .message-content { padding: 3px 10px; border: 1px solid var(--line); border-radius: 99px; background: transparent; color: var(--muted); font-size: 11px; box-shadow: none; }
 .update-message .copy-button { display: none; }
 
+/* Arc: the permanent chat above Recents, its proposals over the composer, and its settings. */
+.arc-button > span.orb:first-child { --orb: 20px; flex: none; margin-left: -2px; }
+.arc-button > .orb + span { flex: 1; }
+.arc-button small { color: #8a867e; font-size: 10px; }
+.arc-button .orb i { animation: none; }
+.arc-button.is-looking .orb-arc { opacity: 1; animation: spin 1.1s linear infinite; }
+.arc-dock { display: grid; gap: 8px; max-height: min(46vh, 420px); margin-bottom: 9px; overflow-y: auto; scrollbar-width: thin; }
+.arc-dock[hidden], .agent-note[hidden], .agent-trigger[hidden], .arc-rule[hidden] { display: none; }
+.arc-step { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 12px 13px; border: 1px solid #3a322a; border-radius: 12px; background: var(--panel-raised); animation: pop-in var(--spring-gentle-ms) var(--spring-gentle); }
+.arc-step.is-yours { border-color: #5a452b; }
+.arc-step > header { display: flex; align-items: center; justify-content: space-between; gap: 9px; }
+.arc-step > header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 580; }
+.arc-step .ws-pill { flex: none; text-transform: none; }
+.arc-question { margin: 0; color: #d3cec5; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.arc-held { margin: 0; color: #dcb069; font-size: 11px; }
+.arc-step textarea, .arc-rule input { width: 100%; padding: 9px 10px; border: 1px solid #38342e; border-radius: 8px; background: #141413; color: var(--text); font: inherit; font-size: 12px; line-height: 1.5; }
+.arc-step textarea { resize: none; }
+.arc-step textarea:focus-visible, .arc-rule input:focus-visible { outline: 1px solid var(--orange); outline-offset: 0; }
+.arc-rule { display: grid; gap: 5px; }
+.arc-actions { display: flex; align-items: center; gap: 14px; }
+.arc-actions .text-action, .agent-note .text-action, .lead-thread .text-action, .arc-rules .text-action { font-size: 11px; }
+.arc-gap { flex: 1; }
+.arc-send { padding: 7px 13px; border-color: transparent; border-radius: 7px; background: var(--orange); color: #22140b; font-size: 11px; font-weight: 620; }
+.arc-send:hover:not(:disabled) { background: #f09a64; }
+.arc-more { text-align: center; }
+.arc-rules, .arc-log ul { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; }
+.arc-rules li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; color: #c9c4bb; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.arc-rules .text-action { flex: none; }
+.arc-rules small { color: #8a867e; }
+.arc-log > summary { color: #b8b3a9; font-size: 11px; cursor: pointer; }
+.arc-log li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+.arc-log-title { padding: 0; border: 0; background: none; color: #d3cec5; font-size: 11px; font-weight: 560; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arc-log-title:hover { text-decoration: underline; text-underline-offset: 3px; }
+.arc-log time { color: #7b776f; font-size: 10px; }
+.arc-log p { grid-column: 1 / -1; margin: 0; color: #86827a; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.arc-log b { color: #aaa59b; font-weight: 560; }
+.arc-empty .orb { --orb: 58px; margin: 0 auto 16px; }
+.arc-sender { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 4px; color: #e0a074; font-size: 11px; }
+.arc-sender .orb { --orb: 16px; }
+.arc-message .message-content { border-color: #54392a; }
+.agent-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 9px; padding: 8px 12px; border: 1px solid #473a24; border-radius: 10px; background: #231e16; color: #dcb069; font-size: 12px; line-height: 1.45; }
+.agent-note .text-action { flex: none; color: #f0b186; }
+
+/* The one picker for agent, model, effort and who stands in. */
+.agent-picker { width: min(480px, calc(100vw - 20px)); }
+.agent-picker .model-picker-columns { flex: 0 1 auto; }
+.agent-picker .model-picker-models { max-height: 236px; }
+.agent-picker-more { display: grid; gap: 11px; padding: 12px 14px 14px; border-top: 1px solid var(--line); }
+.agent-picker-why { margin: 0; color: #dcb069; font-size: 11px; line-height: 1.45; }
+.agent-trigger.has-problem { border-color: #5a452b; }
+.agent-trigger.has-problem .provider-symbol { color: #dcb069; }
+.lead-starter .agent-trigger { width: 100%; }
+.lead-starter .agent-trigger .model-picker-current-provider { flex: 1; text-align: left; }
+.lead-thread-swapped { color: #b99b68; }
+@media (max-width: 480px) { .agent-trigger .model-picker-current-provider { display: none; } .arc-actions { gap: 11px; } }
+
 /* Team chat: one room for every working agent. It takes the place of the open chat. */
 .team-button { width: 100%; height: 36px; margin-top: 7px; padding: 0 10px; display: flex; align-items: center; gap: 10px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: #cfcac0; font-size: 12px; text-align: left; cursor: pointer; }
 .team-button[hidden] { display: none; }
@@ -753,7 +809,7 @@ html, body, #app { overflow-x: hidden; }
 .team-button:hover { background: var(--panel-hover); }
 .team-button.is-on { background: #26211d; border-color: #624632; color: #f0b186; }
 .team-button.is-on > svg { color: inherit; }
-[data-team="open"] .chat-column, [data-team="open"] .breadcrumb > *, [data-team="open"] .lead-toggle, [data-team="open"] .model-picker, [data-team="open"] .context-panel, [data-team="open"] .context-toggle { display: none; }
+[data-team="open"] .chat-column, [data-team="open"] .breadcrumb > *, [data-team="open"] .lead-toggle, [data-team="open"] .agent-trigger, [data-team="open"] .model-picker, [data-team="open"] .context-panel, [data-team="open"] .context-toggle { display: none; }
 [data-team="open"] .breadcrumb::before { content: "Team chat"; color: var(--text); }
 .team-page { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
 .team-page[hidden] { display: none; }

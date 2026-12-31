@@ -1,6 +1,8 @@
 import { api } from "./api.js";
 import { el, icon, segmented, emptyState, messageNode, conversationButton, normalizeMessages, normalizeRunMode, sanitizedToolResult } from "./components.js";
 import { markdown } from "./markdown.js";
+import { createAgentPicker } from "./agentpicker.js";
+import { createArc } from "./arc.js";
 import { createGoalPanel } from "./goals.js";
 import { createLeadPanel } from "./leads.js";
 import { createTaskPanel } from "./tasks.js";
@@ -51,6 +53,9 @@ const settings = createProviderSettings({
   },
 });
 const picker = createModelPicker({ onSelect: selectModel, onManage: settings.open });
+const agentPicker = createAgentPicker({ getProviders: () => state.config?.providers ?? [], notice: message => showNotice(message) });
+const leadAgent = agentPicker.trigger(() => ({ heading: arc.is(state.currentId) ? "Agent for Arc" : "Agent for this lead chat",
+  ...leads.agent(state.currentId), picked: choice => void chooseLeadAgent(choice) }));
 
 function buildShell() {
   const shell = el("div", { class: "app-shell" });
@@ -63,11 +68,12 @@ function buildShell() {
   modeSwitch.append(modeTrack, homeMode, agentsMode);
   const newChat = el("button", { class: "new-chat", type: "button", id: "new-chat" }, icon("plus", 17), el("span", {}, "New conversation"), el("kbd", {}, /mac|iphone|ipad/i.test(navigator.platform) ? "⌘ K" : "Ctrl K"));
   const teamButton = el("button", { class: "team-button", type: "button", id: "team-button", hidden: true, "aria-pressed": "false" }, icon("chat", 16), el("span", {}, "Team chat"));
+  const arcButton = el("button", { class: "team-button arc-button", type: "button", id: "arc-button", hidden: true, "aria-pressed": "false" });
   const sidebarHeading = el("div", { class: "sidebar-section-label", id: "sidebar-heading" }, "RECENT");
   const convList = el("nav", { class: "conversation-list", id: "conversation-list", "aria-label": "Recent conversations" });
   const workspaceToggle = el("button", { class: "workspace-chip", type: "button", id: "workspace-label", "aria-label": "Toggle workspace context" }, el("span", { class: "online-dot" }), el("span", {}, "Workspace"));
   const sideBottom = el("div", { class: "sidebar-bottom" }, workspaceToggle, el("button", { class: "provider-info", type: "button", id: "provider-info", "aria-label": "Provider configuration information" }, icon("settings", 17), el("span", {}, "Providers")));
-  sidebar.append(brand, modeSwitch, newChat, teamButton, sidebarHeading, convList, sideBottom);
+  sidebar.append(brand, modeSwitch, newChat, teamButton, arcButton, sidebarHeading, convList, sideBottom);
 
   const main = el("main", { class: "main-column" });
   const topbar = el("header", { class: "topbar" });
@@ -76,7 +82,7 @@ function buildShell() {
   const topControls = el("div", { class: "top-controls" });
   const contextToggle = el("button", { class: "icon-button context-toggle", type: "button", id: "context-toggle", "aria-label": "Show context panel", "aria-expanded": "true" }, icon("folder"));
   const leadToggle = el("button", { class: "lead-toggle", type: "button", id: "lead-toggle", hidden: true });
-  topControls.append(leadToggle, picker.node, contextToggle);
+  topControls.append(leadToggle, leadAgent.node, picker.node, contextToggle);
   topbar.append(menuBtn, breadcrumb, topControls);
 
   const notice = el("div", { class: "notice", id: "notice", role: "alert", hidden: true });
@@ -101,6 +107,9 @@ function buildShell() {
   composerCard.append(textarea, composerFoot);
   const stopButton = el("button", { class: "stop-button", id: "stop-button", type: "button", hidden: true }, icon("stop", 15), el("span", {}, "Stop"));
   composer.append(stopButton, slashMenu, composerCard, el("p", { class: "composer-disclaimer" }, "Horizon can make mistakes. Review important details before acting."));
+  const agentNote = el("div", { class: "agent-note", role: "status", hidden: true });
+  const arcDock = el("div", { class: "arc-dock", "aria-label": "Waits for your decision", hidden: true });
+  composer.prepend(agentNote, arcDock);
   chat.append(scroll, jumpButton, composer);
 
   const context = el("aside", { class: "context-panel", id: "context-panel", "aria-label": "Workspace context" });
@@ -120,7 +129,7 @@ function buildShell() {
   main.append(topbar, notice, content);
   shell.append(sidebar, main);
   root.replaceChildren(shell, settings.node);
-  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, teamButton, teamPage, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, leadToggle, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
+  return { sidebar, main, convList, notice, scroll, activity, thread, textarea, composerCard, slashMenu, sendButton, stopButton, menuBtn, modeSwitch, homeMode, agentsMode, newChat, teamButton, arcButton, arcDock, agentNote, teamPage, sidebarHeading, currentTitle: breadcrumb.lastChild, context, contextBody, tasksTab, filesTab, memoriesTab, skillsTab, workspace: workspaceToggle, workspaceText: workspaceToggle.lastChild, leadToggle, thinking, thinkingLabel: thinking.querySelector(".thinking-label"), jumpButton, tabInk };
 }
 
 const ui = buildShell();
@@ -146,7 +155,19 @@ const leads = createLeadPanel({
   notice: message => showNotice(message, "info", { stays: true }),
   getConversationId: () => state.currentId,
   openConversation: id => openConversation(id, true),
-  isRunning: () => state.running || state.busy || state.sending,
+  picker: agentPicker,
+});
+const arc = createArc({
+  row: ui.arcButton, dock: ui.arcDock, notice: showNotice,
+  getConversationId: () => state.currentId,
+  openConversation: async id => { team.close(); if (id !== state.currentId) await openConversation(id, true); setSidebarOpen(false); },
+  // The proposal takes room from the chat, whose last message should stay in view.
+  keepPlace: change => { const atEnd = nearMessageBottom(); change(); if (atEnd) requestAnimationFrame(() => { ui.scroll.scrollTop = ui.scroll.scrollHeight; }); },
+  changed: moved => {
+    if (moved) { state.conversationRenderKey = ""; state.messageNodeCache.clear(); renderMessages(); void leads.sync().catch(() => {}); }
+    renderLeadToggle(); renderConversations();
+    if (state.contextTab === "tasks") renderContext();
+  },
 });
 ui.leadToggle.addEventListener("click", () => void toggleLead());
 const tasks = createTaskPanel({
@@ -195,19 +216,44 @@ function restoreModel(choice = {}) {
 /** In a thread the button leads back to its lead chat; in any other regular chat it switches coordinating on or off. */
 function renderLeadToggle() {
   const thread = leads.thread(state.currentId), leading = leads.leading(state.currentId);
-  ui.leadToggle.hidden = !leads.ready() || state.view !== "home" || (!thread && !leading && state.mode !== "chat");
+  const permanent = arc.is(state.currentId), agent = leads.agent(state.currentId);
+  ui.leadToggle.hidden = permanent || !leads.ready() || state.view !== "home" || (!thread && !leading && state.mode !== "chat");
   ui.leadToggle.disabled = state.running || state.busy || state.sending;
   ui.leadToggle.classList.toggle("is-on", leading);
-  ui.leadToggle.textContent = thread ? "Back to lead" : ["Lead chat", leads.program(state.currentId)].filter(Boolean).join(" · ");
+  ui.leadToggle.textContent = thread ? "Back to lead" : "Lead chat";
   ui.leadToggle.title = thread ? "Open the chat that coordinates this thread"
     : leading ? "This chat only coordinates. Click to make it a normal chat again" : "Let this chat only coordinate threads that do the work";
   if (thread) ui.leadToggle.removeAttribute("aria-pressed");
   else ui.leadToggle.setAttribute("aria-pressed", String(leading));
-  picker.node.hidden = Boolean(thread);  // A thread keeps the worker and the model it was started with.
+  picker.node.hidden = Boolean(thread) || leading;  // A thread has its own agent, and so has a lead chat.
+  leadAgent.node.hidden = !leading || state.view !== "home";
+  if (agent) leadAgent.update(agent.choice, { why: agent.why, disabled: state.running || state.busy });
+  renderAgentNote(state.view === "home" ? agent : null);
   if (state.view === "home") {
-    ui.textarea.placeholder = leading ? `Say what you want done, and ${leads.program(state.currentId) ?? "the lead"} hands it out…`
+    ui.textarea.placeholder = permanent ? "Answer Arc, or tell it what to do from now on…" : leading ? `Say what you want done, and ${leads.program(state.currentId) ?? "the lead"} hands it out…`
       : thread ? `Write to this ${thread.worker_label} thread…` : "Ask anything, or bring an idea to explore…";
   }
+}
+/** Says that a lead's agent cannot run, who answers instead, and lets the owner pick another. */
+function renderAgentNote(agent) {
+  const text = agent?.why ? `${agent.why}. ${agent.standIn ? `${agent.standIn} answers for now.` : "Pick another agent to go on."}` : "";
+  ui.agentNote.hidden = !text;
+  if (agent?.standIn && ui.notice.textContent.startsWith("Run failed:")) clearNotice();  // Someone else answers, so nothing is lost.
+  if (ui.agentNote.dataset.text === text) return;
+  ui.agentNote.dataset.text = text;
+  ui.agentNote.replaceChildren(el("span", {}, text), el("button", { class: "text-action", type: "button", onclick: () => leadAgent.node.click() }, "Change agent"));
+}
+async function chooseLeadAgent(choice) {
+  const id = state.currentId;
+  if (!id || state.running || state.busy) return;
+  try {
+    await api.setLead(id, true, choice);
+    if (choice.agent === "horizon" && choice.model && id === state.currentId) {
+      const [provider, ...model] = choice.model.split(":");
+      restoreModel({ provider, model: model.join(":") });
+    }
+  } catch (error) { showNotice(`Could not change the agent: ${error.message}`); }
+  await leads.sync().catch(() => {});
 }
 async function toggleLead() {
   const thread = leads.thread(state.currentId);
@@ -256,7 +302,7 @@ function renderConversations() {
     playListMoves(sameList);
     ui.convList.replaceChildren(); renderAgentSidebar(); return;
   }
-  const homeConversations = state.conversations.filter(conversation => !conversationAgents(conversation).length && !["room", "agent_room"].includes(conversation.mode));
+  const homeConversations = state.conversations.filter(conversation => !arc.is(conversation.id) && !conversationAgents(conversation).length && !["room", "agent_room"].includes(conversation.mode));
   const rows = homeConversations.length ? [] : [el("p", { class: "sidebar-empty" }, "Your conversations will appear here.")];
   const byId = new Map(homeConversations.map(conversation => [conversation.id, conversation]));
   const add = (conversation, thread = null) => {
@@ -274,7 +320,8 @@ function renderConversations() {
     rows.push(known.row);
   };
   for (const conversation of homeConversations) {
-    if (leads.thread(conversation.id)) continue;  // Listed under its lead chat.
+    const lead = leads.thread(conversation.id)?.lead_id;
+    if (lead && !arc.is(lead)) continue;  // Listed under its lead chat. Arc's own row is above the list.
     add(conversation);
     for (const thread of leads.expanded(conversation.id, state.currentId)) {
       const own = byId.get(thread.conversation_id);
@@ -571,6 +618,9 @@ function renderMessages({ scrollToBottom = false } = {}) {
         choose.addEventListener("click", () => { state.selectedAgents.add(agent.name); renderConversations(); renderMessages(); }); choices.append(choose);
       });
       intro.append(choices); desired.push(intro);
+    } else if (arc.is(state.currentId)) {
+      if (!state.messageNodeCache.has("__arc__")) state.messageNodeCache.set("__arc__", arc.empty(value => { ui.textarea.value = value; ui.textarea.focus(); autoSize(); }));
+      desired.push(state.messageNodeCache.get("__arc__"));
     } else if (goals.open(state.currentId)) {
       if (!state.messageNodeCache.has("__goal__")) state.messageNodeCache.set("__goal__", activityCard("Planning your goal", "The first step shows up here in a moment."));
       desired.push(state.messageNodeCache.get("__goal__"));
@@ -584,7 +634,7 @@ function renderMessages({ scrollToBottom = false } = {}) {
       let cached = state.messageNodeCache.get(key);
       const fresh = !cached;
       if (!cached || cached.signature !== signature) {
-        cached = { signature, node: messageNode(message) };
+        cached = { signature, node: messageNode(message, arc.is(state.currentId) ? "Arc" : undefined) };
         state.messageNodeCache.set(key, cached);
       }
       // Animate only messages that arrive while this thread is open, once each: the optimistic
@@ -872,7 +922,7 @@ function renderContext() {
   if (direction !== null) queueMicrotask(() => motion.swapIn(ui.contextBody, direction));
   const focused = ui.contextBody.contains(document.activeElement) ? document.activeElement : null;
   ui.contextBody.replaceChildren();
-  if (state.contextTab === "tasks") { leads.render(ui.contextBody); goals.render(ui.contextBody); tasks.render(ui.contextBody, state.running || state.busy); }
+  if (state.contextTab === "tasks") { arc.render(ui.contextBody); leads.render(ui.contextBody); goals.render(ui.contextBody); tasks.render(ui.contextBody, state.running || state.busy); }
   else if (state.contextTab === "skills") renderSkills();
   else if (state.contextTab === "files") renderFiles();
   else renderMemories();
@@ -1370,7 +1420,7 @@ async function openConversation(id, publishSelection = false, preloadedData = nu
     ui.sidebarHeading.textContent = state.view === "home" ? "RECENT" : "AGENT HISTORY";
     state.conversationRenderKey = "";
     ui.currentTitle.textContent = item?.title || data.conversation?.title || "Conversation";
-    renderConversations(); renderMessages({ scrollToBottom: true });
+    renderConversations(); renderMessages({ scrollToBottom: true }); arc.draw();
     if (publishSelection) void writeSelection(id, navigationToken).catch(error => { if (navigationToken === state.navigationToken) showNotice(`Could not select conversation: ${error.message}`); });
     if (publishSelection) setSidebarOpen(false);
     const runs = [...data.runs].sort((a, b) => new Date(b.created_at ?? b.started_at ?? 0) - new Date(a.created_at ?? a.started_at ?? 0));
@@ -1993,6 +2043,9 @@ init();
 window.setInterval(() => syncWorkspace().catch(() => {}), 3000);
 void goals.sync().catch(() => {});
 void leads.sync().catch(() => {});
+void agentPicker.load().catch(() => {});
+void arc.sync().catch(() => {});
+window.setInterval(() => { if (!document.hidden) arc.sync().catch(() => {}); }, 3000);
 window.setInterval(() => { if (!document.hidden) leads.sync().catch(() => {}); }, 3000);
 window.setInterval(() => { if (!document.hidden) goals.sync().catch(() => {}); }, 3000);
 void syncSkillTests().catch(() => {});

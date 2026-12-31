@@ -28,6 +28,7 @@ from .ade_api import resume_run
 from .coding import Workspaces, git
 from .common import switched_on
 from .embeddings import default_embedder
+from . import arc as arc_work
 from . import goals as goal_work
 from . import leads as lead_work
 from . import teamchat, teamtalk
@@ -265,13 +266,15 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goals = goal_work.Goals(store)
         goal_driver = goal_work.GoalDriver(goals, runtime, read_usage=getattr(codex, "usage", None))
         runtime.goals = goals
-    leads = supervisor = None
+    leads = supervisor = arc = None
     if getattr(runtime, "ledger", None) and lead_work.enabled():
         leads = lead_work.Leads(store, runtime)
         supervisor = lead_work.Supervisor(leads, read_usage=getattr(codex, "usage", None))
         runtime.leads = leads
         if goal_driver:
             leads.goal_answered = goal_driver.wake
+        if arc_work.enabled():
+            arc = arc_work.Arc(leads, codex_note=supervisor._codex_note)
     room = keeper = None
     if getattr(runtime, "ledger", None) and teamchat.enabled():
         room = teamtalk.TeamTalk(store, runtime)
@@ -329,9 +332,10 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
         lead_task = asyncio.create_task(supervisor.run()) if supervisor else None
         room_task = asyncio.create_task(keeper.run()) if keeper else None
+        arc_task = asyncio.create_task(arc.run()) if arc else None
         yield
         await stop(goal_task)  # Before the runs are stopped below, so their steps start again next time.
-        await stop(lead_task, room_task)
+        await stop(arc_task, lead_task, room_task)
         await stop(tester_task)
         await stop(*background)
         await stop(monitor_task, memory_task, lease_task)
@@ -676,6 +680,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from None
         lead = leads.lead(conversation_id) if leads else None
+        lead = leads.ready(lead) if lead else None  # Whoever can take this turn.
         leading = lead is not None
         if leading:
             mode = "chat"
@@ -690,7 +695,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             except (HTTPException, ProviderError, ValueError):
                 pass  # Horizon has no usable model. The lead can still start the outside programs' threads.
             try:
-                run = leads.turn(lead, content, leads.lead_turn(conversation_id, owner=True), **({
+                run = leads.turn(lead, content, leads.lead_turn(conversation_id, owner=True, lead=lead), **({
                     "request_id": request_id, "request_fingerprint": request_fingerprint, "expected_run_id": expected_run_id}
                     if request_id else {}))
             except RunBusyError:
@@ -724,7 +729,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 else:
                     config = ade_api.run_config({**body, "mode": mode}, store)
                 if leading:
-                    turn = leads.lead_turn(conversation_id, owner=True)
+                    turn = leads.lead_turn(conversation_id, owner=True, lead=lead)
                     config = {**config, **turn.config}
                 task_id = _valid_id(body.get("task_id")) if mode == "coding" else None
                 coding_task = workspaces.task(task_id) if mode == "coding" else None
@@ -1209,6 +1214,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goal_work.install(app, goals, goal_driver, runtime, workspaces, _write_guard, _body, _valid_id, choose_model)
     if leads:
         lead_work.install(app, leads, _write_guard, _body, _valid_id, choose_model)
+    if arc:
+        arc_work.install(app, arc, _write_guard, _body, _valid_id)
     if room:
         teamchat.install(app, room, _write_guard, _body, _valid_id)
     web_dir = SOURCE_WEB if (SOURCE_WEB / "index.html").is_file() else Path(sys.prefix) / "share" / "horizon" / "web"

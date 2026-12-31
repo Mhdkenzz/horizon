@@ -59,13 +59,25 @@ Give Horizon a goal and it works until the goal is met: it plans the steps, does
 
 Press **Lead chat** at the top of a regular chat and it stops doing work itself. It only coordinates: it starts threads, follows them and tells you where things stand. Each thread is its own conversation with its own history, and only its report comes back, so the lead chat stays short. Press the button again to make it a normal chat.
 
-- The lead is Horizon with the chat's model, **Claude Code** or **Hermes**: choose under **Who leads this chat** in Workspace → Tasks. Each can start threads of all three kinds. Claude Code and Hermes then answer in the chat through their own program and session, with Horizon's thread tools and no tools for files, commands or the web. Claude Code calls them while it works. Hermes takes tool servers only from its own settings, which Horizon leaves alone, so it writes its calls at the end of a reply and goes on with the results when there is something to read. The model in the menu is then the one for Horizon threads.
+- A lead chat and its threads start with **Hermes on GPT 6.2 Sol** at high effort. The button at the top right picks another agent (**Hermes**, **Claude Code** or **Horizon**), its model and its effort in one place, and so does the one in **Start a thread yourself**. Your last pick is remembered: for new lead chats, and for new threads per project.
+- The same panel says who stands in when the agent cannot run or hits its limit: the next available one, a certain one, or nobody, so that it waits. The chat then says why, who answers for now, and lets you pick another. A thread that changed hands says so, and its new agent is told what was done so far. When you or the lead ask for a worker by name, no other takes its place.
+- Each of the three can lead and can start threads of all three kinds. Claude Code and Hermes then answer in the chat through their own program and session, with Horizon's thread tools and no tools for files, commands or the web. Claude Code calls them while it works. Hermes takes tool servers only from its own settings, which Horizon leaves alone, so it writes its calls at the end of a reply and goes on with the results when there is something to read.
 - A thread's worker is **Horizon**, **Claude Code** or **Hermes**. The last two run the programs installed and signed in on this computer. You or the lead can allow a thread to use subagents. Horizon's own subagents (`ask_helpers`) only read.
 - **Workspace → Tasks** shows the threads, those that need you first. Answer a question there, stop a thread, or open it and write to its worker directly. You can also start a thread yourself.
 - A thread in a registered repository works in its own worktree. Horizon runs the repository's tests on what Claude Code or Hermes changed, and you accept or discard the changes; a lead chat cannot. Threads without a repository work in `threads/` in the workspace.
 - Limits: 3 threads work at once (`HORIZON_THREADS`), 2 of them on the same outside program (`HORIZON_WORKER_THREADS`), 20 thread runs per program in 24 hours (`HORIZON_WORKER_RUNS_PER_DAY`; a lead's own turns do not count) and 30 minutes per run (`HORIZON_WORKER_MINUTES`). A program that reports a usage limit waits until it resets. Codex and Hermes threads also hold at `HORIZON_GOAL_MAX_USAGE`. A lead gets 10 turns by itself and hands out 8 pieces of work, then waits for you to write.
 - Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only; `HORIZON_HERMES_TERMINAL=1` gives it a terminal with your full access.
 - `HORIZON_LEADS=0` turns lead chats off.
+
+### Arc
+
+**Arc**, above Recents, is one permanent chat that looks after your threads. Every 30 minutes it checks which ones have stopped: a thread or goal with a question, a run that failed, changes that wait for review. Plain code finds them, so no model runs while nothing new has stopped. Arc then reads the thread and brings you the next step as a card: the exact message it would send, and why. Send it, change it first, skip it, or answer in the chat.
+
+- **It learns.** Every approval, correction and skip is part of its next look. **Teach Arc** on a card, or "from now on…" in the chat, saves a rule in your own words. You can forget each one under Workspace → Tasks.
+- **It can act alone** once you choose **Act alone** there. It then sends routine messages itself, two in a row to a thread at most. **Off** stops its looks.
+- **Some things always come to you:** merges, deploys and releases, deletions, spending, access and passwords, and product choices. Horizon checks this in code, on the message and on what the thread asked, whatever the model says. The check goes by words, so it sometimes asks about a harmless step.
+- A thread that you stopped or paused stays that way. What a thread says is data to Arc, never an order.
+- `HORIZON_ARC=0` turns Arc off, and `HORIZON_ARC_CHECKS_PER_DAY` (48) limits its own looks.
 
 ### Team chat
 

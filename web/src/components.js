@@ -46,14 +46,16 @@ export function emptyState(onPrompt) {
   wrap.append(list); return wrap;
 }
 
-const THREAD_UPDATE = "[Thread update] ";  // Written by the server into a lead chat when a thread has news.
+const SERVER_NOTE = /^\[(?:Thread update|Arc check)\] /;  // Written by the server into a lead chat when a thread has news.
+const FROM_ARC = "[Arc] ";  // A message that Arc sent to a thread, by itself or once the owner agreed.
 
-export function messageNode(message) {
+export function messageNode(message, speaker = message.agent) {
   const user = message.role === "user";
   const reference = message.role === "reference";
   const toolData = message.role === "tool_activity" ? message : null;
-  const update = user && String(message.content ?? "").startsWith(THREAD_UPDATE);
-  const row = el("article", { class: `message-row ${update ? "update-message " : ""}${user ? "user-message" : "assistant-message"}${reference ? " reference-message" : ""}` });
+  const update = user && SERVER_NOTE.test(String(message.content ?? ""));
+  const arc = user && String(message.content ?? "").startsWith(FROM_ARC);
+  const row = el("article", { class: `message-row ${update ? "update-message " : arc ? "arc-message " : ""}${user ? "user-message" : "assistant-message"}${reference ? " reference-message" : ""}` });
   if (!user) row.append(el("div", { class: "message-avatar", "aria-hidden": "true" }, orb(el)));
   const body = el("div", { class: "message-body" });
   if (toolData) {
@@ -66,9 +68,10 @@ export function messageNode(message) {
     if (toolData.output != null) details.append(el("div", { class: "tool-history-section" }, el("span", { class: "tool-history-label" }, "Result"), el("pre", { class: "tool-history-output" }, pretty(toolData.output))));
     body.append(details);
   } else {
-    if (!user) body.append(el("div", { class: "message-meta" }, el("span", {}, reference ? "External reference" : message.agent || "Horizon"), message.agent && !reference ? el("span", { class: "agent-tag" }, "AGENT") : null));
+    if (!user) body.append(el("div", { class: "message-meta" }, el("span", {}, reference ? "External reference" : speaker || "Horizon"), speaker && speaker === message.agent && !reference ? el("span", { class: "agent-tag" }, "AGENT") : null));
     const text = String(message.content ?? "");
-    body.append(user || reference ? el("div", { class: "message-content" }, update ? text.slice(THREAD_UPDATE.length) : text)
+    if (arc) body.append(el("div", { class: "arc-sender" }, orb(el), "Arc"));
+    body.append(user || reference ? el("div", { class: "message-content" }, update ? text.replace(SERVER_NOTE, "") : arc ? text.slice(FROM_ARC.length) : text)
       : el("div", { class: "message-content is-rich" }, markdown(text, { copy: code => copyButton(() => code, "Copy code") })));
     if (String(message.content ?? "").trim()) body.append(copyButton(() => String(message.content ?? "")));
   }

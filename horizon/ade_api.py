@@ -253,6 +253,9 @@ def install(app, store, ledger, workspaces, runtime, guard, body, valid_id, moni
             raise HTTPException(422, "Invalid thread title")
         if "archived" in data and type(data["archived"]) is not bool:
             raise HTTPException(422, "archived must be a boolean")
+        leads = getattr(runtime, "leads", None)
+        if leads is not None and leads.arc is not None and leads.arc.is_arc(ident):
+            raise HTTPException(409, "Arc's chat is permanent, so it keeps its name and place")
         def update(conn):
             if not conn.execute("SELECT 1 FROM conversations WHERE id=?", (ident,)).fetchone():
                 raise HTTPException(404, "Thread not found")

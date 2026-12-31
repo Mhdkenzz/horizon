@@ -949,7 +949,7 @@ class Store:
         return item
 
     def forget_memory(self, memory_id: str, *, run_id: str | None = None) -> bool:
-        """Stop using an automatic memory because the owner asked to. The row stays in the history as forgotten.
+        """Stop using an automatic memory, or a rule of Arc's, because the owner asked to. The row stays in the history as forgotten.
 
         With ``run_id``, the run whose message asked, nothing changes when the memory was said again later."""
         def forget(conn):
@@ -958,7 +958,7 @@ class Store:
                     "WHERE s.memory_id=? AND seen.created_at>mine.created_at", (run_id, memory_id)).fetchone():
                 return False
             now = _now()
-            done = conn.execute("UPDATE memories SET superseded_by=?,updated_at=? WHERE id=? AND source='auto' "
+            done = conn.execute("UPDATE memories SET superseded_by=?,updated_at=? WHERE id=? AND source IN ('auto','arc') "
                                 "AND superseded_by IS NULL", (FORGOTTEN, now, memory_id)).rowcount
             if done:
                 conn.execute("UPDATE suggestions SET status='dismissed',decided_at=? WHERE memory_id=? AND status='pending'",

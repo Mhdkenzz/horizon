@@ -46,7 +46,8 @@ KNOWN_TOOLS = frozenset({
     "check_tests", "check_criterion", "run_command", "workspace_status", "tool_status", "load_skill", "read_artifact",
     "remember_memory", "start_goal", "continue_goal", "start_coding_task", "start_thread",
     "message_thread", "read_thread", "stop_thread", "ask_helpers", "web_search", "web_fetch", "browser_search",
-    "browser_open", "search_past_chats", "message_agent", "read_team_chat"})
+    "browser_open", "search_past_chats", "message_agent", "read_team_chat",
+    "next_step", "decide_step", "save_rule", "read_stopped_thread"})
 
 FIELDS = {"timeout", "first_token_timeout", "context_tokens", "output_tokens", "temperature", "text_tool_calls", "budgets",
           "instructions", "stop_nudges", "reviews", "review_seconds", "confirm_shared_checks", "extensions",
