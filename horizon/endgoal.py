@@ -43,9 +43,16 @@ class EndGoal:
         return dict(row) if row else None
 
     def read(self) -> str | None:
-        """What the file says now, or None when there is none that can be read."""
-        text = _read_bounded(self.toolbox.workspace / FILE, READ_LIMIT)
-        return None if text is None else _clean(text.strip().removeprefix(HEADING))
+        """The goal that the file holds now, or None: it is gone, a link, empty, or too long to show whole."""
+        text = _clean((_read_bounded(self.toolbox.workspace / FILE, READ_LIMIT) or "").strip().removeprefix(HEADING))
+        return text if 0 < len(text) <= MAX_CHARS else None
+
+    def _write(self, text: str) -> None:
+        """Write the file itself. A link in its place goes, and what it points to stays as it is."""
+        path = self.toolbox.workspace / FILE
+        if path.is_symlink():
+            path.unlink()
+        self.toolbox._write_file(FILE, f"{HEADING}\n\n{text}\n")
 
     def state(self) -> dict[str, Any]:
         """The confirmed goal, and what the owner is asked about: ``asks`` has the text and who it is from."""
@@ -57,8 +64,8 @@ class EndGoal:
             asks = {"text": confirmed["text"], "from": "missing"}
         elif written and written != (confirmed or {}).get("text"):
             declined = self._last("declined")
-            if confirmed or not declined or declined["text"] != written[:MAX_CHARS]:
-                asks = {"text": written[:MAX_CHARS], "from": "file"}
+            if confirmed or not declined or declined["text"] != written:
+                asks = {"text": written, "from": "file"}
         return {"text": confirmed and confirmed["text"], "at": confirmed and confirmed["decided_at"], "file": FILE, "asks": asks}
 
     def save(self, text: str, words: str | None = None) -> None:
@@ -72,8 +79,13 @@ class EndGoal:
             conn.execute("UPDATE arc_goals SET status='replaced' WHERE status IN ('confirmed','proposed')")
             conn.execute("INSERT INTO arc_goals VALUES (?,?,'confirmed',?,?,?)", (str(uuid.uuid4()), text, words, now, now))
             # Last, so that the goal is not confirmed when the file cannot be written. What it held before is kept for 30 days.
-            self.toolbox._write_file(FILE, f"{HEADING}\n\n{text}\n")
+            self._write(text)
         self.store._transaction(write)
+
+    def still_asks(self, asked: dict[str, Any]) -> None:
+        asks = self.state()["asks"] or {}
+        if any(asks.get(key) != value for key, value in asked.items()):
+            raise ValueError("The question has changed since you saw it. Look at it again")
 
     def propose(self, text: str) -> None:
         """Ask the owner whether this is the end goal."""
@@ -92,7 +104,7 @@ class EndGoal:
         if not (asks := now["asks"]):
             raise ValueError("Nothing is waiting for your answer")
         if asks["from"] == "file" and now["text"]:
-            self.toolbox._write_file(FILE, f"{HEADING}\n\n{now['text']}\n")
+            self._write(now["text"])
             return
 
         def write(conn):
@@ -114,7 +126,7 @@ class EndGoal:
         if asks and asks["from"] == "arc":
             parts.append(f"You asked the user whether this is the end goal, and they have not answered yet:\n{asks['text']}")
         elif asks:
-            parts.append(f"{FILE} was {'removed' if asks['from'] == 'missing' else 'changed'} outside this chat. The user is asked about it on a card.")
+            parts.append(f"{FILE} was {'removed or made unreadable' if asks['from'] == 'missing' else 'changed'} outside this chat. The user is asked about it on a card.")
         elif not now["text"] and owner:
             parts.append("As soon as they say what they want built, reached or kept going, even when they only want to talk about it, call "
                          "set_end_goal in that same turn with the whole of it, and end your reply with: Is this the end goal? A single small "
@@ -122,6 +134,13 @@ class EndGoal:
         return "\n".join(parts)
 
 
-AIM = re.compile(r"\b(?:goals?|aims?|objectives?|purpose|mission|vision)\b", re.I)  # Words with which someone states what it is all for.
+# How someone states what it is all for, and what makes it something else: an old goal, a denial, a doubt, a question.
+_STATES = re.compile(r"\b(?:goals?|aims?|objectives?|purpose|mission|vision)\b[^.!?\n]{0,60}?(?:\b(?:is|are)\b|:|=)", re.I)
+_DOUBTS = re.compile(r"\b(?:no|not|never|cannot|old|was|were|used to|instead|wrong|unless|maybe|might|perhaps|if|said|says|thinks?)\b|n['\u2019]t\b|\?", re.I)
 _OWN_YES = r"(?:yes|yep|yeah|ok(?:ay)?|sure|correct|exactly|right|perfect|please|save it|it is|that is|that(?:['\u2019]s| is) (?:it|right|correct|(?:the|my) (?:end )?goal))"
 YES = re.compile(rf"\W*{_OWN_YES}(?:[\s,.!]+{_OWN_YES})*\W*", re.I)
+
+
+def states(goal: str, message: str) -> bool:
+    """Whether the owner's message plainly states this goal, so that it needs no second yes. In doubt they are asked."""
+    return bool(_STATES.search(goal)) and not _DOUBTS.search(message)

@@ -83,6 +83,7 @@ LAST_WORDS = 800  # Of what a thread said when it stopped. A plain "Shall I go o
 NEEDS = {"merge": "Merging is your call", "release": "Deploying or publishing is your call", "delete": "Deleting is your call",
          "spend": "Spending money is your call", "access": "Access and passwords are your call",
          "product_choice": "This is a product choice", "unclear": "What you want here is not clear", "risky": "This is risky or hard to undo"}
+OWN_WORDS = (None, "product_choice", "question", "unclear")  # What the owner's own sentence settles. The rest takes their yes on a card.
 REASONS = NEEDS | {"question": "Only you can answer this", "more": "This is more than going on or testing, so I ask",
                    "unsure": "An action was cut off, and only you can tell whether it took effect. Open the thread to settle it"}
 CHANGED = "This proposal has changed since you saw it. Look at it again"
@@ -160,7 +161,16 @@ _ROUTINE = re.compile(rf"\b(?:continue|go on|keep going|carry on|(?:try|run) (?:
                       rf"(?:run|start with|repeat) (?:\w+ ){{0,3}}{_CHECKS}|{_WHICH_CHECK}|{_CHECKS} (?:\w+ ){{0,3}}first|"
                       r"fix (?:it|them|this|these|that|what))\b", re.I)
 # Going on in another way than before is a choice.
-_OTHERWISE = re.compile(r"\b(?:use|using|instead|switch\w*|replac\w*|chang\w*|choos\w*|pick|prefer|rather|install\w*|add|adding|upgrad\w*|skip\w*|disabl\w*|ignor\w*)\b", re.I)
+_OTHERWISE = re.compile(r"\b(?:use|using|instead|switch\w*|replac\w*|chang\w*|choos\w*|pick|prefer|rather|install\w*|add|adding|upgrad\w*|skip\w*|disabl\w*|ignor\w*|"
+                        r"mak(?:e|es|ing)|set(?:s|ting)?|turn(?:s|ing)?|default)\b", re.I)
+# All that a message which Arc sends by itself may be made of, so that nothing else rides along with "Run the tests".
+_PLAIN_WORDS = frozenset("""a an the this that these those it its them they all any each every of in on at to for from with by and or then if when once until
+    after before as so please now still again more first next last only just yes ok okay sure your you i we me us go going keep carry continue run re-run rerun
+    retry try start repeat fix check do does did finish complete rest remaining remainder task tasks work job step steps part parts plan planned thread where
+    left off stopped was were is are be been full whole unit integration lint linter type suite suites test tests checks should shall can which what
+    fail fails failed failing failure failures error errors broke broken problem problems pass passes passed passing green same time times one two
+    report result results tell back happened happens""".split())
+_CLAUSES = re.compile(r"[,:]|\\b(?:and|then|while|but|plus)\\b", re.I)
 _ANY = "|".join(_RISKS.values())
 # "Do not merge or deploy" asks for none of it. "Do not merge until the tests pass, then merge" does, so that is kept.
 _DENIED = re.compile(
@@ -184,15 +194,24 @@ def owners_call(message: str, context: str = "", question: str | None = None) ->
     for asked in [item for item in _sentences(question) if item.endswith("?")] or [question]:
         if _CHOICE.search(asked) and not re.search(rf"\b(?:{_WHICH_CHECK})\b", asked, re.I):
             return "product_choice"
-        if not is_routine(asked):
+        if not is_routine(asked, asked=True):
             return "question"
     return None
 
 
-def is_routine(text: str) -> bool:
-    """Whether every sentence is about going on, trying again, fixing what failed or running checks."""
+def is_routine(text: str, *, asked: bool = False) -> bool:
+    """Whether every sentence is about going on, trying again, fixing what failed or running checks, and about nothing else.
+    What a thread ``asked`` may name its work: "Shall I go on with the animals?"."""
+    def fits(sentence):
+        return bool(_ROUTINE.search(sentence)) and not _OTHERWISE.search(sentence) and all(
+            _bare(clause) or asked and _ROUTINE.search(clause) for clause in _CLAUSES.split(sentence))
     said = _sentences(_folded(text))
-    return bool(said) and all(_ROUTINE.search(item) and not _OTHERWISE.search(item) for item in said)
+    return bool(said) and all(map(fits, said))
+
+
+def _bare(text: str) -> bool:
+    """Whether the words could be meant for any thread."""
+    return _PLAIN_WORDS.issuperset(re.findall(r"[\w'-]+", text.casefold()))
 
 
 def _sentences(text: str) -> list[str]:
@@ -208,8 +227,15 @@ def _folded(text: str) -> str:
 _YES = re.compile(r"\W*(?:yes|yep|yeah|ok(?:ay)?|sure|approved?|go ahead|do it|send(?: it)?)(?:[\s,.!]+(?:please|send(?: it)?|go ahead|do it))*\W*", re.I)
 
 
+# In answer to a proposal that anyone could send. What only the owner decides takes a plain yes.
+_AGREES = re.compile(r"\b(?:yes|yep|yeah|ok|okay|sure|send|approved?|go ahead|go on|do it|fine|good|great|right|agreed?|correct|please|perfect)\b", re.I)
+_OBJECTS = re.compile(r"\b(?:no|not|never|wait|later|hold|cancel|instead|but)\b|n't\b", re.I)
+
+
 def _plain(text: str) -> str:
-    return " ".join(re.findall(r"\w+", text.casefold()))
+    """A sentence as it is compared: only how it starts and ends may differ, because "5" and "-5" are not the same."""
+    text = " ".join(_folded(text).split()).rstrip(".!; ")
+    return text[:1].casefold() + text[1:]
 
 
 def _quotes(part: str, whole: str) -> bool:
@@ -307,7 +333,7 @@ class Arc:
                 mark = hashlib.sha256(encode([status, run_id, question, report]).encode()).hexdigest()[:16]
                 found.append({"id": conversation_id[:8], "conversation_id": conversation_id, "title": title, "kind": kind, "status": status,
                               "question": question, "report": report, "repository": repository, "mark": mark, "at": at,
-                              "run_id": run and run["run_id"], "goal": goal and goal["revision"],
+                              "run_id": run and run["run_id"], "goal": goal and goal["revision"], "goal_id": goal and goal["id"],
                               "unsure": bool(run and ledger.uncertain_steps(run["run_id"]))})
 
         last = {row["id"]: row for row in self._rows(
@@ -325,7 +351,7 @@ class Arc:
                 add(thread["conversation_id"], thread["title"], "thread", thread["status"], thread["updated_at"], thread["question"],
                     thread["report"] or "", thread["repository"], run, goal)
         archived = {row["conversation_id"] for row in self._rows("SELECT conversation_id FROM archived_conversations")}
-        for goal in goals.list(open_only=True) if goals is not None else []:
+        for goal in goals.list(open_only=True, limit=1_000) if goals is not None else []:
             if goal["conversation_id"] in archived:
                 continue
             run = last.pop(goal["conversation_id"], None)
@@ -513,11 +539,12 @@ class Arc:
             return "This turn comes from a thread's report, not from the user, so it can only read. Use next_step for a stopped thread"
         if name != MESSAGE or thread is None:
             return None
-        stop = self.stop_of(thread["conversation_id"])
-        held = _call(args["message"], stop) if stop else owners_call(args["message"])
+        if self.stop_of(thread["conversation_id"]):
+            return "This thread has stopped. Use next_step for it, so that the user sees what is not in their own words"
+        held = owners_call(args["message"])
         if held in ("product_choice", "question") and _quotes(args["message"], inputs["goal"]):
             held = None  # The user just made it.
-        return held and f"{REASONS[held]}. Propose it with next_step when the thread has stopped, or ask the user to write it in the thread"
+        return held and f"{REASONS[held]}. Ask the user to write it in the thread"
 
     def _next_step(self, run_id: str, stop: dict[str, Any], args: dict[str, Any], *, check: bool, said: str = "") -> dict[str, Any]:
         """``said`` is the owner's message, when this turn answers one."""
@@ -533,8 +560,10 @@ class Arc:
         if stop["unsure"] and stop["goal"] is None:  # Another run could do it twice. A goal asks, and its answer settles it.
             self._look(stop, run_id, reason, "unsure")
             return {"status": f"Not sent. {REASONS['unsure']}"}
-        held = _call(message, stop) or needs or ("unsure" if stop["unsure"] else None)
-        own = held in (None, "product_choice", "question") and _quotes(message, said)  # The owner's own words need no second yes.
+        # What cannot be undone comes first, whoever noticed it, so that a milder reason never hides it.
+        held = "unsure" if stop["unsure"] else needs if needs not in OWN_WORDS else _call(message, stop) or needs
+        # The owner's own words need no second yes, unless a "Yes" or "Go on" could be for another thread.
+        own = held in OWN_WORDS and _quotes(message, said) and not (_bare(message) and len(self.stops()) > 1)
         held, alone = None if own else held, (self.state() or {}).get("mode") == AUTO
         if not held and not own and alone and not is_routine(message):
             held = "more"
@@ -570,12 +599,15 @@ class Arc:
         return ident
 
     def _decide(self, run_id: str, args: dict[str, Any]) -> dict[str, Any]:
-        run, said = self.store.get_run(run_id), self.runtime.ledger.inputs(run_id)["goal"]
-        seen = self._rows("SELECT * FROM arc_steps WHERE status='open' AND revised_at<?", (run["created_at"],))
-        step = next((item for item in seen if item["id"].startswith(args["step"].strip()[:8] or "?")), None)
+        said, at = self.runtime.ledger.inputs(run_id)["goal"], self._written_at(run_id)
+        # What was open when they wrote, also when this turn has settled it since.
+        seen = self._rows("SELECT * FROM arc_steps WHERE revised_at<? AND (status='open' OR decided_at>=?)", (at, at))
+        step = next((item for item in seen if item["status"] == "open" and item["id"].startswith(args["step"].strip()[:8] or "?")), None)
         if step is None:
             return {"error": "There is no such open proposal from before the user's message"}
         if args["decision"] == "skip":
+            if _YES.fullmatch(said):
+                return {"error": "They said yes, which skips nothing"}
             self.skip(step["id"], words=said)
             return {"status": "Skipped"}
         message = _sanitize_text(args.get("message") or "").strip() if args["decision"] == "change" else step["message"]
@@ -586,8 +618,12 @@ class Arc:
         held = _call(message, stop) if stop else owners_call(message, "", step["question"])
         if args["decision"] == "send":
             held = held or step["held"]
-        elif held in ("product_choice", "question") and _quotes(message, said):
+            if not held and (not _AGREES.search(said) or _OBJECTS.search(_folded(said))):
+                return {"error": "They did not clearly say yes to it. Ask them to press Send on the card"}
+        elif held in OWN_WORDS and _quotes(message, said):
             held = None  # The user just made it.
+        elif not held and not is_routine(message):
+            held = "more"
         only = sum(item["message"] is not None for item in seen) == 1 and not self.goal.state()["asks"]
         if held and not (args["decision"] == "send" and _YES.fullmatch(said) and only):
             # A misread sentence must not merge or delete anything, so this takes a plain yes to exactly what is shown, with
@@ -599,6 +635,13 @@ class Arc:
                              "press Send" + (", or to answer just \"yes\"" if only else "")}
         self.send(step["id"], by="owner", message=message, words=said, revision=step["revision"])
         return {"status": "Sent"}
+
+    def _written_at(self, run_id: str) -> str:
+        """When the message of this turn was written. A resumed run is newer than the words it works on."""
+        run = self.store.get_run(run_id)
+        while (before := self.runtime.ledger.inputs(run["id"])["parent_id"]) and (parent := self.store.get_run(before)):
+            run = parent
+        return run["created_at"]
 
     def _save_rule(self, run_id: str, args: dict[str, Any]) -> dict[str, Any]:
         said = self.runtime.ledger.inputs(run_id)["goal"]
@@ -613,14 +656,14 @@ class Arc:
         """The owner's own statement is saved at once. Anything else waits for their yes."""
         said, asks = self.runtime.ledger.inputs(run_id)["goal"], self.goal.state()["asks"]
         if args["action"] == "confirmed":
-            if not asks or asks["from"] != "arc" or asks["at"] >= self.store.get_run(run_id)["created_at"]:
+            if not asks or asks["from"] != "arc" or asks["at"] >= self._written_at(run_id):
                 return {"error": "You had not asked them about an end goal before this message. Use action set"}
             if not endgoal.YES.fullmatch(said) or self._rows("SELECT 1 FROM arc_steps WHERE status='open' AND message IS NOT NULL"):
                 return {"error": "Their message is no plain yes to that one question. Ask them to press Yes on the card"}
             self.goal.save(asks["text"], said)
         elif _plain(args.get("goal") or "") == _plain(self.goal.state()["text"] or "-"):
             return {"status": "This is the end goal already"}
-        elif _quotes(args.get("goal") or "", said) and endgoal.AIM.search(args["goal"]):
+        elif _quotes(args.get("goal") or "", said) and endgoal.states(args["goal"], said):
             self.goal.save(args["goal"], said)
         else:
             self.goal.propose(args.get("goal") or "")
@@ -655,6 +698,8 @@ class Arc:
                     "AND (?='owner' OR EXISTS (SELECT 1 FROM arc WHERE mode=?))",
                     (by, text, words and words[:KEPT_CHARS], _now(), step_id, step["revision"], by, AUTO)).rowcount:
                 raise ValueError("This was decided or changed meanwhile, so it was not sent")
+            if stop["goal_id"] and not conn.execute("SELECT 1 FROM goals WHERE id=? AND status IN ('active','waiting')", (stop["goal_id"],)).fetchone():
+                raise ValueError(MOVED_ON)  # Another goal took its place, and its question may read the same.
         self._deliver(stop, SENT_BY[by] + text, receipt)
         self.soon()
 
@@ -882,14 +927,19 @@ def install(app, arc: Arc, guard, body, valid_id) -> None:
 
     @app.put("/api/arc/goal")
     async def set_goal(request: Request):
-        """The owner's end goal, exactly as they saw or wrote it. An empty one says no to the one they are asked about."""
+        """The owner's end goal, exactly as they saw or wrote it. An empty one says no to what they are asked. ``asked``
+        is what the card showed, so that an old card decides nothing about a newer question."""
         guard(request)
         data = await body(request)
-        if data.keys() != {"text"} or not isinstance(data["text"], str):
-            raise HTTPException(422, "Send the end goal as text")
+        asked = data.get("asked")
+        if (not {"text"} <= data.keys() <= {"text", "asked"} or not isinstance(data["text"], str)
+                or not (isinstance(asked, dict) and asked.keys() == {"from", "text"} or asked is None and data["text"].strip())):
+            raise HTTPException(422, "Send the end goal as text, or an empty text with what you were asked")
         if arc.state() is None:
             raise HTTPException(409, "Open Arc first")
         try:
+            if asked is not None:
+                await asyncio.to_thread(arc.goal.still_asks, asked)
             await asyncio.to_thread(*((arc.goal.save, data["text"]) if data["text"].strip() else (arc.goal.decline,)))
         except (ValueError, OSError) as exc:
             raise HTTPException(409, _safe_error(exc)) from None

@@ -11,7 +11,7 @@ const ABOUT = { off: "Arc only answers when you write to it.",
 const EVERY = [[10, "10 min"], [30, "30 min"], [60, "1 h"], [180, "3 h"]];
 const GOAL_FROM = { arc: "Arc put this together from what you wrote. Change it if it is not quite right.",
   file: "The goal file was changed outside Arc. Until you confirm it, Arc keeps to the goal you confirmed before.",
-  missing: "The goal file is gone. Save it again, or drop this goal." };
+  missing: "The goal file is gone, or can't be read as the goal any more. Save it again, or drop this goal." };
 const SHOWN = 1;  // One decision at a time.
 
 /** Arc: the permanent chat above Recents, its proposals, and how it works. The server does the looking. */
@@ -113,7 +113,7 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
     const size = () => { draft.style.height = "auto"; draft.style.height = `${Math.min(draft.scrollHeight + 2, 180)}px`; };
     draft.addEventListener("input", size);
     requestAnimationFrame(size);
-    const answer = text => act(() => api.setArcGoal(text), "Could not save the end goal");
+    const answer = text => act(() => api.setArcGoal(text, asks), "Could not save the end goal");
     const node = el("article", { class: "arc-step arc-goal-ask", "aria-label": "Is this the end goal?" },
       el("header", {}, el("strong", {}, "Is this the end goal?")),
       el("p", { class: "ws-note" }, GOAL_FROM[asks.from]), draft,

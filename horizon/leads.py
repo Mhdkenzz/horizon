@@ -709,7 +709,8 @@ class Leads:
         found = []
         for run in self._rows("SELECT r.id,i.config FROM runs r JOIN run_inputs i ON i.run_id=r.id WHERE r.conversation_id=? AND r.id IS NOT ? "
                               "ORDER BY r.created_at DESC,r.rowid DESC LIMIT ?", (conversation_id, run_id, MAX_LEAD_TURNS + 1)):
-            found += [{**event["data"], "did": kind.removeprefix("thread_"), "title": (self.thread(event["data"]["thread_id"]) or {}).get("title")}
+            found += [{**event["data"], "did": kind.removeprefix("thread_"),
+                       **{key: (self.thread(event["data"]["thread_id"]) or {}).get(key) for key in ("title", "repository")}}
                       for kind in ("thread_started", "thread_messaged") for event in self.store.events(run["id"], kind=kind)]
             if not json.loads(run["config"]).get("lead_message"):
                 break  # The turn that first got this message.
@@ -809,7 +810,8 @@ class Leads:
                 return {"thread": thread["number"], "status": "stopped"}
             if lead["starts"] >= MAX_STARTS:
                 return {"error": f"You sent out {MAX_STARTS} pieces of work since the user last wrote. Tell the user what is left and wait"}
-            if name == START and (same := next((item for item in self.sent_out(run_id) if item["title"] == _title(args["title"])), None)):
+            if name == START and (same := next((item for item in self.sent_out(run_id) if (item["title"], item["repository"]) == (
+                    _title(args["title"]), args.get("repository"))), None)):
                 return {"error": f"You started thread {same['number']} for this before your turn was cut short. Do not start it twice"}
             if name == MESSAGE:
                 thread = self.send(thread, args["message"], owner=False)
@@ -1225,7 +1227,8 @@ def install(app, leads: Leads, guard, body, valid_id, choose_model) -> None:
                 if not leads.assign(thread, choice, model=await own_model(choice)):
                     raise ValueError("This thread is working; wait for its report or stop it first")
                 leads._try_again(choice["agent"])
-                leads.choices.remember(leads.scope(thread["repository"]), choice)
+                if not thread["repository"] or thread["repository"] in leads.runtime._repository_names():  # It may be gone.
+                    leads.choices.remember(leads.scope(thread["repository"]), choice)
                 leads.wake()
                 thread = thread_or_404(thread_id)
             else:

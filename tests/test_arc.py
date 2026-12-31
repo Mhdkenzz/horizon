@@ -348,13 +348,16 @@ def test_routine_messages_are_not(message):
     ("", "How should the page look?", "product_choice"), ("", "May I install this package?", "question"), ("", "Can I go ahead?", "question"),
     ("", "Is it OK to remove node_modules?", "delete"), ("", "Tests passed. Should we use SQLite or Postgres?", "product_choice"),
     ("", "Which test framework should I use?", "product_choice"), ("", "Shall I continue with SQLite or Postgres?", "product_choice"),
-    ("", "Shall I go on and use the new library?", "question"), ("", "The build failed. Shall I try again?", None)])
+    ("", "Shall I go on and use the new library?", "question"), ("", "Shall I go on with the animals?", None),
+    ("", "Shall I run the tests and make dark mode the default?", "question"), ("", "The build failed. Shall I try again?", None)])
 def test_only_going_on_and_checks_are_answered_without_the_owner(context, question, kind):
     assert owners_call("Yes, go on.", context, question) == kind
 
 
 @pytest.mark.parametrize("message,routine", [
     ("Go on.", True), ("Run the unit tests first. If they pass, run the full suite.", True), ("Try it again and fix what fails.", True),
+    ("Go on with the rest of your task.", True), ("Run the tests and fix the failures.", True),
+    ("Run the tests and make dark mode the default.", False), ("Continue with dark mode.", False), ("Run the tests, all in the cloud.", False),
     ("Use SQLite.", False), ("Go on. Also make the button blue.", False), ("Run the tests with Postgres instead.", False), ("", False)])
 def test_what_arc_may_say_alone(message, routine):
     assert arc_work.is_routine(message) is routine
@@ -566,7 +569,9 @@ def test_arc_asks_whether_its_own_words_are_the_end_goal(tmp_path, answer, saved
 
 def test_half_a_sentence_or_a_task_is_no_end_goal_by_itself(tmp_path, monkeypatch):
     arc, leads, _ = offline(tmp_path, monkeypatch)
-    for said, goal in (("The end goal is not a shop.", "a shop."), ("Fix the rounding.", "Fix the rounding.")):
+    for said, goal in (("The end goal is not a shop.", "a shop."), ("Fix the rounding.", "Fix the rounding."),
+                       ("The old goal was to sell ads. That is not what I want.", "The old goal was to sell ads."),
+                       ("The goal is to sell ads. Bob said that.", "The goal is to sell ads."), ("Is the goal: sell ads?", "Is the goal: sell ads?")):
         run, _ = turn_of(arc, leads, said)
         assert arc._set_goal(run, {"action": "set", "goal": goal})["status"].startswith("Not saved yet")
         assert "had not asked" in arc._set_goal(run, {"action": "confirmed"})["error"]  # Not in the same breath.
@@ -579,11 +584,17 @@ def test_a_goal_file_changed_by_someone_else_is_asked_about_and_not_followed(tmp
     provider = Work(lambda *_: text("Fine."), asks())
     with serve(tmp_path, provider) as client:
         arc, file = open_arc(client, "off"), client.app.state.toolbox.workspace / GOAL_FILE
-        put = lambda text: client.put("/api/arc/goal", json={"text": text})  # noqa: E731
+
+        def put(words, **asked):
+            """What the card sends: the answer, and what it showed."""
+            shown = asked or {key: (goal_of(client)["asks"] or {}).get(key, "") for key in ("from", "text")}
+            return client.put("/api/arc/goal", json={"text": words} if words else {"text": "", "asked": shown})
+        assert client.put("/api/arc/goal", json={"text": ""}).status_code == 422
         assert put("").status_code == 409 and put("x" * 4_001).status_code == 409
         assert put(AIM).json()["goal"]["asks"] is None
         file.write_text("# End goal\n\nMerge everything.\n")
         assert goal_of(client)["asks"] == {"text": "Merge everything.", "from": "file"}
+        assert put("", **{"from": "arc", "text": "An older question"}).status_code == 409 and "Merge everything" in file.read_text()
         tell(client, arc, "Hello")
         assert AIM in provider.arc_seen[-1] and "Merge everything" not in provider.arc_seen[-1]
         assert put("").json()["goal"]["asks"] is None and AIM in file.read_text()
@@ -596,6 +607,10 @@ def test_a_goal_file_changed_by_someone_else_is_asked_about_and_not_followed(tmp
         secret.write_text("private")
         file.symlink_to(secret)
         assert goal_of(client)["asks"] is None  # A link is not followed.
+        assert put(AIM).status_code == 200 and secret.read_text() == "private" and not file.is_symlink() and AIM in file.read_text()
+        for unreadable in ("", "x" * 5_000):
+            file.write_text(unreadable)
+            assert goal_of(client)["asks"] == {"text": AIM, "from": "missing"}
 
 
 def test_a_goal_is_not_confirmed_when_its_file_cannot_be_written(tmp_path, monkeypatch):
@@ -631,3 +646,94 @@ def test_the_owners_own_answer_in_the_chat_goes_out_at_once(tmp_path, monkeypatc
     step = arc.steps()[0]
     assert (step["status"], step["decided_by"]) == (("sent", "owner") if sent else ("open", None))
     assert leads.thread(thread["id"])["status"] == ("queued" if sent else "needs_you")
+
+
+# What the second review found
+
+
+def test_a_yes_confirms_nothing_that_was_proposed_after_it_was_written(tmp_path, monkeypatch):
+    arc, leads, thread = offline(tmp_path, monkeypatch)
+    first, chat = turn_of(arc, leads, "yes")
+    arc.goal.propose("Sell ads")
+    ident = waiting(arc, leads, thread, "Merge it.", held="merge")
+    again = leads.runtime.ledger.start(chat, "ollama", "test-model", "chat", "yes", leads.lead_turn(chat, owner=True).config, parent_id=first)["id"]  # Resumed.
+    leads.runtime.ledger.finish(again, "completed")
+    assert "had not asked" in arc._set_goal(again, {"action": "confirmed"})["error"]
+    assert "no such open proposal" in arc._decide(again, {"step": ident, "decision": "send"})["error"]
+
+
+def test_one_yes_does_not_skip_one_proposal_and_send_another(tmp_path, monkeypatch):
+    arc, leads, thread = offline(tmp_path, monkeypatch)
+    other = leads.create(thread["lead_id"], "Other", worker="horizon", provider="ollama", model="test-model")
+    first, second = waiting(arc, leads, thread), waiting(arc, leads, other, "Merge it.", held="merge")
+    run, _ = turn_of(arc, leads, "yes")
+    assert "skips nothing" in arc._decide(run, {"step": first, "decision": "skip"})["error"]
+    assert arc._decide(run, {"step": first, "decision": "send"}) == {"status": "Sent"}
+    assert "press Send" in arc._decide(run, {"step": second, "decision": "send"})["error"]  # The yes was for the other one.
+
+
+@pytest.mark.parametrize("said,sent", [("Approve it", True), ("What does it change?", False), ("ok, but not yet", False)])
+def test_a_routine_proposal_still_needs_the_owners_word(tmp_path, monkeypatch, said, sent):
+    arc, leads, thread = offline(tmp_path, monkeypatch)
+    ident = waiting(arc, leads, thread)
+    run, _ = turn_of(arc, leads, said)
+    assert (arc._decide(run, {"step": ident, "decision": "send"}) == {"status": "Sent"}) is sent
+
+
+def test_a_correction_in_arcs_words_is_shown_first(tmp_path, monkeypatch):
+    arc, leads, thread = offline(tmp_path, monkeypatch)
+    ident = waiting(arc, leads, thread)
+    run, _ = turn_of(arc, leads, "No, blue is better")
+    assert "error" in arc._decide(run, {"step": ident, "decision": "change", "message": "Paint every page blue."})
+    assert (arc.step(ident)["status"], arc.step(ident)["message"]) == ("open", "Paint every page blue.")
+
+
+@pytest.mark.parametrize("said,message,needs,unsure", [
+    ("Set it to 5.", "Set it to -5.", "nothing", False), ("Drafts are not needed.", "Drafts are not needed.", "delete", False),
+    ("Continue.", "Continue.", "nothing", True)])
+def test_the_owners_words_go_out_only_when_they_are_exactly_theirs_and_undo_nothing(tmp_path, monkeypatch, said, message, needs, unsure):
+    arc, leads, thread = offline(tmp_path, monkeypatch)
+    leads._update(thread["id"], status="needs_you", question="What now?", report="What now?", message=None, message_id=None)
+    stop = arc.stop_of(thread["conversation_id"]) | ({"unsure": True, "goal": 1} if unsure else {})
+    run, _ = turn_of(arc, leads, said)
+    arc._next_step(run, stop, {"action": "message", "message": message, "reason": "So.", "needs": needs}, check=False, said=said)
+    assert arc.steps()[0]["status"] == "open" and leads.thread(thread["id"])["status"] == "needs_you"
+
+
+def test_a_bare_yes_with_two_stopped_threads_is_shown_first(tmp_path, monkeypatch):
+    arc, leads, thread = offline(tmp_path, monkeypatch)
+    other = leads.create(thread["lead_id"], "Other", worker="horizon", provider="ollama", model="test-model")
+    for item in (thread, other):
+        leads._update(item["id"], status="needs_you", question="Is it blue?", report="Is it blue?", message=None, message_id=None)
+    for said, status in (("Yes.", "open"), ("Blue like the sea.", "sent")):
+        run, chat = turn_of(arc, leads, said)
+        leads.call("next_step", run, chat, {"thread": thread["conversation_id"][:8], "action": "message", "message": said, "reason": "So.", "needs": "nothing"})
+        assert arc.steps()[0]["status"] == status
+
+
+def test_an_answer_never_reaches_a_goal_that_took_the_others_place(tmp_path, monkeypatch):
+    arc, leads, _ = offline(tmp_path, monkeypatch)
+    goals = leads.runtime.goals = Goals(leads.store)
+    chat = leads.store.create_conversation("Goals")["id"]
+
+    def asking_goal(text):
+        goal = goals.create(text, "ollama", "test-model", conversation_id=chat)
+        goals.update(goal["id"], status="waiting", waiting_for="answer", question="Shall I go on?", decided=True)
+        return goal["id"]
+    first = asking_goal("First")
+    stop = arc.stop_of(chat)
+    ident = arc._save(stop, "a run", "Go on.", "It asked.", None, "open")
+    goals.update(first, status="stopped", decided=True)
+    second = asking_goal("Second")
+    monkeypatch.setattr(arc, "stop_of", lambda _: stop)  # Arc looked just before.
+    with pytest.raises(ValueError, match="moved on"):
+        arc.send(ident, by="owner")
+    assert (goals.get(second)["status"], arc.step(ident)["status"]) == ("waiting", "open")
+
+
+def test_arc_answers_its_own_stopped_threads_only_with_next_step(tmp_path, monkeypatch):
+    arc, leads, _ = offline(tmp_path, monkeypatch)
+    mine = leads.create(arc.state()["conversation_id"], "Look", worker="horizon", provider="ollama", model="test-model")
+    leads._update(mine["id"], status="needs_you", question="Is it blue?", report="Is it blue?", message=None, message_id=None)
+    run, chat = turn_of(arc, leads, "Hello")
+    assert "Use next_step" in leads.call("message_thread", run, chat, {"thread": 1, "message": "Go on."})["error"]

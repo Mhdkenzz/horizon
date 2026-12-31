@@ -135,7 +135,7 @@ export const api = {
   arc() { return poll("/arc"); },
   openArc() { return request("/arc/open", { method: "POST", body: "{}" }); },
   setArc(changes) { return request("/arc", { method: "PATCH", body: JSON.stringify(changes) }); },
-  setArcGoal(text) { return request("/arc/goal", { method: "PUT", body: JSON.stringify({ text }) }); },
+  setArcGoal(text, asked) { return request("/arc/goal", { method: "PUT", body: JSON.stringify({ text, ...(asked ? { asked: { from: asked.from, text: asked.text } } : {}) }) }); },
   checkArc() { return request("/arc/check", { method: "POST", body: "{}" }); },
   decideArc(id, action, payload = {}) { return request(`/arc/steps/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify(payload) }); },
   startThread(id, payload) { return request(`/conversations/${encodeURIComponent(id)}/threads`, { method: "POST", body: JSON.stringify(payload) }); },

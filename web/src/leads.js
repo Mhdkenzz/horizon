@@ -118,7 +118,7 @@ export function createLeadPanel({ changed, notice, getConversationId, openConver
     let choice = null;  // What the owner picks here. Without it the thread starts as the last one in the same project did.
     let shown = null;  // What the button says is what starts, also when another chat changed the project's choice since.
     const wanted = () => shown = choice ?? picker.startFor(where?.value);
-    const worker = picker.trigger(() => ({ heading: "Agent for the new thread", choice: wanted(), picked: next => { choice = next; worker.update(wanted()); } }));
+    const worker = picker.trigger(() => ({ heading: "Agent for the new thread", choice: shown, picked: next => { choice = next; worker.update(wanted()); } }));
     const where = board.repositories.length
       ? segmented("Where it works", [["", "No repository"], ...board.repositories.map(name => [name, name])], "") : null;
     where?.addEventListener("change", () => { choice = null; worker.update(wanted()); });
