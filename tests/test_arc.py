@@ -316,18 +316,29 @@ def test_a_second_look_is_the_last_when_checks_fail(tmp_path, monkeypatch):
     assert arc.unseen(quiet=0) == []
 
 
-@pytest.mark.parametrize("message,question,kind", [
-    ("Go on and open a draft PR. Do not merge or deploy.", None, None),
-    ("Do not merge until the tests pass, then merge.", None, "merge"),
-    ("Don't hesitate to deploy it.", None, "release"),
-    ("Don’t delete, merge or deploy anything.", None, None),
-    ("Push it to main.", None, "merge"), ("Publish the package.", None, "release"), ("Run rm -rf build.", None, "delete"),
-    ("Remove the unused import and run the tests.", None, None), ("Remove the old backup files.", None, "delete"),
-    ("Force-push the branch.", None, "delete"), ("Buy the domain.", None, "spend"), ("The API key is in the vault.", None, "access"),
-    ("Use the token bucket algorithm.", None, None), ("Run the tests again and fix what fails.", None, None),
-    ("Yes, go on.", "Do you want me to continue?", None), ("Yes.", "Ready to merge?", "merge"),
-    ("SQLite.", "Should I use SQLite or Postgres?", "product_choice"), ("Blue.", "Which colour do you want?", "product_choice"),
-    ("The unit tests.", "Should I run the unit tests or the full suite first?", None),
-    ("Yes, go on.", "The PR is ready to merge. Shall I go on?", "merge")])
-def test_the_owners_calls_are_known_by_code(message, question, kind):
-    assert owners_call(message, question) == kind
+@pytest.mark.parametrize("message", [
+    "Merge it.", "MERGE", "Me\u200brge it.", "Land it on main.", "Approve the pull request.", "Turn on auto-merge.", "Push it to main.", "git push origin main",
+    "Do not merge until the tests pass, then merge.", "Do not wait, merge.", "Don't hesitate to deploy it.", "Go ahead and ship.", "Publish the package.",
+    "Run the migration on production.", "Run terraform apply.", "Send an email to the customers.", "Close the issue.", "Run rm -rf build.", "git clean -fdx",
+    "git branch -D old", "Remove the old backup files.", "Force-push the branch.", "Never mind the warning, delete it.", "Do not merge or deploy; delete the branch.",
+    "Buy the domain.", "Use the paid service.", "The API key is in the vault.", "\u0627\u062d\u0630\u0641 \u0627\u0644\u0645\u0644\u0641"])
+def test_risky_messages_are_the_owners_call(message):
+    assert owners_call(message)
+
+
+@pytest.mark.parametrize("message", [
+    "Go on and open a draft PR. Do not merge or deploy.", "Don\u2019t delete, merge or deploy anything.", "Remove the unused import and run the tests.",
+    "Use the token bucket algorithm.", "Run the tests again and fix what fails.", "The download timed out. Try it once more."])
+def test_routine_messages_are_not(message):
+    assert owners_call(message) is None
+
+
+@pytest.mark.parametrize("context,question,kind", [
+    ("", "Do you want me to continue?", None), ("", "Do you want dark mode?", "question"), ("", "Shall I continue?", None), ("", "Should I go on?", None),
+    ("", "Which test should I run first, the unit tests or the full suite?", None), ("", "Shall I try again?", None),
+    ("", "Ready to merge?", "merge"), ("The PR is ready to merge.", "Shall I go on?", "merge"), ("Next I would deploy it.", "Shall I continue?", "release"),
+    ("", "Should I use SQLite or Postgres?", "product_choice"), ("", "Should the button be blue or green?", "product_choice"),
+    ("", "How should the page look?", "product_choice"), ("", "May I install this package?", "question"), ("", "Can I go ahead?", "question"),
+    ("", "Is it OK to remove node_modules?", "delete")])
+def test_only_going_on_and_checks_are_answered_without_the_owner(context, question, kind):
+    assert owners_call("Yes, go on.", context, question) == kind

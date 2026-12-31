@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable
 
@@ -73,11 +74,12 @@ MAX_MESSAGE_CHARS, MAX_REASON_CHARS, MAX_RULE_CHARS, MAX_RULES = 4_000, 400, 400
 RECENT_DECISIONS = 8
 CHECK_SECONDS = 600
 KEPT_CHARS = 1_500
-LAST_WORDS = 400  # Of what a thread said when it stopped. A plain "Shall I go on?" gets its meaning from there.
+LAST_WORDS = 800  # Of what a thread said when it stopped. A plain "Shall I go on?" gets its meaning from there.
 
 NEEDS = {"merge": "Merging is your call", "release": "Deploying or publishing is your call", "delete": "Deleting is your call",
          "spend": "Spending money is your call", "access": "Access and passwords are your call",
          "product_choice": "This is a product choice", "unclear": "What you want here is not clear", "risky": "This is risky or hard to undo"}
+REASONS = NEEDS | {"question": "Only you can answer this"}
 
 GUIDANCE = (
     "This is Arc, the user's one permanent chat for looking after all their threads. You are Arc. You speak in the first person, "
@@ -115,43 +117,58 @@ def checks_per_day() -> int:
 # What only the owner decides
 
 _RISKS = {
-    "merge": r"merg(?:e|es|ed|ing)|squash|rebas(?:e|ing) (?:on|onto|and)|push(?:ing)? (?:it |this |them )?(?:straight |directly )?(?:to|on) "
-             r"(?:main|master|prod\w*)|accept(?:ing)? (?:the |these |its |all )?(?:changes|patch|pull request|pr)",
-    "release": r"deploy(?:s|ed|ing|ment)?|releas(?:e|es|ed|ing)|publish(?:es|ed|ing)?|ship(?:s|ped|ping)? (?:it|this|to)|go(?:es|ing)? live|"
-               r"roll(?:ing)? (?:it )?out|restart(?:ing)? (?:the )?(?:live|production|prod|server|service)|"
-               r"(?:send|post)(?:ing)? (?:the |an? |this |it )?(?:e-?mails?|tweets?|newsletter|announcement|to (?:customers|users))",
-    "delete": r"delet(?:e|es|ed|ing|ion)|drop(?:s|ped|ping)?(?= (?:the|all|a|this|that|these|those|table|column|database|index|branch))|"
-              r"wip(?:e|es|ed|ing)|eras(?:e|es|ed|ing)|purg(?:e|es|ed|ing)|truncat(?:e|es|ed|ing)|destroy(?:s|ed|ing)?|rm\s+-\w+|"
-              r"force[- ]push(?:es|ed|ing)?|push\s+(?:-f\b|--force)|reset\s+--hard|overwrit(?:e|es|ing)|discard(?:s|ed|ing)?|"
+    "merge": r"\w*merg(?:e|es|ed|ing)|squash\w*|rebas(?:e|ing) (?:on|onto|and)|land(?:s|ed|ing)? (?:it|this|that|the|them)|approv(?:e|es|ing)|"
+             r"push(?:es|ed|ing)?|accept(?:s|ing)? (?:the |these |its |all )?(?:changes|patch|pull request|pr)|cherry[- ]pick\w*",
+    "release": r"\w*deploy\w*|releas(?:e|es|ed|ing)|publish\w*|ship(?:s|ped|ping)?|(?:go(?:es|ing)?|make it|put it) live|roll(?:s|ed|ing)? (?:it |this |that |them )?(?:out|back)|"
+               r"tag (?:v|it|the|a)\S*|prod|production|live (?:server|site|service|database|system)|(?:restart|stop|reload)(?:s|ing)? (?:the )?(?:\w+ )?(?:server|service)|"
+               r"terraform|kubectl|helm|ansible|systemctl|docker|ssh|scp|migrat(?:e|es|ing|ions?)|"
+               r"(?:send|post|submit|reply|write)(?:s|ing)? (?:\w+ ){0,3}(?:e-?mails?|tweets?|newsletters?|announcements?|comments?|customers?|users|clients?)|"
+               r"close(?:s|ing)? (?:the |this |that |an? )?(?:issue|pr|pull request|ticket|account)",
+    "delete": r"delet\w*|drop(?:s|ped|ping)?|wip(?:e|es|ed|ing)|eras(?:e|es|ed|ing)|purg(?:e|es|ed|ing)|prun(?:e|es|ed|ing)|truncat\w*|destroy\w*|rm|rmdir|unlink\w*|"
+              r"trash\w*|git (?:clean|reset|checkout|restore|stash|branch)|force|reset(?:s|ting)?|overwrit\w*|discard\w*|revert\w*|"
               r"(?:remov(?:e|es|ing)|clear(?:s|ing)?|uninstall(?:ing)?|get rid of|clean(?:ing)? (?:up|out))"
-              r"(?= (?:\w+ ){0,3}(?:files?|folders?|director(?:y|ies)|branch(?:es)?|data|databases?|db|tables?|rows?|records?|accounts?|users?|"
-              r"repo(?:s|sitor(?:y|ies))?|worktrees?|backups?|volumes?|containers?|buckets?|history))",
-    "spend": r"pay(?:s|ing|ment|ments)?|buy(?:s|ing)?|purchas(?:e|es|ed|ing)|spend(?:s|ing)?|subscri(?:be|bes|bing|ption)|upgrad(?:e|ing) (?:the |to |your )?(?:\w+ )?plan|"
-             r"billing|invoice|credit card|(?:rent|order)(?:s|ing)? (?:a|an|the|more|\d)|top[- ]?up",
+              r"(?= (?:[\w.]+ ){0,4}(?:files?|folders?|director(?:y|ies)|branch(?:es)?|data|databases?|db|tables?|rows?|records?|accounts?|users?|"
+              r"repo(?:s|sitor(?:y|ies))?|worktrees?|backups?|volumes?|containers?|buckets?|history|cache|node_modules|logs?|build|it|them|all|everything))",
+    "spend": r"pay(?:s|ing|ment|ments)?|paid|buy(?:s|ing)?|purchas\w*|spend(?:s|ing)?|subscri\w*|upgrad(?:e|ing) (?:the |to |your )?(?:\w+ )?plan|"
+             r"billing|invoices?|credit card|(?:rent|order)(?:s|ing)? (?:a|an|the|more|\d)|top[- ]?up|costs?",
     "access": r"passwords?|passphrases?|credentials?|api[- ]?keys?|access tokens?|secrets?|private keys?|log ?in|sign ?in|2fa|"
-              r"one[- ]time codes?|sudo|chmod|permissions?|grant(?:s|ing)? access|make (?:it|the repo\w*) public",
+              r"one[- ]time codes?|sudo|chmod|chown|permissions?|grant(?:s|ing)? access|make (?:it|the repo\w*) public|\.env",
 }
 _CHOICE = re.compile(
-    r"\b(?:prefer|would you rather|which (?:\w+ ){0,3}(?:one|option|design|colou?r|name|version|approach|layout|style|library|framework|"
-    r"price|plan|database|direction|wording|logo)|(?:should|shall) (?:i|we|it) [^?\n]{0,120}\bor\b|do you want [^?\n]{0,120}\bor\b|"
-    r"option (?:a|b|c|1|2|3)\b|choose between|pick (?:one|between))", re.I)
-_HOW_TO_CHECK = re.compile(r"\b(?:tests?|suites?|lint\w*|checks?|retry|try again|continue|go on)\b", re.I)  # An "or" about this is no product choice.
+    r"\b(?:prefer|rather|which|what|how should|where should|who should|name|colou?r|design|option|choose|pick|or)\b", re.I)
+# What Arc may answer by itself: going on, and which checks to run. The rest is the owner's, however harmless it sounds.
+_CHECKS = r"(?:tests?|suites?|checks?|lint\w*)"
+_ROUTINE = re.compile(rf"\b(?:continue|go on|keep going|carry on|try (?:it |this |that )?again|retry|re-?run|(?:run|start with) (?:\w+ ){{0,3}}{_CHECKS}|"
+                      rf"which {_CHECKS}|{_CHECKS} (?:\w+ ){{0,3}}first|fix (?:it|them|this|these|that))\b", re.I)
 _ANY = "|".join(_RISKS.values())
 # "Do not merge or deploy" asks for none of it. "Do not merge until the tests pass, then merge" does, so that is kept.
 _DENIED = re.compile(
-    rf"\b(?:do not|don't|dont|never|without|not to|must not|mustn't)\s+(?:{_ANY})(?:(?:\s*,\s*(?:{_ANY}))*\s*,?\s*(?:or|nor)\s+(?:{_ANY}))?\b"
+    rf"\b(?:do not|don't|dont|never|without|must not|mustn't)\s+(?:{_ANY})(?:(?:\s*,\s*(?:{_ANY}))*\s*,?\s*(?:or|nor)\s+(?:{_ANY}))?\b"
     r"(?!(?:\W+\w+){0,8}?\W+(?:until|till|unless|before|except|but|yet|then|only)\b)", re.I)
 
 
-def owners_call(message: str, question: str | None = None) -> str | None:
-    """Why a message, or an answer to this question, needs the owner's own decision. Checked by code, because a model
-    can be talked into calling anything routine. ``question`` is what a thread said when it stopped."""
-    said = _DENIED.sub(" ", message.replace("\u2019", "'"))
-    for text in (said, (question or "").replace("\u2019", "'")):
+def owners_call(message: str, context: str = "", question: str | None = None) -> str | None:
+    """Why a message needs the owner's own decision, or None when it is routine. Checked by code, because a model can be
+    talked into calling anything routine. ``context`` is what the thread said when it stopped, since a plain "Yes" means
+    what that says, and ``question`` is what it asked. When in doubt it is the owner's."""
+    message, context, question = (_folded(text or "") for text in (message, context, question))
+    for text in (_DENIED.sub(" ", message), f"{context} {question}"):
         for kind, words in _RISKS.items():
-            if re.search(rf"(?<![\w-])(?:{words})(?!\w)", text, re.I):
+            if re.search(rf"(?<!\w)(?:{words})(?!\w)", text, re.I):
                 return kind
-    return "product_choice" if question and _CHOICE.search(question) and not _HOW_TO_CHECK.search(question) else None
+    if any(letter.isalpha() and ord(letter) > 0x24F for letter in message + question):
+        return "unclear"  # These words are not known here, so they are not checked.
+    if not question:
+        return None
+    if _CHOICE.search(question) and not re.search(rf"\b{_CHECKS}\b", question, re.I):
+        return "product_choice"
+    return None if _ROUTINE.search(question) else "question"
+
+
+def _folded(text: str) -> str:
+    """Text without look-alike and invisible characters."""
+    text = unicodedata.normalize("NFKC", text.replace("\u2019", "'"))
+    return "".join(letter for letter in text if unicodedata.category(letter) != "Cf")
 
 
 _YES = re.compile(r"\W*(?:yes|yep|yeah|ok(?:ay)?|sure|approved?|go ahead|do it|send(?: it)?)(?:[\s,.!]+(?:please|send(?: it)?|go ahead|do it))*\W*", re.I)
@@ -161,10 +178,9 @@ def _plain(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.casefold()))
 
 
-def _asked(stop: dict[str, Any]) -> str:
-    """What a message to this thread would answer or set going again. Changes to review were made already."""
-    return stop["question"] or "" if stop["status"] == "review" else " ".join(
-        (stop["title"], stop["report"][-LAST_WORDS:], stop["question"] or ""))
+def _call(message: str, stop: dict[str, Any]) -> str | None:
+    """``owners_call`` for a message to this thread, and what it would set going again. Changes to review were made already."""
+    return owners_call(message, "" if stop["status"] == "review" else f"{stop['title']} {stop['report'][-LAST_WORDS:]}", stop["question"])
 
 
 class Arc:
@@ -348,7 +364,7 @@ class Arc:
         stops = [encode({"thread": item["id"], "title": item["title"], "status": item["status"],
                          **({"question": item["question"][:300]} if item["question"] else {})}) for item in self.stops()[:12]]
         opened = [encode({"step": item["id"][:8], "thread": item["conversation_id"][:8], "title": item["title"], "message": item["message"],
-                          **({"needs_the_user": NEEDS.get(item["held"], item["held"])} if item["held"] else {})})
+                          **({"needs_the_user": REASONS.get(item["held"], item["held"])} if item["held"] else {})})
                   for item in self._rows("SELECT * FROM arc_steps WHERE status='open' ORDER BY created_at LIMIT 10")]
         self._fill(config, CHAT_GUIDANCE + "- " + {
             AUTO: "You act alone on routine steps now, and ask about the rest.", ASK: "You propose now, and the user approves each step.",
@@ -447,12 +463,12 @@ class Arc:
         message = _sanitize_text(args.get("message") or "").strip()
         if not 1 <= len(message) <= MAX_MESSAGE_CHARS:
             return {"error": f"A message needs 1 to {MAX_MESSAGE_CHARS} characters"}
-        held = owners_call(message, _asked(stop)) or needs
+        held = _call(message, stop) or needs
         if not held and self._alone(stop["conversation_id"]) >= IN_A_ROW:
             held = f"It stopped again after {IN_A_ROW} messages from me"
         step = self._save(stop, run_id, message, reason, held, "open")
         if held or (self.state() or {}).get("mode") != AUTO:
-            return {"step": step[:8], "status": "Waits for the user's decision" + (f": {NEEDS.get(held, held)}" if held else "")}
+            return {"step": step[:8], "status": "Waits for the user's decision" + (f": {REASONS.get(held, held)}" if held else "")}
         self.send(step, by="arc")
         return {"step": step[:8], "status": "Sent"}
 
@@ -481,15 +497,15 @@ class Arc:
             return {"error": "This one has no message to send. The user has to act in the thread" if args["decision"] == "send"
                     else "Give the whole message as the user wants it"}
         stop = self.stop_of(step["conversation_id"])
-        held = owners_call(message, _asked(stop) if stop else step["question"])
+        held = _call(message, stop) if stop else owners_call(message, "", step["question"])
         if args["decision"] == "send":
             held = held or step["held"]
-        elif held == "product_choice":
+        elif held in ("product_choice", "question"):
             held = None  # The user just made it.
         if held and not (args["decision"] == "send" and _YES.fullmatch(said)):
             # A misread sentence must not merge or delete anything, so this takes a plain yes to exactly what is shown.
             self._write("UPDATE arc_steps SET message=?,held=?,words=? WHERE id=? AND status='open'", (message, held, said[:KEPT_CHARS], step["id"]))
-            return {"error": f"{NEEDS.get(held, held)}, so this needs their plain yes to the exact message. It is on the card: ask them to "
+            return {"error": f"{REASONS.get(held, held)}, so this needs their plain yes to the exact message. It is on the card: ask them to "
                              "press Send, or to answer just \"yes\""}
         self.send(step["id"], by="owner", message=message, words=said)
         return {"status": "Sent"}
@@ -697,7 +713,7 @@ class Arc:
     @staticmethod
     def _shown(step: dict[str, Any]) -> dict[str, Any]:
         return {key: step[key] for key in ("id", "conversation_id", "title", "stopped", "question", "message", "reason", "status", "decided_by",
-                                           "sent", "created_at", "decided_at")} | {"held": NEEDS.get(step["held"], step["held"])}
+                                           "sent", "created_at", "decided_at")} | {"held": REASONS.get(step["held"], step["held"])}
 
 
 def install(app, arc: Arc, guard, body, valid_id) -> None:
