@@ -7,6 +7,7 @@ import { createTaskPanel } from "./tasks.js";
 import { createTeamChat } from "./teamchat.js";
 import { createModelPicker, createProviderSettings } from "./models.js";
 import * as motion from "./motion.js";
+import { createSchedulePanel } from "./schedules.js";
 
 motion.installSprings();
 
@@ -149,6 +150,12 @@ const leads = createLeadPanel({
   isRunning: () => state.running || state.busy || state.sending,
 });
 ui.leadToggle.addEventListener("click", () => void toggleLead());
+const schedulePanel = createSchedulePanel({
+  conversation: () => ({ id: state.currentId, title: ui.currentTitle.textContent }),
+  onRun: () => void syncWorkspace(true).catch(() => {}),
+});
+picker.node.before(schedulePanel.button);
+root.append(schedulePanel.dialog);
 const tasks = createTaskPanel({
   changed: () => { if (state.contextTab === "tasks") renderContext(); },
   notice: message => showNotice(message),
@@ -195,6 +202,7 @@ function restoreModel(choice = {}) {
 /** In a thread the button leads back to its lead chat; in any other regular chat it switches coordinating on or off. */
 function renderLeadToggle() {
   const thread = leads.thread(state.currentId), leading = leads.leading(state.currentId);
+  schedulePanel.button.hidden = !state.currentId || state.currentAgents.length > 1 || Boolean(thread);
   ui.leadToggle.hidden = !leads.ready() || state.view !== "home" || (!thread && !leading && state.mode !== "chat");
   ui.leadToggle.disabled = state.running || state.busy || state.sending;
   ui.leadToggle.classList.toggle("is-on", leading);

@@ -459,8 +459,12 @@ class Leads:
             board += f"\n{len(threads) - SHOWN_THREADS} older threads are not shown."
 
         def begin(conn, _):
-            conn.execute("UPDATE lead_chats SET again=NULL," + ("turns=0,starts=0" if owner else "turns=turns+1")
-                         + " WHERE conversation_id=?", (conversation_id,))
+            if owner:
+                conn.execute("UPDATE lead_chats SET again=NULL,turns=0,starts=0 WHERE conversation_id=?", (conversation_id,))
+            elif not conn.execute("UPDATE lead_chats SET again=NULL,turns=turns+1 WHERE conversation_id=? "
+                                  "AND enabled=1 AND leader=? AND turns<?",
+                                  (conversation_id, lead["leader"], MAX_LEAD_TURNS)).rowcount:
+                raise RunBusyError("The lead changed or reached its unattended turn limit")
             self.mark_told(conn, news)
         config: dict[str, Any] = {"lead": True, "automatic": not owner}
         if lead["leader"] == HORIZON:
