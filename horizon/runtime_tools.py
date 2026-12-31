@@ -27,7 +27,7 @@ from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
-from .workbench import RUN_CODE
+from .workbench import RUN_CODE, _files
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
@@ -683,12 +683,12 @@ class ToolDispatch:
         verification_context = None
         verification_attempted = False
         command_workspace = getattr(toolbox, "workspace", None) if name == "run_command" else None
-        command_digest_before = None
+        command_digest_before = files_before = None
         if command_workspace is not None:
             try:
                 command_digest_before = await asyncio.to_thread(worktree_digest, command_workspace)
-            except OSError:
-                pass
+            except OSError:  # A chat's folder is seldom a Git repository.
+                files_before = await asyncio.to_thread(_files, command_workspace)
         if verification_command:
             run_inputs = self.ledger.inputs(run_id) or {}
             task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
@@ -789,6 +789,8 @@ class ToolDispatch:
                                        or command_digest_before != command_digest_after)
             if unknown_command_outcome:
                 result["outcome_unknown"] = True
+                if files_before is not None:
+                    result["changed_files"] = files_before != await asyncio.to_thread(_files, command_workspace)
         if name == "search_past_chats" and not failed:
             self.ledger.finish_step(step, "succeeded", {"match_count": len(result["matches"]), "ephemeral": True})
             return result
@@ -842,7 +844,8 @@ class ToolDispatch:
                   READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
                 "path", "paths", "returncode", "timed_out", "start_line", "total_lines", "bytes_written", "error",
-                "url", "title", "next_start", "saved", "thrown_away", "query", "truncated", "untrusted_web_content", "outcome_unknown", "uncertain"}}
+                "url", "title", "next_start", "saved", "thrown_away", "query", "truncated", "untrusted_web_content", "outcome_unknown",
+                "changed_files", "uncertain"}}
             whole = _readable(result)
             shown = _fitting(whole, READ_FILE_CHARS if name in WEB_PAGE_TOOLS else PAGE_CHARS)
             receipt.update(preview=whole[:shown], artifact=True)

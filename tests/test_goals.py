@@ -272,17 +272,30 @@ def test_only_code_that_saved_a_file_leaves_something_to_open(tmp_path, bubblewr
         until(client, begin(client, "Work out 6 * 7"), status)
 
 
-@pytest.mark.parametrize("opens, status", [(False, "waiting"), (True, "done")])
-def test_a_failed_command_can_leave_something_to_open(tmp_path, monkeypatch, opens, status):
+@pytest.mark.parametrize("git", [False, True])
+@pytest.mark.parametrize("argv, opens, status", [
+    (["sh", "-c", "echo 42 > a.txt; exit 1"], False, "waiting"), (["sh", "-c", "echo 42 > a.txt; exit 1"], True, "done"),
+    (["sh", "-c", "seq 9999; echo 42 > a.txt; exit 1"], False, "waiting"),
+    (["sh", "-c", "seq 9999; exit 1"], False, "done"), (["no-such-program"], False, "done")])
+def test_a_failed_command_leaves_something_to_open_only_if_it_changed_files(tmp_path, monkeypatch, argv, opens, status, git):
     monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+    (tmp_path / "chat").mkdir()
+    if git:
+        subprocess.run(["git", "init", "-q", str(tmp_path / "chat")], check=True)
 
     def act(message, turn, _):
         if message.startswith("[Goal check]"):
-            return use("read_file", path="a.txt") if opens and turn == 0 else text("It is there.\nGOAL MET")
-        return use("run_command", argv=["sh", "-c", "echo 42 > a.txt; exit 1"]) if turn == 0 else text("Wrote a.txt.")
+            return use("read_file", path="a.txt") if opens and turn == 0 else text("It is so.\nGOAL MET")
+        return use("run_command", argv=argv) if turn == 0 else text("That is what I found.")
 
-    with serve(tmp_path, Worker({"steps": ["Write a.txt"]}, act, check=None)) as client:
-        until(client, begin(client, "Write a.txt", access=["commands"]), status)
+    provider = Worker({"steps": ["Try it"]}, act, check=None)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client, "Try it", access=["commands"]), status)
+        step, = (item for item in client.app.state.ledger.steps(goal["steps"][0]["run_id"]) if item["name"] == "run_command")
+    wrote = "a.txt" in argv[-1]
+    assert (tmp_path / "chat" / "a.txt").exists() == wrote
+    assert step["status"] == ("unknown" if wrote or not git else "failed")
+    assert ("opened no file" in provider.briefs[-1][1].get("report", "")) == (status == "waiting")
 
 
 def test_owner_answers_a_question_and_the_goal_goes_on(tmp_path):
