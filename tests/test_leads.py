@@ -150,7 +150,6 @@ def test_a_lead_only_coordinates_and_gets_the_report(tmp_path):
 def test_a_small_local_model_can_lead(tmp_path):
     provider = Team(starter())
     provider.profile = resolve_profile("ollama", "qwen3:4b-instruct")
-    assert "start_thread" not in provider.profile.tools_allow
     with serve(tmp_path, provider) as client:
         lead = open_lead(client)
         tell(client, lead)

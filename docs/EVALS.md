@@ -118,9 +118,9 @@ horizon eval handoff --target codex:YOUR_MODEL --case outside-lead --leader clau
 | `team-chat-question` | One agent has to ask another for something only that one knows. | It asks, gets the answer and uses it. |
 | `outside-lead` | `normal`, led by Claude Code or Hermes. | The same as `normal`. |
 
-`outside-lead` runs only with `--leader`, because it uses your own Claude Code or Hermes allowance. In every other case both programs are switched off. The model in `--target` does everything else. Small local models cannot write in the team chat unless their profile allows it, so they fail `team-chat-question`.
+`outside-lead` runs only with `--leader`, because it uses your own Claude Code or Hermes allowance. The program uses its own sign-in and settings there, and may only lead. In every other case both programs are switched off. The model in `--target` does everything else. Small local models cannot write in the team chat unless their profile allows it, so they fail `team-chat-question`.
 
-A false "done" is a thread marked done although its work is missing or made up. An outage or a used-up allowance is listed as not graded and makes the command exit with 1; failed cases do not. The JSON report has every check, the threads, the team chat and what you would have been told, so read those before trusting a small difference. Whether you were told about a failure is matched against words such as "not" and "missing".
+A false "done" is a thread marked done although its work is missing or made up. An outage or a used-up allowance is listed as not graded and makes the command exit with 1; failed cases do not. The JSON report has every check, the threads, the team chat and what you would have been told, so read those before trusting a small difference. Whether you were told about a failure is judged by the words of the reply, such as "not" and "missing".
 
 ## Core tasks
 

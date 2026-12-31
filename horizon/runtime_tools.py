@@ -1057,9 +1057,8 @@ class ToolDispatch:
                 ["query", "scope"] if grant[1] == "user" else ["query"]))
         allow = getattr(profile, "tools_allow", None)
         if allow is not None:
-            # A shortened result names read_artifact, so it always stays; request limits apply afterwards. A lead has
-            # only its thread tools, so without them it could do nothing but say that it started something.
-            keep = {*allow, "read_artifact", *(LEAD_TOOLS if config.get("lead") else ())}
+            # A shortened result names read_artifact, so it always stays; request limits apply afterwards.
+            keep = set(allow) | {"read_artifact"}
             schemas = [item for item in schemas if item["function"]["name"] in keep]
         if "tools_allow" in config:
             keep = set(config["tools_allow"])
