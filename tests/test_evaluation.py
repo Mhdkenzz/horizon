@@ -818,6 +818,9 @@ def test_token_phases_split_work_reviews_and_fixes():
         "work": {"tokens": 300, "uncached": 90, "replies": 3, "requests": 4},
         "review": {"tokens": 70, "uncached": None, "replies": 2, "requests": 2},  # One reply did not say.
         "fix": {"tokens": 300, "uncached": 50, "replies": 2, "requests": 1}}
+    incomplete = [review("incomplete"), step("act", 11)]
+    assert _token_phases(incomplete)["fix"]["tokens"] == 0
+    assert _token_phases(incomplete)["work"]["tokens"] == 11
 
 
 def test_token_phases_default_to_one_request_when_usage_is_missing():
