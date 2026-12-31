@@ -272,6 +272,19 @@ def test_only_code_that_saved_a_file_leaves_something_to_open(tmp_path, bubblewr
         until(client, begin(client, "Work out 6 * 7"), status)
 
 
+@pytest.mark.parametrize("opens, status", [(False, "waiting"), (True, "done")])
+def test_a_failed_command_can_leave_something_to_open(tmp_path, monkeypatch, opens, status):
+    monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+
+    def act(message, turn, _):
+        if message.startswith("[Goal check]"):
+            return use("read_file", path="a.txt") if opens and turn == 0 else text("It is there.\nGOAL MET")
+        return use("run_command", argv=["sh", "-c", "echo 42 > a.txt; exit 1"]) if turn == 0 else text("Wrote a.txt.")
+
+    with serve(tmp_path, Worker({"steps": ["Write a.txt"]}, act, check=None)) as client:
+        until(client, begin(client, "Write a.txt", access=["commands"]), status)
+
+
 def test_owner_answers_a_question_and_the_goal_goes_on(tmp_path):
     provider = Worker({"steps": ["Write a.txt"]}, writes, [
         {"step_done": False, "ask": "Which year is the report for?", "next": ["Write b.txt"]}])

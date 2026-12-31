@@ -707,8 +707,10 @@ class GoalDriver:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. A list of
         files shows what exists, so it is enough only where the goal may have moved or deleted something."""
         def used(ident):
+            # A failed command can have changed files. Its outcome is then unknown, and it counts like one that worked.
             return {step["name"] for step in self.runtime.ledger.steps(ident)
-                    if (saved_files(step) if step["name"] == RUN_CODE else step["status"] == "succeeded")}
+                    if (saved_files(step) if step["name"] == RUN_CODE else
+                        step["status"] == "succeeded" or step["mutates"] and step["status"] == "unknown")}
         done = set().union(*(used(step["run_id"]) for step in self.goals.steps(goal["id"])
                              if step["run_id"] and step["run_id"] != run_id))
         looked = used(run_id)
