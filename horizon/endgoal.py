@@ -116,8 +116,9 @@ class EndGoal:
         elif asks:
             parts.append(f"{FILE} was {'removed' if asks['from'] == 'missing' else 'changed'} outside this chat. The user is asked about it on a card.")
         elif not now["text"] and owner:
-            parts.append("When you can tell from what they write what all of the work is for, call set_end_goal with it, and ask in your "
-                         "reply: Is this the end goal? Ask once, beside doing what they asked. A small task by itself is no end goal.")
+            parts.append("As soon as they say what they want built, reached or kept going, even when they only want to talk about it, call "
+                         "set_end_goal in that same turn with the whole of it, and end your reply with: Is this the end goal? A single small "
+                         "task or question is no end goal. If they said no before, wait until they say more.")
         return "\n".join(parts)
 
 

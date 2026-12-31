@@ -1773,7 +1773,7 @@ async function submitMessage(event) {
   try {
     const setup = activeAgents.length || inThread ? {} : await tasks.prepare(state.mode, state.latestRun);
     if (activeAgents.length === 1) setup.agent = activeAgents[0];
-    const model = activeAgents.length || setup.agent || inThread ? {} : { provider: state.provider, model: state.model };
+    const model = activeAgents.length || setup.agent || inThread || !state.model ? {} : { provider: state.provider, model: state.model };
     const runPayload = activeAgents.length ? { content: text, ...setup } : inThread ? { content: text } : { content: text, ...model, mode: state.mode, ...setup };
     if (memoryOverrides.length) runPayload.memory_overrides = memoryOverrides;
     // When the answer to a send got lost, the run may have started. The same message sent again then finds that run.

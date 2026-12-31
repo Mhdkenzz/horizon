@@ -47,14 +47,14 @@ export function emptyState(onPrompt) {
 }
 
 const SERVER_NOTE = /^\[(?:Thread update|Arc check)\] /;  // Written by the server into a lead chat when a thread has news.
-const FROM_ARC = "[Arc] ";  // A message that Arc sent to a thread, by itself or once the owner agreed.
+const FROM_ARC = /^\[(From the user, through Horizon|Go-ahead that the user lets Horizon give)\] /;  // What Arc sent to a thread, once the owner agreed or by itself.
 
 export function messageNode(message, speaker = message.agent) {
   const user = message.role === "user";
   const reference = message.role === "reference";
   const toolData = message.role === "tool_activity" ? message : null;
   const update = user && SERVER_NOTE.test(String(message.content ?? ""));
-  const arc = user && String(message.content ?? "").startsWith(FROM_ARC);
+  const arc = user && FROM_ARC.test(String(message.content ?? ""));
   const row = el("article", { class: `message-row ${update ? "update-message " : arc ? "arc-message " : ""}${user ? "user-message" : "assistant-message"}${reference ? " reference-message" : ""}` });
   if (!user) row.append(el("div", { class: "message-avatar", "aria-hidden": "true" }, orb(el)));
   const body = el("div", { class: "message-body" });
@@ -70,8 +70,8 @@ export function messageNode(message, speaker = message.agent) {
   } else {
     if (!user) body.append(el("div", { class: "message-meta" }, el("span", {}, reference ? "External reference" : speaker || "Horizon"), speaker && speaker === message.agent && !reference ? el("span", { class: "agent-tag" }, "AGENT") : null));
     const text = String(message.content ?? "");
-    if (arc) body.append(el("div", { class: "arc-sender" }, orb(el), "Arc"));
-    body.append(user || reference ? el("div", { class: "message-content" }, update ? text.replace(SERVER_NOTE, "") : arc ? text.slice(FROM_ARC.length) : text)
+    if (arc) body.append(el("div", { class: "arc-sender" }, orb(el), text.startsWith("[From the user") ? "Arc, for you" : "Arc"));
+    body.append(user || reference ? el("div", { class: "message-content" }, update ? text.replace(SERVER_NOTE, "") : arc ? text.replace(FROM_ARC, "") : text)
       : el("div", { class: "message-content is-rich" }, markdown(text, { copy: code => copyButton(() => code, "Copy code") })));
     if (String(message.content ?? "").trim()) body.append(copyButton(() => String(message.content ?? "")));
   }

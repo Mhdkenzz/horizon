@@ -74,7 +74,7 @@ export function createArc({ row, dock, notice, getConversationId, openConversati
   function stepCard(item) {
     const key = `${item.id}:${item.revision}`;  // A changed proposal gets a new card, so nobody sends one they did not see.
     if (cards.has(key)) return cards.get(key);
-    const draft = item.message ? el("textarea", { rows: "2", maxlength: "4000", "aria-label": `Message to ${item.title}` }) : null;
+    const draft = item.message ? el("textarea", { rows: "2", maxlength: "3900", "aria-label": `Message to ${item.title}` }) : null;
     const rule = el("input", { maxlength: "400", placeholder: "For example: always run the tests first", "aria-label": "A rule for Arc from now on" });
     const ruleRow = el("label", { class: "arc-rule", hidden: true }, el("span", { class: "ws-label" }, "From now on"), rule);
     const teach = el("button", { class: "text-action", type: "button", "aria-expanded": "false", onclick: () => {

@@ -40,7 +40,7 @@ class Work(Team):
 
 def asks(answer="Done: "):
     """A worker that asks first and does what it is told next."""
-    return lambda message, *_: text(answer + message if message.startswith("[Arc]") else QUESTION)
+    return lambda message, *_: text(answer + message if message.startswith(tuple(arc_work.SENT_BY.values())) else QUESTION)
 
 
 def stopped_id(messages):
@@ -101,7 +101,7 @@ def test_a_stopped_thread_becomes_a_proposal_that_the_owner_sends(tmp_path):
         time.sleep(0.3)
         assert threads(client, lead)[0]["status"] == "needs_you"  # Nothing goes out before the owner says so.
         assert decide(client, item, "send").status_code == 200
-        assert ended(client, lead, "done")["report"] == "Done: [Arc] Run the unit tests first."
+        assert ended(client, lead, "done")["report"] == f"Done: {arc_work.SENT_BY['owner']}Run the unit tests first."
         assert decide(client, item, "send").status_code == 409
         assert words(client, arc, "user") == ["[Arc check] Do the work: has a question"]
 
@@ -138,15 +138,18 @@ def test_what_the_owner_changes_and_skips_is_told_at_the_next_check(tmp_path):
 
 
 def test_acting_alone_sends_routine_steps_and_gives_the_thread_back_after_two(tmp_path):
-    with serve(tmp_path, Work(proposes(), lambda message, *_: text(QUESTION))) as client:
+    provider = Work(proposes(), lambda message, *_: text(QUESTION))
+    with serve(tmp_path, provider) as client:
         lead = open_lead(client)
+        client.post("/api/arc/open", json={})
+        client.patch("/api/arc", json={"mode": "auto"})
         tell(client, lead)
-        open_arc(client, "auto")
         item = step(client)
         assert item["held"] == "It stopped again after 2 messages from me"
+        assert "The user turned on Act alone" in provider.arc_seen[0]
         assert [each["decided_by"] for each in client.get("/api/arc").json()["steps"] if each["status"] == "sent"] == ["arc", "arc"]
         inner = threads(client, lead)[0]["conversation_id"]
-        assert words(client, inner, "user") == ["Do it", "[Arc] Run the unit tests first.", "[Arc] Run the unit tests first."]
+        assert words(client, inner, "user") == ["Do it", *[arc_work.SENT_BY["arc"] + "Run the unit tests first."] * 2]
 
 
 @pytest.mark.parametrize("message,needs,why", [
@@ -197,7 +200,7 @@ def test_the_owner_corrects_a_proposal_in_the_chat(tmp_path):
         eventually(lambda: not client.get("/api/arc").json()["checking"])
         tell(client, arc, "No, lint comes first")
         assert step(client, "sent")["sent"] == "Run the lint check first."
-        assert ended(client, lead, "done")["report"].endswith("Run the lint check first.")
+        assert ended(client, lead, "done")["report"].endswith(arc_work.SENT_BY["owner"] + "Run the lint check first.")
 
 
 @pytest.mark.parametrize("quoted,saved", [
@@ -257,7 +260,7 @@ print("It asks which test comes first.\\n```horizon\\n" + json.dumps({"tool": "n
         tell(client, lead)
         arc = open_arc(client, "auto")
         step(client, "sent")
-        assert ended(client, lead, "done")["report"] == "Done: [Arc] Run the unit tests."
+        assert ended(client, lead, "done")["report"] == f"Done: {arc_work.SENT_BY['arc']}Run the unit tests."
         assert words(client, arc) == ["It asks which test comes first."]
         assert step(client, "sent")["decided_by"] == "arc"
     assert len(calls()) == 1 and "gpt-6.2-sol" in calls()[0]["argv"]
@@ -266,9 +269,9 @@ print("It asks which test comes first.\\n```horizon\\n" + json.dumps({"tool": "n
 
 def test_arc_says_when_no_agent_can_run_it(tmp_path):
     with serve(tmp_path, Work(proposes(), asks())) as client:
+        ident = open_arc(client, "off")
         lead = open_lead(client)
         tell(client, lead)
-        ident = open_arc(client, "off")
         client.put(f"/api/conversations/{ident}/lead", json={"enabled": True, "choice": {"agent": "hermes", "fallback": "none"}})
         ended(client, lead, "needs_you")
         assert client.post("/api/arc/check", json={}).json()["said"] == \
@@ -614,3 +617,17 @@ else: print("I look.\\n```horizon\\n" + json.dumps({"tool": "read_stopped_thread
         client.put("/api/arc/goal", json={"text": AIM})
         tell(client, arc, "What is going on?")
     assert len(calls()) == 2 and all(AIM in call["prompt"] for call in calls())
+
+
+@pytest.mark.parametrize("said,message,sent", [
+    ("English please.", "English please.", True), ("English please.", "Write it in French.", False), ("Merge it.", "Merge it.", False)])
+def test_the_owners_own_answer_in_the_chat_goes_out_at_once(tmp_path, monkeypatch, said, message, sent):
+    arc, leads, thread = offline(tmp_path, monkeypatch)
+    question = "Which language do you want?"
+    leads._update(thread["id"], status="needs_you", question=question, report=question, message=None, message_id=None)
+    run, chat = turn_of(arc, leads, said)
+    args = {"thread": thread["conversation_id"][:8], "action": "message", "message": message, "reason": "They said so.", "needs": "product_choice"}
+    leads.call("next_step", run, chat, args)
+    step = arc.steps()[0]
+    assert (step["status"], step["decided_by"]) == (("sent", "owner") if sent else ("open", None))
+    assert leads.thread(thread["id"])["status"] == ("queued" if sent else "needs_you")
