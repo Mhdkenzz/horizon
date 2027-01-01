@@ -187,6 +187,11 @@ def test_a_thread_that_asks_waits_and_the_lead_can_answer_it(tmp_path):
 
 
 @pytest.mark.parametrize("reply,question", [
+    # Two real answers of a 4B model. It put the marker in the middle of a line, or left it out.
+    ("Incomplete: The file 'returns.csv' was not found. Question for the user: Where is the 'returns.csv' file?",
+     "Where is the 'returns.csv' file?"),
+    ("The total is in sales.csv. Should the total from sales.csv be used as the value for 'total.txt'?",
+     "Should the total from sales.csv be used as the value for 'total.txt'?"),
     ("The card is not written yet.\n\n**Question for the user:** The name of your sister, for the card.",
      "The name of your sister, for the card."),
     ("I found no name, so there is no card yet. What is your sister's name?", "What is your sister's name?")])

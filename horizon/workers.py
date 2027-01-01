@@ -67,7 +67,8 @@ LIMIT_WAIT = 3_600  # When a limit gives no reset time.
 TOOL_ROUNDS = 6  # How often Hermes may go on with the results of Horizon's tools in one run.
 
 # A plain question is easy to miss among other wording, so workers mark the one that stops them.
-QUESTION = re.compile(r"^[\s>*_#-]*Question for the user:[\s*_]*(\S.*)", re.I | re.M | re.S)
+# Small models put the mark behind a sentence instead of on its own line.
+QUESTION = re.compile(r"(?:^|(?<=[.!?] ))[\s>*_#-]*Question for the user:[\s*_]*(\S.*)", re.I | re.M | re.S)
 ASK = "do not guess: end your reply with a last line that starts with \"Question for the user:\" and asks that one thing"
 # A report that says in passing that work is missing reads as done, so workers put it first.
 UNFINISHED = "If any part of the task is not done, start the report with \"Incomplete:\" and say what is missing"
@@ -88,6 +89,17 @@ SUBAGENTS = " Use subagents for the parts that can be done side by side."
 def without_check(report: str) -> str:
     """A report without what Horizon added about the repository's tests."""
     return _CHECKED.sub("", report)
+
+
+def question_in(report: str) -> str:
+    """What a report asks the user: the question it marks, or else the one it ends with."""
+    if marked := QUESTION.search(report):
+        return marked[1].strip()
+    ending = report.rstrip(" \t\r\n*_\"')")
+    if not ending.endswith("?"):
+        return ""
+    # A dot inside a name such as sales.csv does not end a sentence.
+    return re.split(r"[\n!?]|\.(?![\w/.])", ending.rstrip("?"))[-1].strip() + "?"
 
 
 class WorkerError(RuntimeError):

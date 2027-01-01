@@ -43,7 +43,7 @@ from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 from .toollink import Tools
-from .workers import ASK, INCOMPLETE, LABELS, QUESTION, UNFINISHED, ExternalWorker, describe as describe_worker, without_check
+from .workers import ASK, INCOMPLETE, LABELS, UNFINISHED, ExternalWorker, describe as describe_worker, question_in, without_check
 
 log = logging.getLogger(__name__)
 
@@ -790,8 +790,7 @@ class Supervisor:
         if run["status"] == "completed":
             asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
             words = without_check(report) if thread["worker"] != HORIZON else report
-            marked = QUESTION.search(words) or re.search(r"([^\n.!?]*\?)[\s*_\"')]*\Z", words)  # Or it ends by asking.
-            question = marked[1].strip()[:QUESTION_CHARS] if marked else asked[-1] if asked else asking(words)
+            question = question_in(words)[:QUESTION_CHARS] or (asked[-1] if asked else asking(words))
             if question:
                 return self._end(thread, "needs_you", report, question, after=run["id"])
             if INCOMPLETE.match(words):
