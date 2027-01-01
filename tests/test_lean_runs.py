@@ -243,6 +243,18 @@ def test_a_local_model_gets_the_results_last_and_never_two_user_messages_in_a_ro
         "system", "user", "assistant", "user", "assistant", "tool", "assistant", "user"]
 
 
+@pytest.mark.parametrize("name", ["ollama", "lmstudio", "openai"])
+def test_a_reviews_findings_stay_next_to_a_result_that_had_to_be_cut(name):
+    # The turn that stands in between the request and the findings takes room too.
+    provider = Provider(name, env={"LMSTUDIO_MODEL": "m", "OPENAI_API_KEY": "k", "OPENAI_MODEL": "m"})
+    messages = [said("system", "S"), said("user", "Fix it"), *batch(1, 1_300), said("assistant", "Done. " * 20),
+                said("user", "A review found: " + "r" * 1_500, notice="review"), *batch(3, 3_500)]
+    for budget in range(4_800, 11_000, 100):
+        prompt = _bound_protocol_messages(messages, budget, status=status("one"), measure=provider.prompt_size, trimmed={})
+        assert any(item["role"] == "user" and item["content"].endswith("r" * 1_500) for item in provider._prompt_messages(prompt)), budget
+        assert provider.prompt_size(prompt) <= budget and sum(item["role"] == "tool" for item in prompt) >= 3
+
+
 def test_results_and_the_request_come_before_what_the_model_said_next_to_its_calls():
     messages = [said("system", "S"), said("user", "Read them"), *batch(6, 1_800)]
     for message in messages[3:]:

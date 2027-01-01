@@ -364,10 +364,10 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         results = [message for message in exchange if message.get("role") == "tool"]
         request = groups[latest_user_index] if latest_user_index is not None else []
         user = _serialized_size(request)
-        def around(exchange):
-            # Measured as it is sent, with the request in its place: a provider shapes the prompt by what comes last,
-            # and may put a turn between the opening message and the request. The results and the request come on top.
-            return size(system + preamble + opening_group + request + exchange + notice_group) - user - _serialized_size(exchange[1:])
+        def around(exchange, told=()):
+            # Measured as it is sent, with the request and what is kept behind it in place: a provider shapes the prompt
+            # by what comes last, and may put a turn between two user messages. The results and the request come on top.
+            return size(system + preamble + opening_group + request + [*told] + exchange + notice_group) - user - _serialized_size(exchange[1:])
 
         # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
         # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
@@ -375,7 +375,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         # it said last. It stays whole when every result can still show some of its text.
         since = [i for i in range((latest_user_index or 0) + 1, newest) if groups[i][0].get("role") == "user"]
         asked = [i for i in dict.fromkeys((review, *since[-1:])) if i in since]
-        told = user + sum(_serialized_size(groups[i]) for i in asked)
+        told = [message for i in asked for message in groups[i]]
         envelopes = [_serialized_size([dict(message, content="")]) for message in results]
         lengths = [_serialized_size([message]) for message in results]
         needed = sum(envelopes) + 64 * len(results)
@@ -391,8 +391,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
             else:
                 remark = _clip_system_content({"content": exchange[0].get("content") or ""}, shorten)
                 exchange[0] = {**exchange[0], "content": remark}
-            room = selection_budget - around(exchange)
-            allowance = room - (told if whole else min(user, room // 2))
+            room = selection_budget - around(exchange, told if whole else ())
+            allowance = room - (user if whole else min(user, room // 2))
             clipped = results
             if results and _serialized_size(results) > allowance:
                 # What short results do not use goes to the long ones only when these could show nothing otherwise. The
