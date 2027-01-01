@@ -30,8 +30,9 @@ def serve(port=8787):
     import uvicorn
     from . import fence
     from .api import create_app, state_root
-    if port:  # Before anything starts that could run a command. Port 0 is any free one, which nobody knows yet.
-        fence.PORTS.add(port)
+    # Before anything starts that could run a command. Port 0 is any free one, which nobody knows yet.
+    fence.PORTS.clear()
+    fence.PORTS.update({port} - {0})
     database = Path(os.environ.get("HORIZON_DB", state_root() / "dev-v1.sqlite3"))
     with single_server(database):
         uvicorn.run(create_app(db_path=database), host="127.0.0.1", port=port)

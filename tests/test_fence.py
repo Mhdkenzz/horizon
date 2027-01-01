@@ -90,7 +90,7 @@ def test_a_fenced_command_behaves_as_before(tmp_path, listening):
 def test_the_port_is_closed_before_horizon_starts(tmp_path, monkeypatch, port):
     """Port 0 is any free one. Nobody knows it in time, so the terminal stays off."""
     import uvicorn
-    monkeypatch.setattr(fence, "PORTS", set())
+    monkeypatch.setattr(fence, "PORTS", {18786})  # Of a server that ran before in the same process.
     monkeypatch.setenv("HORIZON_DB", str(tmp_path / "data" / "db.sqlite3"))
     monkeypatch.setenv("HORIZON_WORKSPACE", str(tmp_path / "workspace"))
     seen = []
