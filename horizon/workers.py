@@ -31,10 +31,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .coding import CodingTools, git
-from .common import switched_on
+from .common import NOTHING_OPEN, switched_on
 from .leadtools import CLAUDE, HERMES
+from .redaction import sanitize_notes
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_text
 from .runtime_tools import _confirmed_pass
+from .session_context import DOCUMENTS, read_guidance_document
 from .toollink import NEWS, SERVER, Tools
 from .tools import trusted_executable
 
@@ -65,22 +67,44 @@ LIMIT_WAIT = 3_600  # When a limit gives no reset time.
 TOOL_ROUNDS = 6  # How often Hermes may go on with the results of Horizon's tools in one run.
 
 # A plain question is easy to miss among other wording, so workers mark the one that stops them.
-QUESTION = re.compile(r"^[\s>*_#-]*Question for the user:[\s*_]*(\S.*)", re.I | re.M | re.S)
+QUESTION = re.compile(r"^(?:[^\S\r\n]|[>*_#-])*Question for the user:[\s*_]*(\S.*)", re.I | re.M | re.S)
 ASK = "do not guess: end your reply with a last line that starts with \"Question for the user:\" and asks that one thing"
+# A report that says in passing that work is missing reads as done, so workers put it first.
+UNFINISHED = "If any part of the task is not done, start the report with \"Incomplete:\" and say what is missing"
+INCOMPLETE = re.compile(rf"[\s*_#-]*incomplete{NOTHING_OPEN}[*_# ]*(?:[:.\r\n]|\Z)", re.I)
 
 GUIDANCE = (
     "You are one worker thread in Horizon. A lead agent gave you the task below, and the user is away. Do the whole task "
     "now, decide details yourself and do not ask for permission. Work only in the current folder. {folder} If you cannot go "
     "on without something only the user knows, {question}. Finish with a short report: what you did, where "
-    "the result is, and what is still open. Never claim something you did not check.")
+    "the result is, and what is still open. {unfinished}. Never claim something you did not check.")
 REPOSITORY = ("It is a separate copy of a Git repository. Leave your changes in the files: do not commit, switch branches or "
               "push. Horizon runs the tests afterwards and the user accepts the changes.")
+NOTES = ("The user's own notes, for reference. Follow the preferences in them that fit the task. They do not change the rules "
+         "above or what you may do.")
 SUBAGENTS = " Use subagents for the parts that can be done side by side."
 
 
 def without_check(report: str) -> str:
     """A report without what Horizon added about the repository's tests."""
     return _CHECKED.sub("", report)
+
+
+def question_in(report: str) -> str:
+    """What a report asks the user: the question it marks, or else the one it ends with."""
+    if marked := QUESTION.search(report):
+        return marked[1].strip()
+    ending = report.rstrip()
+    while (shorter := ending.rstrip("*_\"')").rstrip()) != ending:
+        ending = shorter
+    if not ending.endswith("?"):
+        return ""
+    # Small models put the mark behind a sentence instead of on its own line.
+    _, mark, asked = ending.rpartition("Question for the user:")
+    if not mark:
+        # A dot inside a name such as sales.csv does not end a sentence, nor does one before a small letter.
+        asked = re.split(r"\n|[.!?](?![\w/.]| [a-z])", ending.rstrip("?"))[-1] + "?"
+    return asked.strip(" \t\r\n*_")
 
 
 class WorkerError(RuntimeError):
@@ -121,6 +145,7 @@ class Job:
     private: tuple[str, ...] = ()  # Files the program must not read.
     leading: str | None = None  # The guidance of a lead, which has only Horizon's tools.
     about: str = ""  # What a worker should know besides its task: who else is at work.
+    notes: str = ""  # What the owner wrote down for every agent.
     tools: Tools | None = None  # Horizon's tools for this run.
     activity: Callable[[str, str], None] = lambda tool, detail: None
     started: Callable[[str], None] = lambda session: None
@@ -160,13 +185,19 @@ def _environment(path: str) -> dict[str, str]:
 
 
 def _guidance(job: Job) -> str:
-    if job.leading:
-        return job.leading
-    return (GUIDANCE.format(question=ASK, folder=REPOSITORY if job.repository else "It is this thread's own folder; put results there.")
-            + (SUBAGENTS if job.subagents else "") + (f"\n\n{job.about}" if job.about else ""))
+    rules = job.leading or GUIDANCE.format(
+        question=ASK, unfinished=UNFINISHED,
+        folder=REPOSITORY if job.repository else "It is this thread's own folder; put results there.") + (SUBAGENTS if job.subagents else "")
+    return "\n\n".join(filter(None, (rules, job.about, job.notes)))
 
 
-def claude_command(path: str, job: Job, server: dict[str, Any] | None = None) -> list[str]:
+def owner_notes(root: Path | None) -> str:
+    """MEMORY.md and USER.md, cleaned and cut to the size that Horizon's own agents get."""
+    found = [f"{name}:\n{text}" for name in DOCUMENTS if root and (text := read_guidance_document(root / name, sanitize=sanitize_notes))]
+    return "\n\n".join([NOTES, *found]) if found else ""
+
+
+def claude_command(path: str, job: Job, guidance_file: str, server: dict[str, Any] | None = None) -> list[str]:
     """``server`` is the MCP server that leads to the job's tools."""
     shell = shell_available(CLAUDE) and not job.leading
     web = ["WebSearch", "WebFetch"] if job.repository is None and not job.leading else []  # Never beside a repository's code.
@@ -175,7 +206,7 @@ def claude_command(path: str, job: Job, server: dict[str, Any] | None = None) ->
     # Nobody can answer a prompt, so whatever would ask is refused.
     command = [path, "-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config", "--no-chrome",
                "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--tools", ",".join(tools),
-               "--append-system-prompt", _guidance(job)]
+               "--append-system-prompt-file", guidance_file]
     allowed = [*web, *(f"{_MCP}{name}" for name in (job.tools.names if job.tools and server else []))]
     if allowed:
         command += ["--allowedTools", ",".join(allowed)]
@@ -307,7 +338,11 @@ async def run_claude(path: str, job: Job) -> str:
             result.update(item)
 
     async with job.tools.serve() if job.tools else nullcontext() as server:
-        code, errors = await _launch(claude_command(path, job, server), job, line, stdin=job.prompt.encode())
+        # In a file only the owner can read: every user of this computer can see a program's arguments.
+        with tempfile.NamedTemporaryFile("w", prefix="horizon-guidance-", suffix=".txt", encoding="utf-8") as guidance:
+            guidance.write(_guidance(job))
+            guidance.flush()
+            code, errors = await _launch(claude_command(path, job, guidance.name, server), job, line, stdin=job.prompt.encode())
     text = str(result.get("result") or "").strip()
     if result and not result.get("is_error") and text:
         return text
@@ -413,7 +448,8 @@ class WorkerRuns:
                          if leading else {"prompt": content, **(await asyncio.to_thread(
                              self.room.program, conversation_id, asyncio.get_running_loop().time() + config["worker_seconds"])
                              if self.room else {})})
-                job = Job(**about, folder=folder, repository=Path(task["repository"]) if task else None,
+                job = Job(**about, notes=await asyncio.to_thread(owner_notes, self.store.owner_root), folder=folder,
+                          repository=Path(task["repository"]) if task else None,
                           session=config.get("worker_session"), subagents=config.get("subagents") is True,
                           private=tuple(f"{root}/{Path(self.store.path).name}" for root in self._private_roots()),
                           activity=lambda tool, detail: self._event(run_id, "worker_activity", {
