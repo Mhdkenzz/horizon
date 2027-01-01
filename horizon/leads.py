@@ -43,7 +43,7 @@ from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 from .toollink import Tools
-from .workers import ASK, LABELS, QUESTION, ExternalWorker, describe as describe_worker, without_check
+from .workers import ASK, INCOMPLETE, LABELS, UNFINISHED, ExternalWorker, describe as describe_worker, question_in, without_check
 
 log = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ THREAD_GUIDANCE = (
     "You are a worker thread. The task was written by a lead agent that coordinates several threads for the user, who is "
     "away. Do the whole task now and decide details yourself. End with a short report that stands on its own: what you did, "
     "where the result is and what is still open. If you cannot go on without something only the user knows, "
-    f"{ASK}. Never claim work that a tool result does not show.")
+    f"{ASK}. {UNFINISHED}. Never claim work that a tool result does not show.")
 HELPER_NOTE = (" Subagents are on for this thread, and ask_helpers is the way to use them. When the task asks for subagents, or parts "
                "of it can be looked into side by side, call it first with one question each instead of reading those files "
                "yourself. It also gives a second look at finished work. Say that a subagent did something only when "
@@ -794,10 +794,11 @@ class Supervisor:
         if run["status"] == "completed":
             asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
             words = without_check(report) if thread["worker"] != HORIZON else report
-            marked = QUESTION.search(words) or re.search(r"([^\n.!?]*\?)[\s*_\"')]*\Z", words)  # Or it ends by asking.
-            question = marked[1].strip()[:QUESTION_CHARS] if marked else asked[-1] if asked else asking(words)
+            question = question_in(words)[:QUESTION_CHARS] or (asked[-1] if asked else asking(words))
             if question:
                 return self._end(thread, "needs_you", report, question, after=run["id"])
+            if INCOMPLETE.match(words):
+                return self._end(thread, "failed", report, after=run["id"])
             if not thread["task_id"] and ran_out(self.store, run["id"]):
                 # Nothing but its own word says that the work is whole. A coding run has its criteria for that.
                 return self._end(thread, "failed", f"{RAN_OUT}\n\n{report}", after=run["id"])

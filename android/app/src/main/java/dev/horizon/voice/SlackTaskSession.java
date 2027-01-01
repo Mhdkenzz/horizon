@@ -20,6 +20,10 @@ import static dev.horizon.voice.ArcOrchestrator.Update;
 final class SlackTaskSession {
     private static final int RESULT_LIMIT = 8192;
     private static final int QUESTION_LIMIT = 500;
+    private static final Pattern REASON = Pattern.compile("\"reason\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*+)\"");
+    private static final Pattern FENCE = Pattern.compile("\\A```(?:\\w*[ \\t]*\\R\\s*|(?:json)?[ \\t]*(?=\\{\\s*[\"}]))");
+    private static final Pattern FENCE_END = Pattern.compile("^[ \\t]*```[ \\t]*$|```\\s*\\z", Pattern.MULTILINE);
+    private static final Pattern JSON = Pattern.compile("\\A\\s*\\{\\s*[\"}]");
     private static final String TRUNCATED = "\n\n[Result truncated]";
     private static final Pattern SLACK_LINK = Pattern.compile("<(https?://[^\\s|<>]+)\\|([^<>\\r\\n]+)>", Pattern.CASE_INSENSITIVE);
     private static final Pattern RESULT_LINK = Pattern.compile(
@@ -135,7 +139,7 @@ final class SlackTaskSession {
                 } else if (resultHeader.equals(header) && !body.isEmpty()) {
                     return result.apply(resultBody(job, body));
                 } else if (("ARC_BLOCKED " + id).equals(header)) {
-                    return Update.problem(State.BLOCKED, root, "The agent reported that it could not complete the task.", Cause.AGENT_BLOCKED);
+                    return Update.problem(State.BLOCKED, root, blocker(body), Cause.AGENT_BLOCKED);
                 } else if (("ARC_CLARIFY " + id).equals(header)) {
                     return Update.clarification(root, clarification(body));
                 } else if (root.equals(reply.thread) && !text.isEmpty() && !header.startsWith("ARC_")) {
@@ -166,6 +170,32 @@ final class SlackTaskSession {
                 : replied ? "The agent replied in Slack but did not return a usable result."
                 : "Sent to Slack, but acceptance was not confirmed. Check the thread before retrying.",
                 accepted || replied ? Cause.NO_RESULT : Cause.NO_ACK);
+    }
+
+    /** What the agent says stopped it. Like its questions this is its own claim: only shown, never acted on. */
+    private static String blocker(String body) {
+        String said = "The agent reported that it could not complete the task";
+        body = decodeSlackEntities(body);
+        Matcher field = REASON.matcher(body);
+        // Desktop tasks answer in JSON, sometimes fenced. A name in triple backticks is no fence.
+        String open = FENCE.matcher(body).replaceFirst("");
+        if (!open.equals(body)) body = FENCE_END.matcher(open).replaceFirst("");
+        String reason = field.find() ? unescape(field.group(1)) : JSON.matcher(body).find() ? "" : body;
+        reason = reason.replaceAll("\\s+", " ").trim();
+        // Cut between words, so that no link is cut short.
+        if (reason.length() > QUESTION_LIMIT) reason = reason.substring(0, reason.lastIndexOf(' ', QUESTION_LIMIT) + 1).trim() + "…";
+        return reason.length() < 2 ? said + "." : said + ": " + reason;
+    }
+
+    private static String unescape(String json) {
+        Matcher escapes = Pattern.compile("\\\\(?:u([0-9a-fA-F]{4})|(.))").matcher(json);
+        StringBuffer plain = new StringBuffer();
+        while (escapes.find()) {
+            String kind = escapes.group(2);
+            String meant = kind == null ? String.valueOf((char) Integer.parseInt(escapes.group(1), 16)) : "nrtbf".contains(kind) ? " " : kind;
+            escapes.appendReplacement(plain, Matcher.quoteReplacement(meant));
+        }
+        return escapes.appendTail(plain).toString();
     }
 
     private static String clarification(String body) {

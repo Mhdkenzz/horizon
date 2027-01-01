@@ -405,7 +405,7 @@ reply("It is " + sent["new_messages"][0]["text"])
         assert ended(client, lead, "done")["report"] == "It is port 80"
         assert [item[:2] for item in said_in_room(client)] == [("Do the work", "Bert"), ("Bert", "Do the work")]
     started, noted = calls()
-    guidance_given = started["argv"][started["argv"].index("--append-system-prompt") + 1]
+    guidance_given = started["guidance"]
     assert '"name":"Bert"' in guidance_given.replace(": ", ":") and started["prompt"] == "Do it"
     assert "mcp__horizon__message_agent" in started["argv"][started["argv"].index("--allowedTools") + 1]
     assert noted["tools"] == [TELL, READ_ROOM] and "Bert" in noted["wrong"]["error"]
@@ -461,7 +461,7 @@ print("All done."); ask(("message_agent", {"to": "everyone", "message": "I chang
 @pytest.mark.parametrize("worker", ["claude-code", "hermes"])
 def test_an_idle_program_answers_apart_from_its_session(tmp_path, monkeypatch, worker):
     script = {"claude-code": CLAUDE_LEAD.split("spec =")[0] + """
-if "You are not working at the moment" in " ".join(sys.argv): say(type="result", is_error=False, result="Blue" if "Claude painted" in prompt else "?")
+if "You are not working at the moment" in guide.read_text(): say(type="result", is_error=False, result="Blue" if "Claude painted" in prompt else "?")
 else: say(type="result", is_error=False, result="Claude painted it.")
 """, "hermes": HERMES_LEAD + """
 if "You are not working at the moment" in prompt: print("Blue" if "Claude painted" in prompt else "?")
@@ -489,7 +489,7 @@ else: print("Claude painted it.")
 
 def test_a_program_at_its_limit_answers_after_the_reset(tmp_path, monkeypatch):
     add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD.split("import subprocess")[0] + """
-if "You are not working at the moment" in " ".join(sys.argv): say(type="result", is_error=True, result="usage limit reached")
+if "You are not working at the moment" in guide.read_text(): say(type="result", is_error=True, result="usage limit reached")
 else: say(type="result", is_error=False, result="Painted.")
 """)
     with serve(tmp_path, Mixed(starter(worker="claude-code"), Bert=look)) as client:
