@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from horizon import webtools, workbench
+from horizon import runtime_tools, webtools, workbench
 from horizon.workbench import VIEW_PAGE, Workbench
 from test_ade import ScriptedProvider, application, bubblewrap, finish, text, use  # noqa: F401
 from test_autonomy import chat, of
@@ -168,6 +168,7 @@ NOTHING = {"files": [], "more": False, "other": False, "private": False}
     ("mv one.txt deep/moved.txt", {"other": True}), ("mv deep other", {"other": True}), ("rm one.txt", {"other": True}),
     ("mv one.txt moved.txt; echo more >> moved.txt", {"files": ["moved.txt"], "other": True}),
     ("ln -s one.txt link", {"other": True}), ("echo x > .env", {"private": True}), ("mkdir __pycache__; echo x > __pycache__/a.pyc", {}),
+    ("echo x > \"$(printf 'name-\\377')\"", {"other": True}),
     ("for n in 1 2 3; do echo x > $n.txt; done", {"files": ["1.txt", "2.txt"], "more": True})])
 def test_a_command_records_what_it_changed(tmp_path, monkeypatch, code, changes):
     monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
@@ -190,21 +191,22 @@ def test_a_folder_that_cannot_be_opened_leaves_the_changes_unknown(tmp_path):
     assert asyncio.run(box.execute("run_command", {"argv": ["no-such-program"]}))["changes"] == NOTHING
 
 
-@pytest.mark.parametrize("code, scan, status, ran", [
-    ("echo x > a.txt", 1, "failed", False), ("echo x > a.txt", 2, "succeeded", True),
-    ("echo x > a.txt; exit 1", 2, "unknown", True), ("exit 1", 2, "failed", True)])
-def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkeypatch, code, scan, status, ran):
+@pytest.mark.parametrize("code, look, count, status, ran", [
+    ("echo x > a.txt", (runtime_tools, "worktree_digest"), 1, None, False),
+    ("echo x > a.txt", (workbench, "_entries"), 1, "failed", False), ("echo x > a.txt", (workbench, "_entries"), 2, "succeeded", True),
+    ("echo x > a.txt; exit 1", (workbench, "_entries"), 2, "unknown", True), ("exit 1", (workbench, "_entries"), 2, "failed", True)])
+def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkeypatch, code, look, count, status, ran):
     monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
-    entries, scans, entered, release = workbench._entries, [], threading.Event(), threading.Event()
+    original, looks, entered, release = getattr(*look), [], threading.Event(), threading.Event()
 
-    def slow(box):
-        scans.append(box)
-        if len(scans) == scan:
+    def slow(where):
+        looks.append(where)
+        if len(looks) == count:
             entered.set()
             release.wait(10)
-        return entries(box)
+        return original(where)
 
-    monkeypatch.setattr(workbench, "_entries", slow)
+    monkeypatch.setattr(*look, slow)
     provider = ScriptedProvider(lambda *_: use("run_command", argv=["sh", "-c", code]))
     with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
         thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
@@ -213,9 +215,10 @@ def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkey
         client.post(f"/api/runs/{run}/cancel")
         release.set()
         finish(client, run)
-        step, = (item for item in client.app.state.ledger.steps(run) if item["name"] == "run_command")
-    assert step["status"] == status and (tmp_path / "chat" / "a.txt").exists() == (ran and "a.txt" in code)
-    assert step["result"]["changes"]["files"] == (["a.txt"] if ran and "a.txt" in code else [])
+        steps = [item for item in client.app.state.ledger.steps(run) if item["name"] == "run_command"]
+    assert [step["status"] for step in steps] == ([status] if status else [])
+    assert (tmp_path / "chat" / "a.txt").exists() == (ran and "a.txt" in code)
+    assert all(step["result"]["changes"]["files"] == (["a.txt"] if ran and "a.txt" in code else []) for step in steps)
 
 
 def test_failed_code_saves_nothing(box, bubblewrap):

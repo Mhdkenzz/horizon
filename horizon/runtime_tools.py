@@ -679,9 +679,6 @@ class ToolDispatch:
             if verification_error:
                 # A call refused before running proves nothing, so it must not clear or supersede evidence.
                 inputs["rejected_criteria"], inputs["criteria"] = inputs.get("criteria", []), []
-        step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
-        verification_context = None
-        verification_attempted = False
         command_workspace = getattr(toolbox, "workspace", None) if name == "run_command" else None
         command_digest_before = None
         if command_workspace is not None:
@@ -689,6 +686,9 @@ class ToolDispatch:
                 command_digest_before = await asyncio.to_thread(worktree_digest, command_workspace)
             except OSError:
                 pass
+        step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
+        verification_context = None
+        verification_attempted = False
         if verification_command:
             run_inputs = self.ledger.inputs(run_id) or {}
             task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
@@ -789,14 +789,13 @@ class ToolDispatch:
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
         unknown_command_outcome = False
         if command_workspace is not None and failed:
-            try:
-                command_digest_after = await asyncio.to_thread(worktree_digest, command_workspace)
-            except OSError:
-                command_digest_after = None
-            unknown_command_outcome = (command_digest_before is None or command_digest_after is None
-                                       or command_digest_before != command_digest_after)
-            if command_digest_before is None and harmless(result, kept.get("changes")):
-                unknown_command_outcome = False  # A chat's folder is seldom a Git repository.
+            if command_digest_before is None:  # A chat's folder is seldom a Git repository.
+                unknown_command_outcome = not harmless(result, kept.get("changes"))
+            else:
+                try:
+                    unknown_command_outcome = command_digest_before != await asyncio.to_thread(worktree_digest, command_workspace)
+                except OSError:
+                    unknown_command_outcome = True
             if unknown_command_outcome:
                 result["outcome_unknown"] = True
         if name == "search_past_chats" and not failed:

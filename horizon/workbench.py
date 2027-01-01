@@ -71,6 +71,7 @@ def _entries(box: Toolbox) -> dict[str, tuple[int, ...]] | None:
     found: dict[str, tuple[int, ...]] = {}
     pending, skipped = [(str(box.workspace), "")], set(map(str, box.protected))
     try:
+        found["."] = (box.workspace.stat().st_mode,)
         while pending:
             here, prefix = pending.pop()
             with os.scandir(here) as scanner:
@@ -93,14 +94,15 @@ def _entries(box: Toolbox) -> dict[str, tuple[int, ...]] | None:
 
 def _changes(before: dict | None, after: dict | None) -> dict[str, Any] | None:
     """What a command changed: ``files`` it wrote, ``more`` if they are too many to name, ``other`` if it moved or removed
-    something or made a folder or link, and ``private`` if it changed what no tool may open. None when that is not known."""
+    something, or made a folder, a link or a file whose name is not text, and ``private`` if it changed what no tool may
+    open. None when that is not known."""
     if before is None or after is None:
         return None
     changed = [name for name in before.keys() | after.keys() if before.get(name) != after.get(name)]
     private = {name for name in changed if any(map(Toolbox._private_part, name.split("/")))}
     left = {before[name][:4] for name in changed if name not in after}
     files = sorted((name for name in changed if name in after and name not in private and stat.S_ISREG(after[name][0])
-                    and (name in before or after[name][:4] not in left)), key=lambda name: (name.count("/"), name))
+                    and name.isprintable() and (name in before or after[name][:4] not in left)), key=lambda name: (name.count("/"), name))
     return {"files": files[:MAX_CHANGED], "more": len(files) > MAX_CHANGED,
             "other": len(changed) > len(files) + len(private), "private": bool(private)}
 

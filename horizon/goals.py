@@ -741,17 +741,20 @@ class GoalDriver:
         if "view_page" in looked or not edited and not changed and "run_command" not in done:
             return True
         files = set(self._command_files(goal))
-        if files and not any(item.get("more") for item in changes):
+        if files:
             for item in earlier:
                 result = item["result"] or {}
                 files.update(result.get("saved") or () if item["name"] == RUN_CODE else result.get("digests") or ())
             opened = set()
             for item in check:
                 if item["name"] == "read_file":
-                    opened.add(item["result"].get("path"))
+                    if item["result"].get("content") != "" or not item["result"].get("total_lines"):  # Not past the end.
+                        opened.add(item["result"].get("path"))
                 elif item["name"] == "search_code":
                     found = ledger.artifact(run_id, item["id"]) or item["result"]  # A long result is kept apart.
                     opened.update(match["path"] for match in found.get("matches") or ())
+            if any(item.get("more") for item in changes):  # Not all of them are named.
+                return bool(opened)
             return bool({_sanitize_text(name) for name in files} & opened)  # Saved results are sanitized too.
         return bool(looked & {"read_file", "search_code"}) or "list_files" in looked and (
             bool(done & {"run_command", "move_file", "delete_file"}) or changed and not edited or self._removed(goal))

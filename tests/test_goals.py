@@ -306,6 +306,7 @@ LIST, READ_A = use("list_files"), use("read_file", path="./a.txt")
     (WRITE + "exit 1", (), use("search_code", query="nowhere"), "waiting"), (WRITE + "exit 1", (), use("search_code", query="42"), "done"),
     (WRITE + "exit 1", (REPORT,), LIST, "waiting"), (WRITE + "exit 1", (REPORT,), use("read_file", path="report.txt"), "done"),
     (WRITE + "exit 0", (), use("read_file", path="old.txt"), "waiting"), (WRITE + "seq 9999; exit 1", (), None, "waiting"),
+    (WRITE + "exit 1", (), use("read_file", path="a.txt", start_line=99), "waiting"),
     ("exit 1", (), None, "done"), ("exit 1", (REPORT,), LIST, "waiting"), ("exit 0", (), LIST, "done"),
     ("printf '\\377' > a.bin; exit 1", (), LIST, "done"), ("mv old.txt new.txt", (), LIST, "done"), ("rm old.txt; exit 1", (), LIST, "done"),
     ("rm old.txt; exit 1", (), None, "waiting")])
@@ -320,9 +321,16 @@ def test_the_check_opens_what_a_command_changed(tmp_path, monkeypatch, code, bef
         assert ('["a.txt"]' in provider.briefs[-1][1]["report"]) == (WRITE in code)
 
 
+@pytest.mark.parametrize("check, status", [
+    (use("search_code", query="nowhere"), "waiting"), (use("search_code", query="42"), "done")])
+def test_a_command_that_changed_very_many_files_needs_a_look_too(tmp_path, monkeypatch, check, status):
+    run_goal(tmp_path, monkeypatch, sh("for n in $(seq 201); do echo 42 > $n.txt; done"), check, status)
+
+
 @pytest.mark.parametrize("argv, asks", [
     (["grep", "x", "/dev/null"], False), (["no-such-program"], False), (sh("mkdir .pytest_cache; exit 1"), False),
-    (sh(WRITE + "exit 1"), True), (sh("echo KEY=1 > .env; exit 1"), True), (sh("mkdir out; exit 1"), True)])
+    (sh(WRITE + "exit 1"), True), (sh("echo KEY=1 > .env; exit 1"), True), (sh("mkdir out; exit 1"), True),
+    (sh("chmod 700 .; exit 1"), True)])
 def test_only_a_failed_command_that_changed_something_makes_an_unfinished_step_ask(tmp_path, monkeypatch, argv, asks):
     goal, step, _ = run_goal(tmp_path, monkeypatch, argv, READ_A if asks else None, "waiting", "done",
                              reviews=[{"step_done": False, "next": ["Look elsewhere"]}])
