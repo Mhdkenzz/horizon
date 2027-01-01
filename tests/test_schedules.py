@@ -1,0 +1,306 @@
+"""Scheduled dispatch uses the real API, SQLite and runtime; only the provider is scripted."""
+import asyncio
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from horizon import schedules
+from horizon.errors import RunBusyError
+from horizon.leads import HERMES, MAX_LEAD_TURNS
+from test_ade import ScriptedProvider, application, finish, text
+
+
+def client_for(app):
+    return TestClient(app, base_url="http://127.0.0.1")
+
+
+def conversation(client):
+    return client.post("/api/conversations", json={"title": "Sample chat"}).json()["conversation"]["id"]
+
+
+def when(seconds):
+    return datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat()
+
+
+def create(client, thread, **fields):
+    response = client.post(f"/api/conversations/{thread}/schedules", json={
+        "content": "Summarize the sample notes", "cadence": "once", "start_at": when(600), **fields,
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["schedule"]
+
+
+def listed(client, thread):
+    response = client.get(f"/api/conversations/{thread}/schedules")
+    assert response.status_code == 200, response.text
+    return response.json()["schedules"]
+
+
+def action(client, job, name):
+    return client.post(f"/api/schedules/{job['id']}/{name}", json={"revision": job["revision"]})
+
+
+def test_run_now_is_durable_and_stale_requests_cannot_replay_it(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("Sample summary"))
+    with client_for(application(tmp_path, provider)) as client:
+        thread = conversation(client)
+        job = create(client, thread)
+    with client_for(application(tmp_path, provider)) as client:
+        assert listed(client, thread) == [job]
+        started = action(client, job, "run-now")
+        assert started.status_code == 200, started.text
+        last = started.json()["schedule"]
+        assert last["next_run_at"] is None and last["last_run_at"]
+        assert finish(client, last["last_run_id"])["run"]["status"] == "completed"
+        assert action(client, job, "run-now").status_code == 409
+    with client_for(application(tmp_path, provider)) as client:
+        assert listed(client, thread)[0]["last_status"] == "completed"
+        assert action(client, last, "run-now").status_code == 409
+        messages = client.get(f"/api/conversations/{thread}").json()["messages"]
+        assert [item["content"] for item in messages if item["role"] == "user"] == [job["content"]]
+    assert len(provider.requests) == 1
+
+
+def test_scheduled_goal_uses_the_normal_goal_driver_and_permissions(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_GOALS", "1")
+    provider = ScriptedProvider(lambda *_: text('{"steps": ["Summarize notes"]}'))
+    app = application(tmp_path, provider)
+    with client_for(app) as client:
+        thread = conversation(client)
+        job = create(client, thread, kind="goal")
+        response = action(client, job, "run-now")
+        assert response.status_code == 200, response.text
+        last = response.json()["schedule"]
+        goal = client.get(f"/api/goals/{last['last_goal_id']}").json()["goal"]
+        assert goal["text"] == job["content"] and goal["conversation_id"] == thread
+        assert goal["access"] == []
+        assert last["next_run_at"] is None and last["last_run_id"] is None
+        assert [item["content"] for item in app.state.store.messages(thread) if item["role"] == "user"].count(job["content"]) == 1
+
+
+def test_scheduled_lead_turns_do_not_reset_unattended_limits(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_LEADS", "1")
+    provider = ScriptedProvider(lambda *_: text("Sample lead report"))
+    app = application(tmp_path, provider)
+    with client_for(app) as client:
+        thread = conversation(client)
+        response = client.put(f"/api/conversations/{thread}/lead", json={"enabled": True})
+        assert response.status_code == 200, response.text
+        leads = app.state.runtime.leads
+        leads._write("UPDATE lead_chats SET turns=?,starts=3 WHERE conversation_id=?", (MAX_LEAD_TURNS - 1, thread))
+        job = create(client, thread, kind="lead", cadence="daily")
+        response = action(client, job, "run-now")
+        assert response.status_code == 200, response.text
+        last = response.json()["schedule"]
+        assert finish(client, last["last_run_id"])["run"]["status"] == "completed"
+        assert leads.lead(thread)["turns"] == MAX_LEAD_TURNS and leads.lead(thread)["starts"] == 3
+        assert action(client, last, "run-now").status_code == 409
+        assert len(app.state.store.runs(thread)) == 1
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_stale_second_server_cannot_insert_a_run_even_after_the_winner_finishes(tmp_path, monkeypatch, automatic):
+    provider = ScriptedProvider(lambda *_: text("Sample summary"))
+    first, second = (application(tmp_path, provider) for _ in range(2))
+    ready, release = threading.Event(), threading.Event()
+    clock = int(time.time())
+
+    async def hold_polling(_):
+        await asyncio.Future()  # Both servers are driven explicitly in this test.
+
+    async def wait_before_start(_):
+        ready.set()
+        assert await asyncio.to_thread(release.wait, 5)
+
+    monkeypatch.setattr(schedules.Schedules, "run", hold_polling)
+    monkeypatch.setattr(schedules, "time", SimpleNamespace(time=lambda: clock))
+    monkeypatch.setattr(second.state.schedules, "check_usage", wait_before_start)
+    with client_for(first) as a, client_for(second) as b, ThreadPoolExecutor() as pool:
+        thread = conversation(a)
+        start = clock + 3600
+        job = create(a, thread, cadence="daily", start_at=schedules.iso(start))
+        if automatic:
+            clock = start
+            pending = pool.submit(b.portal.call, second.state.schedules.dispatch_due)
+        else:
+            pending = pool.submit(action, b, job, "run-now")
+        try:
+            assert ready.wait(5)
+            if automatic:
+                assert a.portal.call(first.state.schedules.dispatch_due)
+                accepted = listed(a, thread)[0]
+                assert accepted["next_run_at"] == schedules.iso(start + 86400)
+            else:
+                winner = action(a, job, "run-now")
+                assert winner.status_code == 200, winner.text
+                accepted = winner.json()["schedule"]
+                assert accepted["next_run_at"] == job["next_run_at"]
+            assert finish(a, accepted["last_run_id"])["run"]["status"] == "completed"
+        finally:
+            release.set()
+        rejected = pending.result(timeout=5)
+        if automatic:
+            assert rejected is True  # It saw the slot, but could not commit it a second time.
+        else:
+            assert rejected.status_code == 409
+        assert listed(b, thread) == [{**accepted, "last_status": "completed"}]
+        assert [run["id"] for run in first.state.store.runs(thread)] == [accepted["last_run_id"]]
+        assert sum(m["role"] == "user" for m in second.state.store.messages(thread)) == 1
+
+
+def test_arc_creation_requires_asserted_owner_intent(tmp_path):
+    app = application(tmp_path, ScriptedProvider(lambda *_: text()))
+    with client_for(app) as client:
+        thread = conversation(client)
+        payload = {"kind": "chat", "content": "Write the sample brief", "cadence": "daily", "start_at": when(600)}
+        with pytest.raises(HTTPException) as refusal:
+            client.portal.call(app.state.schedules.create, thread, payload)
+        assert refusal.value.status_code == 403 and listed(client, thread) == []
+        job = client.portal.call(lambda: app.state.schedules.create(thread, payload, owner_authorized=True))
+        assert listed(client, thread) == [job]
+
+
+def test_schedules_refuse_cross_origin_writes_and_permission_overrides(tmp_path):
+    with client_for(application(tmp_path, ScriptedProvider(lambda *_: text()))) as client:
+        thread = conversation(client)
+        path = f"/api/conversations/{thread}/schedules"
+        payload = {"content": "Sample work", "cadence": "once", "start_at": when(600)}
+        assert client.post(path, json=payload, headers={"Origin": "https://example.test"}).status_code == 403
+        for forbidden in ({"access": ["commands"]}, {"allow_web": True}, {"past_chat_search": "user"},
+                          {"budgets": {"tool_calls": 100}}, {"start_at": "2030-01-01T09:00"},
+                          {"timezone": "Not/A_Zone"}, {"cadence": "interval", "hours": True}):
+            assert client.post(path, json={**payload, **forbidden}).status_code == 422
+        assert listed(client, thread) == []
+
+
+def test_elapsed_schedule_waits_for_usage_and_catches_up_once(tmp_path, monkeypatch):
+    class CodexStub(ScriptedProvider):
+        provider_id = "codex"
+        used = 90
+
+        @property
+        def codex(self):
+            return self
+
+        async def usage(self):
+            return [{"used_percent": self.used}]
+
+        async def describe(self, **_):
+            return {"model": self.model, "models": [self.model], "configured": True}
+
+        async def close(self):
+            pass
+
+    provider = CodexStub(lambda *_: text("Sample summary"))
+    clock = float(int(time.time()))
+    monkeypatch.setattr(schedules, "time", SimpleNamespace(time=lambda: clock))
+    monkeypatch.setenv("HORIZON_GOAL_MAX_USAGE", "75")
+    app = application(tmp_path, provider)
+    with client_for(app) as client:
+        thread = conversation(client)
+        start = clock + 60
+        job = create(client, thread, cadence="interval", hours=4, start_at=schedules.iso(start))
+        assert action(client, job, "run-now").status_code == 503
+        assert app.state.store.runs(thread) == []
+    clock = start + 4 * 3600 * 3 + 60  # Three additional slots went by while the server was down.
+    restarted = application(tmp_path, provider)
+    with client_for(restarted) as client:
+        for _ in range(50):
+            held = listed(client, thread)[0]
+            if held["note"]:
+                break
+            time.sleep(0.02)
+        assert "Codex usage" in held["note"] and held["last_run_at"] is None
+        assert restarted.state.store.runs(thread) == []
+        provider.used = 25
+        clock += 301
+        client.portal.call(restarted.state.schedules.dispatch_due)
+        ran = listed(client, thread)[0]
+        assert ran["next_run_at"] == schedules.iso(start + 4 * 3600 * 4)
+        assert finish(client, ran["last_run_id"])["run"]["status"] == "completed"
+        assert not client.portal.call(restarted.state.schedules.dispatch_due)
+        assert len(restarted.state.store.runs(thread)) == len(provider.requests) == 1
+
+
+def test_daily_schedule_uses_original_wall_time_after_dst_gap():
+    zone = ZoneInfo("America/New_York")
+    first = datetime(2027, 3, 13, 2, 30, tzinfo=zone).timestamp()
+    job = {"cadence": "daily", "zone": zone.key, "start_at": first, "due_at": first}
+    gap = schedules.next_slot(job, first)
+    assert datetime.fromtimestamp(gap, zone).strftime("%m-%d %H:%M %Z") == "03-14 03:30 EDT"
+    job["due_at"] = gap
+    assert datetime.fromtimestamp(schedules.next_slot(job, gap), zone).strftime("%m-%d %H:%M %Z") == "03-15 02:30 EDT"
+
+
+def test_schedule_cannot_displace_a_planned_resume(tmp_path):
+    app = application(tmp_path, ScriptedProvider(lambda *_: text()))
+    with client_for(app) as client:
+        thread = conversation(client)
+        job = create(client, thread)
+        ledger = app.state.ledger
+        previous = ledger.start(thread, "ollama", "test-model", "chat", "Original work", {})["id"]
+        ledger.finish(previous, "interrupted", resume_at=time.time() + 60)
+        # Simulate a previous run becoming resumable while the scheduler checks usage.
+        async def mark_resume(_):
+            app.state.store._transaction(lambda conn: conn.execute(
+                "INSERT INTO run_resumes VALUES (?, ?, ?)", (previous, time.time() + 60, "test")))
+
+        ledger.clear_resume(previous)
+        app.state.schedules.check_usage = mark_resume
+        assert action(client, job, "run-now").status_code == 409
+        assert ledger.resume_planned(previous)
+        assert [r["id"] for r in app.state.store.runs(thread)] == [previous]
+        assert listed(client, thread) == [job]
+
+
+def test_server_without_goals_leaves_due_goal_for_capable_server(tmp_path, monkeypatch):
+    provider = ScriptedProvider(lambda *_: text('{"steps": ["Sample work"]}'))
+    monkeypatch.setenv("HORIZON_GOALS", "1")
+    capable = application(tmp_path, provider)
+    with client_for(capable) as client:
+        thread = conversation(client)
+        goal = create(client, thread, kind="goal")
+    monkeypatch.setenv("HORIZON_GOALS", "0")
+    other = application(tmp_path, provider)
+    with client_for(other) as client:
+        other.state.store._transaction(lambda conn: conn.execute(
+            "UPDATE schedules SET due_at=? WHERE id=?", (time.time() - 1, goal["id"])))
+        assert not client.portal.call(other.state.schedules.dispatch_due)
+        assert action(client, goal, "run-now").status_code == 503
+        assert not listed(client, thread)[0]["paused"]
+        assert listed(client, thread)[0]["note"] is None
+
+
+async def test_usage_guard_keeps_the_existing_hermes_fallback(tmp_path, monkeypatch):
+    async def unavailable():
+        return []
+
+    monkeypatch.setenv("HORIZON_GOAL_MAX_USAGE", "75")
+    app = application(tmp_path, ScriptedProvider(lambda *_: text()))
+    app.state.schedules.read_usage = unavailable
+    await app.state.schedules.check_usage(HERMES)
+    with pytest.raises(HTTPException) as blocked:
+        await app.state.schedules.check_usage("codex")
+    assert blocked.value.status_code == 503
+
+
+def test_unattended_lead_cap_is_checked_in_the_run_transaction(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_LEADS", "1")
+    app = application(tmp_path, ScriptedProvider(lambda *_: text()))
+    with client_for(app) as client:
+        thread = conversation(client)
+        assert client.put(f"/api/conversations/{thread}/lead", json={"enabled": True}).is_success
+        leads = app.state.runtime.leads
+        lead, turn = leads.lead(thread), leads.lead_turn(thread, owner=False)
+        leads._write("UPDATE lead_chats SET turns=? WHERE conversation_id=?", (MAX_LEAD_TURNS, thread))
+        with pytest.raises(RunBusyError):
+            client.portal.call(leads.turn, lead, "Stale unattended turn", turn)
+        assert app.state.store.runs(thread) == []
+        assert leads.lead(thread)["turns"] == MAX_LEAD_TURNS
