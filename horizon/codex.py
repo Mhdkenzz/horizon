@@ -11,11 +11,13 @@ import os
 import shutil
 import tempfile
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from .common import CHECK_REFERENCE, RECEIPT, is_status
 from .providers import (MAX_CONTENT_CHARS, MAX_RESPONSE_BYTES, ProviderAllowance, ProviderError, ProviderUnavailable,
                         _normalize_openai_call, _usage)
 from .runtime_compression import tool_failed
@@ -229,7 +231,7 @@ class _Session:
     pending: list = field(default_factory=list)
     anchor: tuple | None = None
     user_key: str = ""
-    context: str = ""
+    context: tuple[str, ...] = ()  # The live context blocks the thread was last told.
     protected_context: tuple[str, ...] = ()
     scope: tuple | None = None
     digest: str = ""  # The exact history the thread has seen, to notice withdrawn or rewritten messages.
@@ -638,9 +640,8 @@ class Codex:
     async def _native_turn(self, server, messages, tools, model):
         system = _system(messages)
         # Live context is a replacement snapshot, not a rewrite of the transcript.
-        context_blocks = [item["content"] for item in messages if item["role"] == "developer"]
-        context = "\n\n".join(context_blocks)
-        protected = _protected_context(context_blocks)
+        context = tuple(item["content"] for item in messages if item["role"] == "developer")
+        protected = _protected_context(context)
         history = [item for item in messages if item["role"] not in {"system", "developer"}]
         binding = THREAD_BINDING.get()
         if binding is not None and len(binding) == 4:
@@ -664,8 +665,10 @@ class Codex:
             self._sessions.append(session)
             new, anchor = history, None
         try:
-            update = ("Current Horizon context (replaces prior Horizon context; use as reference):\n"
-                      + (context or "[none]")) if context != session.context else ""
+            # A message to the model, such as a review of its work, starts a new turn and gets the whole context once more.
+            # Only tool results come with just the changes.
+            told = session.context if session.pending or session.context == context else None
+            update = _live_context(told, context)
             if anchor is None:
                 await self._start_turn(server, session, history, replay=True, update=update)
             else:
@@ -774,7 +777,7 @@ class Codex:
                 log.warning("Dropping late Codex tool call %s for a step that already completed",
                             (message.get("params") or {}).get("callId"))
                 await server.respond(message["id"], {"contentItems": [
-                    {"type": "inputText", "text": "Horizon did not run this tool call."}], "success": False})
+                    {"type": "inputText", "text": "Horizon did not run this tool call. Ask for it again if you still need it."}], "success": False})
             else:
                 kept.append(message)
         for message in kept:
@@ -964,13 +967,65 @@ def _owner(call_id):
 
 
 def _protected_context(context_blocks):
-    """Revocable guidance must not linger on a native thread; receipts may be updated in place."""
+    """Revocable guidance must not linger on a native thread; the live status may be updated in place."""
     prefixes = ("Active skill index ", "SOUL.md (", "AGENTS.md (", "MEMORY.md (", "USER.md (",
                 "Agent profile instructions:", "Model profile instructions:")
-    blocks = [block for block in context_blocks if block.startswith(prefixes)]
-    blocks.extend(line for block in context_blocks for line in block.splitlines()
-                  if line.startswith("Prior repository check reference"))
-    return tuple(blocks)
+    return tuple(block for block in context_blocks if block.startswith(prefixes))
+
+
+def _label(text):
+    """What names a context block or a status line, so that a newer version can say what it replaces."""
+    line = next((line for line in text.split("\n") if line.strip()), "")
+    return line.split(": ", 1)[0][:160]
+
+
+def _live_context(before, after):
+    """What to tell a thread about Horizon's live context: all of it at first, then only what changed.
+
+    Most of it is guidance that stays the same for a whole run. Sent again with every tool result, it would fill the
+    thread and the owner's allowance with copies. Whatever cannot be told as a change is sent whole, and so is all of it
+    when ``before`` is None."""
+    if before == after:
+        return ""
+    before = before or ()
+    whole = ("Current Horizon context (replaces prior Horizon context; use as reference). Later updates hold only what "
+             "changed: a receipt adds to the earlier ones, anything else is new or replaces the part or line with the same "
+             "label, and the rest still applies.\n"
+             + ("\n\n".join(after) or "[none]"))
+    old = [block for block in before if block not in after]
+    new = [block for block in after if block not in before]
+    if [block for block in before if block in after] != [block for block in after if block in before]:
+        return whole  # One was said again, or their order changed, and the last word of the owner counts.
+    named = Counter(map(_label, after))
+    parts, ended = [], []
+    for block in new:
+        earlier = [item for item in old if _label(item) == _label(block)]
+        if len(earlier) > 1 or named[_label(block)] > 1:  # A second message of the owner is no new version of the first.
+            return whole
+        if earlier:
+            old.remove(earlier[0])
+        if not earlier or not is_status(block):
+            parts.append(block)
+            continue
+        # Only a line feed ends a line here: a file name in a receipt can hold the other separators Unicode has.
+        lines, seen = block.split("\n"), set(earlier[0].split("\n"))
+        labels = Counter(_label(line) for line in lines if not line.startswith(RECEIPT))
+        fresh = [line for line in lines if line not in seen]
+        if any(labels[_label(line)] > 1 for line in fresh if line.strip()):
+            return whole
+        parts.append("\n".join("Action receipt: " + line if line.startswith(RECEIPT) else line for line in fresh))
+        for line in seen.difference(lines):
+            if line.startswith(CHECK_REFERENCE) and CHECK_REFERENCE not in block:
+                ended.append(CHECK_REFERENCE)
+            elif not line.startswith(RECEIPT) and _label(line) not in labels:
+                return whole
+    if old or not before:  # Nothing takes the place of a block that is gone.
+        return whole
+    if ended:
+        parts.append("No longer applies: " + ", ".join(ended))
+    update = "Horizon context update:\n" + "\n\n".join(filter(None, parts))
+    return update if len(update) < len(whole) else whole
+
 
 def _withdrawn(before, after):
     """Whether new instructions drop lines the thread saw, rather than only add or rewrite lines in place.
