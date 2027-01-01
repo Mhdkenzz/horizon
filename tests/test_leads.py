@@ -12,6 +12,7 @@ from horizon import leads as lead_work
 from horizon import workers
 from horizon.codex import CODEX_CONFIG
 from horizon.errors import RunBusyError
+from horizon.profiles import resolve_profile
 from horizon.runtime import Runtime
 from horizon.store import Store
 from horizon.tools import Toolbox
@@ -145,6 +146,17 @@ def test_a_lead_only_coordinates_and_gets_the_report(tmp_path):
     assert "Report on: Do it" in guidance(provider.lead_seen[-1])
     # The thread's own conversation never reaches the lead, nor the lead's the thread.
     assert not any("Please get this done" in json.dumps(messages) for messages in provider.work_seen)
+
+
+def test_a_small_local_model_can_lead(tmp_path):
+    provider = Team(starter())
+    provider.profile = resolve_profile("ollama", "qwen3:4b-instruct")
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "done")
+    assert set(provider.tools["lead"]) == {"start_thread", "message_thread", "read_thread", "stop_thread"}
+    assert "write_file" in provider.tools["Do it"] and "start_thread" not in provider.tools["Do it"]  # Its threads stay small.
 
 
 def test_a_normal_chat_has_no_thread_tools_and_the_switch_goes_both_ways(tmp_path):
