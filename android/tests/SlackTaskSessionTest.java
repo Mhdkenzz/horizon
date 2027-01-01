@@ -26,6 +26,7 @@ public final class SlackTaskSessionTest {
         distinguishesRejectedFromUnconfirmedPosts();
         settlesOversizedResults();
         dropsLinksThatCrossTheResultLimit();
+        saysWhatBlockedTheAgent();
         AtomicLong ticks = new AtomicLong();
         List<State> progress = new ArrayList<>();
         Update result = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
@@ -86,6 +87,7 @@ public final class SlackTaskSessionTest {
                     () -> fullRead(reply(PEER, ROOT, "ARC_BLOCKED " + ID + separator + "No access")),
                     body -> { throw new AssertionError("A blocker is not a result"); }, update -> {}, () -> false);
             check(blocked.cause == Cause.AGENT_BLOCKED && ticks.get() == 0, "Recognize a blocker with text after its header");
+            check(blocked.detail.endsWith(": No access"), "Say what blocked the agent");
         }
 
         Update stopped = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
@@ -291,6 +293,46 @@ public final class SlackTaskSessionTest {
                             return Update.problem(State.FAILED, ROOT, "Unverified observation", Cause.INVALID_RESULT);
                         }, update -> {}, () -> false, specs);
         check(invalid.cause == Cause.INVALID_RESULT, "Use the verifier's normal failure status");
+    }
+
+    private static void saysWhatBlockedTheAgent() {
+        String unknown = "The agent reported that it could not complete the task", said = unknown + ": ";
+        // Hermes sent this on Dec 24, and Arc only said that the task could not be completed.
+        String window = "Calculator is running, but the desktop tool did not detect an existing window to move. No changes were made.";
+        String json = "{\"status\":\"blocked\",\"placements\":[],\"reason\":\"" + window + "\"}";
+        check((said + window).equals(blocker(json)), "Take the reason out of a structured reply");
+        check((said + window).equals(blocker("```json\n" + json + "\n```")), "Fences do not hide the reason");
+        check((said + "\"Files\" & C:/tmp are gone").equals(blocker("{\"reason\": \"\\\"Files\\\" &amp; C:\\/tmp\\nare gone\"}")),
+                "Read escaped characters");
+        check((said + "Can\u2019t open C:\\new\\reports").equals(blocker("{\"reason\":\"Can\\u2019t open C:\\\\new\\\\reports\"}")),
+                "Keep the backslashes of a path");
+        check((said + "`Calculator` is not running.").equals(blocker("`Calculator` is not running.")), "A quoted name is no fence");
+        check((said + "```Calculator``` is not running.").equals(blocker("```Calculator``` is not running.")), "Nor in triple backticks");
+        check((said + "```No window```").equals(blocker("```No window```")), "Keep a reason that is all in backticks");
+        for (String named : List.of("```{project_id}``` is missing.", "{project_id} is missing.")) {
+            check((said + named).equals(blocker(named)), "A name in braces is no structured reply");
+        }
+        check((said + "The parser rejects ``` in titles.").equals(blocker("```\nThe parser rejects ``` in titles.\n```")), "Take off only the fence");
+        for (String fence : List.of("```\n", "```text\n", "```\r\n\n")) {
+            check((said + "Gmail is off. Turn it on.").equals(blocker(fence + "Gmail is off.\n```\nTurn it on.")), "Read a fenced reason");
+        }
+        check((said + "Gmail is not connected.").equals(blocker("Gmail is\nnot connected.")), "Keep a plain reason on one line");
+        for (String none : List.of("", "{\"status\":\"unable_to_verify\",\"app\":\"Calculator\"}",
+                "```json\n{\"status\":\"blocked\"}\n```", "```{\"status\":\"blocked\"}```", "```\n```", "x".repeat(600))) {
+            check((unknown + ".").equals(blocker(none)), "Without a readable reason, say only that it was blocked");
+        }
+        String cut = blocker("word ".repeat(98) + "https://example.com/a/long/path and more");
+        check(cut.endsWith("word…") && cut.length() <= said.length() + 501, "Shorten a long reason without cutting a link");
+    }
+
+    private static String blocker(String body) {
+        AtomicLong ticks = new AtomicLong();
+        Update blocked = new SlackTaskSession(ticks::get, ticks::addAndGet).waitForReply(PEER, ROOT, ID, 30_000,
+                () -> fullRead(reply(PEER, ROOT, "ARC_BLOCKED " + ID + "\n" + body)),
+                result -> { throw new AssertionError("A blocker is not a result"); }, update -> {}, () -> false);
+        check(blocked.state == State.BLOCKED && blocked.cause == Cause.AGENT_BLOCKED && !blocked.needsClarification,
+                "A reason does not change what a blocker means");
+        return blocked.detail;
     }
 
     private static void dropsLinksThatCrossTheResultLimit() {

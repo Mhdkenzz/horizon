@@ -17,7 +17,7 @@ _SECRET_PATTERNS = (
     re.compile(r"(?im)(?P<prefix>\bAuthorization\s*[:=]\s*)[^\r\n\"']*"),
     re.compile(r"(?i)(?P<scheme>(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://)[^\s/@?#\"']+@"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{24,}={0,2}"),
-    re.compile(r"(?i)(?P<prefix>(?<![a-z0-9_.-])[0-9_.-]*(?P<key>[A-Za-z][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*(?P<bold>(?:\*\*|__)[ \t]+)?)(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
+    re.compile(r"(?i)(?P<prefix>(?<![a-z0-9_.-])[0-9_.-]*(?P<key>[A-Za-z][A-Za-z0-9_.-]*)(?:[\"']?\s*[:=]\s*(?P<bold>(?:\*\*|__)[ \t]+)?|(?P<closed>\*\*[ \t]*:[ \t]*)))(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;{}\[\]\"']+)"),
     re.compile(r"\b(?:sk|pk|rk)[_-](?:live[_-])?[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\b(?:github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abeoprs]-[A-Za-z0-9-]{20,}|npm_[A-Za-z0-9]{36,}|"
@@ -107,7 +107,7 @@ def sanitize_text(value: str, depth: int = 0) -> str:
             if _holds_secret(key, raw_value[1:-1] if quoted else raw_value.split("&")[0]):
                 # In "**Password:** see the vault" a remark follows the heading, and in "**Password:**" nothing does.
                 # Any other word is taken for the password.
-                remark = raw_value in ("**", "__") or (match.group("bold") and _REMARK.fullmatch(raw_value)
+                remark = raw_value in ("**", "__") or ((match.group("bold") or match.group("closed")) and _REMARK.fullmatch(raw_value)
                                                        and re.compile(r"[ \t]+[^\s*_]").match(match.string, match.end()))
                 typed = prefix.rstrip().endswith(":") and _TYPE_NAME.fullmatch(raw_value)
                 if not quoted and (remark or typed or _CODE_VALUE.fullmatch(raw_value)):
@@ -133,6 +133,19 @@ def sanitize_text(value: str, depth: int = 0) -> str:
 
         text = pattern.sub(replace, text)
     return text
+
+
+# In notes a password can have several words, and only the end of its line ends it. In code or a command the rest of the
+# line is something else, so this is for notes alone. A value on the next line counts, but not a heading that follows.
+_NOTED_SECRET = re.compile(
+    r"(?i)(?P<label>(?:password|passwd|passphrase|secret|credential)(?:[_-][\w-]{0,40})?[\"'`*_]*[ \t]*[:=][ \t]*+(?:(?:\*\*|__)(?=\s))?)"
+    r"(?P<gap>[ \t]*(?=\S)|\s*\n[ \t]*(?=[^\s#]))(?![\s*_]*(?:[\r\n]|\Z))"
+    r"(?:```[\s\S]*?(?:```|\Z))?[^\r\n]*")
+
+
+def sanitize_notes(value: str) -> str:
+    """The owner's notes without secrets."""
+    return sanitize_text(_NOTED_SECRET.sub(lambda match: f'{match["label"]}{match["gap"]}"{MARK}"', value))
 
 
 def sanitize_json_value(value: Any, depth: int = 0) -> Any:
