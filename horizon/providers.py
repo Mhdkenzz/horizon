@@ -926,17 +926,14 @@ def _portable_context(messages):
         else:
             body.append({"role": "user", "content": reference})
     # The same templates want user and assistant to take turns, and tool calls do not count as one. A trimmed prompt
-    # can lack a turn, and so can a run whose last reply came to nothing.
+    # can lack a turn, and so can a run whose last reply came to nothing. Two user messages are not joined: Ollama
+    # drops whole messages from the front, and the request would go together with an older message.
     joined, turn = [], None
     for item in body:
         last = joined[-1] if joined else {}
-        if item.get("role") == last.get("role") == "user" and isinstance(item.get("content"), str) \
-                and isinstance(last.get("content"), str):
-            joined[-1] = {**last, "content": last["content"] + "\n\n" + item["content"]}
-            continue
         if item.get("role") == "user":
             if turn != "assistant" and last.get("role") in {"user", "tool"}:
-                joined.append({"role": "assistant", "content": "[no reply]"})
+                joined.append({"role": "assistant", "content": "[reply not shown]"})
             turn = "user"
         elif item.get("role") == "assistant" and not item.get("tool_calls"):
             if turn != "user":

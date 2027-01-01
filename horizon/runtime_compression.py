@@ -362,12 +362,15 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
-        def around(exchange):  # Measured as it is sent: what comes last decides how a provider shapes the prompt.
-            return size(system + preamble + opening_group + exchange + notice_group) - _serialized_size(exchange[1:])
+        request = groups[latest_user_index] if latest_user_index is not None else []
+        user = _serialized_size(request)
+        def around(exchange):
+            # Measured as it is sent, with the request in its place: a provider shapes the prompt by what comes last,
+            # and may put a turn between the opening message and the request. The results and the request come on top.
+            return size(system + preamble + opening_group + request + exchange + notice_group) - user - _serialized_size(exchange[1:])
 
         # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
         # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
-        user = _serialized_size(groups[latest_user_index] if latest_user_index is not None else [])
         # What Horizon told the model to do after that is what these calls are for: a review's findings, and whatever
         # it said last. It stays whole when every result can still show some of its text.
         since = [i for i in range((latest_user_index or 0) + 1, newest) if groups[i][0].get("role") == "user"]
@@ -418,7 +421,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed
         exchange = None if best is None or summary_reserve and most[0] < len(results) else best
         if noticed and results and most and not most[2] and most[3] < user:
             exchange = None  # Nothing of it can be read, and the request is cut for it.
-        if exchange is not None and size(system + preamble + opening_group + exchange + notice_group) > selection_budget:
+        if exchange is not None and around(exchange) + _serialized_size(exchange[1:]) > selection_budget:
             exchange = None
         if exchange is not None:
             groups[newest] = exchange

@@ -230,12 +230,14 @@ def test_a_local_model_gets_the_results_last_and_never_two_user_messages_in_a_ro
     messages = [said("system", "S"), {"role": "developer", "content": status("one")}, said("user", "Opening"),
                 said("user", "Go"), *exchange(1)]
     prompt = provider._prompt_messages(messages)
-    assert [item["role"] for item in prompt] == ["system", "user", "assistant", "tool"]
-    assert prompt[1]["content"].startswith("Opening\n\nHorizon reference context") and STATUS_HEADING in prompt[1]["content"]
-    assert prompt[1]["content"].endswith("User request:\nGo") and messages[2]["content"] == "Opening"
+    assert [item["role"] for item in prompt] == ["system", "user", "assistant", "user", "assistant", "tool"]
+    # Each in a message of its own: Ollama drops whole ones from the front, and the request must not go with the opening.
+    assert prompt[1]["content"] == "Opening" and prompt[2]["content"] == "[reply not shown]"
+    assert STATUS_HEADING in prompt[3]["content"] and prompt[3]["content"].endswith("User request:\nGo")
     # Nor behind results the model never replied to, such as after an empty reply.
     prompt = provider._prompt_messages([*messages, said("user", "Your last reply was empty.")])
-    assert [item["role"] for item in prompt] == ["system", "user", "assistant", "tool", "assistant", "user"]
+    assert [item["role"] for item in prompt] == [
+        "system", "user", "assistant", "user", "assistant", "tool", "assistant", "user"]
     answered = [*messages[:3], said("assistant", "Yes?"), *messages[3:], said("assistant", "Done."), said("user", "Thanks")]
     assert [item["role"] for item in provider._prompt_messages(answered)] == [
         "system", "user", "assistant", "user", "assistant", "tool", "assistant", "user"]
