@@ -15,6 +15,9 @@ const root = document.querySelector("#app");
 const MESSAGE_PAGE_SIZE = 60;
 const state = { config: null, conversations: [], conversationRenderKey: "", currentId: null, currentAgents: [], currentByView: { home: null, agents: null }, drafts: new Map(), messages: [], messageWindowStart: 0, historyHasMore: false, historyBefore: null, historyLoading: false, loadedOlderPages: 0, historyEventCursor: 0, historyButton: null, messageListNode: null, messageNodeCache: new Map(), provider: "", model: "", mode: "chat", view: "home", agents: [], agentSources: {}, agentsLoaded: false, agentsLoading: false, agentsError: "", agentsRefreshing: false, lastAgentRefresh: 0, selectedAgents: new Set(), expandedAgent: "", agentForm: { open: false, editingName: "", name: "", instructions: "", provider: "", model: "", gmail: false, github: false, interval: "0", config: null, feedback: "" }, running: false, sending: false, optimistic: null, selectionWritesPending: 0, selectionWriteRevision: 0, runId: null, runConversationId: null, activityRunId: null, activityConversationId: null, runEventCursor: 0, source: null, activity: null, activityHistory: [], activityRenderKey: "", completedRun: null, runGeneration: 0, feedbackPending: new Set(), roomAgents: [], contextTab: "tasks", files: [], filesLoaded: false, fileRequest: 0, memoryRequest: 0, memories: [], skillsLoaded: false, skillTesting: null, skillEdits: new Map(), episodes: [], skillSourceEpisodes: [], episodeOffset: 0, episodeTotal: 0, episodeLoading: false, skills: [], filePath: ".", filePreview: null, busy: false, navigationToken: 0, contextToken: 0, seenEventIds: new Set(), latestRun: null, unanswered: new Map(), sharedSync: false, slashOpen: false };
 let memoryQuery = "";
+const memoryHistory = el("div", { class: "memory-history" });
+let memoryPanelNotice = null;
+let memoryHistoryNotice = null;
 let memoryRepositories = null;
 const memoryNames = ["MEMORY.md", "USER.md"];
 let memoryDocuments = [];
@@ -924,29 +927,45 @@ async function previewFile(path) {
   try { state.filePreview = await api.fileContent(path); renderContext(); }
   catch (error) { showNotice(`Could not open ${path}: ${error.message}`); }
 }
-async function loadMemories(query = memoryQuery, { focusSearch = false } = {}) {
+async function loadMemories() {
   if (state.contextTab !== "memory") return;
   const requestId = ++state.memoryRequest;
-  memoryQuery = query;
-  ui.contextBody.replaceChildren(el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading memory…"));
+  memoryHistoryNotice = null;
+  memoryPanelNotice = el("div", { class: "context-loading" }, el("span", { class: "activity-spinner" }), "Loading memory…");
+  ui.contextBody.replaceChildren(memoryPanelNotice);
   try {
     const [memories, repositories, documents, suggestions] = await Promise.all([
-      api.memories(query), api.repositories().catch(() => null), Promise.all(memoryNames.map(name => api.memoryDocument(name))),
+      api.memories(memoryQuery), api.repositories().catch(() => null), Promise.all(memoryNames.map(name => api.memoryDocument(name))),
       api.suggestions("pending").catch(() => []),
     ]);
-    memorySuggestions = suggestions;
     if (requestId !== state.memoryRequest || state.contextTab !== "memory") return;
+    memorySuggestions = suggestions;
     if (repositories) memoryRepositories = repositories.repositories;
     memoryDocuments = documents;
-    state.memories = memories; renderContext();
-    if (focusSearch && !ui.context.inert) {
-      const search = ui.contextBody.querySelector('input[type="search"]');
-      search.focus();
-      search.setSelectionRange(search.value.length, search.value.length);
-    }
+    state.memories = memories;
+    memoryPanelNotice = null;
   } catch (error) {
-    if (requestId === state.memoryRequest && state.contextTab === "memory") ui.contextBody.replaceChildren(el("p", { class: "context-error" }, `Could not load memory: ${error.message}`));
+    if (requestId !== state.memoryRequest || state.contextTab !== "memory") return;
+    memoryPanelNotice = el("p", { class: "context-error" }, `Could not load memory: ${error.message}`);
   }
+  renderContext();
+}
+async function searchMemories(query) {
+  const requestId = ++state.memoryRequest;
+  const isCurrent = () => requestId === state.memoryRequest && state.contextTab === "memory";
+  memoryQuery = query.trim();
+  memoryHistoryNotice = el("div", { class: "context-loading", role: "status" }, el("span", { class: "activity-spinner" }), "Searching memory…");
+  renderMemoryHistory();
+  try {
+    const memories = await api.memories(memoryQuery);
+    if (!isCurrent()) return;
+    state.memories = memories;
+    memoryHistoryNotice = null;
+  } catch (error) {
+    if (!isCurrent()) return;
+    memoryHistoryNotice = el("p", { class: "context-error", role: "alert" }, `Could not search memory: ${error.message}`);
+  }
+  renderMemoryHistory();
 }
 function renderSuggestions() {
   if (!memorySuggestions.length) return;
@@ -989,6 +1008,10 @@ function renderSuggestions() {
   }
 }
 function renderMemories() {
+  if (memoryPanelNotice) {
+    ui.contextBody.append(memoryPanelNotice);
+    return;
+  }
   renderSuggestions();
   ui.contextBody.append(el("p", { class: "context-intro" }, "Edit short owner memory files. Changes apply when a new conversation first runs, not to existing snapshots."));
   for (const document of memoryDocuments) {
@@ -1028,9 +1051,17 @@ function renderMemories() {
   const search = el("form", { class: "memory-search" });
   const searchInput = el("input", { type: "search", value: memoryQuery, placeholder: "Search what Horizon remembers", "aria-label": "Search memory history" });
   search.append(searchInput, el("button", { class: "text-action", type: "submit" }, "Search"));
-  search.addEventListener("submit", event => { event.preventDefault(); void loadMemories(searchInput.value, { focusSearch: true }); });
-  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SAVED FROM YOUR CHATS"), search);
-  if (!state.memories.length) ui.contextBody.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, memoryQuery ? "Nothing matches." : "Nothing saved yet.")));
+  search.addEventListener("submit", event => { event.preventDefault(); void searchMemories(searchInput.value); });
+  ui.contextBody.append(el("div", { class: "memory-list-heading" }, "SAVED FROM YOUR CHATS"), search, memoryHistory);
+  renderMemoryHistory();
+}
+function renderMemoryHistory() {
+  if (memoryHistoryNotice) {
+    memoryHistory.replaceChildren(memoryHistoryNotice);
+    return;
+  }
+  memoryHistory.replaceChildren();
+  if (!state.memories.length) memoryHistory.append(el("div", { class: "context-empty" }, el("span", { class: "context-empty-mark" }, icon("brain", 19)), el("p", {}, memoryQuery ? "Nothing matches." : "Nothing saved yet.")));
   const old = el("details", { class: "memory-old" });
   state.memories.forEach(memory => {
     const card = el("article", { class: "memory-card" });
@@ -1043,12 +1074,12 @@ function renderMemories() {
     const meta = el("div", { class: "memory-meta" }, memory.kind && memory.kind !== "note" ? el("span", {}, memory.kind) : null, repositoryName ? el("span", {}, repositoryName) : null, memory.key ? el("span", {}, `Key: ${memory.key}`) : null, status !== "current" ? el("span", { class: `memory-status is-${status}` }, status) : null, memory.stale_reason ? el("span", { class: "memory-status is-stale" }, memory.stale_reason.replaceAll("_", " ")) : null, source ? el("span", { title: memory.provenance?.receipt_step_id }, automatic && memory.provenance ? `${source} · ${memory.provenance.outcome} · receipt ${String(memory.provenance.receipt_step_id).slice(0, 8)}` : source) : null, memory.repo_revision ? el("span", { title: memory.repo_revision }, `Revision ${memory.repo_revision.slice(0, 8)}`) : null, memory.checked_at ? el("span", {}, `${checked} ${formatDateTime(memory.checked_at)}`) : null, memory.expires_at ? el("span", {}, `Expires ${formatDateTime(memory.expires_at)}`) : null, memory.created_at ? el("time", {}, formatDate(memory.created_at)) : null);
     card.append(content, meta);
     if (memory.source === "auto" && !memory.superseded_by) card.append(el("div", { class: "memory-form-actions" }, forgetButton(memory)));
-    (memory.superseded_by || memory.superseded ? old : ui.contextBody).append(card);
+    (memory.superseded_by || memory.superseded ? old : memoryHistory).append(card);
   });
   if (old.childElementCount) {
     old.prepend(el("summary", {}, `No longer used (${old.childElementCount})`));
     old.open = Boolean(memoryQuery);
-    ui.contextBody.append(old);
+    memoryHistory.append(old);
   }
 }
 function forgetButton(memory) {
