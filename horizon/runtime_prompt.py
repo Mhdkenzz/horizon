@@ -13,8 +13,9 @@ from .coding import EDIT_TOOLS
 from .ledger import encode
 from .providers import ProviderLimit
 from .runtime_compression import _bound_protocol_messages, checkpoint_transcript, transcript_messages
+from .redaction import sanitize_notes
 from .runtime_support import _sanitize_text
-from .session_context import read_guidance_document, read_session_documents
+from .session_context import DOCUMENTS, read_guidance_document, read_session_documents
 
 
 SYSTEM_PROMPT = (
@@ -93,7 +94,7 @@ class PromptAssembly:
         snapshot: dict[str, Any] | None = store.conversation_context(conversation_id)
         if snapshot is None:
             snapshot = {"documents": read_session_documents(workspace, owner_root=store.owner_root,
-                                                          include_project=False, sanitize=_sanitize_text),
+                                                          include_project=False, sanitize=sanitize_notes),
                         "skills": self._snapshot_skill_index()}
             if store:
                 snapshot = store.freeze_conversation_context(conversation_id, snapshot)
@@ -109,6 +110,9 @@ class PromptAssembly:
                     guidance = store.freeze_conversation_project_guidance(conversation_id, str(project), guidance)
             if guidance:
                 snapshot["documents"]["AGENTS.md"] = guidance
+        for name in DOCUMENTS:  # An older chat may have kept them with only the first word of a password hidden.
+            if text := snapshot["documents"].get(name):
+                snapshot["documents"][name] = sanitize_notes(text)
         return snapshot
 
 

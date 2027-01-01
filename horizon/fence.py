@@ -4,6 +4,8 @@ Horizon's page has no login, so the server cannot tell it from a command that an
 fenced command and everything it starts, also in the background, cannot connect to the server's port. The Linux kernel
 sees to that (Landlock). Everything else, such as the internet and other local servers, stays as it was.
 
+A fenced command also gains no rights, as with sudo, and runs no 32-bit programs.
+
 It keeps commands from pressing Horizon's buttons. It is no sandbox: a terminal still has the owner's files, and what
 runs outside of it, such as systemd or Docker, can do for it what it is asked to.
 
@@ -32,9 +34,14 @@ def available() -> bool:
             and ctypes.CDLL(None).syscall(_CREATE_RULESET, None, ctypes.c_size_t(0), 1) >= 4)
 
 
+def ready() -> bool:
+    """Whether agents may have a terminal: it takes a port that is known, and a kernel that can close it."""
+    return bool(PORTS) and available()
+
+
 def fenced(argv: list[str]) -> list[str]:
     """The command that runs ``argv`` behind the fence."""
-    return [sys.executable, "-IS", __file__, ",".join(map(str, sorted(PORTS))), *argv] if PORTS and available() else argv
+    return [sys.executable, "-IS", __file__, ",".join(map(str, sorted(PORTS))), *argv] if ready() else argv
 
 
 def _filter() -> bytes:
@@ -86,4 +93,5 @@ if __name__ == "__main__":
             signal.signal(number, signal.SIG_DFL)
         os.execvp(sys.argv[2], sys.argv[2:])
     except OSError as error:
-        sys.exit(f"could not start command: {error}")
+        print(f"could not start command: {error}", file=sys.stderr)
+        sys.exit(127)

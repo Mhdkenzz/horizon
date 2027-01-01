@@ -15,6 +15,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
+from .leadtools import LEAD_TOOLS
+
 SMALL_MODEL_GUIDANCE = (
     "Work in small steps and make exactly one tool call per reply through the tool-calling interface. "
     "For repository tasks: read the files the task names, change them with replace_text, or write_file for a "
@@ -28,9 +30,10 @@ SMALL_MODEL_GUIDANCE = (
     "start the summary with 'Incomplete:' and say what is missing.")
 
 # The few coding tools a small model needs; every extra schema costs it context and turns. There is no
-# apply_patch: small models rarely write a valid diff, and resend the same broken one.
+# apply_patch: small models rarely write a valid diff, and resend the same broken one. Only a lead is offered the
+# thread tools, and it has no others.
 SMALL_MODEL_TOOLS = ("list_files", "read_file", "search_code", "replace_text", "write_file",
-                     "run_verification", "check_criterion", "load_skill")
+                     "run_verification", "check_criterion", "load_skill", *LEAD_TOOLS)
 
 # A 4B model on a laptop GPU writes 3 to 5 tokens a second. A full reply has to finish within the reply limit, so
 # that a runaway one is cut off and answered with a notice, rather than ending the run as a timeout.

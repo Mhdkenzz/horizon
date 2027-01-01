@@ -89,7 +89,7 @@ def parser():
     actions["outcome"].add_argument("outcome", choices=("succeeded", "failed"))
     message_options(actions["start"])
     actions = subcommands(groups.add_parser("eval", help="Compare models on repository tasks, headless"),
-                          "run compare check memory")
+                          "run compare check memory handoff")
     actions["memory"].description = "Score automatic memory: what it saves from chats, and what it finds later."
     source = actions["memory"].add_mutually_exclusive_group(required=True)
     source.add_argument("--target", metavar="PROVIDER:MODEL", help="Model to test, e.g. codex:YOUR_MODEL")
@@ -100,6 +100,14 @@ def parser():
     actions["memory"].add_argument("--jobs", type=int, default=1, help="Cases to play at once (default 1)")
     actions["memory"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
     actions["memory"].add_argument("--output", help="Write the full JSON report here")
+    actions["handoff"].description = "Score how agents hand work to each other, and whether you hear how it really ended."
+    actions["handoff"].add_argument("--target", required=True, metavar="PROVIDER:MODEL", help="Model to test, e.g. codex:YOUR_MODEL")
+    actions["handoff"].add_argument("--case", action="append", help="Only this case. Repeat for more.")
+    actions["handoff"].add_argument("--leader", choices=("claude-code", "hermes"),
+                                    help="Also have this program lead a chat. It uses your own allowance for it")
+    actions["handoff"].add_argument("--repeat", type=int, default=1, help="Times to play every case")
+    actions["handoff"].add_argument("--provider-timeout", type=int, help="Seconds to wait for each model reply")
+    actions["handoff"].add_argument("--output", help="Write the full JSON report here")
     actions["run"].add_argument("--target", action="append", required=True, metavar="PROVIDER:MODEL",
                                 help="Model to evaluate, e.g. ollama:qwen3:4b-instruct. Repeat to compare.")
     for action in ("run", "check"):
@@ -540,6 +548,14 @@ def run_eval(args):
                 Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
             _print(memory_markdown(report))
             return 1 if report["summary"]["problems"] else 0
+        if args.action == "handoff":
+            from .handoffeval import evaluate_handoffs, handoff_markdown
+            report = asyncio.run(evaluate_handoffs(args.target, names=args.case, repeat=args.repeat, leader=args.leader,
+                                                   provider_timeout=args.provider_timeout))
+            if args.output:
+                Path(args.output).write_text(json.dumps(report, indent=2), encoding="utf-8")
+            _print(handoff_markdown(report))
+            return 1 if report["summary"]["not_graded"] else 0
         suite = select_tasks(load_suite(args.suite), args.task,
                               [tag for group in args.tag or () for tag in group])
         if args.action == "check":

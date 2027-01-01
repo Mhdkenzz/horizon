@@ -15,6 +15,8 @@ from test_leads import add_program, open_lead, serve, starter, Team, eventually,
 from test_ade import text
 from test_tools import call
 
+closes = pytest.mark.skipif(not fence.available(), reason="This kernel cannot close a port")
+
 # What an agent can try. Each way asks the server for a new chat, as the page's button does.
 PRESS = r'''
 import socket, subprocess, sys
@@ -63,6 +65,7 @@ def listening(monkeypatch):
         server.server_close()
 
 
+@closes
 def test_horizons_terminal_reaches_every_port_but_horizons(tmp_path, listening):
     (own, other), asked = listening
     box = Toolbox(tmp_path, allow_terminal=True)
@@ -72,30 +75,37 @@ def test_horizons_terminal_reaches_every_port_but_horizons(tmp_path, listening):
     assert result["argv"] == [sys.executable, "-c", PRESS, str(other)]  # The agent sees its command as it wrote it.
 
 
+@closes
 def test_a_fenced_command_behaves_as_before(tmp_path, listening):
     box = Toolbox(tmp_path, allow_terminal=True)
     run = lambda *argv: call(box, "run_command", {"argv": list(argv)})  # noqa: E731
     assert run("sh", "-c", "echo out; echo err >&2; exit 7") | {"argv": 0} == {
         "argv": 0, "returncode": 7, "stdout": "out\n", "stderr": "err\n", "truncated": False, "timed_out": False}
     assert run("sh", "-c", "kill -PIPE $$; echo on")["returncode"] == -13  # It still stops when nobody reads on.
-    assert "could not start command" in run("no-such-program")["stderr"]
+    missing = run("no-such-program")
+    assert missing["returncode"] == 127 and "could not start command" in missing["stderr"]
 
 
-def test_the_port_is_closed_before_horizon_starts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("port", [18787, 0])
+def test_the_port_is_closed_before_horizon_starts(tmp_path, monkeypatch, port):
+    """Port 0 is any free one. Nobody knows it in time, so the terminal stays off."""
     import uvicorn
     monkeypatch.setattr(fence, "PORTS", set())
     monkeypatch.setenv("HORIZON_DB", str(tmp_path / "data" / "db.sqlite3"))
     monkeypatch.setenv("HORIZON_WORKSPACE", str(tmp_path / "workspace"))
     seen = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, *, port, **_: seen.append((port, set(fence.PORTS))))
-    program.serve(18787)
-    assert seen == [(18787, {18787})]
-
-
-@pytest.mark.parametrize("can", [True, False])
-def test_the_terminal_stays_off_where_the_port_cannot_be_closed(tmp_path, monkeypatch, can):
     monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
-    monkeypatch.setattr(fence, "available", lambda: can)
+    monkeypatch.setattr(fence, "available", lambda: True)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_: seen.append((set(fence.PORTS), app.state.toolbox.allow_terminal)))
+    program.serve(port)
+    assert seen == [({port}, True) if port else (set(), False)]
+
+
+@pytest.mark.parametrize("ports,closes,can", [({8787}, True, True), ({8787}, False, False), (set(), True, False)])
+def test_the_terminal_stays_off_where_the_port_is_unknown_or_cannot_be_closed(tmp_path, monkeypatch, ports, closes, can):
+    monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+    monkeypatch.setattr(fence, "PORTS", ports)
+    monkeypatch.setattr(fence, "available", lambda: closes)
     assert create_app(tmp_path / "data" / "db.sqlite3", tmp_path / "workspace").state.toolbox.allow_terminal is can
 
 
