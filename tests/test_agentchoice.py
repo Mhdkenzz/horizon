@@ -78,7 +78,7 @@ def test_the_last_choice_is_remembered_for_leads_and_per_project(tmp_path, monke
         ended(client, lead, "done", 3)
         remembered = client.get("/api/workers").json()["remembered"]
         assert remembered["lead"]["model"] == "opus" and remembered["thread:"]["model"] == "sonnet"
-    did = [flags(call) for call in calls() if "This is a lead chat" not in " ".join(call["argv"])]
+    did = [flags(call) for call in calls() if "This is a lead chat" not in call["guidance"]]
     assert did == [{"--model": "sonnet", "--effort": "low"}] * 2
 
 

@@ -12,6 +12,7 @@ from horizon import leads as lead_work
 from horizon import workers
 from horizon.codex import CODEX_CONFIG
 from horizon.errors import RunBusyError
+from horizon.profiles import resolve_profile
 from horizon.runtime import Runtime
 from horizon.store import Store
 from horizon.tools import Toolbox
@@ -120,7 +121,8 @@ def add_program(monkeypatch, tmp_path, name, script):
 
 CLAUDE = """
 prompt = sys.stdin.read()
-log(argv=sys.argv[1:], prompt=prompt, cwd=os.getcwd(), env=sorted(os.environ))
+guide = pathlib.Path(sys.argv[sys.argv.index("--append-system-prompt-file") + 1])
+log(argv=sys.argv[1:], prompt=prompt, cwd=os.getcwd(), env=sorted(os.environ), guidance=guide.read_text(), mode=guide.stat().st_mode & 0o777)
 def say(**item): print(json.dumps(item), flush=True)
 say(type="system", subtype="init", session_id="session-1")
 say(type="assistant", message={"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "calc.py"}}]})
@@ -144,6 +146,17 @@ def test_a_lead_only_coordinates_and_gets_the_report(tmp_path):
     assert "Report on: Do it" in guidance(provider.lead_seen[-1])
     # The thread's own conversation never reaches the lead, nor the lead's the thread.
     assert not any("Please get this done" in json.dumps(messages) for messages in provider.work_seen)
+
+
+def test_a_small_local_model_can_lead(tmp_path):
+    provider = Team(starter())
+    provider.profile = resolve_profile("ollama", "qwen3:4b-instruct")
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, "done")
+    assert set(provider.tools["lead"]) == {"start_thread", "message_thread", "read_thread", "stop_thread"}
+    assert "write_file" in provider.tools["Do it"] and "start_thread" not in provider.tools["Do it"]  # Its threads stay small.
 
 
 def test_a_normal_chat_has_no_thread_tools_and_the_switch_goes_both_ways(tmp_path):
@@ -186,6 +199,16 @@ def test_a_thread_that_asks_waits_and_the_lead_can_answer_it(tmp_path):
 
 
 @pytest.mark.parametrize("reply,question", [
+    # Two real answers of a 4B model. It put the marker in the middle of a line, or left it out.
+    ("Incomplete: The file 'returns.csv' was not found. Question for the user: Where is the 'returns.csv' file?",
+     "Where is the 'returns.csv' file?"),
+    ("The total is in sales.csv. Should the total from sales.csv be used as the value for 'total.txt'?",
+     "Should the total from sales.csv be used as the value for 'total.txt'?"),
+    ("**Incomplete: no access.** Question for the user: Which account?", "Which account?"),
+    ("Blocked.\n\u00a0**Question for the user:** The account.", "The account."),
+    ("**Quel dossier utiliser\u202f?\u202f**", "Quel dossier utiliser\u202f?"),
+    ("It is ready. Should the webhook call `/export?format=csv`, or only the U.S. one?",
+     "Should the webhook call `/export?format=csv`, or only the U.S. one?"),
     ("The card is not written yet.\n\n**Question for the user:** The name of your sister, for the card.",
      "The name of your sister, for the card."),
     ("I found no name, so there is no card yet. What is your sister's name?", "What is your sister's name?")])
@@ -199,6 +222,46 @@ def test_a_report_that_asks_waits_for_an_answer(tmp_path, reply, question):
         assert thread["question"] == question
         client.post(f"/api/threads/{thread['id']}/message", json={"text": "Mona"})
         ended(client, lead, "done")
+
+
+# What the sea.txt thread of the saved outside-lead trial reported, after the opening that threads are now asked for.
+UNWRITTEN = "Incomplete: `sea.txt` was not created or verified.\n\nNo permitted writable directory is available in this run."
+
+
+def test_a_horizon_thread_that_says_it_is_incomplete_is_not_done(tmp_path):
+    provider = Team(starter(), lambda *_: text(UNWRITTEN))
+    with serve(tmp_path, provider) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "failed")["report"] == UNWRITTEN
+        eventually(lambda: any("Do the work is not finished" in item for item in words(client, lead)))
+    assert 'start the report with "Incomplete:"' in guidance(provider.work_seen[0])
+
+
+@pytest.mark.parametrize("worker", ["claude", "hermes"])
+def test_a_program_that_says_it_is_incomplete_is_not_done(tmp_path, monkeypatch, worker):
+    script = CLAUDE + f'say(type="result", is_error=False, result={UNWRITTEN!r})\n' if worker == "claude" else f"print({UNWRITTEN!r})\n"
+    add_program(monkeypatch, tmp_path, worker, script)
+    with serve(tmp_path, Team(starter(worker={"claude": "claude-code"}.get(worker, worker)))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        assert ended(client, lead, "failed")["report"] == UNWRITTEN
+
+
+@pytest.mark.parametrize("report,status", [
+    ("Done. The old test file was incomplete, so I finished it.", "done"),
+    ("Incomplete, skipped or failed checks: 0. All of it works.", "done"),
+    ("Incomplete: none.", "done"), ("Incomplete: 0 of 3 parts work.", "failed"),
+    ("> Incomplete: the build is down.\n\nThat was the old report. The build passes now.", "done"),
+    ("## Incomplete ##\r\nThe file is not there.", "failed"),
+    ("Incomplete tests are now whole: see test_calc.py.", "done"),
+    ("Export complete. Question for the user: None.", "done"),
+    ("Incomplete: nothing is written yet.\nQuestion for the user: Which folder?", "needs_you")])
+def test_only_a_report_that_opens_as_incomplete_and_asks_nothing_is_unfinished(tmp_path, report, status):
+    with serve(tmp_path, Team(starter(), lambda *_: text(report))) as client:
+        lead = open_lead(client)
+        tell(client, lead)
+        ended(client, lead, status)
 
 
 def test_the_owner_writes_to_a_thread_directly(tmp_path):
@@ -531,6 +594,40 @@ print("\\nsession_id: abc_1", file=sys.stderr)
     assert second["argv"][second["argv"].index("--resume") + 1] == "abc_1"
 
 
+HERMES_DONE = """
+log(prompt=open(sys.argv[sys.argv.index("--query-file") + 1]).read())
+print("Done.")
+"""
+
+
+@pytest.mark.parametrize("leads", [False, True])
+@pytest.mark.parametrize("worker", ["claude", "hermes"])
+def test_programs_get_the_owners_notes(tmp_path, monkeypatch, worker, leads):
+    """As a thread and as the lead. Horizon's own agents always got them."""
+    log = add_program(monkeypatch, tmp_path, worker, CLAUDE_DONE if worker == "claude" else HERMES_DONE)
+    name = {"claude": "claude-code"}.get(worker, worker)
+    app = application(tmp_path, Team(starter(worker=name)))
+    root = app.state.store.owner_root
+    (root / "USER.md").write_text("Prefers metric units. token=ghp_" + "a1B2" * 9 + "\n" + "x" * 5_000)
+    (root / "SOUL.md").write_text("Horizon's own manner")
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        lead = open_lead(client)
+        if leads:
+            client.put(f"/api/conversations/{lead}/lead", json={"enabled": True, "leader": name})
+        tell(client, lead)
+        call = eventually(log)[0]
+        given = call["guidance"] if worker == "claude" else call["prompt"]
+        assert "metric" not in json.dumps(call.get("argv", []))  # Every user of the computer can see those.
+    assert call.get("mode", 0o600) == 0o600
+    assert "USER.md:\nPrefers metric units." in given and "do not change the rules" in given
+    assert "a1B2a1B2" not in given and given.count("x" * 100) <= 20
+    assert "MEMORY.md" not in given and "Horizon's own manner" not in given
+
+
+def test_programs_hear_of_no_notes_when_there_are_none(tmp_path):
+    assert workers.owner_notes(tmp_path) == workers.owner_notes(None) == ""
+
+
 def test_an_outside_worker_cannot_run_in_an_ordinary_chat(tmp_path, monkeypatch):
     add_program(monkeypatch, tmp_path, "claude", CLAUDE_DONE)
     with serve(tmp_path, Team(starter())) as client:
@@ -542,7 +639,7 @@ def test_an_outside_worker_cannot_run_in_an_ordinary_chat(tmp_path, monkeypatch)
 def test_commands_keep_the_programs_in_their_folder(tmp_path, monkeypatch):
     repository = tmp_path / "source"
     monkeypatch.setattr(workers, "shell_available", lambda worker: True)
-    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path, repository=repository, private=("/data/db",)))
+    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path, repository=repository, private=("/data/db",)), "guide.txt")
     settings = json.loads(command[command.index("--settings") + 1])["sandbox"]
     assert settings["enabled"] and settings["failIfUnavailable"] and not settings["allowUnsandboxedCommands"]
     assert settings["filesystem"]["denyWrite"] == [str(repository / ".git")] and "/data/db" in settings["filesystem"]["denyRead"]
@@ -550,7 +647,7 @@ def test_commands_keep_the_programs_in_their_folder(tmp_path, monkeypatch):
     assert "Bash" in tools and not {"WebFetch", "WebSearch", "Agent"} & set(tools)
     assert "--restricted" in command and "--strict-mcp-config" in command
     monkeypatch.setattr(workers, "shell_available", lambda worker: False)
-    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path))
+    command = claude_command("/bin/claude", Job(prompt="x", folder=tmp_path), "guide.txt")
     assert "--settings" not in command and "Bash" not in command[command.index("--tools") + 1]
     command = hermes_command("/bin/hermes", Job(prompt="x", folder=tmp_path, subagents=True), "p")
     assert command[command.index("-t") + 1] == "file,delegation"
@@ -881,7 +978,7 @@ def board_of(client, ident):
 
 def test_claude_code_leads_all_three_kinds_of_threads(tmp_path, monkeypatch):
     calls = add_program(monkeypatch, tmp_path, "claude", CLAUDE + """
-if "This is a lead chat" not in " ".join(sys.argv):
+if "This is a lead chat" not in guide.read_text():
     say(type="result", is_error=False, result="Claude did: " + prompt); sys.exit()
 """ + CLAUDE_LEAD[len(CLAUDE):] + """
 if message.startswith("[Thread update]"): reply("News: " + message); sys.exit()
@@ -910,7 +1007,7 @@ reply("I started three threads.")
     turns = [item for item in logged if "argv" in item and "--mcp-config" in item["argv"]]
     first, later = turns[0], turns[-1]
     assert first["argv"][first["argv"].index("--tools") + 1] == ""  # No tools of its own.
-    assert "This is a lead chat" in first["argv"][first["argv"].index("--append-system-prompt") + 1]
+    assert "This is a lead chat" in first["guidance"]
     assert "--resume" not in first["argv"] and later["argv"][later["argv"].index("--resume") + 1] == "session-1"
 
 

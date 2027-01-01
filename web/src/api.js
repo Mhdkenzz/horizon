@@ -159,6 +159,9 @@ export const api = {
   async skills(status) { return listFrom(await request(`/skills${status ? `?status=${encodeURIComponent(status)}` : ""}`), "skills"); },
   skillTests() { return request("/skills/tests"); },
   async updateSkill(id, changes) { const body = await request(`/skills/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(changes) }); return body?.skill ?? body; },
+  schedules(id) { return request(`/conversations/${encodeURIComponent(id)}/schedules`, { cache: "no-store" }); },
+  createSchedule(id, schedule) { return request(`/conversations/${encodeURIComponent(id)}/schedules`, { method: "POST", body: JSON.stringify(schedule) }); },
+  scheduleAction(id, action, revision) { return request(`/schedules/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify({ revision }) }); },
   async files(path = ".") { return listFrom(await request(`/files?path=${encodeURIComponent(path)}`), "files"); },
   async fileContent(path) { return request(`/files/content?path=${encodeURIComponent(path)}`); },
 };

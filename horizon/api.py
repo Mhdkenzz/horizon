@@ -38,6 +38,7 @@ from .providers import PROVIDER_LABELS, ProviderError
 from .replies import json_reply
 from .errors import RunBusyError
 from .runtime_recovery import auto_resume_enabled
+from .schedules import Schedules, install as install_schedules
 from .skilltests import SkillTester
 from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, read_owner_document_to_change, write_owner_document
 from .store import MemoryPromotionUnavailable, Store, skill_test_passed
@@ -280,6 +281,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         room = teamtalk.TeamTalk(store, runtime)
         keeper = teamchat.Keeper(room, teamtalk.Answers(room))
         runtime.room = room
+    schedules = Schedules(store, leads=leads, read_usage=getattr(codex, "usage", None)) if getattr(runtime, "ledger", None) else None
 
     def schedule_rewrite(rewrite, run_id: str, skill: dict[str, Any]) -> None:
         """Rewrite a draft skill with the run's model in the background; failures are logged, never raised."""
@@ -333,7 +335,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         goal_task = asyncio.create_task(goal_driver.run()) if goal_driver else None
         lead_task = asyncio.create_task(supervisor.run()) if supervisor else None
         room_task = asyncio.create_task(keeper.run()) if keeper else None
+        schedule_task = asyncio.create_task(schedules.run()) if schedules else None
         yield
+        await stop(schedule_task)
         await stop(goal_task)  # Before the runs are stopped below, so their steps start again next time.
         await stop(arc_task, lead_task, room_task)
         await stop(tester_task)
@@ -613,11 +617,12 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     @app.post("/api/conversations/{conversation_id}/runs")
     async def start_run(conversation_id: str, request: Request):
         _write_guard(request)
-        conversation_id = _valid_id(conversation_id)
+        return await submit_run(_valid_id(conversation_id), await _body(request))
+
+    async def submit_run(conversation_id, body, *, scheduled=None, check_usage=None, expected_leader=None):
         conversation = store.get_conversation(conversation_id)
         if conversation is None:
             raise HTTPException(404, "Conversation not found")
-        body = await _body(request)
         content = body.get("content")
         search_options = {}
         if "past_chat_search" in body:
@@ -668,6 +673,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         if runtime is None:
             raise HTTPException(503, "Runtime is unavailable")
         if leads and (thread := leads.thread_in(conversation_id)):
+            if scheduled:
+                raise HTTPException(422, "Lead worker threads cannot be scheduled")
             # The owner writes to a thread directly: it goes to that thread's worker, whatever the page has selected.
             _refuse_limits(body, "A thread", "agent")
             try:
@@ -682,6 +689,18 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         lead = leads.lead(conversation_id) if leads else None
         lead = leads.ready(lead) if lead else None  # Whoever can take this turn.
         leading = lead is not None
+        if scheduled and (lead["wanted"] if leading else None) != expected_leader:  # Another one may stand in for it.
+            raise HTTPException(409, "The lead changed while the schedule was starting")
+
+        def bind(turn):
+            if not scheduled:
+                return turn
+
+            def begin(conn, run_id):
+                scheduled(conn, run_id)
+                turn.begin(conn, run_id)
+            return turn._replace(begin=begin)
+
         if leading:
             mode = "chat"
             _refuse_limits(body, "A lead chat")
@@ -689,13 +708,16 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 raise HTTPException(422, "A lead chat hands work to threads that can change files and read the web, so it "
                                          "cannot take a message with those turned off. Use a regular chat for that")
         if leading and lead["leader"] != lead_work.HORIZON:
+            if scheduled:
+                await check_usage(lead["leader"])
+            else:
+                try:
+                    # The page's model is not the lead's here. It is what the lead's Horizon threads use.
+                    ledger.set_conversation_model(conversation_id, await choose_model(conversation_id, provider_id, model))
+                except (HTTPException, ProviderError, ValueError):
+                    pass  # Horizon has no usable model. The lead can still start the outside programs' threads.
             try:
-                # The page's model is not the lead's here. It is what the lead's Horizon threads use.
-                ledger.set_conversation_model(conversation_id, await choose_model(conversation_id, provider_id, model))
-            except (HTTPException, ProviderError, ValueError):
-                pass  # Horizon has no usable model. The lead can still start the outside programs' threads.
-            try:
-                run = leads.turn(lead, content, leads.lead_turn(conversation_id, owner=True, lead=lead), **({
+                run = leads.turn(lead, content, bind(leads.lead_turn(conversation_id, owner=not scheduled, lead=lead)), **({
                     "request_id": request_id, "request_fingerprint": request_fingerprint, "expected_run_id": expected_run_id}
                     if request_id else {}))
             except RunBusyError:
@@ -729,7 +751,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 else:
                     config = ade_api.run_config({**body, "mode": mode}, store)
                 if leading:
-                    turn = leads.lead_turn(conversation_id, owner=True, lead=lead)
+                    turn = bind(leads.lead_turn(conversation_id, owner=not scheduled, lead=lead))
                     config = {**config, **turn.config}
                 task_id = _valid_id(body.get("task_id")) if mode == "coding" else None
                 coding_task = workspaces.task(task_id) if mode == "coding" else None
@@ -772,6 +794,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 if not selected_model:
                     selected_model = next((choice["model"] for choice in (thread_choice, workspace_choice)
                                            if choice.get("provider") == selected_provider and choice.get("model")), None)
+                if check_usage:
+                    await check_usage(selected_provider or registry.get_profile()["id"])
                 if codex is not None and (selected_provider or registry.get_profile()["id"]) == "codex":
                     profile = await codex.describe()
                     if not profile["configured"]:
@@ -785,6 +809,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                     request_options["parent_id"] = parent_id
                 if turn:
                     request_options["within"] = turn.begin
+                elif scheduled:
+                    request_options["within"] = scheduled
                 result = runtime.start(conversation_id, content, model=selected_model, mode=mode,
                                        provider_id=selected_provider, config=config, task_id=task_id,
                                        **request_options, **search_options)
@@ -1210,8 +1236,21 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
 
     ade_api.install(app, store, ledger, workspaces, runtime, _write_guard, _body, _valid_id,
                     monitor=monitor)
+    if schedules:
+        async def scheduled_run(conversation_id, content, attach, check_usage, leader):
+            return await submit_run(conversation_id, {"content": content}, scheduled=attach, check_usage=check_usage,
+                                    expected_leader=leader)
+
+        schedules.submit_run = scheduled_run
+        app.state.schedules = schedules
+        install_schedules(app, schedules, _write_guard, _body, _valid_id)
     if goals:
-        goal_work.install(app, goals, goal_driver, runtime, workspaces, _write_guard, _body, _valid_id, choose_model)
+        submit_goal = goal_work.install(app, goals, goal_driver, runtime, workspaces, _write_guard, _body, _valid_id, choose_model)
+        if schedules:
+            async def scheduled_goal(conversation_id, content, attach, check_usage):
+                return await submit_goal({"conversation_id": conversation_id, "text": content},
+                                         scheduled=attach, check_usage=check_usage)
+            schedules.submit_goal = scheduled_goal
     if leads:
         lead_work.install(app, leads, _write_guard, _body, _valid_id, choose_model)
     if arc:

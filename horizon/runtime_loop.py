@@ -15,6 +15,7 @@ from .autonomy import DECIDE_NUDGE, MIN_NUDGE_SECONDS, asking
 from .builtin import BLOCKER_RECOVERY_GUIDANCE
 from .coding import EDIT_TOOLS, CodingTools
 from .codex import THREAD_BINDING, THREAD_SCOPE
+from .common import NOTHING_OPEN
 from .completion_review import findings_text
 from .leadtools import ROOM_TOOLS, TELL
 from .ledger import MUTATING_TOOLS, RunInactive, StopRequested, budgets_for, encode, event
@@ -162,7 +163,7 @@ def _check_groups(ledger, run_id, unverified):
 # Only the opening words count: later on, "incomplete" may describe what the model found and fixed.
 _SAID_INCOMPLETE = re.compile(
     r"[\s*_#]*(?:(?:the|this) (?:work|task|run|change) is )?(?:still )?(?:incomplete|not (?:yet )?(?:complete|done|finished)(?: yet)?)"
-    r"[\s*_]*(?:[:.;,]|\n|\Z)[\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
+    + NOTHING_OPEN + r"[\s*_]*(?:[:.;,]|\n|\Z)[\s*_]*(.*)", re.IGNORECASE | re.DOTALL)
 
 
 def _review_reason(findings):

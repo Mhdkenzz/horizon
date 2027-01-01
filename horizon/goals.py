@@ -229,7 +229,8 @@ class Goals:
                         raise
 
     def create(self, text: str, provider: str, model: str, *, conversation_id: str | None = None, task_id=None,
-               options=None, max_steps: int = MAX_STEPS, run_id=None, question: str | None = None) -> dict[str, Any]:
+               options=None, max_steps: int = MAX_STEPS, run_id=None, question: str | None = None,
+               within=None) -> dict[str, Any]:
         """Save a goal. ``question`` holds it until the owner agrees. ``run_id`` is the chat run that started it."""
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_GOAL_CHARS:
             raise ValueError(f"A goal needs 1 to {MAX_GOAL_CHARS} characters")
@@ -242,6 +243,8 @@ class Goals:
                 return row["id"]  # The same run asked twice.
             thread = conversation_id or self.store.create_conversation(
                 text.splitlines()[0][:80], "coding" if task_id else "chat", connection=conn)["id"]
+            if within:
+                within(conn, ident)
             try:
                 conn.execute(
                     "INSERT INTO goals(id,conversation_id,text,status,waiting_for,question,provider,model,task_id,"
@@ -859,7 +862,7 @@ def suggested_goal(text: str) -> str:
     return f"{suggest.strip()}\n\nWhy: {noticed.removeprefix('Noticed: ').strip()}" if suggest.strip() else text
 
 
-def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, body, valid_id, choose_model) -> None:
+def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, body, valid_id, choose_model):
     """HTTP entry points shared by the browser and the CLI."""
     from .ade_api import git_action, plan_items, run_config
 
@@ -892,7 +895,9 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
     async def start_goal(request: Request):
         """Start a goal in a conversation, in a repository (with an approved check), or in a new conversation."""
         guard(request)
-        data = await body(request)
+        return await submit_goal(await body(request))
+
+    async def submit_goal(data, *, scheduled=None, check_usage=None):
         if data.keys() - {"text", "conversation_id", "repository_id", "verification", "sandbox", "criteria", "access",
                           "max_steps", "provider", "model"}:
             raise HTTPException(422, "Unknown goal field")
@@ -927,20 +932,29 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
             elif data.keys() & {"verification", "sandbox", "criteria"}:
                 raise ValueError("Checks and criteria need a repository")
             choice = await choose_model(thread, data.get("provider"), data.get("model"))
+            if check_usage:
+                await check_usage(choice["provider"])
             text, steps = data.get("text"), data.get("max_steps", MAX_STEPS)
             if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_GOAL_CHARS:
                 raise ValueError(f"A goal needs 1 to {MAX_GOAL_CHARS} characters")
             if type(steps) is not int or not 1 <= steps <= STEPS_LIMIT:
                 raise ValueError(f"max_steps must be between 1 and {STEPS_LIMIT}")
             if thread and goals.open_in(thread):
+                if scheduled:
+                    raise HTTPException(409, "Waiting for the current goal to finish or stop")
                 raise ValueError("This conversation already has a goal; finish or stop it first")
             if data.get("repository_id"):
                 task_id = (await git_action(workspaces.create, valid_id(data["repository_id"])))["id"]
+            def record(conn, goal_id):
+                scheduled(conn, goal_id)
+                goals.store.add_message(thread, "user", text.strip(), connection=conn)
+
             goal = goals.create(text, choice["provider"], choice["model"], conversation_id=thread, task_id=task_id,
-                                options=options, max_steps=steps)
+                                options=options, max_steps=steps, within=record if scheduled else None)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        goals.store.add_message(goal["conversation_id"], "user", goal["text"])  # So that the chat shows what was asked.
+        if not scheduled:
+            goals.store.add_message(goal["conversation_id"], "user", goal["text"])  # So that the chat shows what was asked.
         goals.store.set_conversation_title_if_default(goal["conversation_id"], goal["text"].splitlines()[0][:80])
         return reply(goal)
 
@@ -979,3 +993,5 @@ def install(app, goals: Goals, driver: GoalDriver, runtime, workspaces, guard, b
         if changed is None:
             raise HTTPException(409, f"This goal is {goals.get(goal['id'])['status']}")
         return reply(changed)
+
+    return submit_goal
