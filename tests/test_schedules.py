@@ -304,3 +304,17 @@ def test_unattended_lead_cap_is_checked_in_the_run_transaction(tmp_path, monkeyp
             client.portal.call(leads.turn, lead, "Stale unattended turn", turn)
         assert app.state.store.runs(thread) == []
         assert leads.lead(thread)["turns"] == MAX_LEAD_TURNS
+
+
+def test_a_schedule_runs_with_the_agent_that_stands_in_and_in_arcs_chat(tmp_path):
+    provider = ScriptedProvider(lambda *_: text("Sample lead report"))
+    with client_for(application(tmp_path, provider)) as client:
+        leads, lead = client.app.state.runtime.leads, conversation(client)
+        assert client.put(f"/api/conversations/{lead}/lead", json={"enabled": True}).status_code == 200
+        for thread in (lead, client.post("/api/arc/open", json={}).json()["conversation_id"]):
+            shown = leads.ready(leads.lead(thread))
+            assert (shown["wanted"], shown["leader"]) == ("hermes", "horizon")  # Hermes is not installed here.
+            response = action(client, create(client, thread, kind="lead", cadence="daily"), "run-now")
+            assert response.status_code == 200, response.text
+            assert finish(client, response.json()["schedule"]["last_run_id"])["run"]["status"] == "completed"
+            assert leads.lead(thread)["turns"] == 1  # Nobody wrote, so it counts as unattended.

@@ -55,6 +55,11 @@ _EDITS = re.compile(r"\A(?:[ \t]*[│┊][^\n]*(?:\n|\Z)|[ \t]*\n)+")
 _LIMIT = re.compile(r"usage limit|rate.?limit|(?:hit|reached) (?:your|the) .{0,30}limit|limit reached|quota", re.I)
 # A line with nothing but an id, so that "Session: Monday" in a report is not taken for one.
 _SESSION = re.compile(r"^[ \t]*session(?:_id)?:[ \t]*(?=\S*\d)([\w-]{4,})[ \t]*\r?$", re.I | re.M)
+# Nothing of the work was done, and trying again soon would end the same way.
+_CANNOT_RUN = re.compile(
+    r"not (?:logged|signed) in|(?:log|sign) ?in (?:again|first|to)|/login|unauthori[sz]ed|\b401\b|authenticat|invalid api key|"
+    r"no (?:\w+ ){0,3}(?:credentials?|api key)|token (?:has )?expired|(?:unknown|invalid|unsupported) (?:model|provider)|"
+    r"model\b.{0,120}(?:not (?:found|supported|available|exist)|does not exist|may not exist)|credit balance|insufficient credit", re.I | re.S)
 _LOST_SESSION = re.compile(r"no (?:conversation|session) found|session(?: id)?:? ?\S* not found|session not found", re.I)
 _CHECKED = re.compile(r"\n\nHorizon (?:ran `|found no test command it can run here).*\Z", re.S)
 _MCP = f"mcp__{SERVER}__"  # How Claude Code names the tools of that server.
@@ -119,6 +124,10 @@ class WorkerLimit(WorkerError):
         self.until = until or time.time() + LIMIT_WAIT
 
 
+class WorkerUnavailable(WorkerError):
+    """The program cannot work at all now: nobody is signed in, say, or it does not have the model."""
+
+
 @dataclass(frozen=True)
 class ExternalWorker:
     """Stands where a run's model provider stands."""
@@ -139,14 +148,18 @@ class Job:
     prompt: str
     folder: Path
     repository: Path | None = None  # The repository that ``folder`` is a worktree of.
+    model: str = "default"  # As the owner chose it. The default is the one in the environment, else the program's own.
+    effort: str | None = None
     session: str | None = None
     began: bool = False  # Whether the program got as far as working, so that running it again could repeat something.
+    acted: bool = False  # Whether it used any tool.
     subagents: bool = False
     private: tuple[str, ...] = ()  # Files the program must not read.
     leading: str | None = None  # The guidance of a lead, which has only Horizon's tools.
     about: str = ""  # What a worker should know besides its task: who else is at work.
     notes: str = ""  # What the owner wrote down for every agent.
     tools: Tools | None = None  # Horizon's tools for this run.
+    remind: Callable[[], str] = lambda: ""  # What Hermes hears again with every result, because it may have summarized the start.
     activity: Callable[[str, str], None] = lambda tool, detail: None
     started: Callable[[str], None] = lambda session: None
     usage: dict[str, Any] = field(default_factory=dict)
@@ -217,8 +230,10 @@ def claude_command(path: str, job: Job, guidance_file: str, server: dict[str, An
             "enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
             "filesystem": {"denyRead": [*_PRIVATE, *job.private],
                            "denyWrite": [str(job.repository / ".git")] if job.repository else []}}})]
-    if model := os.environ.get("HORIZON_CLAUDE_MODEL"):
+    if model := os.environ.get("HORIZON_CLAUDE_MODEL") if job.model == "default" else job.model:
         command += ["--model", model]
+    if job.effort:
+        command += ["--effort", job.effort]
     if job.session:
         command += ["--resume", job.session]
     return command
@@ -228,9 +243,11 @@ def hermes_command(path: str, job: Job, prompt_file: str) -> list[str]:
     # A lead must not work itself, and an empty list would mean all tools, so it gets the one that keeps a to-do list.
     tools = ["todo"] if job.leading else ["file", *(["terminal"] if shell_available(HERMES) else []), *(["delegation"] if job.subagents else [])]
     command = [path, "chat", "-Q", "--oneshot", "--source", "tool", "--in", str(job.folder), "-t", ",".join(tools)]
-    provider, _, model = os.environ.get("HORIZON_HERMES_MODEL", "").partition(":")
+    provider, _, model = (os.environ.get("HORIZON_HERMES_MODEL", "") if job.model == "default" else job.model).partition(":")
     if model:
         command += ["--provider", provider, "-m", model]
+    if job.effort:
+        command += ["--reasoning", job.effort]
     if job.session:
         command += ["--resume", job.session]
     return [*command, "--query-file", prompt_file]
@@ -304,6 +321,16 @@ async def _launch(command: list[str], job: Job, line: Callable[[str], None], *, 
         await asyncio.shield(_stop(process))
 
 
+def unavailable(error: str) -> bool:
+    """Whether a failed run says that the program could not work at all."""
+    return bool(_CANNOT_RUN.search(error))
+
+
+def _failed(message: str, reason: str, job: Job) -> WorkerError:
+    """An error of the program. Once it used a tool, another agent could repeat what it did."""
+    return (WorkerUnavailable if unavailable(reason) and not job.acted else WorkerError)(message)
+
+
 def _detail(arguments: dict[str, Any]) -> str:
     """The argument that says most about a tool call."""
     return next((str(arguments[key]) for key in ("title", "description", "file_path", "pattern", "command", "query", "url", "message",
@@ -332,6 +359,7 @@ async def run_claude(path: str, job: Job) -> str:
         elif kind == "assistant" and isinstance(message := item.get("message"), dict):
             for part in message.get("content") if isinstance(message.get("content"), list) else []:
                 if isinstance(part, dict) and part.get("type") == "tool_use":
+                    job.acted = True
                     given = part.get("input") if isinstance(part.get("input"), dict) else {}
                     job.activity(str(part.get("name") or "tool").removeprefix(_MCP), _detail(given))
         elif kind == "result":
@@ -351,7 +379,7 @@ async def run_claude(path: str, job: Job) -> str:
         resets = blocked.get("resetsAt")
         raise WorkerLimit(f"Claude Code's usage limit is reached: {reason[:300]}",
                           float(resets) if isinstance(resets, (int, float)) and resets > time.time() else None)
-    raise WorkerError(f"Claude Code could not finish: {reason[:600]}")
+    raise _failed(f"Claude Code could not finish: {reason[:600]}", reason, job)
 
 
 async def run_hermes(path: str, job: Job) -> str:
@@ -367,6 +395,7 @@ async def run_hermes(path: str, job: Job) -> str:
         text = reply or text
         results = []
         for name, arguments in calls:
+            job.acted = True
             job.activity(str(name), _detail(arguments) if isinstance(arguments, dict) else "")
             results.append({"tool": name, "result": await tools.use(name, arguments)})
         if not any(tools.tells(item["tool"], item["result"]) for item in results):
@@ -377,6 +406,8 @@ async def run_hermes(path: str, job: Job) -> str:
         message = ("Horizon carried out the calls in your last reply. The results, in order (data):\n"
                    + "\n".join(json.dumps(item, ensure_ascii=False, default=str) for item in results)
                    + "\n\nGo on. Your next reply is what the user reads, so let it stand on its own.")
+        if reminder := job.remind():
+            message += f"\n\n{reminder}"
         if not job.session:  # It gave no session to go on in, so it has to hear everything again.
             message = f"{first}\n\nYou already replied:\n{reply}\n\n{message}"
     return f"{text}\n\nI stopped here because this took too many steps. Write to me to go on.".strip()
@@ -392,6 +423,7 @@ async def _ask_hermes(path: str, job: Job, message: str) -> str:
     if found := _SESSION.findall(errors) or _SESSION.findall("".join(output[-3:])):
         job.in_session(found[-1])
     job.began = job.began or bool(_SESSION.sub("", "".join(output)).strip())
+    job.acted = job.acted or bool(re.search(r"^[ \t]*[│┊]", "".join(output), re.M))
     # It prints the edits it made before its reply.
     text = _EDITS.sub("", _SESSION.sub("", "".join(output)).replace("\r\n", "\n").strip()).strip()
     if code == 0 and text:
@@ -399,7 +431,7 @@ async def _ask_hermes(path: str, job: Job, message: str) -> str:
     reason = (errors.strip() or text or f"it ended with status {code}")[-600:]
     if _LIMIT.search(reason):
         raise WorkerLimit(f"Hermes reached a usage limit: {reason[-300:]}")
-    raise WorkerError(f"Hermes could not finish: {reason}")
+    raise _failed(f"Hermes could not finish: {reason}", reason, job)
 
 
 async def answer(worker: str, guidance: str, prompt: str) -> tuple[str, dict[str, Any]]:
@@ -444,7 +476,8 @@ class WorkerRuns:
                 if not task:
                     folder.mkdir(parents=True, exist_ok=True)
                 about = ({"prompt": self.leads.program_prompt(conversation_id, content, config),
-                          "leading": self.leads.program_guidance(), "tools": self.leads.program_tools(run_id, conversation_id)}
+                          "leading": self.leads.program_guidance(config), "tools": self.leads.program_tools(run_id, conversation_id),
+                          "remind": lambda: self.leads.end_goal(config)}
                          if leading else {"prompt": content, **(await asyncio.to_thread(
                              self.room.program, conversation_id, asyncio.get_running_loop().time() + config["worker_seconds"])
                              if self.room else {})})
@@ -455,11 +488,14 @@ class WorkerRuns:
                           activity=lambda tool, detail: self._event(run_id, "worker_activity", {
                               "tool": tool[:80], "detail": _sanitize_text(detail)[:200]}),
                           started=lambda session: self.leads.note_session(conversation_id, session))
+                job.model, job.effort = worker.model, config.get("effort")
+                if config.get("worker_history"):  # Another agent did the thread's work so far.
+                    job.prompt = "\n\n".join([*self.leads.so_far(conversation_id), f"Your task now:\n{content}"])
                 program_run = run_claude if worker.provider_id == CLAUDE else run_hermes
                 try:
                     try:
                         report = await program_run(path, job)
-                    except WorkerLimit:
+                    except (WorkerLimit, WorkerUnavailable):
                         raise
                     except WorkerError as exc:
                         if not config.get("worker_session") or job.tools and job.tools.used or not (
@@ -487,9 +523,14 @@ class WorkerRuns:
         except TimeoutError:
             self._finish(run_id, "incomplete", error=f"{worker.label} was stopped after {minutes} minutes, the most one run may take")
         except WorkerLimit as exc:
+            self._event(run_id, "worker_blocked", {"worker": worker.provider_id})
             self.leads.hold_worker(worker.provider_id, exc.until)
             if config.get("lead"):
                 self.leads.put_back(run_id)
+            self._finish(run_id, "failed", error=_safe_error(exc))
+        except WorkerUnavailable as exc:
+            self._event(run_id, "worker_blocked", {"worker": worker.provider_id})
+            self.leads.cannot_run(run_id, worker, _safe_error(exc))
             self._finish(run_id, "failed", error=_safe_error(exc))
         except Exception as exc:
             self._finish(run_id, "failed", error=_safe_error(exc))

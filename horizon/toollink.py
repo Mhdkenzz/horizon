@@ -141,7 +141,8 @@ class Tools:
         return ("You have these tools of Horizon, besides any of your own:\n" + tools +
                 "\n\nTo use them, end your reply with one block like this, with one call per line:\n"
                 '```horizon\n{"tool": "NAME", "arguments": {}}\n```\n'
-                "Horizon carries the calls out in that order when your reply ends. Nothing happens without the block, so never "
+                "Horizon carries the calls out in that order when your reply ends, so end it there. If you are told to go on before "
+                "you see their results, give the same reply again with its block. Nothing happens without the block, so never "
                 "say that you did something without it. Before the block, say to the user in a sentence what you are doing. If a "
                 "call fails or gives you something to read, that comes back as the next message. When you need no tool, leave "
                 "the block out.")

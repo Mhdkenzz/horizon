@@ -28,7 +28,7 @@ def _read_bounded(path: Path, limit: int) -> str | None:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 64_000:
             return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return None
     try:

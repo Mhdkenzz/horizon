@@ -130,7 +130,14 @@ export const api = {
   pauseTeam(paused) { return request("/team-chat", { method: "PUT", body: JSON.stringify({ paused }) }); },
   writeToTeam(text, to) { return request("/team-chat/messages", { method: "POST", body: JSON.stringify({ text, to }) }); },
   leads() { return poll("/leads"); },
-  setLead(id, enabled, leader) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled, ...(leader ? { leader } : {}) }) }); },
+  setLead(id, enabled, choice) { return request(`/conversations/${encodeURIComponent(id)}/lead`, { method: "PUT", body: JSON.stringify({ enabled, ...(choice ? { choice } : {}) }) }); },
+  workers() { return request("/workers", { cache: "no-store" }); },
+  arc() { return poll("/arc"); },
+  openArc() { return request("/arc/open", { method: "POST", body: "{}" }); },
+  setArc(changes) { return request("/arc", { method: "PATCH", body: JSON.stringify(changes) }); },
+  setArcGoal(text, asked) { return request("/arc/goal", { method: "PUT", body: JSON.stringify({ text, ...(asked ? { asked: { from: asked.from, text: asked.text } } : {}) }) }); },
+  checkArc() { return request("/arc/check", { method: "POST", body: "{}" }); },
+  decideArc(id, action, payload = {}) { return request(`/arc/steps/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify(payload) }); },
   startThread(id, payload) { return request(`/conversations/${encodeURIComponent(id)}/threads`, { method: "POST", body: JSON.stringify(payload) }); },
   changeThread(id, action, payload = {}) {
     return request(`/threads/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, { method: "POST", body: JSON.stringify(payload) });

@@ -74,7 +74,7 @@ def serve(tmp_path, provider):
 
 def open_lead(client):
     ident = client.post("/api/conversations", json={}).json()["conversation"]["id"]
-    response = client.put(f"/api/conversations/{ident}/lead", json={"enabled": True})
+    response = client.put(f"/api/conversations/{ident}/lead", json={"enabled": True, "leader": "horizon"})
     assert response.status_code == 200, response.text
     return ident
 

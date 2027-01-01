@@ -828,7 +828,7 @@ def recall_memories(store: Any, message: str, *, repository_id: str | None = Non
 
     def usable(memory: dict[str, Any]) -> bool:
         key = memory.get("key")
-        return (not memory.get("superseded_by") and memory.get("source") != "repository_verification"
+        return (not memory.get("superseded_by") and memory.get("source") not in ("repository_verification", "arc")  # Arc's rules guide only Arc.
                 and memory.get("kind") != "fact"
                 and not (isinstance(key, str) and key.strip().casefold() in skip)
                 and not (memory.get("scope") == "project" and memory.get("repository_id") != repository_id))

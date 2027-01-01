@@ -254,6 +254,8 @@ class ConversationLoop:
                         agent: str | None = None) -> str:
         context = await self._conversation_prompt(run_id, conversation_id, content, config, provider, agent=agent)
         sections = [("Owner capability guidance", BLOCKER_RECOVERY_GUIDANCE)]
+        if self.leads is not None and (end_goal := await asyncio.to_thread(self.leads.end_goal, config)):
+            sections.append(("End goal", end_goal))
         if config.get("goal_context"):  # Early, because a long block is cut from its end.
             sections.append(("Goal in progress", config["goal_context"]))
         if agent:
