@@ -23,7 +23,7 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 - Agent file access defaults to `.horizon/workspace/`. Set `HORIZON_WORKSPACE` to use another directory.
 - Pre-existing `.horizon/horizon.sqlite3`, credentials, skills, and memories are preserved.
 - File tools reject paths outside the workspace and private paths such as `.env`, `.git`, and `.horizon`.
-- Terminal tools are disabled by default. `HORIZON_ALLOW_TERMINAL=1` enables trusted command execution on this machine. It is not an operating-system sandbox.
+- Terminal tools are disabled by default. `HORIZON_ALLOW_TERMINAL=1` enables trusted command execution on this machine. These commands cannot connect to Horizon's own port, so they cannot press its buttons as if they were you. That needs Linux 6.7 or newer; elsewhere the terminal stays off. It is not an operating-system sandbox: the commands still have your files and your other programs.
 - `browser_search` and `browser_open` use a local headless Chromium browser. They only access public HTTP(S) addresses and treat page content as untrusted reference material. Search results come from Brave Search; normal website rate limits still apply.
 - Keep this single-user development server on loopback. Public/cloud hosting needs authentication, per-user storage, and sandboxed workers first.
 
@@ -64,7 +64,7 @@ Press **Lead chat** at the top of a regular chat and it stops doing work itself.
 - **Workspace → Tasks** shows the threads, those that need you first. Answer a question there, stop a thread, or open it and write to its worker directly. You can also start a thread yourself.
 - A thread in a registered repository works in its own worktree. Horizon runs the repository's tests on what Claude Code or Hermes changed, and you accept or discard the changes; a lead chat cannot. Threads without a repository work in `threads/` in the workspace.
 - Limits: 3 threads work at once (`HORIZON_THREADS`), 2 of them on the same outside program (`HORIZON_WORKER_THREADS`), 20 thread runs per program in 24 hours (`HORIZON_WORKER_RUNS_PER_DAY`; a lead's own turns do not count) and 30 minutes per run (`HORIZON_WORKER_MINUTES`). A program that reports a usage limit waits until it resets. Codex and Hermes threads also hold at `HORIZON_GOAL_MAX_USAGE`. A lead gets 10 turns by itself and hands out 8 pieces of work, then waits for you to write.
-- Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only; `HORIZON_HERMES_TERMINAL=1` gives it a terminal with your full access.
+- Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only. A terminal there could press Horizon's buttons as if it were you, because the page has no login.
 - `HORIZON_LEADS=0` turns lead chats off.
 
 ### Team chat

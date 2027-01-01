@@ -7,7 +7,7 @@ environment, where provider keys live.
 - Claude Code edits only its working folder. It gets a shell only when its sandbox can run (bubblewrap and socat);
   the sandbox has no network and cannot write outside the folder.
 - Hermes has no sandbox that Horizon can rely on: it may do its work in a background service of its own. It gets the
-  file tools, and a shell only with HORIZON_HERMES_TERMINAL=1.
+  file tools and no shell.
 
 In a thread they also get the team chat's tools (teamtalk.py). Either can also be the lead of a lead chat. It then
 gets Horizon's thread tools (toollink.py) and none of its own that touch files, commands or the web.
@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .coding import CodingTools, git
-from .common import switched_on
 from .leadtools import CLAUDE, HERMES
 from .runtime_support import _safe_episode_text, _safe_error, _sanitize_text
 from .runtime_tools import _confirmed_pass
@@ -143,9 +142,9 @@ def program(worker: str) -> str | None:
 
 
 def shell_available(worker: str) -> bool:
-    if worker == HERMES:
-        return switched_on("HORIZON_HERMES_TERMINAL", default=False)
-    return bool(trusted_executable("bwrap") and trusted_executable("socat"))
+    """Only Claude Code has a sandbox that keeps its commands away from Horizon's own port, where they could press every
+    button as the owner. Hermes runs its commands in its own background service, which Horizon cannot fence in."""
+    return worker == CLAUDE and bool(trusted_executable("bwrap") and trusted_executable("socat"))
 
 
 def describe(worker: str) -> dict[str, Any]:
@@ -195,7 +194,7 @@ def claude_command(path: str, job: Job, server: dict[str, Any] | None = None) ->
 
 def hermes_command(path: str, job: Job, prompt_file: str) -> list[str]:
     # A lead must not work itself, and an empty list would mean all tools, so it gets the one that keeps a to-do list.
-    tools = ["todo"] if job.leading else ["file", *(["terminal"] if shell_available(HERMES) else []), *(["delegation"] if job.subagents else [])]
+    tools = ["todo"] if job.leading else ["file", *(["delegation"] if job.subagents else [])]
     command = [path, "chat", "-Q", "--oneshot", "--source", "tool", "--in", str(job.folder), "-t", ",".join(tools)]
     provider, _, model = os.environ.get("HORIZON_HERMES_MODEL", "").partition(":")
     if model:

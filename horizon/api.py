@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers, MutableHeaders
 
-from . import ade_api
+from . import ade_api, fence
 from .ade_api import resume_run
 from .coding import Workspaces, git
 from .common import switched_on
@@ -232,7 +232,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     data = state_root()
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
-    terminal = switched_on("HORIZON_ALLOW_TERMINAL", default=False)
+    terminal = switched_on("HORIZON_ALLOW_TERMINAL", default=False) and fence.available()
     run_code = switched_on("HORIZON_ALLOW_RUN_CODE", default=False)
     store = Store(database, embedder=default_embedder())
     ledger = Ledger(store)
