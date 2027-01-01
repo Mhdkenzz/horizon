@@ -22,6 +22,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from itertools import islice
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -656,7 +657,7 @@ class GoalDriver:
         if check and not coding and "web" in access:
             lines[0] += CHECK_WEB
         if files:
-            lines += ["", "Files that commands of this goal changed. Open at least one of them:", encode(files[:MAX_NAMED])]
+            lines += ["", "Files that commands of this goal changed. Open at least one of them:", encode(files)]
         if options.get("left"):
             lines += ["", "Left for the owner, not for you:", *(f"- {item}" for item in options["left"])]
         if goal["answers"]:
@@ -711,7 +712,7 @@ class GoalDriver:
         return final["content"] if final else ""
 
     def _command_files(self, goal) -> list[str]:
-        """The files that commands of the goal wrote and that can still be read, as their steps recorded them."""
+        """The first files that commands of the goal wrote and that can still be read, as their steps recorded them."""
         def readable(name):
             try:
                 return bool(self.runtime.toolbox._read_file(name))
@@ -720,7 +721,7 @@ class GoalDriver:
         names = dict.fromkeys(name for step in self.goals.steps(goal["id"]) if step["run_id"]
                               for item in self.runtime.ledger.steps(step["run_id"]) if item["name"] == "run_command"
                               for name in ((item["result"] or {}).get("changes") or {}).get("files", ()))
-        return [name for name in names if readable(name)]
+        return list(islice(filter(readable, names), MAX_NAMED))
 
     def _looked(self, goal, run_id: str) -> bool:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. After a
@@ -740,8 +741,8 @@ class GoalDriver:
         changed = any(item.get(key) for item in changes for key in ("files", "more", "other"))
         if "view_page" in looked or not edited and not changed and "run_command" not in done:
             return True
-        files = set(self._command_files(goal))
-        if files:
+        if self._command_files(goal):
+            files = {name for item in changes for name in item.get("files", ())}
             for item in earlier:
                 result = item["result"] or {}
                 files.update(result.get("saved") or () if item["name"] == RUN_CODE else result.get("digests") or ())
@@ -805,7 +806,7 @@ class GoalDriver:
                 report = ("The check said that the goal is met but it opened no file that shows it. "
                           "Check again and read the files: a list of their names is not enough.")
                 if files := await asyncio.to_thread(self._command_files, goal):
-                    report += f" Commands changed {encode(files[:MAX_NAMED])}: open at least one of them."
+                    report += f" Commands changed {encode(files)}: open at least one of them."
         work = step["kind"] == "work"
         asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
         plan = [item["text"] for item in self.goals.steps(goal["id"])

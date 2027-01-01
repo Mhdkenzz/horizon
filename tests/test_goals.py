@@ -7,7 +7,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from horizon import goals as goal_work
+from horizon import goals as goal_work, workbench
 from horizon.common import first_json
 from horizon.goals import Goals, PLAN_PROMPT, REVIEW_PROMPT, RUN_CODE_ABILITY, says_met, suggested_goal
 from horizon.ledger import Ledger
@@ -324,7 +324,8 @@ def test_the_check_opens_what_a_command_changed(tmp_path, monkeypatch, code, bef
 @pytest.mark.parametrize("check, status", [
     (use("search_code", query="nowhere"), "waiting"), (use("search_code", query="42"), "done")])
 def test_a_command_that_changed_very_many_files_needs_a_look_too(tmp_path, monkeypatch, check, status):
-    run_goal(tmp_path, monkeypatch, sh("for n in $(seq 201); do echo 42 > $n.txt; done"), check, status)
+    monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
+    run_goal(tmp_path, monkeypatch, sh("for n in 1 2 3; do echo 42 > $n.txt; done"), check, status)
 
 
 @pytest.mark.parametrize("argv, asks", [
