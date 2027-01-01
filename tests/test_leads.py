@@ -193,6 +193,8 @@ def test_a_thread_that_asks_waits_and_the_lead_can_answer_it(tmp_path):
     ("The total is in sales.csv. Should the total from sales.csv be used as the value for 'total.txt'?",
      "Should the total from sales.csv be used as the value for 'total.txt'?"),
     ("**Incomplete: no access.** Question for the user: Which account?", "Which account?"),
+    ("Blocked.\n\u00a0**Question for the user:** The account.", "The account."),
+    ("**Quel dossier utiliser\u202f?\u202f**", "Quel dossier utiliser\u202f?"),
     ("It is ready. Should the webhook call `/export?format=csv`, or only the U.S. one?",
      "Should the webhook call `/export?format=csv`, or only the U.S. one?"),
     ("The card is not written yet.\n\n**Question for the user:** The name of your sister, for the card.",
