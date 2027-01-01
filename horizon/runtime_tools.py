@@ -27,7 +27,7 @@ from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
-from .workbench import RUN_CODE
+from .workbench import RUN_CODE, harmless
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
@@ -659,7 +659,7 @@ class ToolDispatch:
                     return {"error": "An earlier run already made this edit, and the file has changed since then. "
                                      "Read the file. If the edit is still needed, make it again"}
             if latest is not None and latest["status"] == "succeeded":
-                return {**{key: item for key, item in latest["result"].items() if key != "digests"},
+                return {**{key: item for key, item in latest["result"].items() if key not in {"digests", "changes"}},
                         "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
         if name == "run_verification" and isinstance(toolbox, CodingTools):
@@ -754,11 +754,16 @@ class ToolDispatch:
                           else await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
                                                         available_schemas=available_schemas))
             except asyncio.CancelledError as exc:
-                finished = _sanitize_json_value(getattr(exc, "finished_edit", None), 0)
+                finished = getattr(exc, "finished_edit", None)
+                kept = {"changes": finished.pop("changes")} if isinstance(finished, dict) and "changes" in finished else {}
+                finished = _sanitize_json_value(finished, 0)
                 if isinstance(finished, dict) and not finished.get("uncertain"):
                     # The edit ended before the run stopped, so its outcome is known and a resume can rely on it.
+                    failed = bool(finished.get("error") or finished.get("timed_out") or finished.get("returncode", 0) != 0)
+                    unknown = failed and bool(kept) and not harmless(finished, kept["changes"])
                     try:
-                        self.ledger.finish_step(step, "failed" if finished.get("error") else "succeeded", finished)
+                        self.ledger.finish_step(step, "unknown" if unknown else "failed" if failed else "succeeded",
+                                                {**finished, **kept})
                     except RunInactive:
                         pass
                 raise
@@ -769,6 +774,9 @@ class ToolDispatch:
                 result = {"error": _safe_error(exc)}
         # Kept in the step for a later run, not shown to the model.
         digests = result.pop("digests", None) if name in EDIT_TOOLS and isinstance(result, dict) else None
+        kept = {"digests": digests} if digests else {}
+        if name == "run_command" and isinstance(result, dict) and "changes" in result:
+            kept["changes"] = result.pop("changes")
         source = result.get("content") if name == "read_file" and isinstance(result, dict) else None
         result = _sanitize_json_value(result, 0)
         if name == "run_verification" and not isinstance(result, dict):
@@ -787,6 +795,8 @@ class ToolDispatch:
                 command_digest_after = None
             unknown_command_outcome = (command_digest_before is None or command_digest_after is None
                                        or command_digest_before != command_digest_after)
+            if command_digest_before is None and harmless(result, kept.get("changes")):
+                unknown_command_outcome = False  # A chat's folder is seldom a Git repository.
             if unknown_command_outcome:
                 result["outcome_unknown"] = True
         if name == "search_past_chats" and not failed:
@@ -851,10 +861,10 @@ class ToolDispatch:
                                    f"Call read_artifact with this step_id and offset {shown} for the rest")
                 if following := receipt.pop("next_start", None):  # Only true once the rest has been read.
                     receipt["note"] += f", then web_fetch with start {following} for what follows"
-            self.ledger.finish_step(step, outcome, {**receipt, **({"digests": digests} if digests else {})}, artifact=result)
+            self.ledger.finish_step(step, outcome, {**receipt, **kept}, artifact=result)
         else:
             receipt = result
-            self.ledger.finish_step(step, outcome, {**result, **({"digests": digests} if digests else {})})
+            self.ledger.finish_step(step, outcome, {**result, **kept})
         return {**receipt, "step_id": step}
 
 

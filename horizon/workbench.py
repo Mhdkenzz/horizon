@@ -27,6 +27,10 @@ MAX_CODE_CHARS = 12_000
 MAX_SAVES = 10
 MAX_SAVED_BYTES = 20_000_000
 MAX_LISTED = 20
+MAX_TRACKED = 100_000  # Files and folders. In a larger workspace nobody knows what a command changed.
+MAX_CHANGED = 200
+# Git, Horizon and other tools write here without being asked.
+UNTRACKED = {".git", ".horizon", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 CODE_LIMITS = {"memory_mb": 4096, "cpu_seconds": 120, "file_mb": 100}
 RUNNERS = {"python": ["python3", "-c"], "shell": ["bash", "-c"]}
 
@@ -59,6 +63,51 @@ def saved_files(step: dict[str, Any]) -> bool:
     """Whether a recorded step ran code that changed the workspace. Code that saves nothing only gives an answer.
     A step that failed can have saved some of its files."""
     return step["name"] == RUN_CODE and bool((step["result"] or {}).get("saved"))
+
+
+def _entries(box: Toolbox) -> dict[str, tuple[int, ...]] | None:
+    """Everything in the workspace but caches and the like, with what changes when it is written. None if a part could not be looked at.
+    A command can set a file's mtime back, but not its ctime."""
+    found: dict[str, tuple[int, ...]] = {}
+    pending, skipped = [(str(box.workspace), "")], set(map(str, box.protected))
+    try:
+        while pending:
+            here, prefix = pending.pop()
+            with os.scandir(here) as scanner:
+                for entry in scanner:
+                    if entry.name in UNTRACKED or entry.path in skipped:
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append((entry.path, f"{prefix}{entry.name}/"))
+                        state: tuple[int, ...] = (info.st_mode,)
+                    else:
+                        state = (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    found[prefix + entry.name] = state
+                    if len(found) > MAX_TRACKED:
+                        return None
+    except OSError:
+        return None
+    return found
+
+
+def _changes(before: dict | None, after: dict | None) -> dict[str, Any] | None:
+    """What a command changed: ``files`` it wrote, ``more`` if they are too many to name, ``other`` if it moved or removed
+    something or made a folder or link, and ``private`` if it changed what no tool may open. None when that is not known."""
+    if before is None or after is None:
+        return None
+    changed = [name for name in before.keys() | after.keys() if before.get(name) != after.get(name)]
+    private = {name for name in changed if any(map(Toolbox._private_part, name.split("/")))}
+    left = {before[name][:4] for name in changed if name not in after}
+    files = sorted((name for name in changed if name in after and name not in private and stat.S_ISREG(after[name][0])
+                    and (name in before or after[name][:4] not in left)), key=lambda name: (name.count("/"), name))
+    return {"files": files[:MAX_CHANGED], "more": len(files) > MAX_CHANGED,
+            "other": len(changed) > len(files) + len(private), "private": bool(private)}
+
+
+def harmless(result: dict[str, Any], changes: dict[str, Any] | None) -> bool:
+    """Whether a failed command is known to have left the workspace as it was. One that was cut off may have acted elsewhere."""
+    return changes is not None and not any(changes.values()) and not result.get("timed_out")
 
 
 def _files(root: Path) -> dict[str, tuple[int, int, int]]:
@@ -124,6 +173,20 @@ class Workbench(Toolbox):
                              "`python -m playwright install chromium`."}
         except Exception as exc:
             return {"error": (str(exc).strip() or type(exc).__name__)[:500]}
+
+    async def _run_command(self, argv: Any, **options) -> dict[str, Any]:
+        """Run a command and record what it changed. A stop waits for the record, so that the outcome is not lost."""
+        nothing = _changes({}, {})
+        try:
+            before = await asyncio.to_thread(_entries, self)
+        except asyncio.CancelledError as stopped:
+            stopped.finished_edit = {"error": "Stopped before the command started", "changes": nothing}
+            raise
+        try:
+            result = await super()._run_command(argv, **options)
+        except ValueError as exc:  # It never started.
+            return {"error": str(exc), "changes": nothing}
+        return await _run_edit(lambda: {**result, "changes": _changes(before, _entries(self))})
 
     async def _run_code(self, language: str, code: str, save: list[str] | None = None) -> dict[str, Any]:
         if language not in RUNNERS:

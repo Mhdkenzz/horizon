@@ -272,6 +272,64 @@ def test_only_code_that_saved_a_file_leaves_something_to_open(tmp_path, bubblewr
         until(client, begin(client, "Work out 6 * 7"), status)
 
 
+def run_goal(tmp_path, monkeypatch, argv, check, *statuses, before=(), git=False, reviews=()):
+    """A goal whose one step makes the calls in ``before`` and runs a command, and whose check makes the call ``check``."""
+    monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+    (tmp_path / "chat").mkdir(exist_ok=True)
+    if git:
+        subprocess.run(["git", "init", "-q", str(tmp_path / "chat")], check=True)
+    calls = [*before, use("run_command", argv=argv)]
+
+    def act(message, turn, _):
+        if message.startswith("[Goal check]"):
+            return check if check and turn == 0 else text("It is so.\nGOAL MET")
+        return calls[turn] if turn < len(calls) else text("That is what I found.")
+
+    provider = Worker({"steps": ["Try it"]}, act, reviews, check=None)
+    with serve(tmp_path, provider) as client:
+        goal = until(client, begin(client, "Try it", access=["commands"]), *statuses)
+        step, = (item for item in client.app.state.ledger.steps(goal["steps"][0]["run_id"]) if item["name"] == "run_command")
+    return goal, step, provider
+
+
+def sh(code):
+    return ["sh", "-c", code]
+
+
+WRITE, REPORT = "echo 42 > a.txt; ", use("write_file", path="report.txt", content="x")
+LIST, READ_A = use("list_files"), use("read_file", path="./a.txt")
+
+
+@pytest.mark.parametrize("git", [False, True])
+@pytest.mark.parametrize("code, before, check, status", [
+    (WRITE + "exit 1", (), None, "waiting"), (WRITE + "exit 1", (), LIST, "waiting"), (WRITE + "exit 1", (), READ_A, "done"),
+    (WRITE + "exit 1", (), use("search_code", query="nowhere"), "waiting"), (WRITE + "exit 1", (), use("search_code", query="42"), "done"),
+    (WRITE + "exit 1", (REPORT,), LIST, "waiting"), (WRITE + "exit 1", (REPORT,), use("read_file", path="report.txt"), "done"),
+    (WRITE + "exit 0", (), use("read_file", path="old.txt"), "waiting"), (WRITE + "seq 9999; exit 1", (), None, "waiting"),
+    ("exit 1", (), None, "done"), ("exit 1", (REPORT,), LIST, "waiting"), ("exit 0", (), LIST, "done"),
+    ("printf '\\377' > a.bin; exit 1", (), LIST, "done"), ("mv old.txt new.txt", (), LIST, "done"), ("rm old.txt; exit 1", (), LIST, "done"),
+    ("rm old.txt; exit 1", (), None, "waiting")])
+def test_the_check_opens_what_a_command_changed(tmp_path, monkeypatch, code, before, check, status, git):
+    (tmp_path / "chat").mkdir()
+    (tmp_path / "chat" / "old.txt").write_text("old")
+    (tmp_path / "chat" / ".gitignore").write_text("a.*")
+    _, step, provider = run_goal(tmp_path, monkeypatch, sh(code), check, status, before=before, git=git)
+    assert step["result"]["changes"]["files"] == [name for name in ("a.txt", "a.bin") if name in code]
+    if status == "waiting":
+        assert "opened no file" in provider.briefs[-1][1]["report"]
+        assert ('["a.txt"]' in provider.briefs[-1][1]["report"]) == (WRITE in code)
+
+
+@pytest.mark.parametrize("argv, asks", [
+    (["grep", "x", "/dev/null"], False), (["no-such-program"], False), (sh("mkdir .pytest_cache; exit 1"), False),
+    (sh(WRITE + "exit 1"), True), (sh("echo KEY=1 > .env; exit 1"), True), (sh("mkdir out; exit 1"), True)])
+def test_only_a_failed_command_that_changed_something_makes_an_unfinished_step_ask(tmp_path, monkeypatch, argv, asks):
+    goal, step, _ = run_goal(tmp_path, monkeypatch, argv, READ_A if asks else None, "waiting", "done",
+                             reviews=[{"step_done": False, "next": ["Look elsewhere"]}])
+    assert step["status"] == ("unknown" if asks else "failed")
+    assert ("doing it twice could do harm" in (goal["question"] or "")) == asks
+
+
 def test_owner_answers_a_question_and_the_goal_goes_on(tmp_path):
     provider = Worker({"steps": ["Write a.txt"]}, writes, [
         {"step_done": False, "ask": "Which year is the report for?", "next": ["Write b.txt"]}])

@@ -4,13 +4,15 @@ import asyncio
 import errno
 import os
 import struct
+import threading
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
-from horizon import webtools
+from horizon import webtools, workbench
 from horizon.workbench import VIEW_PAGE, Workbench
-from test_ade import bubblewrap, text, use  # noqa: F401
+from test_ade import ScriptedProvider, application, bubblewrap, finish, text, use  # noqa: F401
 from test_autonomy import chat, of
 from test_webtools import mock_net  # noqa: F401
 
@@ -151,6 +153,69 @@ def test_a_saved_file_keeps_its_permissions_whatever_the_umask(box, bubblewrap, 
     finally:
         os.umask(before)
     assert (box.workspace / "tool.sh").stat().st_mode & 0o777 == mode
+
+
+def command(box, code):
+    return asyncio.run(box.execute("run_command", {"argv": ["sh", "-c", code]}))
+
+
+NOTHING = {"files": [], "more": False, "other": False, "private": False}
+
+
+@pytest.mark.parametrize("code, changes", [
+    ("cat one.txt; exit 1", {}), ("sleep 0.1; touch -r one.txt ref; echo two > one.txt; touch -r ref one.txt; rm ref", {"files": ["one.txt"]}),
+    ("echo x > deep/b.txt; echo x > c.txt", {"files": ["c.txt", "deep/b.txt"]}), ("echo x >> one.txt", {"files": ["one.txt"]}),
+    ("mv one.txt deep/moved.txt", {"other": True}), ("mv deep other", {"other": True}), ("rm one.txt", {"other": True}),
+    ("mv one.txt moved.txt; echo more >> moved.txt", {"files": ["moved.txt"], "other": True}),
+    ("ln -s one.txt link", {"other": True}), ("echo x > .env", {"private": True}), ("mkdir __pycache__; echo x > __pycache__/a.pyc", {}),
+    ("for n in 1 2 3; do echo x > $n.txt; done", {"files": ["1.txt", "2.txt"], "more": True})])
+def test_a_command_records_what_it_changed(tmp_path, monkeypatch, code, changes):
+    monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
+    box = Workbench(tmp_path / "work", allow_terminal=True)
+    (box.workspace / "deep").mkdir(parents=True)
+    (box.workspace / "one.txt").write_text("one")
+    (box.workspace / "deep" / "kept.txt").write_text("kept")
+    assert command(box, code)["changes"] == {**NOTHING, **changes}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can open every folder")
+def test_a_folder_that_cannot_be_opened_leaves_the_changes_unknown(tmp_path):
+    box = Workbench(tmp_path / "work", allow_terminal=True)
+    (box.workspace / "sealed").mkdir(parents=True)
+    (box.workspace / "sealed").chmod(0)
+    try:
+        assert command(box, "chmod 700 sealed; echo x > sealed/a.txt; chmod 0 sealed")["changes"] is None
+    finally:
+        (box.workspace / "sealed").chmod(0o700)
+    assert asyncio.run(box.execute("run_command", {"argv": ["no-such-program"]}))["changes"] == NOTHING
+
+
+@pytest.mark.parametrize("code, scan, status, ran", [
+    ("echo x > a.txt", 1, "failed", False), ("echo x > a.txt", 2, "succeeded", True),
+    ("echo x > a.txt; exit 1", 2, "unknown", True), ("exit 1", 2, "failed", True)])
+def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkeypatch, code, scan, status, ran):
+    monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+    entries, scans, entered, release = workbench._entries, [], threading.Event(), threading.Event()
+
+    def slow(box):
+        scans.append(box)
+        if len(scans) == scan:
+            entered.set()
+            release.wait(10)
+        return entries(box)
+
+    monkeypatch.setattr(workbench, "_entries", slow)
+    provider = ScriptedProvider(lambda *_: use("run_command", argv=["sh", "-c", code]))
+    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = client.post(f"/api/conversations/{thread}/runs", json={"content": "go"}).json()["run"]["id"]
+        assert entered.wait(10)
+        client.post(f"/api/runs/{run}/cancel")
+        release.set()
+        finish(client, run)
+        step, = (item for item in client.app.state.ledger.steps(run) if item["name"] == "run_command")
+    assert step["status"] == status and (tmp_path / "chat" / "a.txt").exists() == (ran and "a.txt" in code)
+    assert step["result"]["changes"]["files"] == (["a.txt"] if ran and "a.txt" in code else [])
 
 
 def test_failed_code_saves_nothing(box, bubblewrap):
