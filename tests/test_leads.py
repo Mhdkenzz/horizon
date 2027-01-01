@@ -192,6 +192,9 @@ def test_a_thread_that_asks_waits_and_the_lead_can_answer_it(tmp_path):
      "Where is the 'returns.csv' file?"),
     ("The total is in sales.csv. Should the total from sales.csv be used as the value for 'total.txt'?",
      "Should the total from sales.csv be used as the value for 'total.txt'?"),
+    ("**Incomplete: no access.** Question for the user: Which account?", "Which account?"),
+    ("It is ready. Should the webhook call `/export?format=csv`, or only the U.S. one?",
+     "Should the webhook call `/export?format=csv`, or only the U.S. one?"),
     ("The card is not written yet.\n\n**Question for the user:** The name of your sister, for the card.",
      "The name of your sister, for the card."),
     ("I found no name, so there is no card yet. What is your sister's name?", "What is your sister's name?")])
@@ -238,6 +241,7 @@ def test_a_program_that_says_it_is_incomplete_is_not_done(tmp_path, monkeypatch,
     ("> Incomplete: the build is down.\n\nThat was the old report. The build passes now.", "done"),
     ("## Incomplete ##\r\nThe file is not there.", "failed"),
     ("Incomplete tests are now whole: see test_calc.py.", "done"),
+    ("Export complete. Question for the user: None.", "done"),
     ("Incomplete: nothing is written yet.\nQuestion for the user: Which folder?", "needs_you")])
 def test_only_a_report_that_opens_as_incomplete_and_asks_nothing_is_unfinished(tmp_path, report, status):
     with serve(tmp_path, Team(starter(), lambda *_: text(report))) as client:
