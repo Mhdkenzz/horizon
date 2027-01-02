@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from horizon import leads as lead_work, runtime_recovery, schedules
 from horizon.errors import RunBusyError
 from horizon.leads import HERMES, MAX_LEAD_TURNS
-from horizon.providers import ProviderUnavailable
+from horizon.providers import ProviderAllowance, ProviderUnavailable
 from test_ade import ScriptedProvider, application, finish, text
 from test_leads import CLAUDE_LEAD, add_program, lead_with, tell, words
 
@@ -459,3 +459,49 @@ def test_a_message_of_the_owner_is_still_not_sent_again(tmp_path, monkeypatch):
         assert tell(client, thread, "Hello there")["run"]["status"] == "failed"
         client.portal.call(app.state.runtime.resume_due)
         assert len(app.state.store.runs(thread)) == 1
+
+
+@pytest.mark.parametrize("cadence, waits", [("once", True), ("daily", False)])
+def test_a_one_time_chat_waits_for_an_allowance_that_resets_days_later(tmp_path, monkeypatch, cadence, waits):
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    resets = time.time() + 48 * 3600
+
+    def respond(*_):
+        if len(provider.requests) == 1:
+            raise ProviderAllowance("The weekly limit is used up")
+        return text("Sample summary")
+
+    async def allowance_resets_at():
+        return resets
+    provider = ScriptedProvider(respond)
+    provider.allowance_resets_at = allowance_resets_at
+    app = application(tmp_path, provider)
+    with client_for(app) as client:
+        thread, store = conversation(client), app.state.store
+        first = action(client, create(client, thread, cadence=cadence), "run-now").json()["schedule"]["last_run_id"]
+        assert ("about 48 hours" in finish(client, first)["run"]["error"]) is waits
+        assert app.state.ledger.resume_planned(first) is waits
+        client.portal.call(app.state.runtime.resume_due)
+        assert len(store.runs(thread)) == 1  # Not before the reset.
+        store._transaction(lambda conn: conn.execute("UPDATE run_resumes SET resume_at=resume_at-?", (48 * 3600 + 120,)))
+        client.portal.call(app.state.runtime.resume_due)
+        finish(client, store.latest_run(thread)["id"])
+        assert listed(client, thread)[0]["last_status"] == ("completed" if waits else "failed")
+
+
+@pytest.mark.parametrize("stopped", ["incomplete", "cancelled", "failed"])
+def test_the_status_follows_a_run_that_the_owner_resumes(tmp_path, stopped):
+    app = application(tmp_path, ScriptedProvider(lambda *_: text("Sample summary")))
+    with client_for(app) as client:
+        thread, store = conversation(client), app.state.store
+        first = action(client, create(client, thread), "run-now").json()["schedule"]["last_run_id"]
+        finish(client, first)
+        store._transaction(lambda conn: conn.execute("UPDATE runs SET status=? WHERE id=?", (stopped, first)))
+        assert listed(client, thread)[0]["last_status"] == stopped
+        tell(client, thread, "Something else")  # Another message says nothing about the job.
+        assert listed(client, thread)[0]["last_status"] == stopped
+        store._transaction(lambda conn: conn.execute("DELETE FROM runs WHERE id<>?", (first,)))
+        resumed = client.post(f"/api/runs/{first}/resume")
+        assert resumed.status_code == 200, resumed.text
+        finish(client, resumed.json()["run"]["id"])
+        assert listed(client, thread)[0]["last_status"] == "completed"

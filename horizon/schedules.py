@@ -142,7 +142,7 @@ class Schedules:
             table = "goals" if job["kind"] == "goal" else "runs"
             row = conn.execute(f"SELECT status FROM {table} WHERE id=?", (job["last_id"],)).fetchone()
             status = row["status"] if row else None
-            if job["kind"] != "goal" and status in ("failed", "interrupted"):  # Horizon may have gone on with it since.
+            if job["kind"] != "goal" and status not in (None, "running", "completed"):  # It may have gone on since.
                 row = conn.execute(
                     "WITH RECURSIVE later(id,goal) AS (SELECT run_id,goal FROM run_inputs WHERE run_id=? UNION "
                     "SELECT i.run_id,i.goal FROM runs r JOIN run_inputs i ON i.run_id=r.id JOIN later ON i.parent_id=later.id "
@@ -264,7 +264,7 @@ class Schedules:
         if kind == "goal":
             await self.submit_goal(conversation_id, job["content"], attach, self.check_usage)
         else:
-            await self.submit_run(conversation_id, job["content"], attach, self.check_usage, leader)
+            await self.submit_run(conversation_id, job["content"], attach, self.check_usage, leader, job["cadence"])
 
     async def run(self):
         while True:
