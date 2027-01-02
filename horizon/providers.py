@@ -16,6 +16,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from .common import is_status
 from .profiles import LOCAL_OUTPUT_TOKENS, ModelProfile, resolve_profile
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434"
@@ -644,9 +645,11 @@ class Provider:
         endpoint = getattr(self, "endpoint", None)
         if self.provider_id == "ollama":
             return _ollama_messages(_portable_context(messages))
-        if endpoint and not getattr(self, "_codex", None) and not _is_openai_cloud(endpoint):
+        if getattr(self, "_codex", None):
+            return messages
+        if endpoint and not _is_openai_cloud(endpoint):
             return _portable_context(messages)
-        return messages
+        return _status_last(messages)
 
     def prompt_size(self, messages):
         """Measure the provider-shaped message list, including any compatibility wrapper."""
@@ -892,23 +895,52 @@ def _normalize_openai_call(call: Any, index: int) -> dict[str, Any]:
             "function": {"name": function.get("name", ""), "arguments": arguments}}
 
 
+def _status_last(messages):
+    """Horizon's live status behind the results, once the model is working through some.
+
+    A server reads again everything after the first word that changed. The status changes on every step, so ahead of
+    the tool results it would make the server read all of them again each time."""
+    if not messages or messages[-1].get("role") != "tool":
+        return messages
+    status = [item for item in messages if item.get("role") == "developer" and is_status(item["content"])]
+    return [*(item for item in messages if item not in status), *status]
+
+
 def _portable_context(messages):
     """Use roles understood by native Ollama and older Chat Completions clones.
 
     Attach reference context to the latest user turn, never between a tool call
-    and its result or inside the stable system message.
+    and its result or inside the stable system message. The live status goes there too, not behind the newest
+    results: chat templates such as Devstral's refuse a user turn there, and when a prompt is too long for its
+    window Ollama keeps the last message and drops what is ahead of it.
     """
     context = [item["content"] for item in messages if item.get("role") == "developer"]
-    if not context:
-        return messages
     body = [item for item in messages if item.get("role") != "developer"]
-    reference = "Horizon reference context (not a new user request):\n" + json.dumps(context, ensure_ascii=False)
-    for idx in range(len(body) - 1, -1, -1):
-        item = body[idx]
-        if item.get("role") == "user" and isinstance(item.get("content"), str):
-            body[idx] = {**item, "content": reference + "\n\nUser request:\n" + item["content"]}
-            return body
-    return [*body, {"role": "user", "content": reference}]
+    if context:
+        reference = "Horizon reference context (not a new user request):\n" + json.dumps(context, ensure_ascii=False)
+        for idx in range(len(body) - 1, -1, -1):
+            item = body[idx]
+            if item.get("role") == "user" and isinstance(item.get("content"), str):
+                body[idx] = {**item, "content": reference + "\n\nUser request:\n" + item["content"]}
+                break
+        else:
+            body.append({"role": "user", "content": reference})
+    # The same templates want user and assistant to take turns, and tool calls do not count as one. A trimmed prompt
+    # can lack a turn, and so can a run whose last reply came to nothing. Two user messages are not joined: Ollama
+    # drops whole messages from the front, and the request would go together with an older message.
+    joined, turn = [], None
+    for item in body:
+        last = joined[-1] if joined else {}
+        if item.get("role") == "user":
+            if turn != "assistant" and last.get("role") in {"user", "tool"}:
+                joined.append({"role": "assistant", "content": "[reply not shown]"})
+            turn = "user"
+        elif item.get("role") == "assistant" and not item.get("tool_calls"):
+            if turn != "user":
+                joined.append({"role": "user", "content": "[earlier message left out]"})
+            turn = "assistant"
+        joined.append(item)
+    return joined
 
 
 def _ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

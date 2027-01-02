@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
+from collections import Counter
 from typing import Any
 
 from .providers import ProviderLimit
@@ -178,6 +180,9 @@ MAX_CONTEXT_CHARS = 24_000
 MAX_HISTORY_MESSAGES = 48
 
 
+CUT = "...[cut to fit]"
+
+
 def _omit_tool_exchanges(messages, excluded):
     """Remove blocked exchanges without breaking other calls in the same assistant message."""
     if not excluded:
@@ -235,7 +240,23 @@ def _bound_protocol_messages(messages: list[dict[str, Any]], budget=MAX_CONTEXT_
         return _bounded(messages, budget, reserve=False, **options)
 
 
-def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list[dict[str, Any]]:
+def _group_keys(groups):
+    """Tells each turn or tool exchange from the others of a run, however its position changes."""
+    seen = Counter()
+    keys = []
+    for group in groups:
+        first = group[0]
+        calls = first.get("tool_calls") or [{}]
+        key = first.get("role"), str(first.get("content")), str(calls[0].get("id") if isinstance(calls[0], dict) else "")
+        seen[key] += 1  # The same words can be said twice. New ones come at the end, so the count stays the same.
+        keys.append((*key, seen[key]))
+    return keys
+
+
+def _bounded(messages, budget, *, status="", measure=None, reserve=True, trimmed=None) -> list[dict[str, Any]]:
+    """``trimmed`` is a dict the caller keeps between the steps of a run, of what was left out and the budget then. That
+    stays out until the rest no longer fits, and then enough goes to last for a while, or until there is clearly more room. Leaving out a little more on every step would change the
+    start of the prompt each time, and the provider would have to read all of it again."""
     size = measure or _serialized_size
     # System identity is stable. Session files and authoritative changing status are separate
     # developer messages so compression never turns receipts or checklists into persona text.
@@ -273,9 +294,10 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
         item.pop("team", None)
     body = [message for message in messages if message.get("role") not in {"system", "developer"}]
     # Horizon's own notices to the model travel as user messages. They must not pass for the owner's request.
-    notices = {index for index, message in enumerate(body) if message.get("notice")}
+    notices = {index: message["notice"] for index, message in enumerate(body) if message.get("notice")}
     body = [{key: value for key, value in message.items() if key != "notice"} for message in body]
     owner_groups: set[int] = set()
+    review = -1  # The group with the last review's findings, which later notices leave open.
     groups: list[list[dict[str, Any]]] = []
     index = 0
     while index < len(body):
@@ -285,6 +307,8 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
             continue
         if message.get("role") == "user" and index not in notices:
             owner_groups.add(len(groups))
+        if notices.get(index) == "review":
+            review = len(groups)
         group = [message]
         index += 1
         calls = message.get("tool_calls") or []
@@ -300,6 +324,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
                 continue
         groups.append(group)
 
+    keys = _group_keys(groups)
     message_cap = max(MAX_HISTORY_MESSAGES, MAX_HISTORY_MESSAGES * budget // MAX_CONTEXT_CHARS)
     too_long = size(system + preamble + body) > budget
     needs_summary = saved or too_long or len(body) > message_cap
@@ -308,7 +333,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
     selected_indexes: set[int] = set()
     latest_user_index = max(owner_groups, default=None)
     opening = next((i for i, group in enumerate(groups) if group[0].get("role") == "user"), None)
-    opening_group = []
+    opening_group, notice_group = [], []  # They stand before and after everything else that is kept.
     if opening is not None and opening != latest_user_index:
         opening_message = dict(groups[opening][0])
         if needs_summary:
@@ -324,7 +349,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
         if too_long:
             notice["content"] = _clip_system_content(notice, max(400, selection_budget // 4))
         groups[-1] = [notice]
-        opening_group = [*opening_group, notice]
+        notice_group = [notice]
         selected_indexes.add(len(groups) - 1)
     # The newest tool exchange is what the model must act on next, so it is kept ahead of everything
     # else: its results are clipped to at most half the budget and the user turn yields the rest.
@@ -333,34 +358,70 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
     while newest in selected_indexes and newest != latest_user_index and newest > 0:
         newest -= 1  # Behind the notice about it.
     noticed = newest < len(groups) - 1
+    asked: list[int] = []
     if groups and newest != latest_user_index and groups[newest][0].get("tool_calls"):
         exchange = [dict(message) for message in groups[newest]]
         results = [message for message in exchange if message.get("role") == "tool"]
+        request = groups[latest_user_index] if latest_user_index is not None else []
+        user = _serialized_size(request)
+        def around(exchange, told=()):
+            # Measured as it is sent, with the request and what is kept behind it in place: a provider shapes the prompt
+            # by what comes last, and may put a turn between two user messages. The results and the request come on top.
+            return size(system + preamble + opening_group + request + [*told] + exchange + notice_group) - user - _serialized_size(exchange[1:])
+
         # Split what the system message leaves: the user turn keeps up to half (all of it when short), and
         # the exchange gets the rest, clipped as far as needed so the tool calls keep their results.
-        room = selection_budget - size(system + preamble + opening_group + exchange[:1])
-        user = groups[latest_user_index] if latest_user_index is not None else []
-        allowance = room - min(_serialized_size(user), room // 2)
-        needed = sum(_serialized_size([dict(message, content="")]) + 64 for message in results)
-        if allowance < needed:
-            exchange[0] = _compact_call_arguments(exchange[0])
-            room = selection_budget - size(system + preamble + opening_group + exchange[:1])
-            allowance = room - min(_serialized_size(user), room // 2)
-            if allowance < needed:  # What the model said next to its calls matters less than the results it asked for.
-                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, selection_budget // 8)
-                exchange[0] = {**exchange[0], "content": remark}
-                room = selection_budget - size(system + preamble + opening_group + exchange[:1])
-                allowance = room - min(_serialized_size(user), room // 2)
-        if results and _serialized_size(exchange[1:]) > allowance:
-            share = allowance // len(results)
-            # Each result needs room for its envelope and some content; below that the exchange is left
-            # to ordinary selection rather than squeezing the user's request.
-            if share - 10 > max(_serialized_size([dict(message, content="")]) for message in results) + 40:
-                for message in results:
-                    message["content"] = _clip_tool_content(message, share - 10)
+        # What Horizon told the model to do after that is what these calls are for: a review's findings, and whatever
+        # it said last. It stays whole when every result can still show some of its text.
+        since = [i for i in range((latest_user_index or 0) + 1, newest) if groups[i][0].get("role") == "user"]
+        asked = [i for i in dict.fromkeys((review, *since[-1:])) if i in since]
+        told = [message for i in asked for message in groups[i]]
+        envelopes = [_serialized_size([dict(message, content="")]) for message in results]
+        lengths = [_serialized_size([message]) for message in results]
+        needed = sum(envelopes) + 64 * len(results)
+        first, best, most = exchange[0], None, ()
+        # What the model said next to its calls matters less than the request and the results it asked for.
+        ways = (False,) if not asked else (True,) if summary_reserve else (True, False)
+        steps = ("nothing", "arguments", selection_budget // 8, 0)
+        for whole, shorten, even in itertools.product(ways, steps, (True, False)):
+            if shorten == "nothing":
+                exchange[0] = first
+            elif shorten == "arguments":
+                exchange[0] = _compact_call_arguments(exchange[0])
             else:
-                exchange = None
-        if exchange is not None and size(system + preamble + opening_group + exchange) > selection_budget:
+                remark = _clip_system_content({"content": exchange[0].get("content") or ""}, shorten)
+                exchange[0] = {**exchange[0], "content": remark}
+            room = selection_budget - around(exchange, told if whole else ())
+            allowance = room - (user if whole else min(user, room // 2))
+            clipped = results
+            if results and _serialized_size(results) > allowance:
+                # What short results do not use goes to the long ones only when these could show nothing otherwise. The
+                # budget is in characters, and more text of a script with many tokens could overflow a small window.
+                left, share = allowance, allowance // len(results)
+                for others, length in () if even else zip(range(len(results), 0, -1), sorted(lengths)):
+                    share = left // others
+                    if length > share:
+                        break
+                    left -= length
+                # Each result needs room for its envelope and at least a mark that it was cut; below that the
+                # exchange is left to ordinary selection rather than squeezing the user's request. The 2 are for the
+                # comma between two results.
+                if share - 10 <= max(envelopes):
+                    continue
+                clipped = [{**message, "content": _clip_tool_content(message, share - 2)} for message in results]
+            with_text, readable = (sum(_is_record(short["content"], bare) or not _is_record(long["content"])
+                                       for long, short in zip(results, clipped)) for bare in (False, True))
+            score = with_text, allowance >= needed, readable, user if whole else min(user, room // 2)
+            if best is None or score > most:
+                best, most = [exchange[0], *clipped], score
+            if score[1] and (score[3] == user or shorten == selection_budget // 8) and (
+                    with_text == len(results) or summary_reserve):
+                break
+        # When of some result no more than its receipt fits, it is tried again without the reserve.
+        exchange = None if best is None or summary_reserve and most[0] < len(results) else best
+        if noticed and results and most and not most[2] and most[3] < user:
+            exchange = None  # Nothing of it can be read, and the request is cut for it.
+        if exchange is not None and around(exchange) + _serialized_size(exchange[1:]) > selection_budget:
             exchange = None
         if exchange is not None:
             groups[newest] = exchange
@@ -370,7 +431,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
             raise ProviderLimit("The model's context window cannot fit the newest tool exchange")
     if latest_user_index is not None:
         latest = groups[latest_user_index]
-        if size(system + preamble + opening_group + reserved + latest) > selection_budget:
+        if size(system + preamble + opening_group + latest + reserved + notice_group) > selection_budget:
             latest = [dict(message) for message in latest]
             for message in latest:
                 if message.get("role") == "user":
@@ -389,16 +450,18 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
                         while low <= high:
                             middle = (low + high) // 2
                             message["content"] = shape(source[:middle])
-                            if size(system + preamble + opening_group + reserved + latest) <= selection_budget:
+                            if size(system + preamble + opening_group + latest + reserved + notice_group) <= selection_budget:
                                 best = message["content"]
                                 low = middle + 1
                             else:
                                 high = middle - 1
                         if best is not None:
                             break
+                    if summary_reserve and len(best or "") < len(original_content) // 2:
+                        raise ProviderLimit("The request needs the room of the summary")  # Tried again without the reserve.
                     message["content"] = best or ""
                     break
-        if size(system + preamble + opening_group + reserved + latest) <= selection_budget:
+        if size(system + preamble + opening_group + latest + reserved + notice_group) <= selection_budget:
             groups[latest_user_index] = latest
             selected_indexes.add(latest_user_index)
 
@@ -412,7 +475,29 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
                                         for message in group]
         return candidate if len(candidate) <= message_cap and size(candidate) <= selection_budget else None
 
-    for start, end in reversed(list(zip(boundaries, boundaries[1:]))):
+    enough = selection_budget  # Nothing older is taken once this much is.
+    turns = reversed(list(zip(boundaries, boundaries[1:])))
+    if trimmed is not None and (too_long or len(body) > message_cap):
+        # That goes only when it does not fit at all. The replies it is about come next, if possible.
+        for i in (*asked, *(i - 1 for i in asked if not groups[i - 1][0].get("tool_calls"))):
+            if (i in asked or i + 1 in selected_indexes) and (candidate := fitting(selected_indexes | {i})) is not None:
+                selected_indexes.add(i)
+                current = candidate
+        kept = selected_indexes | {index for index, key in enumerate(keys) if key not in trimmed}
+        target = selection_budget * 7 // 10
+        # Below the target something large was left out, which may fit by now.
+        if (trimmed and budget <= 1.1 * max(trimmed.values()) and (candidate := fitting(kept)) is not None
+                and size(candidate) > target):
+            selected_indexes, current, turns = kept, candidate, ()
+        elif body[-1].get("role") == "tool":  # The first prompt of a run still gets all that fits.
+            enough = target
+            # Work on the current request makes room only when it does not fit by itself. Older turns go first.
+            work = selected_indexes | set(range(latest_user_index or 0, len(groups)))
+            if (candidate := fitting(work)) is not None:
+                selected_indexes, current = work, candidate
+    for start, end in turns:
+        if size(current) > enough:
+            break
         pending = [i for i in range(start, end) if i not in selected_indexes]
         candidate = fitting(selected_indexes.union(pending))
         if candidate is not None:
@@ -424,7 +509,7 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
         # A long run is one turn, and dropping all of it would make the model repeat its work. Keep its request and
         # as many of the newest exchanges as fit. Nothing older is taken, so the history has a single gap.
         for index in ([start] if start in pending else []) + [i for i in reversed(pending) if i != start]:
-            candidate = fitting(selected_indexes | {index})
+            candidate = fitting(selected_indexes | {index}) if size(current) <= enough else None
             if candidate is None:
                 break
             selected_indexes.add(index)
@@ -433,14 +518,18 @@ def _bounded(messages, budget, *, status="", measure=None, reserve=True) -> list
     entries = saved + summarize_omitted_turns(groups, selected_indexes, {
         i for i, group in enumerate(groups) if group[0].get("role") == "user" and i not in owner_groups})
     if entries:
-        summary = render_summary(entries, lambda text: size(current + [
-            {"role": "developer", "content": text}]) <= budget)
+        start = len(system + preamble)  # Where the summary goes.
+        summary = render_summary(entries, lambda text: size([
+            *current[:start], {"role": "developer", "content": text}, *current[start:]]) <= budget)
         if summary:
             preamble.append({"role": "developer", "content": summary})
     bounded = system + preamble + [message for index, group in enumerate(groups) if index in selected_indexes
                                  for message in group]
     if size(bounded) > budget or (latest_user_index is not None and latest_user_index not in selected_indexes):
         raise ProviderLimit("The model's context window cannot fit the current request and its context")
+    if trimmed is not None and turns != ():  # Only what is sent counts: a failed try is made again with more room.
+        trimmed.clear()
+        trimmed.update((key, budget) for index, key in enumerate(keys) if index not in selected_indexes)
     return bounded
 
 
@@ -466,6 +555,16 @@ def _clip_message_content(message: dict[str, Any], serialized_budget: int) -> st
     return best
 
 
+def _is_record(content, bare=True) -> bool:
+    """Whether a result can be read as JSON. A ``bare`` one has lost its text, or all but a few words of it."""
+    try:
+        value = json.loads(content)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(value, dict) and (bare or value.get("cut") is not True and not any(
+        isinstance(text, str) and text.endswith(CUT) and len(text) < 40 + len(CUT) for text in value.values()))
+
+
 def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
     """Shorten a tool result inside its text fields, so that it stays readable JSON and keeps its receipt."""
     try:
@@ -483,7 +582,7 @@ def _clip_tool_content(message: dict[str, Any], serialized_budget: int) -> str:
             if len(text) <= keep or isinstance(item, (int, float, bool, type(None))):
                 result[key] = item
             else:
-                result[key] = text[:keep] + "...[cut to fit]"
+                result[key] = text[:keep] + CUT
                 reading_on.update(_read_on(value, key, keep))
         return json.dumps({**result, **reading_on}, ensure_ascii=False)
 

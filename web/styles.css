@@ -366,6 +366,7 @@ kbd { font-family: inherit; color: #77746d; font-size: 10px; border: 1px solid #
 .preview-content { color: #aaa69e; font: 9px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 300px; overflow: auto; padding: 10px; margin: 0; background: #141413; }
 .context-intro { color: #8f8b83; font-size: 12px; line-height: 1.55; padding: 14px 3px 8px; margin: 0; }
 .memory-form { padding: 9px; border: 1px solid #34312d; border-radius: 7px; background: #1b1a18; }
+.memory-history { display: flex; flex-direction: column; gap: inherit; }
 .memory-form textarea { width: 100%; min-height: 48px; resize: vertical; border: 0; outline: 0; padding: 3px 2px; color: #ddd9d1; background: transparent; font-size: 12px; line-height: 1.5; }
 .memory-form textarea::placeholder { color: #706e67; }
 .memory-form-actions { display: flex; justify-content: space-between; align-items: center; margin-top: 5px; }

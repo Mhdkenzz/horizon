@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from horizon.ade_api import plan_items
+from horizon.common import CHECK_REFERENCE
 from horizon.ledger import Ledger
 from horizon.store import Store
 
@@ -53,6 +54,43 @@ def test_coverage_flags_shared_and_missing_checks(tmp_path):
     chat = ledger.start(other, "ollama", "m", "chat", "goal", {})["id"]
     ledger.set_plan(chat, ["Answered"])
     assert ledger.coverage(chat)["warnings"] == []
+
+
+def test_saved_results_of_different_checks_say_which_criterion_they_belong_to(tmp_path):
+    import asyncio
+    import datetime
+
+    from horizon.run_policy import RunPolicy
+    from horizon.runtime import Runtime
+    from horizon.tools import Toolbox
+
+    store = Store(tmp_path / "c.sqlite")
+    runtime = Runtime(store, Toolbox(tmp_path), object(), auto_memory=False, post_task_check=False)
+    task = {"id": "t", "repository_id": "repo", "path": str(tmp_path), "repository": str(tmp_path)}
+
+    async def snapshot(_):
+        return "revision", True
+    runtime._verification_snapshot = snapshot
+    runtime.workspaces = type("Workspaces", (), {"task": staticmethod(lambda _: task)})()
+    with store._connection() as conn:
+        conn.execute("INSERT INTO repositories VALUES ('repo', ?)", (str(tmp_path),))
+        conn.execute("INSERT INTO coding_tasks VALUES ('t','repo',?,'revision','b','open',NULL)", (str(tmp_path),))
+    run = runtime.ledger.start(store.create_conversation(mode="coding")["id"], "p", "m", "coding", "goal", {}, task_id="t")["id"]
+    runtime.ledger.set_plan(run, [{"description": "Adds", "check": ADD}, {"description": "Subtracts", "check": SUB}])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for argv in (ADD, SUB):
+        command_id, key = runtime._verification_identity("repo", argv)
+        step = runtime.ledger.begin_step(run, "tool", "run_verification", None, {})
+        runtime.ledger.finish_step(step, "succeeded", {"returncode": 0})
+        runtime._save_check_fact("repo", command_id, key, "revision", step, now, True)
+
+    async def told():
+        facts = await runtime._saved_check_facts(run, task, {})
+        prompt = await runtime._context(run, [{"role": "user", "content": "goal"}], {
+            "budgets": {"context_chars": 20_000}, "_policy": RunPolicy.CODING, "_verification_memory": facts})
+        return next(item["content"] for item in prompt if CHECK_REFERENCE in item["content"]).split("evidence): ")[1]
+    facts = json.JSONDecoder().raw_decode(asyncio.run(told()))[0]
+    assert [item["criteria"] for item in facts] == [["Adds"], ["Subtracts"]]
 
 
 def test_draft_plan_returns_editable_criteria_without_starting_a_run(tmp_path):
