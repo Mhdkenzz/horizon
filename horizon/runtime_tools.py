@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import json
@@ -761,7 +762,7 @@ class ToolDispatch:
                 if isinstance(finished, dict) and not finished.get("uncertain"):
                     # The edit ended before the run stopped, so its outcome is known and a resume can rely on it.
                     failed = bool(finished.get("error") or finished.get("timed_out") or finished.get("returncode", 0) != 0)
-                    # Without a record there is no time left to compare Git's digest, so the outcome stays open.
+                    # There is no time left to compare Git's digest, so an outcome that needs it stays open.
                     unknown = failed and "changes" in kept and may_have_acted(
                         finished, kept["changes"], command_digest_before is not None) is not False
                     try:
@@ -798,6 +799,10 @@ class ToolDispatch:
                     unknown_command_outcome = command_digest_before != await asyncio.to_thread(worktree_digest, command_workspace)
                 except OSError:
                     unknown_command_outcome = True
+                except asyncio.CancelledError:
+                    with contextlib.suppress(RunInactive):
+                        self._keep_result(step, name, "unknown", {**result, "outcome_unknown": True}, kept)
+                    raise
             if unknown_command_outcome:
                 result["outcome_unknown"] = True
         if name == "search_past_chats" and not failed:

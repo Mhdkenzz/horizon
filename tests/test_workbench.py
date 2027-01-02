@@ -4,6 +4,7 @@ import asyncio
 import errno
 import os
 import struct
+import subprocess
 import threading
 from pathlib import Path
 
@@ -184,7 +185,8 @@ def test_a_command_records_what_it_changed(tmp_path, monkeypatch, code, changes)
 
 @pytest.mark.parametrize("argv, reads", [
     (["grep", "-r", "x", "."], True), (["./grep", "x"], False), (["python3", "-c", "1"], False), (["sort", "-o", "a", "b"], False),
-    (["sh", "-c", "cd deep && ls | head -2; grep '>' one.txt"], False), (["bash", "-lc", "cd deep && ls | head -2"], True),
+    (["sh", "-c", "cd deep && ls | head -2; grep '>' one.txt"], False), (["bash", "-c", "cd deep && ls | head -2"], True),
+    (["bash", "-lc", "ls"], False), (["bash", "-c", "printf -v PATH .; cat a"], False), (["bash", "-c", "[ -v 'a[PATH=5]' ]; cat a"], False),
     (["sh", "-c", "cat a > b"], False), (["sh", "-c", "cat a & rm b"], False), (["sh", "-c", "cat a\nrm b"], False),
     (["sh", "-c", "cat $(rm b)"], False), (["sh", "-c", "cat `rm b`"], False), (["sh", "-c", "cat 'a"], False),
     (["sh", "-c", "X=1 cat a"], False), (["sh", "-c", "(rm b)"], False), (["sh", "-c", "cat a|rm b"], False), ("cat a", False), ([], False)])
@@ -218,15 +220,19 @@ def test_a_folder_that_cannot_be_opened_leaves_the_changes_unknown(tmp_path):
         assert command(box, "chmod 700 sealed; echo x > sealed/a.txt; chmod 0 sealed")["changes"] is None
     finally:
         (box.workspace / "sealed").chmod(0o700)
-    assert asyncio.run(box.execute("run_command", {"argv": ["no-such-program"]}))["changes"] == {**NOTHING, "safe": True}
+    for argv in (["no-such-program"], ["grep", "\0"]):
+        assert asyncio.run(box.execute("run_command", {"argv": argv}))["changes"] == {**NOTHING, "safe": True}
 
 
 @pytest.mark.parametrize("code, look, count, status, ran", [
     ("echo x > a.txt", (runtime_tools, "worktree_digest"), 1, None, False),
     ("echo x > a.txt", (workbench, "_entries"), 1, "failed", False), ("echo x > a.txt", (workbench, "_entries"), 2, "succeeded", True),
-    ("echo x > a.txt; exit 1", (workbench, "_entries"), 2, "unknown", True), ("seq 9999", (workbench, "_entries"), 2, "succeeded", True)])
+    ("echo x > a.txt; exit 1", (workbench, "_entries"), 2, "unknown", True), ("exit 1", (runtime_tools, "worktree_digest"), 2, "unknown", True), ("seq 9999", (workbench, "_entries"), 2, "succeeded", True)])
 def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkeypatch, code, look, count, status, ran):
     monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+    if look[1] == "worktree_digest" and count == 2:
+        (tmp_path / "chat").mkdir()
+        subprocess.run(["git", "init", "-q", str(tmp_path / "chat")], check=True)
     original, looks, entered, release = getattr(*look), [], threading.Event(), threading.Event()
 
     def slow(where):
@@ -250,6 +256,7 @@ def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkey
         if code == "seq 9999":
             assert ledger.artifact(run, steps[0]["id"])["stdout"].startswith("1\n2\n") and steps[0]["result"]["artifact"]
     assert [step["status"] for step in steps] == ([status] if status else [])
+    assert all(step["result"]["returncode"] == ("exit 1" in code) for step in steps if ran)
     assert (tmp_path / "chat" / "a.txt").exists() == (ran and "a.txt" in code)
     assert all(step["result"]["changes"]["files"] == (["a.txt"] if ran and "a.txt" in code else []) for step in steps)
 

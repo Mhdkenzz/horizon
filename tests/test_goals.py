@@ -1,13 +1,14 @@
 """Goals: planned, done step by step and checked by the server without being prompted."""
 import asyncio
 import json
+import os
 import subprocess
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from horizon import goals as goal_work, workbench
+from horizon import goals as goal_work, tools, workbench
 from horizon.common import first_json
 from horizon.goals import Goals, PLAN_PROMPT, REVIEW_PROMPT, RUN_CODE_ABILITY, says_met, suggested_goal
 from horizon.ledger import Ledger
@@ -354,12 +355,26 @@ def test_what_counts_as_a_look_after_moves_and_odd_names(tmp_path, monkeypatch, 
     run_goal(tmp_path, monkeypatch, sh(code), check, status, before=before)
 
 
+@pytest.mark.parametrize("code, check, status", [
+    ("for n in 1 2 3; do printf '\\377' > $n.bin; done; echo x > z.txt", LIST, "waiting"),
+    ("for n in 1 2 3; do printf '\\377' > $n.bin; done; echo x > z.txt", use("read_file", path="z.txt"), "done"),
+    ("mv a.old a; mv b.old b; mv c.old c; echo x > log.txt", use("read_file", path="c"), "done")])
+def test_names_left_out_of_the_record_neither_hide_nor_block_a_look(tmp_path, monkeypatch, code, check, status):
+    monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
+    (tmp_path / "chat").mkdir()
+    for name in "abc":
+        (tmp_path / "chat" / f"{name}.old").write_text(name)
+    run_goal(tmp_path, monkeypatch, sh(code), check, status)
+
+
 def test_a_name_that_looks_like_a_secret_is_neither_saved_nor_shown(tmp_path, monkeypatch):
     secret = "sk-proj-" + "a1B2c3D4" * 5
-    _, step, provider = run_goal(tmp_path, monkeypatch, ["touch", f"{secret}.txt", "plain.txt"],
+    goal, step, _ = run_goal(tmp_path, monkeypatch, ["touch", f"{secret}.txt", json.dumps({secret: 1}), "plain.txt"],
                                  use("read_file", path="plain.txt"), "done")
     assert step["result"]["changes"]["files"] == ["plain.txt"] and step["result"]["changes"]["other"]
-    assert secret not in json.dumps(step["result"])
+    told = Ledger(Store(tmp_path / "horizon.sqlite")).inputs(goal["steps"][-1]["run_id"])["config"]
+    assert told["goal_files"] == ["plain.txt"] and "plain.txt" in told["goal_context"]
+    assert secret not in json.dumps([told, step["result"]["changes"]])
 
 
 def test_marking_a_command_applied_keeps_what_its_check_has_to_open(tmp_path, monkeypatch):
@@ -369,6 +384,24 @@ def test_marking_a_command_applied_keeps_what_its_check_has_to_open(tmp_path, mo
     saved, = (item for item in ledger.steps(step["run_id"]) if item["id"] == step["id"])
     assert saved["status"] == "succeeded" and left_by_command(saved)["files"] == ["a.txt"]
     assert left_by_command({**saved, "result": {**saved["result"], "resolution": "not_applied"}}) is None
+
+
+@pytest.mark.parametrize("code, sealed, status", [
+    ("echo x > .pytest_cache/kept; exit 1", False, "unknown"), ("exit 1", False, "failed"), ("exit 1", True, "failed"),
+    ("sleep 9", True, "unknown")])
+def test_in_git_a_failed_command_is_unknown_when_git_sees_a_change_or_it_timed_out(tmp_path, monkeypatch, code, sealed, status):
+    if sealed and os.geteuid() == 0:
+        pytest.skip("root can open every folder")
+    monkeypatch.setattr(tools, "MAX_COMMAND_SECONDS", 1)
+    chat = tmp_path / "chat"
+    (chat / ".pytest_cache").mkdir(parents=True)
+    (chat / ".pytest_cache" / "kept").write_text("old")
+    (chat / "sealed").mkdir(mode=0 if sealed else 0o700)
+    try:
+        _, step, _ = run_goal(tmp_path, monkeypatch, sh(code), use("list_files"), "done", git=True)
+    finally:
+        (chat / "sealed").chmod(0o700)
+    assert step["status"] == status
 
 
 @pytest.mark.parametrize("status, result, left", [

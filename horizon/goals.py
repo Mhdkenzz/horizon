@@ -37,7 +37,7 @@ from .providers import ProviderError, prepare_provider
 from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
-from .workbench import RUN_CODE, left_by_command, saved_files
+from .workbench import RUN_CODE, left_by_command, saved_files, shows_no_secret
 
 log = logging.getLogger(__name__)
 
@@ -724,7 +724,7 @@ class GoalDriver:
             except (OSError, ValueError):  # Gone, too large, or not text.
                 return False
         names = dict.fromkeys(name for left in self._command_changes(goal) for name in left.get("files", ()))
-        return list(islice(filter(readable, names), MAX_NAMED))
+        return list(islice((name for name in names if shows_no_secret(name) and readable(name)), MAX_NAMED))
 
     def _looked(self, goal, run_id: str) -> bool:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. After a
@@ -765,7 +765,7 @@ class GoalDriver:
             changed.update(result.get("saved") or () if item["name"] == RUN_CODE else result.get("digests") or ())
         if {_sanitize_text(name) for name in changed} & opened:  # Saved results are sanitized too.
             return True
-        since = min((left["since"] for left in commands if left.get("more")), default=None)
+        since = min((left.get("since", 0) for left in commands if left.get("more")), default=None)
         return since is not None and any(self._changed_since(name, since) for name in opened)
 
     def _changed_since(self, name: Any, moment: int) -> bool:
