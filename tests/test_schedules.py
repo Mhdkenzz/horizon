@@ -241,7 +241,8 @@ def test_daily_schedule_uses_original_wall_time_after_dst_gap():
     assert datetime.fromtimestamp(schedules.next_slot(job, gap), zone).strftime("%m-%d %H:%M %Z") == "03-15 02:30 EDT"
 
 
-def test_schedule_cannot_displace_a_planned_resume(tmp_path):
+def test_schedule_cannot_displace_a_planned_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
     app = application(tmp_path, ScriptedProvider(lambda *_: text()))
     with client_for(app) as client:
         thread = conversation(client)
@@ -505,3 +506,27 @@ def test_the_status_follows_a_run_that_the_owner_resumes(tmp_path, stopped):
         assert resumed.status_code == 200, resumed.text
         finish(client, resumed.json()["run"]["id"])
         assert listed(client, thread)[0]["last_status"] == "completed"
+
+
+def test_a_planned_retry_holds_up_no_schedule_once_retries_are_switched_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+
+    def respond(*_):
+        if len(provider.requests) == 1:
+            raise ProviderAllowance("The weekly limit is used up")
+        return text("Sample summary")
+
+    async def allowance_resets_at():
+        return time.time() + 72 * 3600
+    provider = ScriptedProvider(respond)
+    provider.allowance_resets_at = allowance_resets_at
+    with client_for(application(tmp_path, provider)) as client:
+        thread = conversation(client)
+        finish(client, action(client, create(client, thread), "run-now").json()["schedule"]["last_run_id"])
+        daily = create(client, thread, cadence="daily")
+        assert action(client, daily, "run-now").status_code == 409  # The retry is still to come.
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "0")
+    with client_for(application(tmp_path, provider)) as client:
+        ran = action(client, daily, "run-now")
+        assert ran.status_code == 200, ran.text
+        assert finish(client, ran.json()["schedule"]["last_run_id"])["run"]["status"] == "completed"

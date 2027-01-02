@@ -14,7 +14,7 @@ from fastapi import HTTPException, Request
 from .errors import RunBusyError
 from .goals import MAX_GOAL_CHARS, USAGE_UNREAD, codex_wait
 from .leads import HERMES, HORIZON, MAX_LEAD_TURNS
-from .runtime_recovery import RESUME_WINDOW
+from .runtime_recovery import RESUME_WINDOW, auto_resume_enabled
 
 log = logging.getLogger(__name__)
 POLL_SECONDS = 5
@@ -223,9 +223,11 @@ class Schedules:
             if kind == "goal" and conn.execute(
                     "SELECT 1 FROM runs WHERE conversation_id=? AND status='running'", (conversation_id,)).fetchone():
                 raise HTTPException(409, "Waiting for the conversation to become free")
-            if conn.execute("SELECT 1 FROM run_resumes WHERE resume_at>? AND run_id=(SELECT id FROM runs "
-                            "WHERE conversation_id=? AND id<>? ORDER BY created_at DESC,rowid DESC LIMIT 1)",
-                            (time.time() - RESUME_WINDOW, conversation_id, new_run_id)).fetchone():
+            # A plan from before automatic resume was switched off is never carried out.
+            if auto_resume_enabled() and conn.execute(
+                    "SELECT 1 FROM run_resumes WHERE resume_at>? AND run_id=(SELECT id FROM runs "
+                    "WHERE conversation_id=? AND id<>? ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+                    (time.time() - RESUME_WINDOW, conversation_id, new_run_id)).fetchone():
                 raise HTTPException(409, "Waiting for the previous run's planned continuation")
             if kind == "lead":
                 lead = conn.execute("SELECT * FROM lead_chats WHERE conversation_id=?", (conversation_id,)).fetchone()
