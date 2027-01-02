@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -12,7 +13,7 @@ from fastapi import HTTPException, Request
 
 from .errors import RunBusyError
 from .goals import MAX_GOAL_CHARS, USAGE_UNREAD, codex_wait
-from .leads import HERMES, MAX_LEAD_TURNS
+from .leads import HERMES, HORIZON, MAX_LEAD_TURNS
 from .runtime_recovery import RESUME_WINDOW
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,10 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 CREATE INDEX IF NOT EXISTS schedules_due ON schedules(due_at) WHERE paused=0;
 """
+
+
+class ProviderDown(HTTPException):
+    """Refused only because the provider did not answer just now. The same request can work later."""
 
 
 def iso(timestamp):
@@ -222,6 +227,15 @@ class Schedules:
                 if conn.execute("SELECT 1 FROM lead_workers WHERE worker=? AND hold_until>?",
                                 (lead["leader"], time.time())).fetchone():
                     raise HTTPException(503, "Waiting for the lead's usage limit to reset")
+                # A new turn would take the place of a message that the lead still has to answer: one that was put back,
+                # or one in a program's run that a restart cut off and that is about to be put back.
+                latest = conn.execute(
+                    "SELECT r.id,r.status,i.config FROM runs r JOIN run_inputs i ON i.run_id=r.id WHERE r.conversation_id=? "
+                    "AND r.id<>? ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1", (conversation_id, new_run_id)).fetchone()
+                cut_off = (latest and lead["leader"] != HORIZON and latest["status"] == "interrupted"
+                           and latest["id"] != lead["again_run"] and "worker_seconds" in json.loads(latest["config"]))
+                if lead["again"] is not None or cut_off:
+                    raise HTTPException(409, "Waiting for the lead to answer an earlier message")
                 return lead["leader"]
 
         with self.store._connection() as conn:
@@ -271,7 +285,7 @@ class Schedules:
         except (HTTPException, RunBusyError) as exc:
             code, note = ((exc.status_code, exc.detail) if isinstance(exc, HTTPException)
                           else (409, "Waiting for the conversation to become free"))
-            pause = code < 500 and code != 409
+            pause = code < 500 and code != 409 and not isinstance(exc, ProviderDown)
             self._defer(job, note, pause, 15 if code == 409 else 300)
         except Exception as exc:
             log.warning("Could not dispatch schedule %s (%s)", job["id"], type(exc).__name__)

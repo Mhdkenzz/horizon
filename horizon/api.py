@@ -37,7 +37,7 @@ from .providers import PROVIDER_LABELS, ProviderError
 from .replies import json_reply
 from .errors import RunBusyError
 from .runtime_recovery import auto_resume_enabled
-from .schedules import Schedules, install as install_schedules
+from .schedules import ProviderDown, Schedules, install as install_schedules
 from .skilltests import SkillTester
 from .session_context import DOCUMENT_LIMIT, DOCUMENTS, past_chat_scope, read_owner_document, read_owner_document_to_change, write_owner_document
 from .store import MemoryPromotionUnavailable, Store, skill_test_passed
@@ -445,6 +445,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
             else:
                 raise ValueError("Provider is unavailable")
             if not profile.get("configured"):
+                if profile.get("connection") == "unavailable":
+                    raise ProviderDown(422, profile.get("detail") or "Provider is unavailable")
                 raise ValueError(profile.get("detail") or "Provider is unavailable")
         except (AttributeError, ValueError) as exc:
             raise HTTPException(422, str(exc) if isinstance(exc, ValueError) else "Provider is unavailable") from None
@@ -794,6 +796,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                 if codex is not None and (selected_provider or registry.get_profile()["id"]) == "codex":
                     profile = await codex.describe()
                     if not profile["configured"]:
+                        if profile.get("connection") == "unavailable":
+                            raise ProviderDown(422, profile["detail"])
                         raise ValueError(profile["detail"])
                     selected_model = selected_model or profile["model"] or codex.model
                 request_options = {}

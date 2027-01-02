@@ -11,10 +11,11 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from horizon import schedules
+from horizon import leads as lead_work, schedules
 from horizon.errors import RunBusyError
 from horizon.leads import HERMES, MAX_LEAD_TURNS
 from test_ade import ScriptedProvider, application, finish, text
+from test_leads import CLAUDE_LEAD, add_program, lead_with, tell, words
 
 
 def client_for(app):
@@ -304,3 +305,96 @@ def test_unattended_lead_cap_is_checked_in_the_run_transaction(tmp_path, monkeyp
             client.portal.call(leads.turn, lead, "Stale unattended turn", turn)
         assert app.state.store.runs(thread) == []
         assert leads.lead(thread)["turns"] == MAX_LEAD_TURNS
+
+
+async def hold(_):
+    await asyncio.Future()  # The test drives this background worker itself.
+
+
+def test_schedule_waits_for_a_message_the_lead_still_has_to_answer(tmp_path, monkeypatch):
+    monkeypatch.setenv("HORIZON_LEADS", "1")
+    monkeypatch.setattr(lead_work.Supervisor, "run", hold)
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + f"""
+flag = pathlib.Path({str(tmp_path / "limited")!r})
+if flag.exists(): reply("Late: " + message)
+else:
+    flag.write_text("")
+    say(type="rate_limit_event", rate_limit_info={{"status": "rejected", "resetsAt": time.time() + 3600}})
+    say(type="result", is_error=True, result="usage limit reached")
+""")
+    with client_for(application(tmp_path, ScriptedProvider(lambda *_: text()))) as client:
+        thread, leads = lead_with(client, "claude-code"), client.app.state.runtime.leads
+        assert tell(client, thread, "Hello there")["run"]["status"] == "failed"
+        job = create(client, thread, kind="lead", cadence="daily")
+        leads.hold_worker("claude-code", 0)  # The limit has reset, and the lead has not had its turn yet.
+        refused = action(client, job, "run-now")
+        assert refused.status_code == 409 and "earlier message" in refused.json()["detail"]
+        client.portal.call(lead_work.Supervisor(leads).advance)
+        finish(client, client.app.state.store.latest_run(thread)["id"])
+        assert "Hello there" in words(client, thread)[-1]
+        ran = action(client, job, "run-now")
+        assert ran.status_code == 200, ran.text
+        assert finish(client, ran.json()["schedule"]["last_run_id"])["run"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("cut_off", ["claude-code", "horizon"])
+def test_schedule_waits_for_a_program_lead_that_a_restart_cut_off(tmp_path, monkeypatch, cut_off):
+    monkeypatch.setenv("HORIZON_LEADS", "1")
+    monkeypatch.setattr(lead_work.Supervisor, "run", hold)
+    add_program(monkeypatch, tmp_path, "claude", CLAUDE_LEAD + 'reply("Back: " + message)\n')
+    with client_for(application(tmp_path, ScriptedProvider(lambda *_: text()))) as client:
+        thread, app = lead_with(client, "claude-code"), client.app
+        job = create(client, thread, kind="lead", cadence="daily")
+        # The runtime has already dropped its own plan for this run; the supervisor has not looked yet.
+        program = cut_off == "claude-code"
+        run = app.state.ledger.start(thread, cut_off if program else "ollama", "default", "chat", "Hello there",
+                                     {"lead": True, **({"worker_seconds": 60} if program else {})})["id"]
+        app.state.ledger.finish(run, "interrupted")
+        app.state.ledger.clear_resume(run)
+        if program:
+            assert action(client, job, "run-now").status_code == 409
+            client.portal.call(lead_work.Supervisor(app.state.runtime.leads).advance)
+            finish(client, app.state.store.latest_run(thread)["id"])
+            assert "Hello there" in words(client, thread)[-1]
+        ran = action(client, job, "run-now")  # Nobody sends a Horizon lead's message again, so there is nothing to wait for.
+        assert ran.status_code == 200, ran.text
+        assert finish(client, ran.json()["schedule"]["last_run_id"])["run"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("kind", ["goal", "chat"])
+@pytest.mark.parametrize("connection, paused", [("unavailable", False), ("sign_in", True)])
+def test_a_short_codex_outage_does_not_pause_a_schedule(tmp_path, monkeypatch, kind, connection, paused):
+    class CodexStub(ScriptedProvider):
+        provider_id = "codex"
+        up = False
+
+        @property
+        def codex(self):
+            return self
+
+        async def usage(self):
+            return [{"used_percent": 1}]
+
+        async def describe(self, **_):
+            return {"model": self.model, "models": [self.model], "configured": True} if self.up else {
+                "model": "", "models": [], "configured": False, "connection": connection, "detail": "No Codex just now"}
+
+        async def close(self):
+            pass
+
+    monkeypatch.setenv("HORIZON_GOALS", "1")
+    monkeypatch.setattr(schedules.Schedules, "run", hold)
+    clock = time.time()
+    monkeypatch.setattr(schedules, "time", SimpleNamespace(time=lambda: clock))
+    provider = CodexStub(lambda *_: text('{"steps": ["Sample work"]}'))
+    with client_for(application(tmp_path, provider)) as client:
+        thread, dispatch = conversation(client), client.app.state.schedules.dispatch_due
+        create(client, thread, kind=kind, cadence="daily")
+        clock += 601
+        assert client.portal.call(dispatch)
+        held = listed(client, thread)[0]
+        assert held["note"] == "No Codex just now" and held["paused"] is paused and held["last_run_at"] is None
+        provider.up = True
+        clock += 301
+        assert client.portal.call(dispatch) is not paused
+        assert bool(listed(client, thread)[0]["last_run_at"]) is not paused
