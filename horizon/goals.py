@@ -37,7 +37,7 @@ from .providers import ProviderError, prepare_provider
 from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
-from .workbench import RUN_CODE, saved_files
+from .workbench import RUN_CODE, left_by_command, saved_files
 
 log = logging.getLogger(__name__)
 
@@ -673,7 +673,7 @@ class GoalDriver:
                   "allow_web": "web" in access, "allow_writes": coding or not check,
                   "budgets": {} if coding else dict(CHAT_BUDGETS),
                   "fixed_budgets": [],  # The user chose none, so they grow while the work moves.
-                  "goal_answers": len(goal["answers"]), "goal_revision": goal["revision"]}
+                  "goal_answers": len(goal["answers"]), "goal_revision": goal["revision"], "goal_files": list(files)}
         if coding:
             config["criteria"] = options["criteria"] if check else [step["text"][:350]]
             config["goal_check"] = check
@@ -711,54 +711,69 @@ class GoalDriver:
                       and isinstance(event["data"].get("content"), str)), None)
         return final["content"] if final else ""
 
+    def _command_changes(self, goal, run_id=None) -> list[dict[str, Any]]:
+        """What the commands of the goal may have left, as their steps recorded it, without those of the run ``run_id``."""
+        return [left for step in self.goals.steps(goal["id"]) if step["run_id"] and step["run_id"] != run_id
+                for item in self.runtime.ledger.steps(step["run_id"]) if (left := left_by_command(item))]
+
     def _command_files(self, goal) -> list[str]:
-        """The first files that commands of the goal wrote and that can still be read, as their steps recorded them."""
+        """The first files that commands of the goal wrote and that can still be read."""
         def readable(name):
             try:
                 return bool(self.runtime.toolbox._read_file(name))
             except (OSError, ValueError):  # Gone, too large, or not text.
                 return False
-        names = dict.fromkeys(name for step in self.goals.steps(goal["id"]) if step["run_id"]
-                              for item in self.runtime.ledger.steps(step["run_id"]) if item["name"] == "run_command"
-                              for name in ((item["result"] or {}).get("changes") or {}).get("files", ()))
+        names = dict.fromkeys(name for left in self._command_changes(goal) for name in left.get("files", ()))
         return list(islice(filter(readable, names), MAX_NAMED))
 
     def _looked(self, goal, run_id: str) -> bool:
         """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. After a
-        command it has to be one of the changed files. A list of files shows what exists, so it is enough only where the
-        goal may have moved or deleted something, or made files that are not text."""
+        command wrote files that can be read, it has to be a file that the goal changed. A list of files shows what exists,
+        so it is enough only where the goal may have moved or deleted something, or made files that are not text."""
         ledger = self.runtime.ledger
         earlier = [item for step in self.goals.steps(goal["id"]) if step["run_id"] and step["run_id"] != run_id
                    for item in ledger.steps(step["run_id"])]
+        edits = [item for item in earlier if saved_files(item) or item["name"] in EDIT_TOOLS and item["status"] == "succeeded"]
+        commands = self._command_changes(goal, run_id)
         check = [item for item in ledger.steps(run_id) if item["status"] == "succeeded"]
-        done = {item["name"] for item in earlier
-                if (saved_files(item) if item["name"] == RUN_CODE else item["status"] == "succeeded")}
         looked = {item["name"] for item in check}
-        edited = done & {*EDIT_TOOLS, RUN_CODE}
-        # A failed command can have changed files too. Steps from before this was recorded say nothing about it.
-        commands = [item["result"] for item in earlier if item["name"] == "run_command" and "changes" in (item["result"] or {})]
-        changes = [result["changes"] or {"other": True} for result in commands]
-        changed = any(item.get(key) for item in changes for key in ("files", "more", "other"))
-        if "view_page" in looked or not edited and not changed and "run_command" not in done:
+        if "view_page" in looked or not edits and not commands:
             return True
-        if self._command_files(goal):
-            files = {name for item in changes for name in item.get("files", ())}
-            for item in earlier:
-                result = item["result"] or {}
-                files.update(result.get("saved") or () if item["name"] == RUN_CODE else result.get("digests") or ())
-            opened = set()
-            for item in check:
-                if item["name"] == "read_file":
-                    if item["result"].get("content") != "" or not item["result"].get("total_lines"):  # Not past the end.
-                        opened.add(item["result"].get("path"))
-                elif item["name"] == "search_code":
-                    found = ledger.artifact(run_id, item["id"]) or item["result"]  # A long result is kept apart.
-                    opened.update(match["path"] for match in found.get("matches") or ())
-            if any(item.get("more") for item in changes):  # Not all of them are named.
-                return bool(opened)
-            return bool({_sanitize_text(name) for name in files} & opened)  # Saved results are sanitized too.
-        return bool(looked & {"read_file", "search_code"}) or "list_files" in looked and (
-            bool(done & {"run_command", "move_file", "delete_file"}) or changed and not edited or self._removed(goal))
+        if (ledger.inputs(run_id) or {}).get("config", {}).get("goal_files") or self._command_files(goal):
+            return self._opened_change(run_id, check, edits, commands)
+        if looked & {"read_file", "search_code"}:
+            return True
+        # After an edit, only a command that worked makes a list enough, and only if it changed something a list shows.
+        listed = not edits or any(item["name"] in ("move_file", "delete_file") for item in edits) or self._removed(goal) or any(
+            (left := left_by_command(item)) and any(left.get(kind) for kind in ("files", "moved", "more", "other"))
+            for item in earlier if item["status"] == "succeeded")
+        return "list_files" in looked and listed
+
+    def _opened_change(self, run_id: str, check, edits, commands) -> bool:
+        """Whether a check read a file that the goal changed, or found something in one."""
+        opened = set()
+        for item in check:
+            if item["name"] == "read_file":
+                if item["result"].get("content") != "" or not item["result"].get("total_lines"):  # Not past the end.
+                    opened.add(item["result"].get("path"))
+            elif item["name"] == "search_code":
+                found = self.runtime.ledger.artifact(run_id, item["id"]) or item["result"]  # A long result is kept apart.
+                opened.update(match["path"] for match in found.get("matches") or ())
+        changed = {name for left in commands for kind in ("files", "moved") for name in left.get(kind, ())}
+        for item in edits:
+            result = item["result"] or {}
+            changed.update(result.get("saved") or () if item["name"] == RUN_CODE else result.get("digests") or ())
+        if {_sanitize_text(name) for name in changed} & opened:  # Saved results are sanitized too.
+            return True
+        since = min((left["since"] for left in commands if left.get("more")), default=None)
+        return since is not None and any(self._changed_since(name, since) for name in opened)
+
+    def _changed_since(self, name: Any, moment: int) -> bool:
+        """Whether a file is one of the many that a command changed and did not name."""
+        try:
+            return self.runtime.toolbox._path(name).stat().st_ctime_ns >= moment
+        except (OSError, ValueError):
+            return False
 
     def _removed(self, goal) -> bool:
         """Whether a patch of the goal deleted a file, so that there is nothing left of it to read."""

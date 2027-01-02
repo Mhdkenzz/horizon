@@ -15,6 +15,7 @@ from horizon.providers import ProviderError
 from horizon.runtime import Runtime
 from horizon.store import Store
 from horizon.tools import Toolbox
+from horizon.workbench import left_by_command
 
 from test_ade import PATCH, ScriptedProvider, application, finish, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
@@ -322,21 +323,59 @@ def test_the_check_opens_what_a_command_changed(tmp_path, monkeypatch, code, bef
 
 
 @pytest.mark.parametrize("check, status", [
-    (use("search_code", query="nowhere"), "waiting"), (use("search_code", query="42"), "done")])
+    (use("search_code", query="nowhere"), "waiting"), (use("search_code", query="42"), "done"),
+    (use("read_file", path="3.txt"), "done"), (use("read_file", path="old.txt"), "waiting")])
 def test_a_command_that_changed_very_many_files_needs_a_look_too(tmp_path, monkeypatch, check, status):
     monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
+    (tmp_path / "chat").mkdir()
+    (tmp_path / "chat" / "old.txt").write_text("old")
     run_goal(tmp_path, monkeypatch, sh("for n in 1 2 3; do echo 42 > $n.txt; done"), check, status)
 
 
 @pytest.mark.parametrize("argv, asks", [
-    (["grep", "x", "/dev/null"], False), (["no-such-program"], False), (sh("mkdir .pytest_cache; exit 1"), False),
+    (["grep", "x", "/dev/null"], False), (["no-such-program"], False), (sh("cat .gitignore | grep 'x y' && echo found"), False),
     (sh(WRITE + "exit 1"), True), (sh("echo KEY=1 > .env; exit 1"), True), (sh("mkdir out; exit 1"), True),
-    (sh("chmod 700 .; exit 1"), True)])
-def test_only_a_failed_command_that_changed_something_makes_an_unfinished_step_ask(tmp_path, monkeypatch, argv, asks):
-    goal, step, _ = run_goal(tmp_path, monkeypatch, argv, READ_A if asks else None, "waiting", "done",
+    (sh("chmod 700 .; exit 1"), True), (sh("echo 42 > ../outside.txt; exit 1"), True), (sh("grep x /dev/null > ../b.txt"), True)])
+def test_only_a_failed_command_that_may_have_done_something_makes_an_unfinished_step_ask(tmp_path, monkeypatch, argv, asks):
+    goal, step, _ = run_goal(tmp_path, monkeypatch, argv, use("list_files"), "waiting", "done",
                              reviews=[{"step_done": False, "next": ["Look elsewhere"]}])
     assert step["status"] == ("unknown" if asks else "failed")
     assert ("doing it twice could do harm" in (goal["question"] or "")) == asks
+
+
+@pytest.mark.parametrize("code, before, check, status", [
+    ("mv old.txt new.txt; echo moved > log.txt", (), use("read_file", path="new.txt"), "done"),
+    ("mv old.txt new.txt; echo moved > log.txt", (), LIST, "waiting"), ("true", (REPORT,), LIST, "waiting"),
+    ("exit 0", (REPORT,), LIST, "waiting"), ("rm old.txt", (REPORT,), LIST, "done"), ("rm old.txt; exit 1", (REPORT,), LIST, "waiting"),
+    ("echo x > \"$(printf 'tab\\there')\"", (), LIST, "waiting"), ("echo x > \"$(printf 'bad-\\377')\"; exit 1", (), None, "done")])
+def test_what_counts_as_a_look_after_moves_and_odd_names(tmp_path, monkeypatch, code, before, check, status):
+    (tmp_path / "chat").mkdir()
+    (tmp_path / "chat" / "old.txt").write_text("old")
+    run_goal(tmp_path, monkeypatch, sh(code), check, status, before=before)
+
+
+def test_a_name_that_looks_like_a_secret_is_neither_saved_nor_shown(tmp_path, monkeypatch):
+    secret = "sk-proj-" + "a1B2c3D4" * 5
+    _, step, provider = run_goal(tmp_path, monkeypatch, ["touch", f"{secret}.txt", "plain.txt"],
+                                 use("read_file", path="plain.txt"), "done")
+    assert step["result"]["changes"]["files"] == ["plain.txt"] and step["result"]["changes"]["other"]
+    assert secret not in json.dumps(step["result"])
+
+
+def test_marking_a_command_applied_keeps_what_its_check_has_to_open(tmp_path, monkeypatch):
+    _, step, _ = run_goal(tmp_path, monkeypatch, sh(WRITE + "exit 1"), READ_A, "done")
+    ledger = Ledger(Store(tmp_path / "horizon.sqlite"))
+    assert ledger.resolve_step(step["run_id"], step["id"], "applied").keys() == {"step_id", "name", "resolution", "resolved_by"}
+    saved, = (item for item in ledger.steps(step["run_id"]) if item["id"] == step["id"])
+    assert saved["status"] == "succeeded" and left_by_command(saved)["files"] == ["a.txt"]
+    assert left_by_command({**saved, "result": {**saved["result"], "resolution": "not_applied"}}) is None
+
+
+@pytest.mark.parametrize("status, result, left", [
+    ("unknown", None, True), ("succeeded", {"returncode": 0}, True), ("failed", {"returncode": 1}, False),
+    ("unknown", {"error": "could not start command: [Errno 2]", "outcome_unknown": True}, False)])
+def test_commands_from_before_changes_were_recorded(status, result, left):
+    assert bool(left_by_command({"name": "run_command", "status": status, "result": result})) == left
 
 
 def test_owner_answers_a_question_and_the_goal_goes_on(tmp_path):

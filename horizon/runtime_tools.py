@@ -27,7 +27,7 @@ from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
-from .workbench import RUN_CODE, harmless
+from .workbench import RUN_CODE, may_have_acted
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
@@ -756,15 +756,16 @@ class ToolDispatch:
                                                         available_schemas=available_schemas))
             except asyncio.CancelledError as exc:
                 finished = getattr(exc, "finished_edit", None)
-                kept = {"changes": finished.pop("changes")} if isinstance(finished, dict) and "changes" in finished else {}
+                kept = {key: finished.pop(key) for key in ("digests", "changes") if key in finished} if isinstance(finished, dict) else {}
                 finished = _sanitize_json_value(finished, 0)
                 if isinstance(finished, dict) and not finished.get("uncertain"):
                     # The edit ended before the run stopped, so its outcome is known and a resume can rely on it.
                     failed = bool(finished.get("error") or finished.get("timed_out") or finished.get("returncode", 0) != 0)
-                    unknown = failed and bool(kept) and not harmless(finished, kept["changes"])
+                    # Without a record there is no time left to compare Git's digest, so the outcome stays open.
+                    unknown = failed and "changes" in kept and may_have_acted(
+                        finished, kept["changes"], command_digest_before is not None) is not False
                     try:
-                        self.ledger.finish_step(step, "unknown" if unknown else "failed" if failed else "succeeded",
-                                                {**finished, **kept})
+                        self._keep_result(step, name, "unknown" if unknown else "failed" if failed else "succeeded", finished, kept)
                     except RunInactive:
                         pass
                 raise
@@ -790,9 +791,9 @@ class ToolDispatch:
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
         unknown_command_outcome = False
         if command_workspace is not None and failed:
-            if command_digest_before is None:  # A chat's folder is seldom a Git repository.
-                unknown_command_outcome = not harmless(result, kept.get("changes"))
-            else:
+            acted = may_have_acted(result, kept.get("changes"), command_digest_before is not None)
+            unknown_command_outcome = bool(acted)
+            if acted is None:
                 try:
                     unknown_command_outcome = command_digest_before != await asyncio.to_thread(worktree_digest, command_workspace)
                 except OSError:
@@ -847,7 +848,14 @@ class ToolDispatch:
         if name == "read_file" and isinstance(result.get("content"), str) and (receipt := _file_page(result, source)):
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
-        elif (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ, READ_ROOM}
+        else:
+            receipt = self._keep_result(step, name, outcome, result, kept)
+        return {**receipt, "step_id": step}
+
+
+    def _keep_result(self, step, name, outcome, result, kept):
+        """Save how a step ended, with ``kept`` for Horizon alone. A long result is kept apart and its start returned."""
+        if (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ, READ_ROOM}
               and len(json.dumps(result, ensure_ascii=False, default=str)) > (  # As _truncate_result measures it.
                   READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
@@ -865,7 +873,7 @@ class ToolDispatch:
         else:
             receipt = result
             self.ledger.finish_step(step, outcome, {**result, **kept})
-        return {**receipt, "step_id": step}
+        return receipt
 
 
     async def _execute_tool(self, name: str, args: dict[str, Any], conversation_id: str, toolbox,
