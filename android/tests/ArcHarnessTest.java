@@ -17,6 +17,7 @@ public final class ArcHarnessTest {
         researchQueriesRejectCredentials();
         researchQueriesNormalizeApostrophesForCityLookups();
         removedArcWebRouteIsRejected();
+        theClockNamesTheDayAndZone();
         answersWithoutToolsAndReusesSpecs();
         rejectsInventedToolsAndUnsafeForwarding();
         doesNotActOnQuotedOrNegatedRequests();
@@ -27,6 +28,12 @@ public final class ArcHarnessTest {
         correctionStopsTheNextCall();
         executorFailureIsNotSuccess();
         System.out.println("Arc harness tests passed");
+    }
+
+    private static void theClockNamesTheDayAndZone() {
+        check(ArcHarness.clock(java.time.ZonedDateTime.of(2026, 1, 2, 9, 5, 0, 0, java.time.ZoneId.of("Europe/Paris")))
+                .equals("Friday 2 January 2026, 09:05 in Europe/Paris (UTC+01:00)"), "Date, time and zone");
+        check(ArcHarness.clock(java.time.ZonedDateTime.of(2026, 1, 2, 9, 5, 0, 0, java.time.ZoneId.of("Europe/London"))).endsWith("(UTC)"), "No offset");
     }
 
     private static void modelCanCombineResearchAndSpecs() {

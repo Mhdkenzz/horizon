@@ -48,6 +48,84 @@ public final class ArcPlannerTest extends AndroidTestCase {
         assertTrue(answer.contains("couldn't confirm"));
     }
 
+    public void testTheModelKnowsTheDate() throws Exception {
+        OpenRouterClient.planner(body -> {
+            String policy = body.getJSONArray("messages").getJSONObject(0).getString("content");
+            String year = String.valueOf(java.time.LocalDate.now().getYear());
+            assertTrue(policy, policy.startsWith("You are Arc. It is ") && policy.substring(0, 100).contains(year));
+            assertTrue(policy, policy.contains("require Boris to provide cited source evidence with relevant dates"));
+            assertTrue(policy, policy.contains("Use only words from the current user message in query arguments"));
+            return new JSONObject().put("content", "Hi.");
+        }, "test-model", "Hello", null, Collections.emptySet(), "").decide(Collections.emptyList());
+    }
+
+    public void testPlannerClockRefreshesBeforeEachRequest() throws Exception {
+        JSONArray messages = new JSONArray().put(new JSONObject().put("role", "system")
+                .put("content", "You are Arc. It is old. Work out dates and times elsewhere from that. Rest."));
+        OpenRouterClient.refreshClock(messages, java.time.ZonedDateTime.of(2026, 1, 2, 9, 5, 0, 0, java.time.ZoneId.of("Europe/Paris")));
+        String first = messages.getJSONObject(0).getString("content");
+        OpenRouterClient.refreshClock(messages, java.time.ZonedDateTime.of(2026, 1, 2, 9, 6, 0, 0, java.time.ZoneId.of("Europe/Paris")));
+        String second = messages.getJSONObject(0).getString("content");
+        assertTrue(first.contains("09:05") && second.contains("09:06"));
+        assertTrue(second.endsWith("Rest."));
+    }
+
+    public void testABusyModelIsAskedOnceMore() throws Exception {
+        for (Exception busy : new Exception[]{new OpenRouterClient.Rejected(408), new OpenRouterClient.Rejected(429),
+                new OpenRouterClient.Rejected(503), new java.net.SocketException("reset"), new java.net.ProtocolException("unexpected end of stream"),
+                new java.io.IOException("wrapped", new java.io.EOFException("truncated"))}) {
+            AtomicInteger asked = new AtomicInteger();
+            JSONObject reply = OpenRouterClient.patiently(body -> {
+                if (asked.getAndIncrement() == 0) throw busy;
+                return new JSONObject().put("content", "Hi.");
+            }, new JSONObject(), 1);
+            assertEquals("Hi.", reply.getString("content"));
+            assertEquals(2, asked.get());
+            asked.set(0);
+            try {
+                OpenRouterClient.patiently(body -> { asked.incrementAndGet(); throw busy; }, new JSONObject(), 1);
+                fail("The second failure is reported");
+            } catch (Exception failed) { assertSame(busy, failed); }
+            assertEquals(2, asked.get());
+        }
+        AtomicInteger asked = new AtomicInteger();
+        try {
+            OpenRouterClient.patiently(body -> { asked.incrementAndGet(); throw new OpenRouterClient.Rejected(401); }, new JSONObject(), 1);
+            fail("A wrong key is reported at once");
+        } catch (OpenRouterClient.Rejected refused) { assertEquals(1, asked.get()); }
+        AtomicInteger noTime = new AtomicInteger();
+        OpenRouterClient.Rejected original = new OpenRouterClient.Rejected(429);
+        try {
+            OpenRouterClient.patiently((body, deadline) -> { noTime.incrementAndGet(); throw original; }, new JSONObject(), 50, 20);
+            fail("No retry starts when the pause exceeds the remaining deadline");
+        } catch (OpenRouterClient.Rejected failed) { assertSame(original, failed); }
+        assertEquals(1, noTime.get());
+        try {
+            OpenRouterClient.patiently((body, deadline) -> { throw new AssertionError("No attempt should start"); }, new JSONObject(), 1, 0);
+            fail("An expired deadline reports an IOException");
+        } catch (java.io.IOException expired) { assertEquals("OpenRouter request deadline exceeded", expired.getMessage()); }
+        OpenRouterClient.Rejected latest = new OpenRouterClient.Rejected(429);
+        AtomicInteger failures = new AtomicInteger();
+        try {
+            OpenRouterClient.patiently((body, deadline) -> {
+                if (failures.getAndIncrement() == 0) throw new OpenRouterClient.Rejected(400);
+                throw latest;
+            }, new JSONObject().put("reasoning", new JSONObject()), 150, 100);
+            fail("The latest failure is reported when there is no room for a pause");
+        } catch (OpenRouterClient.Rejected failed) { assertSame(latest, failed); }
+        assertEquals(2, failures.get());
+        Thread.currentThread().interrupt();
+        try {
+            OpenRouterClient.patiently(body -> new JSONObject(), new JSONObject(), 1);
+            fail("An interrupted planner does not start");
+        } catch (InterruptedException expected) { assertTrue(Thread.currentThread().isInterrupted()); }
+        finally { Thread.interrupted(); }
+        assertEquals("Hi.", OpenRouterClient.patiently(body -> {
+            if (body.has("reasoning")) throw new OpenRouterClient.Rejected(400);
+            return new JSONObject().put("content", "Hi.");
+        }, new JSONObject().put("reasoning", new JSONObject()), 1).getString("content"));
+    }
+
     public void testAppNotesComeBeforeTheConversation() throws Exception {
         OpenRouterClient.planner(body -> {
             JSONArray messages = body.getJSONArray("messages");
