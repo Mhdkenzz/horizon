@@ -23,7 +23,7 @@ This first release uses FastAPI, a small explicit agent loop, SQLite FTS, and a 
 - Agent file access defaults to `.horizon/workspace/`. Set `HORIZON_WORKSPACE` to use another directory.
 - Pre-existing `.horizon/horizon.sqlite3`, credentials, skills, and memories are preserved.
 - File tools reject paths outside the workspace and private paths such as `.env`, `.git`, and `.horizon`.
-- Terminal tools are disabled by default. `HORIZON_ALLOW_TERMINAL=1` enables trusted command execution on this machine. It is not an operating-system sandbox.
+- Terminal tools are disabled by default. `HORIZON_ALLOW_TERMINAL=1` enables trusted command execution on this machine. These commands cannot connect to the port number that Horizon uses, on any computer, so they cannot press its buttons as if they were you. That needs Linux 6.7 or newer and a server started with `horizon serve` or `python -m horizon` on a fixed port; otherwise the terminal stays off. `sudo` and 32-bit programs do not work in it. It is not an operating-system sandbox: the commands still have your files and your other programs.
 - `browser_search` and `browser_open` use a local headless Chromium browser. They only access public HTTP(S) addresses and treat page content as untrusted reference material. Search results come from Brave Search; normal website rate limits still apply.
 - Keep this single-user development server on loopback. Public/cloud hosting needs authentication, per-user storage, and sandboxed workers first.
 
@@ -67,7 +67,7 @@ Press **Lead chat** at the top of a regular chat and it stops doing work itself.
 - The same goes for a report that plainly says a file was written when no such file exists. Horizon looks for it in the thread's folder and names it in the report. It checks only that the file is there, not what is in it, and only reports in English.
 - Claude Code and Hermes get your `MEMORY.md` and `USER.md` too, as threads and as leads, cleaned of secrets and cut to 2,000 characters each. The notes then go to the model provider of that program.
 - Limits: 3 threads work at once (`HORIZON_THREADS`), 2 of them on the same outside program (`HORIZON_WORKER_THREADS`), 20 thread runs per program in 24 hours (`HORIZON_WORKER_RUNS_PER_DAY`; a lead's own turns do not count) and 30 minutes per run (`HORIZON_WORKER_MINUTES`). A program that reports a usage limit waits until it resets. Codex and Hermes threads also hold at `HORIZON_GOAL_MAX_USAGE`. A lead gets 10 turns by itself and hands out 8 pieces of work, then waits for you to write.
-- Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only; `HORIZON_HERMES_TERMINAL=1` gives it a terminal with your full access.
+- Claude Code runs without your personal settings, hooks and MCP servers. It gets a shell only when its sandbox (Bubblewrap and `socat`) is installed, and web access only outside repositories. Hermes has no such sandbox, so it gets file tools only. A terminal there could press Horizon's buttons as if it were you, because the page has no login.
 - `HORIZON_LEADS=0` turns lead chats off.
 
 ### Team chat
