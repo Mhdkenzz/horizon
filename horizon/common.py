@@ -17,6 +17,16 @@ NOTHING_OPEN = (r"(?![\s*_]*(?::" + _NOTHING + r"\.?[\s*_]*+\Z"
                 r"(?:(?:checks?|tests?|criteria|items?|tasks?|steps?|parts?)\b)?[*_]*:" + _NOTHING +
                 r"(?:[.;)](?!\d)|,(?!\s*(?:but|however|though)\b)|[\r\n]|\Z)))")
 
+# Opens the message with the checklist and receipts, which changes on almost every step. The rest stays the same.
+STATUS_HEADING = "Current user turn is the highest-priority task context"
+RECEIPT = '{"step_id"'  # Opens the line of each receipt, so that a new one can be told apart from those already sent.
+CHECK_REFERENCE = "Prior repository check reference"
+
+
+def is_status(text: str) -> bool:
+    """Whether a message is Horizon's live status. It has to open it: other agents' text can quote the heading."""
+    return text.lstrip("\n").startswith(STATUS_HEADING)
+
 
 def switched_on(name: str, *, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
     """An on/off setting from the environment. A value that is neither on nor off leaves the default."""

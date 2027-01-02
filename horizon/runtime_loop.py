@@ -454,6 +454,7 @@ class ConversationLoop:
         gaps_checked = False  # Tests this run wrote are tried against small faults once, before any review.
         spare_calls = 0  # Calls to confirm finished work the harness asked about, outside the model's tool budget.
         repeats = _RepeatedCalls()
+        trimmed: dict[Any, int] = {}  # Older exchanges left out of the prompt, kept steady between steps.
         cut_replies = 0
         reviews, review_limit = 0, getattr(profile, "reviews", 0) if coding_run and policy.verification else 0
         confirm_shared = coding_run and policy.verification and getattr(profile, "confirm_shared_checks", False)
@@ -497,7 +498,7 @@ class ConversationLoop:
                     "skills": [{"id": item["id"], "name": item["title"], "description": item["description"]}
                                for item in page["skills"]]})
                 first_reply = False
-            context = await self._context(run_id, turn_messages, config, provider, schemas)
+            context = await self._context(run_id, turn_messages, config, provider, schemas, trimmed)
             repeats.visible = {item.get("tool_call_id") for item in context if item.get("role") == "tool"}
             try:
                 async with asyncio.timeout(self._seconds_left(config) - 5 if sent_back else None):
@@ -689,7 +690,7 @@ class ConversationLoop:
                     if found and reviews < review_limit:
                         # The fix needs its own check, so the harness may verify once more and nudge again.
                         auto_checked, nudges = False, 0
-                        messages.append({"role": "user", "notice": True, "content": (
+                        messages.append({"role": "user", "notice": "review", "content": (
                             "The checks pass, but a separate review of your changes reported these problems:\n"
                             + findings_text(found) + "\nCompare each with the files and the requirement. Fix those that "
                             "are right, and every other place with the same fault, then run the verification again. If "
