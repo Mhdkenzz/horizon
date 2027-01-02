@@ -51,9 +51,10 @@ public final class MainActivityUiTest extends InstrumentationTestCase {
         assertTrue(composer.isShown());
     }
 
-    public void testWakeWordControlLivesInSettings() {
+    public void testWakeWordControlLivesInSettings() throws Exception {
+        // Settings are built once the chat is on screen.
+        waitFor("the wake word control", () -> activity.findViewById(R.id.wake_word_toggle) != null);
         Button wakeWord = activity.findViewById(R.id.wake_word_toggle);
-        assertNotNull(wakeWord);
         assertNotNull(wakeWord.getContentDescription());
         assertFalse(wakeWord.isShown());
         getInstrumentation().runOnMainSync(activity.findViewById(R.id.setup_toggle)::performClick);

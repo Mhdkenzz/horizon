@@ -98,7 +98,11 @@ java -cp "$out" dev.horizon.voice.ArcInboxTest
 java -cp "$out" dev.horizon.voice.ArcAppControlTest
 ```
 
-The APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.
+For the phone, build `./gradlew assembleRelease` (`app/build/outputs/apk/release/app-release.apk`). Android runs a debuggable app more slowly, and this build also leaves out unused library code. It has the same app ID and is signed with the same debug key, so either build installs over the other with `adb install -r` and keeps the data. After installing it, `adb shell cmd package compile -m speed -f dev.horizon.voice` compiles all of Arc ahead of time, until the next update. `run-as` only works on the debug build, so to back up the chat from a phone that has the release build, install the debug build of the same version over it first.
+
+`-ParcTestRelease` runs the on-device tests against the release build. Do that after changing `proguard-rules.pro`, ONNX Runtime or sherpa-onnx: their native code looks up Java classes by name, and a missing rule only fails at run time.
+
+The debug APK is at `app/build/outputs/apk/debug/app-debug.apk`. For an x86_64 disposable emulator, add `-ParcEmulator` to include its existing wake-word runtime ABI. `connectedAndroidTest` is guarded; use `-PallowConnectedAndroidTest=true` only after confirming the disposable emulator is the **only** connected ADB device. Never run instrumentation on the configured Pixel. Update that phone in place with `adb install -r`; never uninstall or clear app data.
 
 ## Arc wake word
 

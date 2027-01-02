@@ -155,11 +155,12 @@ public final class WakeWordService extends Service {
             recorder = audio;
             audio.startRecording();
             short[] pcm = new short[1024];
+            float[] block = new float[pcm.length];
             while (!stopRequested) {
                 int count = audio.read(pcm, 0, pcm.length, AudioRecord.READ_BLOCKING);
                 if (count < 0) throw new IllegalStateException("Microphone read failed (" + count + ").");
                 if (count == 0) continue;
-                float[] samples = new float[count];
+                float[] samples = count == block.length ? block : new float[count];
                 for (int i = 0; i < count; i++) samples[i] = pcm[i] / 32768.0f;
                 stream.acceptWaveform(samples, SAMPLE_RATE);
                 while (!stopRequested && spotter.isReady(stream)) {

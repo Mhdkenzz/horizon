@@ -36,6 +36,8 @@ final class ArcDrawer extends LinearLayout {
     private final int width;
     private List<ArcChannels.Channel> shown = Collections.emptyList();
     private String shownState = "";
+    private long current, working;
+    private String doing = "";
     private boolean open;
     private Object backCallback;
 
@@ -107,6 +109,7 @@ final class ArcDrawer extends LinearLayout {
         page.setImportantForAccessibility(next ? IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS : IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         ((ViewGroup) page).setDescendantFocusability(next ? FOCUS_BLOCK_DESCENDANTS : FOCUS_BEFORE_DESCENDANTS);
         if (next) {
+            fill();
             app.hideKeyboard();
             setVisibility(VISIBLE);
             shade.setVisibility(VISIBLE);
@@ -174,14 +177,22 @@ final class ArcDrawer extends LinearLayout {
 
     /** @param working the channel Arc is answering in, or 0; @param doing what it is doing there */
     void show(List<ArcChannels.Channel> channels, long current, long working, String doing) {
+        shown = channels;
+        this.current = current;
+        this.working = working;
+        this.doing = doing;
+        // Nobody sees a closed drawer, so its rows wait until it opens.
+        if (getVisibility() == VISIBLE) fill();
+    }
+
+    private void fill() {
         StringBuilder state = new StringBuilder().append(current).append('|').append(working).append('|').append(doing);
-        for (ArcChannels.Channel channel : channels) {
+        for (ArcChannels.Channel channel : shown) {
             state.append('\n').append(channel.id).append(channel.unread).append(channel.icon).append(channel.name).append('\n').append(channel.about);
         }
         // Rebuilding a row under the user's finger would lose the tap.
         if (state.toString().equals(shownState)) return;
         shownState = state.toString();
-        shown = channels;
         rows.removeAllViews();
         for (ArcChannels.Channel channel : shown) {
             boolean selected = channel.id == current;

@@ -16,12 +16,19 @@ import javax.crypto.spec.GCMParameterSpec;
 /** Encrypts credentials at rest with a non-exportable Android Keystore key. */
 final class SecretStore {
     private static final String KEY_ALIAS = "horizon.voice.credentials.v1";
+    // Each look at the Keystore is a call to another process, so the handle to the key is kept.
+    private static Key savedKey;
     private final SharedPreferences prefs;
-    private final KeyStore keyStore;
+    private final Key key;
 
     SecretStore(Context context) throws Exception {
         prefs = context.getSharedPreferences("encrypted_credentials", Context.MODE_PRIVATE);
-        keyStore = KeyStore.getInstance("AndroidKeyStore");
+        key = key();
+    }
+
+    private static synchronized Key key() throws Exception {
+        if (savedKey != null) return savedKey;
+        KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
         keyStore.load(null);
         if (!keyStore.containsAlias(KEY_ALIAS)) {
             KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
@@ -33,11 +40,13 @@ final class SecretStore {
                     .build());
             generator.generateKey();
         }
+        savedKey = keyStore.getKey(KEY_ALIAS, null);
+        return savedKey;
     }
 
     synchronized void put(String name, String value) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, (Key) keyStore.getKey(KEY_ALIAS, null));
+        cipher.init(Cipher.ENCRYPT_MODE, key);
         byte[] encrypted = cipher.doFinal(value.getBytes(StandardCharsets.UTF_8));
         boolean committed = prefs.edit()
                 .putString(name + ".iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
@@ -55,7 +64,7 @@ final class SecretStore {
         String value = prefs.getString(name + ".value", null);
         if (iv == null || value == null) return "";
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, (Key) keyStore.getKey(KEY_ALIAS, null),
+        cipher.init(Cipher.DECRYPT_MODE, key,
                 new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
         return new String(cipher.doFinal(Base64.decode(value, Base64.NO_WRAP)), StandardCharsets.UTF_8);
     }

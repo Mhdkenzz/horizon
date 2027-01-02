@@ -100,6 +100,22 @@ android {
         }
     }
 
+    // The debug build is for tests. Android runs it slower, so the phone gets this one, signed with the same key so that
+    // either can be installed over the other without losing anything.
+    buildTypes {
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    // Emulator checks can run against the build the phone gets: -ParcTestRelease
+    if (project.hasProperty('arcTestRelease')) testBuildType 'release'
+
+    // Used only by Kotlin's reflection, which isn't in the app.
+    packaging { resources { excludes += ['kotlin/**', 'META-INF/*.version', 'DebugProbesKt.bin'] } }
+
     // Stored as they are, so the voice models can be read in place.
     androidResources { noCompress += ['onnx'] }
 }

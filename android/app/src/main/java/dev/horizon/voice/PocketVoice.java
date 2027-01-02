@@ -77,6 +77,8 @@ final class PocketVoice implements AutoCloseable {
     private OrtSession session(String name, int threads) throws IOException, OrtException {
         try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
             options.setIntraOpNumThreads(threads);
+            // Threads sleep between steps instead of busy-waiting. The audio is the same for much less processor time.
+            options.addConfigEntry("session.intra_op.allow_spinning", "0");
             OrtSession session = environment.createSession(files.model(name), options);
             sessions.add(session);
             return session;
