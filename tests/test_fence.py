@@ -43,7 +43,7 @@ print("reached:", reached)
 
 
 @pytest.fixture
-def listening(monkeypatch):
+def listening():
     """The ports of Horizon's server and of one that is none of its business, and how often each was asked."""
     asked = []
 
@@ -58,7 +58,6 @@ def listening(monkeypatch):
     servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Button) for _ in range(2)]
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setattr(fence, "PORTS", {servers[0].server_port})
     yield [server.server_port for server in servers], asked
     for server in servers:
         server.shutdown()
@@ -69,6 +68,7 @@ def listening(monkeypatch):
 def test_horizons_terminal_reaches_every_port_but_horizons(tmp_path, listening):
     (own, other), asked = listening
     box = Toolbox(tmp_path, allow_terminal=True)
+    box.closed_port = own
     assert call(box, "run_command", {"argv": [sys.executable, "-c", PRESS, str(own)]})["stdout"] == "reached: []\n" and not asked
     result = call(box, "run_command", {"argv": [sys.executable, "-c", PRESS, str(other)]})
     assert "'plain'" in result["stdout"] and "'detached'" in result["stdout"] and set(asked) == {other}
@@ -76,8 +76,9 @@ def test_horizons_terminal_reaches_every_port_but_horizons(tmp_path, listening):
 
 
 @closes
-def test_a_fenced_command_behaves_as_before(tmp_path, listening):
+def test_a_fenced_command_behaves_as_before(tmp_path):
     box = Toolbox(tmp_path, allow_terminal=True)
+    box.closed_port = 8787
     run = lambda *argv: call(box, "run_command", {"argv": list(argv)})  # noqa: E731
     assert run("sh", "-c", "echo out; echo err >&2; exit 7") | {"argv": 0} == {
         "argv": 0, "returncode": 7, "stdout": "out\n", "stderr": "err\n", "truncated": False, "timed_out": False}
@@ -86,29 +87,32 @@ def test_a_fenced_command_behaves_as_before(tmp_path, listening):
     assert missing["returncode"] == 127 and "could not start command" in missing["stderr"]
 
 
-@pytest.mark.parametrize("port", [18787, 0])
-def test_the_port_is_closed_before_horizon_starts(tmp_path, monkeypatch, port):
+def test_each_server_closes_its_own_port(tmp_path, monkeypatch):
     """Port 0 is any free one. Nobody knows it in time, so the terminal stays off."""
     import uvicorn
-    monkeypatch.setattr(fence, "PORTS", set())
     monkeypatch.setenv("HORIZON_DB", str(tmp_path / "data" / "db.sqlite3"))
     monkeypatch.setenv("HORIZON_WORKSPACE", str(tmp_path / "workspace"))
-    seen = []
     monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
     monkeypatch.setattr(fence, "available", lambda: True)
-    monkeypatch.setattr(uvicorn, "run", lambda app, **_: seen.append((set(fence.PORTS), app.state.toolbox.allow_terminal)))
-    program.serve(18786)  # A server that ran before in the same process.
-    program.serve(port)
-    assert seen == [({18786}, True), ({port}, True) if port else (set(), False)]
-    assert not create_app(tmp_path / "data" / "later.sqlite3", tmp_path / "workspace").state.toolbox.allow_terminal
+    boxes = []
+
+    def run(app, **_):
+        boxes.append(app.state.toolbox)
+        if len(boxes) == 1:  # A second server on the same database is refused, and the first one stays as it is.
+            with pytest.raises(SystemExit):
+                program.serve(18786)
+    monkeypatch.setattr(uvicorn, "run", run)
+    for port in (18786, 18787, 0):
+        program.serve(port)
+    assert [(box.allow_terminal, box.closed_port) for box in boxes] == [(True, 18786), (True, 18787), (False, 0)]
 
 
-@pytest.mark.parametrize("ports,closes,can", [({8787}, True, True), ({8787}, False, False), (set(), True, False)])
-def test_the_terminal_stays_off_where_the_port_is_unknown_or_cannot_be_closed(tmp_path, monkeypatch, ports, closes, can):
+@pytest.mark.parametrize("port,closes,can", [(8787, True, True), (8787, False, False), (0, True, False)])
+def test_the_terminal_stays_off_where_the_port_is_unknown_or_cannot_be_closed(tmp_path, monkeypatch, port, closes, can):
     monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
-    monkeypatch.setattr(fence, "PORTS", ports)
     monkeypatch.setattr(fence, "available", lambda: closes)
-    assert create_app(tmp_path / "data" / "db.sqlite3", tmp_path / "workspace").state.toolbox.allow_terminal is can
+    app = create_app(tmp_path / "data" / "db.sqlite3", tmp_path / "workspace", port=port)
+    assert app.state.toolbox.allow_terminal is can
 
 
 def test_hermes_gets_no_terminal(tmp_path, monkeypatch):

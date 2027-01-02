@@ -331,6 +331,7 @@ class Toolbox:
     def __init__(self, workspace: str | os.PathLike[str], allow_terminal: bool = False, protected=()):
         self.workspace = Path(workspace).expanduser().resolve()
         self.allow_terminal = bool(allow_terminal)
+        self.closed_port = 0  # Horizon's own, which commands from the terminal cannot connect to. 0 closes none.
         # Horizon's own state (database and its sidecars, managed worktrees) is never reachable by file tools.
         self.protected = tuple(Path(item).expanduser().resolve() for item in protected)
         self.replaced: Path | None = None  # Where write_file keeps the files it overwrites; None keeps nothing.
@@ -610,7 +611,7 @@ class Toolbox:
             if name == "browser_open":
                 return await self._browser_open(arguments.get("url"))
             if name == "run_command" and self.allow_terminal:
-                return await self._run_command(arguments.get("argv"), fence=True)
+                return await self._run_command(arguments.get("argv"), closed_port=self.closed_port)
             return {"error": f"unknown or disabled tool: {name}"}
         except (OSError, UnicodeError, ValueError, TypeError) as exc:
             return {"error": str(exc)}
@@ -1054,7 +1055,7 @@ class Toolbox:
         return bytes(chunks)
 
     async def _run_command(self, argv: Any, *, env=None, timeout=None, pass_fds=(), limits=None,
-                           cwd=None, fence=False) -> dict[str, Any]:
+                           cwd=None, closed_port=0) -> dict[str, Any]:
         if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) for arg in argv):
             raise ValueError("argv must be a non-empty list of strings")
         if any("\x00" in arg for arg in argv):
@@ -1063,7 +1064,7 @@ class Toolbox:
             argv = _limited(argv, limits)
         try:
             proc = await asyncio.create_subprocess_exec(
-                *(fenced(argv) if fence else argv), cwd=cwd or self.workspace, start_new_session=True,
+                *(fenced(argv, closed_port) if closed_port else argv), cwd=cwd or self.workspace, start_new_session=True,
                 env=env if env is not None else {"PATH": os.defpath, "LANG": "C.UTF-8"},
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 pass_fds=pass_fds)

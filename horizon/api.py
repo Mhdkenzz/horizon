@@ -229,11 +229,13 @@ async def _stream_run_events(store: Store, request: Request, run_id: str, cursor
 
 
 def create_app(db_path: str | Path | None = None, workspace: str | Path | None = None,
-               registry: Any = None, runtime: Any = None) -> FastAPI:
+               registry: Any = None, runtime: Any = None, port: int = 0) -> FastAPI:
+    """``port`` is where the app will be served. Agents get a terminal only if it is known (0 is any free one) and can
+    be closed to their commands."""
     data = state_root()
     database = Path(db_path) if db_path is not None else Path(os.environ.get("HORIZON_DB", data / "dev-v1.sqlite3"))
     workdir = Path(workspace) if workspace is not None else Path(os.environ.get("HORIZON_WORKSPACE", data / "workspace"))
-    terminal = switched_on("HORIZON_ALLOW_TERMINAL", default=False) and fence.ready()
+    terminal = switched_on("HORIZON_ALLOW_TERMINAL", default=False) and port > 0 and fence.available()
     run_code = switched_on("HORIZON_ALLOW_RUN_CODE", default=False)
     store = Store(database, embedder=default_embedder())
     ledger = Ledger(store)
@@ -247,6 +249,7 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
            for item in guarded):
         raise ValueError("The workspace must not contain or sit inside Horizon's database or worktrees")
     toolbox = Workbench(workdir, allow_terminal=terminal, protected=guarded, allow_run_code=run_code)
+    toolbox.closed_port = port
     toolbox.keep_replaced(database.resolve().parent / "replaced-files")
     if registry is None:
         try:

@@ -20,7 +20,6 @@ import signal
 import struct
 import sys
 
-PORTS: set[int] = set()  # Where this process serves Horizon.
 _CREATE_RULESET, _ADD_RULE, _RESTRICT_SELF, _SECCOMP_MODE = 444, 445, 446, 22
 _CONNECT = 2  # As an access right: to connect a TCP socket. As a kind of rule: one for a port.
 # The architecture, then the numbers of socket, of sendto, sendmsg and sendmmsg with the place of their flags.
@@ -34,14 +33,9 @@ def available() -> bool:
             and ctypes.CDLL(None).syscall(_CREATE_RULESET, None, ctypes.c_size_t(0), 1) >= 4)
 
 
-def ready() -> bool:
-    """Whether agents may have a terminal: it takes a port that is known, and a kernel that can close it."""
-    return bool(PORTS) and available()
-
-
-def fenced(argv: list[str]) -> list[str]:
-    """The command that runs ``argv`` behind the fence."""
-    return [sys.executable, "-IS", __file__, ",".join(map(str, sorted(PORTS))), *argv] if ready() else argv
+def fenced(argv: list[str], port: int) -> list[str]:
+    """The command that runs ``argv`` where it cannot connect to ``port``. Where that cannot be done, it does not start."""
+    return [sys.executable, "-IS", __file__, str(port), *argv]
 
 
 def _filter() -> bytes:
@@ -65,7 +59,7 @@ def _filter() -> bytes:
     return b"".join(struct.pack("=HBBI", *step) for step in program)
 
 
-def _close(ports: set[int]) -> None:
+def _close(closed: int) -> None:
     """Fence this process in, for good. A rule can only allow, so every other port gets one."""
     libc = ctypes.CDLL(None, use_errno=True)
 
@@ -76,7 +70,7 @@ def _close(ports: set[int]) -> None:
     call, rule = libc.syscall, ctypes.create_string_buffer(16)
     ruleset = must(call(_CREATE_RULESET, struct.pack("=QQ", 0, _CONNECT), ctypes.c_size_t(16), 0))
     for port in range(65_536):
-        if port not in ports:
+        if port != closed:
             struct.pack_into("=QQ", rule, 0, _CONNECT, port)
             must(call(_ADD_RULE, ruleset, _CONNECT, rule, 0))
     must(libc.prctl(38, 1, 0, 0, 0))  # No new privileges, which the kernel asks for.
@@ -88,7 +82,7 @@ def _close(ports: set[int]) -> None:
 
 if __name__ == "__main__":
     try:
-        _close({int(port) for port in sys.argv[1].split(",")})
+        _close(int(sys.argv[1]))
         for number in (signal.SIGPIPE, signal.SIGXFSZ):  # Python ignores them, and the command would too.
             signal.signal(number, signal.SIG_DFL)
         os.execvp(sys.argv[2], sys.argv[2:])
