@@ -76,13 +76,18 @@ INCOMPLETE = re.compile(rf"[\s*_#-]*incomplete{NOTHING_OPEN}[*_# ]*(?:[:.\r\n]|\
 # How a report says that it wrote a file. Anything less plain is left alone: a wrong alarm costs more than a missed one.
 _FILE = re.compile(r"(?P<quote>[`'\"])(?P<quoted>[^`'\"\n<>*{}|]{1,200}\.[A-Za-z]\w{0,9})(?P=quote)|"
                    r"(?<![\w./:@~-])(?P<plain>[\w-][\w./-]{0,200}\.[A-Za-z]\w{0,9})(?![\w/-]|\.\w)")
-_WROTE = re.compile(r"\b(?:(?:wrote|written|saved|stored|exported)\b(?:.*\b(?:to|into|as))?|(?:created|generated)|"
-                    r"(?:is|are) now in|(?:saved|stored) (?:in|at))(?: (?:an?|the|new|text|file|called|named)\b)*[\s:*(`'\"]*\Z", re.I)
-_WAS_WRITTEN = re.compile(r"[\s*)]*(?:file )?(?:has been|have been|was|were|is|are)(?: now| successfully)* "
-                          r"(?:created|written|saved|generated)\b", re.I)
+# "I wrote a script to turn notes into `a.pdf`" and "a script that saves to `a.csv`" name what a program will write.
+_OBJECT = r"(?:(?!\b(?:to|that|which|when)\b).)*"
+_WROTE = re.compile(rf"\b(?:(?:wrote|written|saved|stored|exported)\b(?:{_OBJECT}\b(?:to|into|as))?|(?:saved|stored)\b{_OBJECT}\b(?:in|at)|"
+                    r"(?:created|generated|added)|(?:is|are) now in)"
+                    r"(?: (?:an?|the|new|text|file|called|named)\b)*[\s:*(`'\"]*\Z", re.I)
+# "I wrote", "was written" or just "Wrote". Not "The app saved", which tells what something else did.
+_OWN = re.compile(r"(?:\A|:)[\W\d_]*(?:\w+ed|read|wrote|ran|found|built)\b|\b(?:I|we|output|files?)\b|\b(?:is|are|was|were|been)\b[^?]*\Z", re.I)
+_WAS_WRITTEN = re.compile(r"[\s*)]*(?:file )?(?:has been|have been|was|were|is now|are now)(?: now| successfully)* "
+                          r"(?:created|written|saved|generated)\b(?! (?:by|when|whenever|on|at|during|each|every)\b)", re.I)
 _NOT_WRITTEN = re.compile(r"\b(?:not?|never|nothing|cannot|unable|fail\w*|missing|without|would|could|should|will|can|may|must|needs?|if|to be|"
                           r"(?:task|user) (?:is|was|says?|said|asks?|asked|wants?|wanted)|same|similar)\b|n['\u2019]t\b", re.I)
-_GONE = re.compile(r"\b(?:re)?moved\b|\b(?:deleted|renamed|temporary|temporarily|cleaned up)\b", re.I)
+_GONE = re.compile(r"\b(?:(?:re)?moved|deleted|renamed|cleaned up)\b", re.I)
 _ELSEWHERE = re.compile(r"\b(?:in|under|at)\b[^/~]{0,20}[\s`'\"][/~]")  # Hermes can write outside its folder.
 _AFTER_NAME = re.compile(r"\s+(?!(?:with|and|containing|for|from|in|to|at|as|on|that|which|has|have|was|were|is|are|file|successfully)\b)\w")
 MAX_SEARCHED = 20_000
@@ -127,40 +132,45 @@ def claimed_files(report: str, task: str) -> list[str]:
     report = re.sub(r"```.*?(?:```|\Z)", "\n", report, flags=re.S)
     if _GONE.search(report):  # What was written may rightly be somewhere else by now.
         return []
-    claimed, previous = [], None
+    claimed: list[str] = []
+    last, listed = 0, False  # Where the last claim ended, and whether only a comma or "and" has followed it.
     for match in _FILE.finditer(report):
-        name = match["quoted"] or match["plain"]
-        before = re.split(r"[.!?;]\s|\n", report[max(0, match.start() - 200):match.start()])[-1]
+        name, start = match["quoted"] or match["plain"], max(last, match.start() - 200)
+        before = re.split(r"[.!?;]\s|\n", report[start:match.start()])[-1]
         after = re.split(r"[.!?;]\s|\n", report[match.end():match.end() + 100])[0]
-        listed = previous is not None and re.fullmatch(r"[\s,&*-]*(?:and)?[\s*]*", report[previous:match.start()])
-        previous = None
-        if "://" in name or match["plain"] and (name not in task or _AFTER_NAME.match(after)) or (
-                _NOT_WRITTEN.search(f"{before} {after}") or _ELSEWHERE.search(after)):
-            continue
-        if listed or _WROTE.search(before) or _WAS_WRITTEN.match(after):
+        listed = listed and match.start() - last < 20 and not re.sub(r"\band\b|[\s,&*-]", "", report[last:match.start()])
+        if "://" not in name and (match["quoted"] or name in task and not _AFTER_NAME.match(after)) and not (
+                _NOT_WRITTEN.search(f"{before} {after}") or _ELSEWHERE.search(after)) and (
+                listed or _WROTE.search(before) and _OWN.search(before) or _WAS_WRITTEN.match(after)):
             claimed.append(name)
-            previous = match.end()
+            last, listed = match.end(), True
+        else:
+            listed = False
     return list(dict.fromkeys(claimed))
 
 
 def missing_files(names: list[str], folder: Path, workspace: Path) -> list[str]:
     """Those of ``names`` that are nowhere in ``folder``. What cannot be told counts as there."""
-    wanted = {}
-    for name in names:
-        path = Path(os.path.normpath(folder / name))
-        if path.is_relative_to(folder) and not os.path.lexists(path) and not os.path.lexists(workspace / name):
-            wanted[name] = f"/{path.relative_to(folder).as_posix()}".casefold()
-    if not wanted or not folder.is_dir():
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    wanted, searched = {}, 0
+    try:
+        for name in names:
+            path = Path(os.path.normpath(folder / name))
+            # A program can also name its file from the workspace down.
+            if path.is_relative_to(folder) and not any(os.path.lexists(place) for place in (path, *([workspace / name] if "/" in name else ()))):
+                wanted[name] = f"/{path.relative_to(folder).as_posix()}".casefold()
+        for directory, folders, files in os.walk(folder, onerror=unreadable) if wanted else ():
+            folders[:] = [name for name in folders if name not in {".git", "node_modules", ".venv", "__pycache__"}]
+            searched += len(files) + 1
+            if searched > MAX_SEARCHED:
+                return []
+            for file in files:  # A report often leaves out the folder a file is in.
+                path = f"/{Path(directory, file).relative_to(folder).as_posix()}".casefold()
+                wanted = {name: end for name, end in wanted.items() if not path.endswith(end)}
+    except OSError:
         return []
-    searched = 0
-    for directory, folders, files in os.walk(folder):  # A report often leaves out the folder a file is in.
-        folders[:] = [name for name in folders if name not in {".git", "node_modules", ".venv", "__pycache__"}]
-        searched += len(files) + 1
-        if searched > MAX_SEARCHED:
-            return []
-        for file in files:
-            path = f"/{Path(directory, file).relative_to(folder).as_posix()}".casefold()
-            wanted = {name: end for name, end in wanted.items() if not path.endswith(end)}
     return list(wanted)
 
 

@@ -820,12 +820,16 @@ class Supervisor:
             f"\n\n{report}" if report and self._reported(run["id"]) else ""), after=run["id"])
 
     def _missing(self, thread, run, report: str) -> list[str]:
-        """Files the report says were written that do not exist."""
-        if not (claimed := claimed_files(report, self.leads.task_of(run["id"]))):
+        """Files the report says were written that do not exist where this run worked."""
+        inputs = self.runtime.ledger.inputs(run["id"])
+        if not inputs or not (claimed := claimed_files(report, self.leads.task_of(run["id"]))):
             return []
         workspace = Path(self.runtime.toolbox.workspace)
-        folder = (self.runtime.workspaces.task(thread["task_id"])["path"] if thread["task_id"] else
-                  self.runtime.ledger.inputs(run["id"])["config"].get("worker_folder", workspace))
+        folder = inputs["config"].get("worker_folder", workspace)
+        if task_id := inputs["task_id"] or thread["task_id"]:  # A goal in a thread can have a copy of a repository of its own.
+            if not (task := self.runtime.workspaces.task(task_id)):
+                return []
+            folder = task["path"]
         return missing_files(claimed, Path(folder), workspace)
 
     def _reported(self, run_id: str) -> bool:
