@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import json
@@ -27,7 +28,7 @@ from .run_policy import RunPolicy
 from .runtime_compression import RECEIPT_FIELDS as _RECEIPT_FIELDS
 from .runtime_support import _safe_error, _sanitize_json_value, _sanitize_text
 from .store import skill_gate_valid, skill_hash
-from .workbench import RUN_CODE
+from .workbench import RUN_CODE, may_have_acted
 
 
 MAX_TOOL_OUTPUT_CHARS = 4_000
@@ -660,7 +661,7 @@ class ToolDispatch:
                     return {"error": "An earlier run already made this edit, and the file has changed since then. "
                                      "Read the file. If the edit is still needed, make it again"}
             if latest is not None and latest["status"] == "succeeded":
-                return {**{key: item for key, item in latest["result"].items() if key != "digests"},
+                return {**{key: item for key, item in latest["result"].items() if key not in {"digests", "changes"}},
                         "step_id": latest["id"], "recovered": True}
         verification_command, verification_error, named = None, None, []
         if name == "run_verification" and isinstance(toolbox, CodingTools):
@@ -680,9 +681,6 @@ class ToolDispatch:
             if verification_error:
                 # A call refused before running proves nothing, so it must not clear or supersede evidence.
                 inputs["rejected_criteria"], inputs["criteria"] = inputs.get("criteria", []), []
-        step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
-        verification_context = None
-        verification_attempted = False
         command_workspace = getattr(toolbox, "workspace", None) if name == "run_command" else None
         command_digest_before = None
         if command_workspace is not None:
@@ -690,6 +688,9 @@ class ToolDispatch:
                 command_digest_before = await asyncio.to_thread(worktree_digest, command_workspace)
             except OSError:
                 pass
+        step = self.ledger.begin_step(run_id, "tool", name, agent, inputs, mutates=mutates)
+        verification_context = None
+        verification_attempted = False
         if verification_command:
             run_inputs = self.ledger.inputs(run_id) or {}
             task = self.workspaces.task(run_inputs.get("task_id")) if self.workspaces else None
@@ -755,11 +756,17 @@ class ToolDispatch:
                           else await self._execute_tool(name, call, conversation_id, toolbox, run_id=run_id,
                                                         available_schemas=available_schemas))
             except asyncio.CancelledError as exc:
-                finished = _sanitize_json_value(getattr(exc, "finished_edit", None), 0)
+                finished = getattr(exc, "finished_edit", None)
+                kept = {key: finished.pop(key) for key in ("digests", "changes") if key in finished} if isinstance(finished, dict) else {}
+                finished = _sanitize_json_value(finished, 0)
                 if isinstance(finished, dict) and not finished.get("uncertain"):
                     # The edit ended before the run stopped, so its outcome is known and a resume can rely on it.
+                    failed = bool(finished.get("error") or finished.get("timed_out") or finished.get("returncode", 0) != 0)
+                    # There is no time left to compare Git's digest, so an outcome that needs it stays open.
+                    unknown = failed and "changes" in kept and may_have_acted(
+                        finished, kept["changes"], command_digest_before is not None) is not False
                     try:
-                        self.ledger.finish_step(step, "failed" if finished.get("error") else "succeeded", finished)
+                        self._keep_result(step, name, "unknown" if unknown else "failed" if failed else "succeeded", finished, kept)
                     except RunInactive:
                         pass
                 raise
@@ -770,6 +777,9 @@ class ToolDispatch:
                 result = {"error": _safe_error(exc)}
         # Kept in the step for a later run, not shown to the model.
         digests = result.pop("digests", None) if name in EDIT_TOOLS and isinstance(result, dict) else None
+        kept = {"digests": digests} if digests else {}
+        if name == "run_command" and isinstance(result, dict) and "changes" in result:
+            kept["changes"] = result.pop("changes")
         source = result.get("content") if name == "read_file" and isinstance(result, dict) else None
         result = _sanitize_json_value(result, 0)
         if name == "run_verification" and not isinstance(result, dict):
@@ -782,12 +792,17 @@ class ToolDispatch:
         failed = bool(result.get("error") or result.get("timed_out") or result.get("returncode", 0) != 0)
         unknown_command_outcome = False
         if command_workspace is not None and failed:
-            try:
-                command_digest_after = await asyncio.to_thread(worktree_digest, command_workspace)
-            except OSError:
-                command_digest_after = None
-            unknown_command_outcome = (command_digest_before is None or command_digest_after is None
-                                       or command_digest_before != command_digest_after)
+            acted = may_have_acted(result, kept.get("changes"), command_digest_before is not None)
+            unknown_command_outcome = bool(acted)
+            if acted is None:
+                try:
+                    unknown_command_outcome = command_digest_before != await asyncio.to_thread(worktree_digest, command_workspace)
+                except OSError:
+                    unknown_command_outcome = True
+                except asyncio.CancelledError:
+                    with contextlib.suppress(RunInactive):
+                        self._keep_result(step, name, "unknown", {**result, "outcome_unknown": True}, kept)
+                    raise
             if unknown_command_outcome:
                 result["outcome_unknown"] = True
         if name == "search_past_chats" and not failed:
@@ -838,7 +853,14 @@ class ToolDispatch:
         if name == "read_file" and isinstance(result.get("content"), str) and (receipt := _file_page(result, source)):
             self.ledger.finish_step(step, "failed" if failed else "succeeded", receipt,
                                     **({"artifact": result} if receipt is not result else {}))
-        elif (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ, READ_ROOM}
+        else:
+            receipt = self._keep_result(step, name, outcome, result, kept)
+        return {**receipt, "step_id": step}
+
+
+    def _keep_result(self, step, name, outcome, result, kept):
+        """Save how a step ended, with ``kept`` for Horizon alone. A long result is kept apart and its start returned."""
+        if (name not in {"load_skill", "read_artifact", "check_tests", HELPERS, READ, READ_ROOM}
               and len(json.dumps(result, ensure_ascii=False, default=str)) > (  # As _truncate_result measures it.
                   READ_FILE_CHARS + 1_500 if name in WEB_PAGE_TOOLS else MAX_TOOL_OUTPUT_CHARS - 200)):
             receipt = {key: value for key, value in result.items() if key in {
@@ -852,11 +874,11 @@ class ToolDispatch:
                                    f"Call read_artifact with this step_id and offset {shown} for the rest")
                 if following := receipt.pop("next_start", None):  # Only true once the rest has been read.
                     receipt["note"] += f", then web_fetch with start {following} for what follows"
-            self.ledger.finish_step(step, outcome, {**receipt, **({"digests": digests} if digests else {})}, artifact=result)
+            self.ledger.finish_step(step, outcome, {**receipt, **kept}, artifact=result)
         else:
             receipt = result
-            self.ledger.finish_step(step, outcome, {**result, **({"digests": digests} if digests else {})})
-        return {**receipt, "step_id": step}
+            self.ledger.finish_step(step, outcome, {**result, **kept})
+        return receipt
 
 
     async def _execute_tool(self, name: str, args: dict[str, Any], conversation_id: str, toolbox,

@@ -436,8 +436,10 @@ class Ledger:
             if not step["mutates"] or step["status"] in ("succeeded", "failed"):
                 raise ValueError("Only an action with an unknown outcome can be resolved")
             result = {"resolution": outcome, "resolved_by": "user", **({"note": note} if note else {})}
+            before = json.loads(step["result"]) if step["result"] else {}
+            kept = {"changes": before["changes"]} if "changes" in before else {}  # A goal's check still has to look at them.
             conn.execute("UPDATE run_steps SET status=?,result=?,finished_at=? WHERE id=?",
-                         ("succeeded" if outcome == "applied" else "failed", encode(result), now, step_id))
+                         ("succeeded" if outcome == "applied" else "failed", encode({**result, **kept}), now, step_id))
             if outcome == "applied" and step["name"] in ("apply_patch", "replace_text", "write_file", "run_command"):
                 conn.execute("UPDATE criteria SET status='pending',evidence=NULL,"
                              "note='Workspace changed; verify again' WHERE run_id=? AND status='verified'", (run_id,))

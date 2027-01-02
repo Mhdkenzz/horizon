@@ -22,6 +22,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from itertools import islice
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -36,7 +37,7 @@ from .providers import ProviderError, prepare_provider
 from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
-from .workbench import RUN_CODE, saved_files
+from .workbench import RUN_CODE, left_by_command, saved_files, shows_no_secret
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ RETRY_SECONDS = (60, 300, 1800)  # After a run or model call failed. One failure
 BUSY_SECONDS = POLL_SECONDS = 5
 DRIVER_LEASE = 30
 CALL_SECONDS = 600
+MAX_NAMED = 20  # Changed files that the last check is told about.
 MAX_USAGE = 75  # Leaves room below 80% for the step that is about to start.
 USAGE_CHECK_SECONDS = 300
 USAGE_UNREAD = "Waiting: Codex usage could not be read"
@@ -643,8 +645,8 @@ class GoalDriver:
         # Without a usable plan the goal itself is the only step.
         self._commit(goal, options=self._left(reply), plan=_steps(reply.get("steps")) or [goal["text"]], failures=0, note=None)
 
-    def _config(self, goal, step) -> dict[str, Any]:
-        """The settings of a step's run: what the goal allows and nothing more."""
+    def _config(self, goal, step, files=()) -> dict[str, Any]:
+        """The settings of a step's run: what the goal allows and nothing more. ``files`` are those a check has to open."""
         options, check, coding = goal["options"], step["kind"] == "check", bool(goal["task_id"])
         access = options.get("access", [])
         tools = [*WORK_TOOLS, *(WEB if "web" in access else ()), *(("run_command",) if "commands" in access else ())]
@@ -654,6 +656,8 @@ class GoalDriver:
                  "", "Goal:", goal["text"]]
         if check and not coding and "web" in access:
             lines[0] += CHECK_WEB
+        if files:
+            lines += ["", "Files that commands of this goal changed. Open at least one of them:", encode(files)]
         if options.get("left"):
             lines += ["", "Left for the owner, not for you:", *(f"- {item}" for item in options["left"])]
         if goal["answers"]:
@@ -669,7 +673,7 @@ class GoalDriver:
                   "allow_web": "web" in access, "allow_writes": coding or not check,
                   "budgets": {} if coding else dict(CHAT_BUDGETS),
                   "fixed_budgets": [],  # The user chose none, so they grow while the work moves.
-                  "goal_answers": len(goal["answers"]), "goal_revision": goal["revision"]}
+                  "goal_answers": len(goal["answers"]), "goal_revision": goal["revision"], "goal_files": list(files)}
         if coding:
             config["criteria"] = options["criteria"] if check else [step["text"][:350]]
             config["goal_check"] = check
@@ -679,6 +683,7 @@ class GoalDriver:
     async def _start(self, goal, step) -> None:
         check, coding = step["kind"] == "check", bool(goal["task_id"])
         content = CHECK_PREFIX + goal["text"] if check else STEP_PREFIX + step["text"]
+        files = await asyncio.to_thread(self._command_files, goal) if check and not coding else ()
 
         def attach(conn, run_id):
             if not conn.execute("UPDATE goals SET note=NULL,updated_at=? WHERE id=? AND status='active' AND revision=? "
@@ -688,7 +693,7 @@ class GoalDriver:
                                 (run_id, step["id"])).rowcount:
                 raise RunBusyError("The plan of the goal changed meanwhile")
         self.runtime.start(goal["conversation_id"], content, model=goal["model"], provider_id=goal["provider"],
-                           mode="coding" if coding else "chat", config=self._config(goal, step),
+                           mode="coding" if coding else "chat", config=self._config(goal, step, files),
                            task_id=goal["task_id"], request_id=step["id"], request_fingerprint=step["id"],
                            parent_id=self.runtime.ledger.latest_task_run(goal["task_id"]) if coding else None, within=attach)
 
@@ -706,18 +711,69 @@ class GoalDriver:
                       and isinstance(event["data"].get("content"), str)), None)
         return final["content"] if final else ""
 
+    def _command_changes(self, goal, run_id=None) -> list[dict[str, Any]]:
+        """What the commands of the goal may have left, as their steps recorded it, without those of the run ``run_id``."""
+        return [left for step in self.goals.steps(goal["id"]) if step["run_id"] and step["run_id"] != run_id
+                for item in self.runtime.ledger.steps(step["run_id"]) if (left := left_by_command(item))]
+
+    def _command_files(self, goal) -> list[str]:
+        """The first files that commands of the goal wrote and that can still be read."""
+        def readable(name):
+            try:
+                return bool(self.runtime.toolbox._read_file(name))
+            except (OSError, ValueError):  # Gone, too large, or not text.
+                return False
+        names = dict.fromkeys(name for left in self._command_changes(goal) for name in left.get("files", ()))
+        return list(islice((name for name in names if shows_no_secret(name) and readable(name)), MAX_NAMED))
+
     def _looked(self, goal, run_id: str) -> bool:
-        """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. A list of
-        files shows what exists, so it is enough only where the goal may have moved or deleted something."""
-        def used(ident):
-            return {step["name"] for step in self.runtime.ledger.steps(ident)
-                    if (saved_files(step) if step["name"] == RUN_CODE else step["status"] == "succeeded")}
-        done = set().union(*(used(step["run_id"]) for step in self.goals.steps(goal["id"])
-                             if step["run_id"] and step["run_id"] != run_id))
-        looked = used(run_id)
-        if not done & {*EDIT_TOOLS, "run_command", "run_code"} or looked & {"read_file", "search_code", "view_page"}:
+        """Whether a check opened something, when the goal changed files. An answer alone has nothing to open. After a
+        command wrote files that can be read, it has to be a file that the goal changed. A list of files shows what exists,
+        so it is enough only where the goal may have moved or deleted something, or made files that are not text."""
+        ledger = self.runtime.ledger
+        earlier = [item for step in self.goals.steps(goal["id"]) if step["run_id"] and step["run_id"] != run_id
+                   for item in ledger.steps(step["run_id"])]
+        edits = [item for item in earlier if saved_files(item) or item["name"] in EDIT_TOOLS and item["status"] == "succeeded"]
+        commands = self._command_changes(goal, run_id)
+        check = [item for item in ledger.steps(run_id) if item["status"] == "succeeded"]
+        looked = {item["name"] for item in check}
+        if "view_page" in looked or not edits and not commands:
             return True
-        return "list_files" in looked and (bool(done & {"run_command", "move_file", "delete_file"}) or self._removed(goal))
+        if (ledger.inputs(run_id) or {}).get("config", {}).get("goal_files") or self._command_files(goal):
+            return self._opened_change(run_id, check, edits, commands)
+        if looked & {"read_file", "search_code"}:
+            return True
+        # After an edit, only a command that worked makes a list enough, and only if it changed something a list shows.
+        listed = not edits or any(item["name"] in ("move_file", "delete_file") for item in edits) or self._removed(goal) or any(
+            (left := left_by_command(item)) and any(left.get(kind) for kind in ("files", "moved", "more", "other"))
+            for item in earlier if item["status"] == "succeeded")
+        return "list_files" in looked and listed
+
+    def _opened_change(self, run_id: str, check, edits, commands) -> bool:
+        """Whether a check read a file that the goal changed, or found something in one."""
+        opened = set()
+        for item in check:
+            if item["name"] == "read_file":
+                if item["result"].get("content") != "" or not item["result"].get("total_lines"):  # Not past the end.
+                    opened.add(item["result"].get("path"))
+            elif item["name"] == "search_code":
+                found = self.runtime.ledger.artifact(run_id, item["id"]) or item["result"]  # A long result is kept apart.
+                opened.update(match["path"] for match in found.get("matches") or ())
+        changed = {name for left in commands for kind in ("files", "moved") for name in left.get(kind, ())}
+        for item in edits:
+            result = item["result"] or {}
+            changed.update(result.get("saved") or () if item["name"] == RUN_CODE else result.get("digests") or ())
+        if {_sanitize_text(name) for name in changed} & opened:  # Saved results are sanitized too.
+            return True
+        since = min((left.get("since", 0) for left in commands if left.get("more")), default=None)
+        return since is not None and any(self._changed_since(name, since) for name in opened)
+
+    def _changed_since(self, name: Any, moment: int) -> bool:
+        """Whether a file is one of the many that a command changed and did not name."""
+        try:
+            return self.runtime.toolbox._path(name).stat().st_ctime_ns >= moment
+        except (OSError, ValueError):
+            return False
 
     def _removed(self, goal) -> bool:
         """Whether a patch of the goal deleted a file, so that there is nothing left of it to read."""
@@ -764,6 +820,8 @@ class GoalDriver:
                     return await self._done(goal, step, report)
                 report = ("The check said that the goal is met but it opened no file that shows it. "
                           "Check again and read the files: a list of their names is not enough.")
+                if files := await asyncio.to_thread(self._command_files, goal):
+                    report += f" Commands changed {encode(files)}: open at least one of them."
         work = step["kind"] == "work"
         asked = [event["data"].get("question") for event in self.store.events(run["id"], kind="owner_question")]
         plan = [item["text"] for item in self.goals.steps(goal["id"])
