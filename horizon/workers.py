@@ -82,7 +82,7 @@ _WROTE = re.compile(rf"\b(?:(?:wrote|written|saved|stored|exported)\b(?:{_OBJECT
                     r"(?:created|generated|added)|(?:is|are) now in)"
                     r"(?: (?:an?|the|new|text|file|called|named)\b)*[\s:*(`'\"]*\Z", re.I)
 # "I wrote", "was written" or just "Wrote". Not "The app saved", which tells what something else did.
-_OWN = re.compile(r"(?:\A|:)[\W\d_]*(?:\w+ed|read|wrote|ran|found|built)\b|\b(?:I|we|output|files?)\b|\b(?:is|are|was|were|been)\b[^?]*\Z", re.I)
+_OWN = re.compile(r"(?:\A|:)[\W\d_]*(?:\w+ed|read|wrote|ran|found|built)\b|\b(?:I|we|output|files?)\b|\b(?:is|are|was|were|been)\b[^?:]*\Z", re.I)
 _WAS_WRITTEN = re.compile(r"[\s*)]*(?:file )?(?:has been|have been|was|were|is now|are now)(?: now| successfully)* "
                           r"(?:created|written|saved|generated)\b(?! (?:by|when|whenever|on|at|during|each|every)\b)", re.I)
 _NOT_WRITTEN = re.compile(r"\b(?:not?|never|nothing|cannot|unable|fail\w*|missing|without|would|could|should|will|can|may|must|needs?|if|to be|"
