@@ -389,7 +389,7 @@ def test_a_short_codex_outage_does_not_pause_a_schedule(tmp_path, monkeypatch, k
     provider = CodexStub(lambda *_: text('{"steps": ["Sample work"]}'))
     with client_for(application(tmp_path, provider)) as client:
         thread, dispatch = conversation(client), client.app.state.schedules.dispatch_due
-        create(client, thread, kind=kind, cadence="daily")
+        create(client, thread, kind=kind, cadence="daily", start_at=schedules.iso(clock + 600))
         clock += 601
         assert client.portal.call(dispatch)
         held = listed(client, thread)[0]
