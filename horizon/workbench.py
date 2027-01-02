@@ -152,6 +152,8 @@ def _readable(box: Toolbox, name: str) -> bool:
         finally:
             os.close(directory)
         with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):  # Reading from a pipe would take what is meant for someone else.
+                return False
             codecs.getincrementaldecoder("utf-8")().decode(handle.read(4096))
         return bool(box._read_file(name))
     except (OSError, ValueError):
@@ -162,7 +164,7 @@ def _first(box: Toolbox, names: list[str]) -> list[str]:
     """As many names as are kept. Those that can be read come first, so that none is missing because of many others."""
     if len(names) <= MAX_CHANGED:
         return names
-    readable = list(islice((name for name in names if _readable(box, name)), MAX_CHANGED))
+    readable = list(islice((name for name in names if shows_no_secret(name) and _readable(box, name)), MAX_CHANGED))
     return [*readable, *islice((name for name in names if name not in set(readable)), MAX_CHANGED - len(readable))]
 
 

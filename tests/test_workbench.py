@@ -183,6 +183,19 @@ def test_a_command_records_what_it_changed(tmp_path, monkeypatch, code, changes)
     assert recorded == {**NOTHING, **changes}
 
 
+def test_a_pipe_that_took_a_files_place_is_left_alone(tmp_path):
+    box = Workbench(tmp_path / "work", allow_terminal=True)
+    box.workspace.mkdir()
+    os.mkfifo(box.workspace / "a.txt")
+    pipe = os.open(box.workspace / "a.txt", os.O_RDWR | os.O_NONBLOCK)
+    try:
+        assert not workbench._readable(box, "a.txt")  # Empty, with a writer.
+        os.write(pipe, b"for someone else")
+        assert not workbench._readable(box, "a.txt") and os.read(pipe, 99) == b"for someone else"
+    finally:
+        os.close(pipe)
+
+
 @pytest.mark.parametrize("argv, reads", [
     (["grep", "-r", "x", "."], True), (["./grep", "x"], False), (["python3", "-c", "1"], False), (["sort", "-o", "a", "b"], False),
     (["sh", "-c", "cd deep && ls | head -2; grep '>' one.txt"], False), (["bash", "-c", "cd deep && ls | head -2"], True),

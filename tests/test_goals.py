@@ -358,6 +358,7 @@ def test_what_counts_as_a_look_after_moves_and_odd_names(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("code, check, status", [
     ("for n in 1 2 3; do printf '\\377' > $n.bin; done; echo x > z.txt", LIST, "waiting"),
     ("for n in 1 2 3; do printf '\\377' > $n.bin; done; echo x > z.txt", use("read_file", path="z.txt"), "done"),
+    (f"for n in 1 2 3; do echo x > sk-proj-{'a1B2c3D4' * 5}$n; done; echo x > z.txt", LIST, "waiting"),
     ("mv a.old a; mv b.old b; mv c.old c; echo x > log.txt", use("read_file", path="c"), "done")])
 def test_names_left_out_of_the_record_neither_hide_nor_block_a_look(tmp_path, monkeypatch, code, check, status):
     monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
