@@ -47,8 +47,8 @@ def use(name, **args):
     return text("", tool_calls=[{"function": {"name": name, "arguments": json.dumps(args)}}])
 
 
-def application(tmp_path, provider):
-    return create_app(tmp_path / "horizon.sqlite", tmp_path / "chat", registry=provider)
+def application(tmp_path, provider, **options):
+    return create_app(tmp_path / "horizon.sqlite", tmp_path / "chat", registry=provider, **options)
 
 
 def start(client, **payload):

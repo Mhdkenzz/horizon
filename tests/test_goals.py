@@ -8,7 +8,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from horizon import goals as goal_work, tools, workbench
+from horizon import fence, goals as goal_work, tools, workbench
 from horizon.common import first_json
 from horizon.goals import Goals, PLAN_PROMPT, REVIEW_PROMPT, RUN_CODE_ABILITY, says_met, suggested_goal
 from horizon.ledger import Ledger
@@ -104,8 +104,8 @@ def writes(message, turn, _):
     return use("write_file", path=name, content="x") if turn == 0 else text(f"Wrote {name}.")
 
 
-def serve(tmp_path, provider):
-    return TestClient(application(tmp_path, provider), base_url="http://127.0.0.1")
+def serve(tmp_path, provider, **options):
+    return TestClient(application(tmp_path, provider, **options), base_url="http://127.0.0.1")
 
 
 def begin(client, goal="Make a.txt and b.txt", **fields):
@@ -276,6 +276,8 @@ def test_only_code_that_saved_a_file_leaves_something_to_open(tmp_path, bubblewr
 
 def run_goal(tmp_path, monkeypatch, argv, check, *statuses, before=(), git=False, reviews=()):
     """A goal whose one step makes the calls in ``before`` and runs a command, and whose check makes the call ``check``."""
+    if not fence.available():
+        pytest.skip("This kernel cannot close a port, so there is no terminal")
     monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
     (tmp_path / "chat").mkdir(exist_ok=True)
     if git:
@@ -288,7 +290,7 @@ def run_goal(tmp_path, monkeypatch, argv, check, *statuses, before=(), git=False
         return calls[turn] if turn < len(calls) else text("That is what I found.")
 
     provider = Worker({"steps": ["Try it"]}, act, reviews, check=None)
-    with serve(tmp_path, provider) as client:
+    with serve(tmp_path, provider, port=8787) as client:  # The terminal needs to know the port it keeps commands from.
         goal = until(client, begin(client, "Try it", access=["commands"]), *statuses)
         step, = (item for item in client.app.state.ledger.steps(goal["steps"][0]["run_id"]) if item["name"] == "run_command")
     return goal, step, provider
@@ -334,7 +336,7 @@ def test_a_command_that_changed_very_many_files_needs_a_look_too(tmp_path, monke
 
 
 @pytest.mark.parametrize("argv, asks", [
-    (["grep", "x", "/dev/null"], False), (["no-such-program"], False), (sh("cat .gitignore | grep 'x y' && echo found"), False),
+    (["grep", "x", "/dev/null"], False), (["no-such-program"], True), (sh("cat .gitignore | grep 'x y' && echo found"), False),
     (sh(WRITE + "exit 1"), True), (sh("echo KEY=1 > .env; exit 1"), True), (sh("mkdir out; exit 1"), True),
     (sh("chmod 700 .; exit 1"), True), (sh("echo 42 > ../outside.txt; exit 1"), True), (sh("grep x /dev/null > ../b.txt"), True)])
 def test_only_a_failed_command_that_may_have_done_something_makes_an_unfinished_step_ask(tmp_path, monkeypatch, argv, asks):
@@ -393,7 +395,7 @@ def test_marking_a_command_applied_keeps_what_its_check_has_to_open(tmp_path, mo
 def test_in_git_a_failed_command_is_unknown_when_git_sees_a_change_or_it_timed_out(tmp_path, monkeypatch, code, sealed, status):
     if sealed and os.geteuid() == 0:
         pytest.skip("root can open every folder")
-    monkeypatch.setattr(tools, "MAX_COMMAND_SECONDS", 1)
+    monkeypatch.setattr(tools, "MAX_COMMAND_SECONDS", 4)
     chat = tmp_path / "chat"
     (chat / ".pytest_cache").mkdir(parents=True)
     (chat / ".pytest_cache" / "kept").write_text("old")

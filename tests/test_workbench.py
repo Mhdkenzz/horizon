@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from horizon import runtime_tools, webtools, workbench
+from horizon import fence, runtime_tools, webtools, workbench
 from horizon.workbench import VIEW_PAGE, Workbench
 from test_ade import ScriptedProvider, application, bubblewrap, finish, text, use  # noqa: F401
 from test_autonomy import chat, of
@@ -237,6 +237,7 @@ def test_a_folder_that_cannot_be_opened_leaves_the_changes_unknown(tmp_path):
         assert asyncio.run(box.execute("run_command", {"argv": argv}))["changes"] == {**NOTHING, "safe": True}
 
 
+@pytest.mark.skipif(not fence.available(), reason="This kernel cannot close a port, so there is no terminal")
 @pytest.mark.parametrize("code, look, count, status, ran", [
     ("echo x > a.txt", (runtime_tools, "worktree_digest"), 1, None, False),
     ("echo x > a.txt", (workbench, "_entries"), 1, "failed", False), ("echo x > a.txt", (workbench, "_entries"), 2, "succeeded", True),
@@ -257,7 +258,7 @@ def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkey
 
     monkeypatch.setattr(*look, slow)
     provider = ScriptedProvider(lambda *_: use("run_command", argv=["sh", "-c", code]))
-    with TestClient(application(tmp_path, provider), base_url="http://127.0.0.1") as client:
+    with TestClient(application(tmp_path, provider, port=8787), base_url="http://127.0.0.1") as client:
         thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
         run = client.post(f"/api/conversations/{thread}/runs", json={"content": "go"}).json()["run"]["id"]
         assert entered.wait(10)
