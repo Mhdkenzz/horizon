@@ -7,17 +7,21 @@ copy with no network, and only files named in ``save`` come back. A page is show
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import mimetypes
 import os
+import shlex
 import socket
 import stat
 import uuid
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from .coding import SCRATCH_MAX_BYTES, CodingTools, schema
+from .runtime_support import _sanitize_text
 from .tools import MAX_BROWSER_CLOSE_SECONDS, Toolbox, _run_edit, content_digest, trusted_executable
 
 RUN_CODE = "run_code"
@@ -27,6 +31,14 @@ MAX_CODE_CHARS = 12_000
 MAX_SAVES = 10
 MAX_SAVED_BYTES = 20_000_000
 MAX_LISTED = 20
+MAX_TRACKED = 100_000  # Files and folders. In a larger workspace nobody knows what a command changed.
+MAX_CHANGED = 200
+# Programs that have no way to write a file or to start another program. Shell commands that can set a variable, such as
+# "printf -v" and "test -v", could change which program a name stands for.
+READERS = {"basename", "cat", "cd", "cmp", "cut", "dirname", "du", "echo", "egrep", "false", "fgrep", "grep", "head", "jq", "ls",
+           "md5sum", "pwd", "realpath", "sha256sum", "stat", "tail", "tr", "true", "wc"}
+# Git, Horizon and other tools write here without being asked.
+UNTRACKED = {".git", ".horizon", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 CODE_LIMITS = {"memory_mb": 4096, "cpu_seconds": 120, "file_mb": 100}
 RUNNERS = {"python": ["python3", "-c"], "shell": ["bash", "-c"]}
 
@@ -59,6 +71,147 @@ def saved_files(step: dict[str, Any]) -> bool:
     """Whether a recorded step ran code that changed the workspace. Code that saves nothing only gives an answer.
     A step that failed can have saved some of its files."""
     return step["name"] == RUN_CODE and bool((step["result"] or {}).get("saved"))
+
+
+def _only_reads(argv: Any) -> bool:
+    """Whether a command is made of programs that cannot change anything, also as ``sh -c`` with pipes between them."""
+    if not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv):
+        return False
+    if argv[0] not in ("sh", "bash") or len(argv) != 3 or argv[1] != "-c":
+        return argv[0] in READERS
+    if any(char in argv[2] for char in "$`\n\r"):
+        return False
+    words = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
+    words.whitespace_split, words.commenters = True, ""
+    first = True
+    try:
+        for word in words:
+            if word in ("|", "||", "&&", ";"):
+                first = True
+            elif first and word not in READERS or not word.strip("();<>|&") and word:
+                return False
+            else:
+                first = False
+    except ValueError:  # An open quote.
+        return False
+    return True
+
+
+def _entries(box: Toolbox) -> dict[str, tuple[int, ...]] | None:
+    """Everything in the workspace but caches and the like, with what changes when it is written. None if a part could
+    not be looked at. A command can set a file's mtime back, but not its ctime."""
+    found: dict[str, tuple[int, ...]] = {}
+    pending, skipped = [""], set(map(str, box.protected))
+    try:
+        while pending:
+            prefix = pending.pop()
+            directory = box._walk_dir(Path(prefix).parts)  # Never through a link that took a folder's place.
+            try:
+                found.setdefault(".", (os.fstat(directory).st_mode,))
+                with os.scandir(directory) as scanner:
+                    for entry in scanner:
+                        name = prefix + entry.name
+                        if entry.name in UNTRACKED or f"{box.workspace}/{name}" in skipped:
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append(name + "/")
+                            found[name] = (info.st_mode,)
+                        else:
+                            found[name] = (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                        if len(found) > MAX_TRACKED:
+                            return None
+            finally:
+                os.close(directory)
+    except OSError:
+        return None
+    return found
+
+
+def _hidden(name: str) -> bool:
+    """Whether no tool can open or list a file: it is private, or its name is not text."""
+    try:
+        name.encode()
+    except UnicodeEncodeError:
+        return True
+    return any(map(Toolbox._private_part, name.split("/")))
+
+
+def shows_no_secret(name: str) -> bool:
+    """Whether a file name can be saved and shown. Read as plain text: as JSON, only its values would be looked at."""
+    return _sanitize_text(f"- {name}") == f"- {name}"
+
+
+def _readable(box: Toolbox, name: str) -> bool:
+    """Whether read_file can open a file. Most that it cannot are known by their start."""
+    try:
+        *folders, last = name.split("/")
+        directory = box._walk_dir(folders)
+        try:
+            fd = os.open(last, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):  # Reading from a pipe would take what is meant for someone else.
+                return False
+            codecs.getincrementaldecoder("utf-8")().decode(handle.read(4096))
+        return bool(box._read_file(name))
+    except (OSError, ValueError):
+        return False
+
+
+def _first(box: Toolbox, names: list[str]) -> list[str]:
+    """As many names as are kept. Those that can be read come first, so that none is missing because of many others."""
+    if len(names) <= MAX_CHANGED:
+        return names
+    readable = list(islice((name for name in names if shows_no_secret(name) and _readable(box, name)), MAX_CHANGED))
+    return [*readable, *islice((name for name in names if name not in set(readable)), MAX_CHANGED - len(readable))]
+
+
+def _changes(box: Toolbox, before: dict | None, after: dict | None) -> dict[str, Any] | None:
+    """What a command changed. None when that is not known.
+
+    ``files``: those it wrote. ``moved``: the new names of those it only moved. ``more``: there are others, and the one
+    that changed first did so at ``since``. ``other``: it removed something, made a folder or link, or used a name that looks like a secret, which
+    is never saved. ``hidden``: it changed what no tool can show."""
+    if before is None or after is None:
+        return None
+    changed = [name for name in before.keys() | after.keys() if before.get(name) != after.get(name)]
+    hidden = {name for name in changed if _hidden(name)}
+    left = {before[name][:4] for name in changed if name not in after}
+    written = sorted((name for name in changed if name in after and name not in hidden and stat.S_ISREG(after[name][0])),
+                     key=lambda name: (name.count("/"), name))
+    moved = [name for name in written if name not in before and after[name][:4] in left]
+    files = [name for name in written if name not in set(moved)]
+    shown = {"files": _first(box, files), "moved": _first(box, moved)}
+    secret = [name for names in shown.values() for name in names if not shows_no_secret(name)]
+    others = set(written) - {*shown["files"], *shown["moved"]}
+    return {**{kind: [name for name in names if name not in secret] for kind, names in shown.items()},
+            "more": bool(others), "hidden": bool(hidden), "other": len(changed) > len(files) + len(hidden) or bool(secret),
+            **({"since": min(after[name][4] for name in others)} if others else {})}
+
+
+def may_have_acted(result: dict[str, Any], changes: dict[str, Any] | None, in_git: bool) -> bool | None:
+    """Whether a failed command may have done something, so that it must not simply run again. None: compare Git's digest.
+    Outside the workspace nobody looks. In a Git folder an unchanged workspace has always been enough."""
+    if changes and changes.get("safe"):
+        return False
+    return True if not in_git or result.get("timed_out") or changes and any(changes.values()) else None
+
+
+def left_by_command(step: dict[str, Any]) -> dict[str, Any] | None:
+    """What a recorded command may have left in the workspace for someone to look at. None when that is nothing."""
+    result, done = step["result"] or {}, step["status"] == "succeeded"
+    if step["name"] != "run_command" or result.get("resolution") == "not_applied":
+        return None
+    if "changes" not in result:  # From before this was recorded, or cut off.
+        started = not str(result.get("error", "")).startswith("could not start command")
+        return {"other": True} if done or step["status"] == "unknown" and started else None
+    changes = result["changes"]
+    if changes is None:
+        return {"other": True}
+    return changes if not changes.get("safe") and (done or any(
+        changes.get(kind) for kind in ("files", "moved", "more", "other"))) else None
 
 
 def _files(root: Path) -> dict[str, tuple[int, int, int]]:
@@ -124,6 +277,23 @@ class Workbench(Toolbox):
                              "`python -m playwright install chromium`."}
         except Exception as exc:
             return {"error": (str(exc).strip() or type(exc).__name__)[:500]}
+
+    async def _run_command(self, argv: Any, **options) -> dict[str, Any]:
+        """Run a command and record what it changed. A stop waits for the record, so that the outcome is not lost."""
+        safe = {**(_changes(self, {}, {}) or {}), "safe": True}  # It cannot have changed anything.
+        reads = _only_reads(argv)
+        try:
+            before = None if reads else await asyncio.to_thread(_entries, self)
+        except asyncio.CancelledError as stopped:
+            stopped.finished_edit = {"error": "Stopped before the command started", "changes": safe}
+            raise
+        try:
+            result = await super()._run_command(argv, **options)
+        except ValueError as exc:  # It never started.
+            return {"error": str(exc), "changes": safe}
+        if reads:
+            return {**result, "changes": safe}
+        return await _run_edit(lambda: {**result, "changes": _changes(self, before, _entries(self))})
 
     async def _run_code(self, language: str, code: str, save: list[str] | None = None) -> dict[str, Any]:
         if language not in RUNNERS:

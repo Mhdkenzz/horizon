@@ -1,13 +1,14 @@
 """Goals: planned, done step by step and checked by the server without being prompted."""
 import asyncio
 import json
+import os
 import subprocess
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from horizon import goals as goal_work
+from horizon import fence, goals as goal_work, tools, workbench
 from horizon.common import first_json
 from horizon.goals import Goals, PLAN_PROMPT, REVIEW_PROMPT, RUN_CODE_ABILITY, says_met, suggested_goal
 from horizon.ledger import Ledger
@@ -15,6 +16,7 @@ from horizon.providers import ProviderError
 from horizon.runtime import Runtime
 from horizon.store import Store
 from horizon.tools import Toolbox
+from horizon.workbench import left_by_command
 
 from test_ade import PATCH, ScriptedProvider, application, finish, text, use
 from test_ade import bubblewrap  # noqa: F401  (fixture)
@@ -102,8 +104,8 @@ def writes(message, turn, _):
     return use("write_file", path=name, content="x") if turn == 0 else text(f"Wrote {name}.")
 
 
-def serve(tmp_path, provider):
-    return TestClient(application(tmp_path, provider), base_url="http://127.0.0.1")
+def serve(tmp_path, provider, **options):
+    return TestClient(application(tmp_path, provider, **options), base_url="http://127.0.0.1")
 
 
 def begin(client, goal="Make a.txt and b.txt", **fields):
@@ -270,6 +272,146 @@ def test_only_code_that_saved_a_file_leaves_something_to_open(tmp_path, bubblewr
 
     with serve(tmp_path, Worker({"steps": ["Work out 6 * 7"]}, act, check=None)) as client:
         until(client, begin(client, "Work out 6 * 7"), status)
+
+
+def run_goal(tmp_path, monkeypatch, argv, check, *statuses, before=(), git=False, reviews=()):
+    """A goal whose one step makes the calls in ``before`` and runs a command, and whose check makes the call ``check``."""
+    if not fence.available():
+        pytest.skip("This kernel cannot close a port, so there is no terminal")
+    monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+    (tmp_path / "chat").mkdir(exist_ok=True)
+    if git:
+        subprocess.run(["git", "init", "-q", str(tmp_path / "chat")], check=True)
+    calls = [*before, use("run_command", argv=argv)]
+
+    def act(message, turn, _):
+        if message.startswith("[Goal check]"):
+            return check if check and turn == 0 else text("It is so.\nGOAL MET")
+        return calls[turn] if turn < len(calls) else text("That is what I found.")
+
+    provider = Worker({"steps": ["Try it"]}, act, reviews, check=None)
+    with serve(tmp_path, provider, port=8787) as client:  # The terminal needs to know the port it keeps commands from.
+        goal = until(client, begin(client, "Try it", access=["commands"]), *statuses)
+        step, = (item for item in client.app.state.ledger.steps(goal["steps"][0]["run_id"]) if item["name"] == "run_command")
+    return goal, step, provider
+
+
+def sh(code):
+    return ["sh", "-c", code]
+
+
+WRITE, REPORT = "echo 42 > a.txt; ", use("write_file", path="report.txt", content="x")
+LIST, READ_A = use("list_files"), use("read_file", path="./a.txt")
+
+
+@pytest.mark.parametrize("git", [False, True])
+@pytest.mark.parametrize("code, before, check, status", [
+    (WRITE + "exit 1", (), None, "waiting"), (WRITE + "exit 1", (), LIST, "waiting"), (WRITE + "exit 1", (), READ_A, "done"),
+    (WRITE + "exit 1", (), use("search_code", query="nowhere"), "waiting"), (WRITE + "exit 1", (), use("search_code", query="42"), "done"),
+    (WRITE + "exit 1", (REPORT,), LIST, "waiting"), (WRITE + "exit 1", (REPORT,), use("read_file", path="report.txt"), "done"),
+    (WRITE + "exit 0", (), use("read_file", path="old.txt"), "waiting"), (WRITE + "seq 9999; exit 1", (), None, "waiting"),
+    (WRITE + "exit 1", (), use("read_file", path="a.txt", start_line=99), "waiting"),
+    ("exit 1", (), None, "done"), ("exit 1", (REPORT,), LIST, "waiting"), ("exit 0", (), LIST, "done"),
+    ("printf '\\377' > a.bin; exit 1", (), LIST, "done"), ("mv old.txt new.txt", (), LIST, "done"), ("rm old.txt; exit 1", (), LIST, "done"),
+    ("rm old.txt; exit 1", (), None, "waiting")])
+def test_the_check_opens_what_a_command_changed(tmp_path, monkeypatch, code, before, check, status, git):
+    (tmp_path / "chat").mkdir()
+    (tmp_path / "chat" / "old.txt").write_text("old")
+    (tmp_path / "chat" / ".gitignore").write_text("a.*")
+    _, step, provider = run_goal(tmp_path, monkeypatch, sh(code), check, status, before=before, git=git)
+    assert step["result"]["changes"]["files"] == [name for name in ("a.txt", "a.bin") if name in code]
+    if status == "waiting":
+        assert "opened no file" in provider.briefs[-1][1]["report"]
+        assert ('["a.txt"]' in provider.briefs[-1][1]["report"]) == (WRITE in code)
+
+
+@pytest.mark.parametrize("check, status", [
+    (use("search_code", query="nowhere"), "waiting"), (use("search_code", query="42"), "done"),
+    (use("read_file", path="3.txt"), "done"), (use("read_file", path="old.txt"), "waiting")])
+def test_a_command_that_changed_very_many_files_needs_a_look_too(tmp_path, monkeypatch, check, status):
+    monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
+    (tmp_path / "chat").mkdir()
+    (tmp_path / "chat" / "old.txt").write_text("old")
+    run_goal(tmp_path, monkeypatch, sh("for n in 1 2 3; do echo 42 > $n.txt; done"), check, status)
+
+
+@pytest.mark.parametrize("argv, asks", [
+    (["grep", "x", "/dev/null"], False), (["no-such-program"], True), (sh("cat .gitignore | grep 'x y' && echo found"), False),
+    (sh(WRITE + "exit 1"), True), (sh("echo KEY=1 > .env; exit 1"), True), (sh("mkdir out; exit 1"), True),
+    (sh("chmod 700 .; exit 1"), True), (sh("echo 42 > ../outside.txt; exit 1"), True), (sh("grep x /dev/null > ../b.txt"), True)])
+def test_only_a_failed_command_that_may_have_done_something_makes_an_unfinished_step_ask(tmp_path, monkeypatch, argv, asks):
+    goal, step, _ = run_goal(tmp_path, monkeypatch, argv, use("list_files"), "waiting", "done",
+                             reviews=[{"step_done": False, "next": ["Look elsewhere"]}])
+    assert step["status"] == ("unknown" if asks else "failed")
+    assert ("doing it twice could do harm" in (goal["question"] or "")) == asks
+
+
+@pytest.mark.parametrize("code, before, check, status", [
+    ("mv old.txt new.txt; echo moved > log.txt", (), use("read_file", path="new.txt"), "done"),
+    ("mv old.txt new.txt; echo moved > log.txt", (), LIST, "waiting"), ("true", (REPORT,), LIST, "waiting"),
+    ("exit 0", (REPORT,), LIST, "waiting"), ("rm old.txt", (REPORT,), LIST, "done"), ("rm old.txt; exit 1", (REPORT,), LIST, "waiting"),
+    ("echo x > \"$(printf 'tab\\there')\"", (), LIST, "waiting"), ("echo x > \"$(printf 'bad-\\377')\"; exit 1", (), None, "done")])
+def test_what_counts_as_a_look_after_moves_and_odd_names(tmp_path, monkeypatch, code, before, check, status):
+    (tmp_path / "chat").mkdir()
+    (tmp_path / "chat" / "old.txt").write_text("old")
+    run_goal(tmp_path, monkeypatch, sh(code), check, status, before=before)
+
+
+@pytest.mark.parametrize("code, check, status", [
+    ("for n in 1 2 3; do printf '\\377' > $n.bin; done; echo x > z.txt", LIST, "waiting"),
+    ("for n in 1 2 3; do printf '\\377' > $n.bin; done; echo x > z.txt", use("read_file", path="z.txt"), "done"),
+    (f"for n in 1 2 3; do echo x > sk-proj-{'a1B2c3D4' * 5}$n; done; echo x > z.txt", LIST, "waiting"),
+    ("mv a.old a; mv b.old b; mv c.old c; echo x > log.txt", use("read_file", path="c"), "done")])
+def test_names_left_out_of_the_record_neither_hide_nor_block_a_look(tmp_path, monkeypatch, code, check, status):
+    monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
+    (tmp_path / "chat").mkdir()
+    for name in "abc":
+        (tmp_path / "chat" / f"{name}.old").write_text(name)
+    run_goal(tmp_path, monkeypatch, sh(code), check, status)
+
+
+def test_a_name_that_looks_like_a_secret_is_neither_saved_nor_shown(tmp_path, monkeypatch):
+    secret = "sk-proj-" + "a1B2c3D4" * 5
+    goal, step, _ = run_goal(tmp_path, monkeypatch, ["touch", f"{secret}.txt", json.dumps({secret: 1}), "plain.txt"],
+                                 use("read_file", path="plain.txt"), "done")
+    assert step["result"]["changes"]["files"] == ["plain.txt"] and step["result"]["changes"]["other"]
+    told = Ledger(Store(tmp_path / "horizon.sqlite")).inputs(goal["steps"][-1]["run_id"])["config"]
+    assert told["goal_files"] == ["plain.txt"] and "plain.txt" in told["goal_context"]
+    assert secret not in json.dumps([told, step["result"]["changes"]])
+
+
+def test_marking_a_command_applied_keeps_what_its_check_has_to_open(tmp_path, monkeypatch):
+    _, step, _ = run_goal(tmp_path, monkeypatch, sh(WRITE + "exit 1"), READ_A, "done")
+    ledger = Ledger(Store(tmp_path / "horizon.sqlite"))
+    assert ledger.resolve_step(step["run_id"], step["id"], "applied").keys() == {"step_id", "name", "resolution", "resolved_by"}
+    saved, = (item for item in ledger.steps(step["run_id"]) if item["id"] == step["id"])
+    assert saved["status"] == "succeeded" and left_by_command(saved)["files"] == ["a.txt"]
+    assert left_by_command({**saved, "result": {**saved["result"], "resolution": "not_applied"}}) is None
+
+
+@pytest.mark.parametrize("code, sealed, status", [
+    ("echo x > .pytest_cache/kept; exit 1", False, "unknown"), ("exit 1", False, "failed"), ("exit 1", True, "failed"),
+    ("sleep 9", True, "unknown")])
+def test_in_git_a_failed_command_is_unknown_when_git_sees_a_change_or_it_timed_out(tmp_path, monkeypatch, code, sealed, status):
+    if sealed and os.geteuid() == 0:
+        pytest.skip("root can open every folder")
+    monkeypatch.setattr(tools, "MAX_COMMAND_SECONDS", 4)
+    chat = tmp_path / "chat"
+    (chat / ".pytest_cache").mkdir(parents=True)
+    (chat / ".pytest_cache" / "kept").write_text("old")
+    (chat / "sealed").mkdir(mode=0 if sealed else 0o700)
+    try:
+        _, step, _ = run_goal(tmp_path, monkeypatch, sh(code), use("list_files"), "done", git=True)
+    finally:
+        (chat / "sealed").chmod(0o700)
+    assert step["status"] == status
+
+
+@pytest.mark.parametrize("status, result, left", [
+    ("unknown", None, True), ("succeeded", {"returncode": 0}, True), ("failed", {"returncode": 1}, False),
+    ("unknown", {"error": "could not start command: [Errno 2]", "outcome_unknown": True}, False)])
+def test_commands_from_before_changes_were_recorded(status, result, left):
+    assert bool(left_by_command({"name": "run_command", "status": status, "result": result})) == left
 
 
 def test_owner_answers_a_question_and_the_goal_goes_on(tmp_path):

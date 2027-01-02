@@ -4,13 +4,16 @@ import asyncio
 import errno
 import os
 import struct
+import subprocess
+import threading
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
-from horizon import webtools
+from horizon import fence, runtime_tools, webtools, workbench
 from horizon.workbench import VIEW_PAGE, Workbench
-from test_ade import bubblewrap, text, use  # noqa: F401
+from test_ade import ScriptedProvider, application, bubblewrap, finish, text, use  # noqa: F401
 from test_autonomy import chat, of
 from test_webtools import mock_net  # noqa: F401
 
@@ -151,6 +154,125 @@ def test_a_saved_file_keeps_its_permissions_whatever_the_umask(box, bubblewrap, 
     finally:
         os.umask(before)
     assert (box.workspace / "tool.sh").stat().st_mode & 0o777 == mode
+
+
+def command(box, code):
+    return asyncio.run(box.execute("run_command", {"argv": ["sh", "-c", code]}))
+
+
+NOTHING = {"files": [], "moved": [], "more": False, "other": False, "hidden": False}
+
+
+@pytest.mark.parametrize("code, changes", [
+    ("cat one.txt; exit 1", {}), ("cat one.txt | wc -l", {"safe": True}), ("sleep 0.1; touch -r one.txt ref; echo two > one.txt; touch -r ref one.txt; rm ref", {"files": ["one.txt"]}),
+    ("echo x > deep/b.txt; echo x > c.txt", {"files": ["c.txt", "deep/b.txt"]}), ("echo x >> one.txt", {"files": ["one.txt"]}),
+    ("mv one.txt deep/moved.txt", {"moved": ["deep/moved.txt"], "other": True}), ("mv deep other", {"moved": ["other/kept.txt"], "other": True}), ("rm one.txt", {"other": True}),
+    ("mv one.txt moved.txt; echo more >> moved.txt", {"files": ["moved.txt"], "other": True}),
+    ("ln -s one.txt link", {"other": True}), ("echo x > .env", {"hidden": True}), ("mkdir __pycache__; echo x > __pycache__/a.pyc", {}),
+    ("echo x > \"$(printf 'name-\\377')\"", {"hidden": True}),
+    ("for n in 1 2 3; do echo x > $n.txt; done", {"files": ["1.txt", "2.txt"], "more": True})])
+def test_a_command_records_what_it_changed(tmp_path, monkeypatch, code, changes):
+    monkeypatch.setattr(workbench, "MAX_CHANGED", 2)
+    box = Workbench(tmp_path / "work", allow_terminal=True)
+    (box.workspace / "deep").mkdir(parents=True)
+    (box.workspace / "one.txt").write_text("one")
+    (box.workspace / "deep" / "kept.txt").write_text("kept")
+    recorded = command(box, code)["changes"]
+    assert ("since" in recorded) == recorded["more"]
+    recorded.pop("since", None)
+    assert recorded == {**NOTHING, **changes}
+
+
+def test_a_pipe_that_took_a_files_place_is_left_alone(tmp_path):
+    box = Workbench(tmp_path / "work", allow_terminal=True)
+    box.workspace.mkdir()
+    os.mkfifo(box.workspace / "a.txt")
+    pipe = os.open(box.workspace / "a.txt", os.O_RDWR | os.O_NONBLOCK)
+    try:
+        assert not workbench._readable(box, "a.txt")  # Empty, with a writer.
+        os.write(pipe, b"for someone else")
+        assert not workbench._readable(box, "a.txt") and os.read(pipe, 99) == b"for someone else"
+    finally:
+        os.close(pipe)
+
+
+@pytest.mark.parametrize("argv, reads", [
+    (["grep", "-r", "x", "."], True), (["./grep", "x"], False), (["python3", "-c", "1"], False), (["sort", "-o", "a", "b"], False),
+    (["sh", "-c", "cd deep && ls | head -2; grep '>' one.txt"], False), (["bash", "-c", "cd deep && ls | head -2"], True),
+    (["bash", "-lc", "ls"], False), (["bash", "-c", "printf -v PATH .; cat a"], False), (["bash", "-c", "[ -v 'a[PATH=5]' ]; cat a"], False),
+    (["sh", "-c", "cat a > b"], False), (["sh", "-c", "cat a & rm b"], False), (["sh", "-c", "cat a\nrm b"], False),
+    (["sh", "-c", "cat $(rm b)"], False), (["sh", "-c", "cat `rm b`"], False), (["sh", "-c", "cat 'a"], False),
+    (["sh", "-c", "X=1 cat a"], False), (["sh", "-c", "(rm b)"], False), (["sh", "-c", "cat a|rm b"], False), ("cat a", False), ([], False)])
+def test_which_commands_only_read(argv, reads):
+    assert workbench._only_reads(argv) == reads
+
+
+def test_the_scan_never_follows_a_link_that_took_a_folders_place(tmp_path, monkeypatch):
+    box = Workbench(tmp_path / "work", allow_terminal=True)
+    (box.workspace / "deep").mkdir(parents=True)
+    (tmp_path / "beside").mkdir()
+    (tmp_path / "beside" / "foreign.txt").write_text("x")
+    walk = box._walk_dir
+
+    def swapped(parts, **options):
+        if parts:
+            (box.workspace / "deep").rmdir()
+            (box.workspace / "deep").symlink_to(tmp_path / "beside")
+        return walk(parts, **options)
+
+    monkeypatch.setattr(box, "_walk_dir", swapped)
+    assert workbench._entries(box) is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can open every folder")
+def test_a_folder_that_cannot_be_opened_leaves_the_changes_unknown(tmp_path):
+    box = Workbench(tmp_path / "work", allow_terminal=True)
+    (box.workspace / "sealed").mkdir(parents=True)
+    (box.workspace / "sealed").chmod(0)
+    try:
+        assert command(box, "chmod 700 sealed; echo x > sealed/a.txt; chmod 0 sealed")["changes"] is None
+    finally:
+        (box.workspace / "sealed").chmod(0o700)
+    for argv in (["no-such-program"], ["grep", "\0"]):
+        assert asyncio.run(box.execute("run_command", {"argv": argv}))["changes"] == {**NOTHING, "safe": True}
+
+
+@pytest.mark.skipif(not fence.available(), reason="This kernel cannot close a port, so there is no terminal")
+@pytest.mark.parametrize("code, look, count, status, ran", [
+    ("echo x > a.txt", (runtime_tools, "worktree_digest"), 1, None, False),
+    ("echo x > a.txt", (workbench, "_entries"), 1, "failed", False), ("echo x > a.txt", (workbench, "_entries"), 2, "succeeded", True),
+    ("echo x > a.txt; exit 1", (workbench, "_entries"), 2, "unknown", True), ("exit 1", (runtime_tools, "worktree_digest"), 2, "unknown", True), ("seq 9999", (workbench, "_entries"), 2, "succeeded", True)])
+def test_a_stop_while_the_changes_are_recorded_loses_no_outcome(tmp_path, monkeypatch, code, look, count, status, ran):
+    monkeypatch.setenv("HORIZON_ALLOW_TERMINAL", "1")
+    if look[1] == "worktree_digest" and count == 2:
+        (tmp_path / "chat").mkdir()
+        subprocess.run(["git", "init", "-q", str(tmp_path / "chat")], check=True)
+    original, looks, entered, release = getattr(*look), [], threading.Event(), threading.Event()
+
+    def slow(where):
+        looks.append(where)
+        if len(looks) == count:
+            entered.set()
+            release.wait(10)
+        return original(where)
+
+    monkeypatch.setattr(*look, slow)
+    provider = ScriptedProvider(lambda *_: use("run_command", argv=["sh", "-c", code]))
+    with TestClient(application(tmp_path, provider, port=8787), base_url="http://127.0.0.1") as client:
+        thread = client.post("/api/conversations", json={}).json()["conversation"]["id"]
+        run = client.post(f"/api/conversations/{thread}/runs", json={"content": "go"}).json()["run"]["id"]
+        assert entered.wait(10)
+        client.post(f"/api/runs/{run}/cancel")
+        release.set()
+        finish(client, run)
+        ledger = client.app.state.ledger
+        steps = [item for item in ledger.steps(run) if item["name"] == "run_command"]
+        if code == "seq 9999":
+            assert ledger.artifact(run, steps[0]["id"])["stdout"].startswith("1\n2\n") and steps[0]["result"]["artifact"]
+    assert [step["status"] for step in steps] == ([status] if status else [])
+    assert all(step["result"]["returncode"] == ("exit 1" in code) for step in steps if ran)
+    assert (tmp_path / "chat" / "a.txt").exists() == (ran and "a.txt" in code)
+    assert all(step["result"]["changes"]["files"] == (["a.txt"] if ran and "a.txt" in code else []) for step in steps)
 
 
 def test_failed_code_saves_nothing(box, bubblewrap):
