@@ -620,7 +620,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
         _write_guard(request)
         return await submit_run(_valid_id(conversation_id), await _body(request))
 
-    async def submit_run(conversation_id, body, *, scheduled=None, check_usage=None, expected_leader=None):
+    async def submit_run(conversation_id, body, *, scheduled=None, cadence=None, check_usage=None,
+                         expected_leader=None):
         conversation = store.get_conversation(conversation_id)
         if conversation is None:
             raise HTTPException(404, "Conversation not found")
@@ -750,6 +751,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                         config["allow_writes"] = False
                 else:
                     config = ade_api.run_config({**body, "mode": mode}, store)
+                if scheduled:
+                    config["scheduled"] = cadence  # The owner is not there to send it again after an outage.
                 if leading:
                     turn = bind(leads.lead_turn(conversation_id, owner=not scheduled))
                     config = {**config, **turn.config}
@@ -1239,9 +1242,9 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
     ade_api.install(app, store, ledger, workspaces, runtime, _write_guard, _body, _valid_id,
                     monitor=monitor)
     if schedules:
-        async def scheduled_run(conversation_id, content, attach, check_usage, leader):
-            return await submit_run(conversation_id, {"content": content}, scheduled=attach, check_usage=check_usage,
-                                    expected_leader=leader)
+        async def scheduled_run(conversation_id, content, attach, check_usage, leader, cadence):
+            return await submit_run(conversation_id, {"content": content}, scheduled=attach, cadence=cadence,
+                                    check_usage=check_usage, expected_leader=leader)
 
         schedules.submit_run = scheduled_run
         app.state.schedules = schedules

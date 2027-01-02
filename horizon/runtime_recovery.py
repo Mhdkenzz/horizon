@@ -227,9 +227,9 @@ class Recovery:
                 exc, (ProviderUnavailable, ProviderAllowance)):
             return None
         try:
-            # Nothing was done yet, so nothing is lost by asking again. Nobody would ask again for a lead chat or its
-            # thread that Horizon itself gave this turn.
-            if not config.get("automatic") and not any(
+            # Nothing was done yet, so nothing is lost by asking again. Nobody would ask again for a scheduled message, or
+            # for a lead chat or its thread that Horizon itself gave this turn.
+            if not config.get("automatic") and not config.get("scheduled") and not any(
                     step["status"] == "succeeded" for step in self.ledger.steps(run_id)):
                 return None
             attempt = self._auto_resumes(run_id)
@@ -239,7 +239,8 @@ class Recovery:
             if isinstance(exc, ProviderAllowance):
                 resets_at = await self._allowance_reset(provider)
                 delay = max(60, resets_at - time.time() + 60) if resets_at else ALLOWANCE_DELAY
-            if delay > RESUME_WINDOW:
+            # A recurring job has its next turn, but a one-time job in a chat has none, so that waits as long as it takes.
+            if delay > RESUME_WINDOW and (config.get("scheduled") != "once" or config.get("automatic")):
                 return None
         except Exception:
             log.warning("Could not plan an automatic resume", exc_info=True)

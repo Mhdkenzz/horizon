@@ -14,7 +14,7 @@ from fastapi import HTTPException, Request
 from .errors import RunBusyError
 from .goals import MAX_GOAL_CHARS, USAGE_UNREAD, codex_wait
 from .leads import HERMES, HORIZON, MAX_LEAD_TURNS
-from .runtime_recovery import RESUME_WINDOW
+from .runtime_recovery import RESUME_WINDOW, auto_resume_enabled
 
 log = logging.getLogger(__name__)
 POLL_SECONDS = 5
@@ -142,6 +142,13 @@ class Schedules:
             table = "goals" if job["kind"] == "goal" else "runs"
             row = conn.execute(f"SELECT status FROM {table} WHERE id=?", (job["last_id"],)).fetchone()
             status = row["status"] if row else None
+            if job["kind"] != "goal" and status not in (None, "running", "completed"):  # It may have gone on since.
+                row = conn.execute(
+                    "WITH RECURSIVE later(id,goal) AS (SELECT run_id,goal FROM run_inputs WHERE run_id=? UNION "
+                    "SELECT i.run_id,i.goal FROM runs r JOIN run_inputs i ON i.run_id=r.id JOIN later ON i.parent_id=later.id "
+                    "AND i.goal=later.goal WHERE r.conversation_id=?) SELECT r.status FROM runs r JOIN later ON later.id=r.id "
+                    "ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1", (job["last_id"], job["conversation_id"])).fetchone()
+                status = row["status"] if row else status
         return {key: job[key] for key in ("id", "conversation_id", "kind", "content", "cadence", "hours", "revision", "note")} | {
             "timezone": job["zone"], "paused": bool(job["paused"]), "finished": job["due_at"] is None,
             "next_run_at": iso(max(job["due_at"], job["retry_at"])) if job["due_at"] is not None and not job["paused"] else None,
@@ -216,9 +223,11 @@ class Schedules:
             if kind == "goal" and conn.execute(
                     "SELECT 1 FROM runs WHERE conversation_id=? AND status='running'", (conversation_id,)).fetchone():
                 raise HTTPException(409, "Waiting for the conversation to become free")
-            if conn.execute("SELECT 1 FROM run_resumes WHERE resume_at>? AND run_id=(SELECT id FROM runs "
-                            "WHERE conversation_id=? AND id<>? ORDER BY created_at DESC,rowid DESC LIMIT 1)",
-                            (time.time() - RESUME_WINDOW, conversation_id, new_run_id)).fetchone():
+            # A plan from before automatic resume was switched off holds nothing up. This start overtakes it, see ``attach``.
+            if auto_resume_enabled() and conn.execute(
+                    "SELECT 1 FROM run_resumes WHERE resume_at>? AND run_id=(SELECT id FROM runs "
+                    "WHERE conversation_id=? AND id<>? ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+                    (time.time() - RESUME_WINDOW, conversation_id, new_run_id)).fetchone():
                 raise HTTPException(409, "Waiting for the previous run's planned continuation")
             if kind == "lead":
                 lead = conn.execute("SELECT * FROM lead_chats WHERE conversation_id=?", (conversation_id,)).fetchone()
@@ -252,12 +261,15 @@ class Schedules:
         def attach(conn, run_id):
             if check(conn, run_id if kind != "goal" else "") != leader:
                 raise HTTPException(409, "The lead changed while the schedule was starting")
+            if not auto_resume_enabled():  # Switched on again, it must not go on behind newer work. At 0 it is only reported.
+                conn.execute("UPDATE run_resumes SET resume_at=0 WHERE run_id IN (SELECT id FROM runs WHERE conversation_id=? "
+                             "AND id<>?)", (conversation_id, run_id))
             record(conn, run_id)
 
         if kind == "goal":
             await self.submit_goal(conversation_id, job["content"], attach, self.check_usage)
         else:
-            await self.submit_run(conversation_id, job["content"], attach, self.check_usage, leader)
+            await self.submit_run(conversation_id, job["content"], attach, self.check_usage, leader, job["cadence"])
 
     async def run(self):
         while True:
