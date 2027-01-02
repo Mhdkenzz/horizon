@@ -313,7 +313,11 @@ def test_a_programs_claimed_file_is_looked_for_in_its_own_folder(tmp_path, monke
     ("I wrote the total to total.txt.", ["total.txt"]), ("I wrote the total to other.txt.", []),  # Only the first is in the task.
     ("I created total.txt with one line.", ["total.txt"]), ("I created a Node.js server.", []), ("I created Node.js tests.", []),
     ("As the task asked, it was saved to `a.txt`.", []), ("I saved it to `a.txt` as the last step of the task.", ["a.txt"]),
-    ("I've added `tests/test_a.py`.", ["tests/test_a.py"]), ("I added a check to `a.py`.", []),
+    ("Added `report.pdf` to `.gitignore`.", []), ("Created `config.json` support in the loader.", []),
+    ("The app saved its output to `a.json`.", []), ("When `a.json` was created, the test passed.", []),
+    ("I wrote a script for converting Markdown into `report.pdf`.", []), ("I wrote it to `~/notes/a.md`.", []),
+    ("I wrote `export.py`, and `report.pdf` is generated on demand.", ["export.py"]),
+    ("Saved a temporary copy to `check.json` for validation.", []), ("Output saved to `a.txt`.", ["a.txt"]),
     ('Arc asked "Is this the goal?" and saved the answer to `GOAL.md`.', []), ("On a click the app saved it to `a.json`.", []),
     ("Read `b.csv`, added it up and wrote the sum to `a.txt`.", ["a.txt"]), ("**Result:** Saved to `a.txt`.", ["a.txt"]),
     ("I saved the report in `total.txt`.", ["total.txt"]), ("I wrote `total.txt`. No temporary files were needed.", ["total.txt"]),
