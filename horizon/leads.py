@@ -43,7 +43,7 @@ from .replies import json_reply
 from .runtime_support import _safe_error, _sanitize_text
 from .store import _now
 from .toollink import Tools
-from .workers import ASK, INCOMPLETE, LABELS, UNFINISHED, ExternalWorker, describe as describe_worker, question_in, without_check
+from .workers import ASK, INCOMPLETE, LABELS, UNFINISHED, ExternalWorker, claimed_files, describe as describe_worker, missing_files, question_in, without_check
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +93,7 @@ CONTINUE = ("Horizon restarted while you were working on this. Look at what is a
             "given. Do not start over.")
 STOPPED = "This thread was stopped before it finished."
 MOVED_ON = "This thread has moved on meanwhile, so this was not sent. Look at it again"
+NOT_THERE = "Horizon looked for files that this report says were written, and these do not exist: "
 RAN_OUT = "It used up its tool calls, so the work may not be finished."
 AGAIN = "Your last turn was cut short. Look at the threads, then finish answering this: "
 TASK_AGAIN = "\n\nThe task you were given:\n"
@@ -802,6 +803,8 @@ class Supervisor:
             if not thread["task_id"] and ran_out(self.store, run["id"]):
                 # Nothing but its own word says that the work is whole. A coding run has its criteria for that.
                 return self._end(thread, "failed", f"{RAN_OUT}\n\n{report}", after=run["id"])
+            if missing := self._missing(thread, run, words):
+                return self._end(thread, "failed", f"{NOT_THERE}{', '.join(missing)}\n\n{report}", after=run["id"])
             return self._end(thread, "review" if self._changed(thread) else "done", report, after=run["id"])
         if run["status"] == "cancelled":
             return self._end(thread, "stopped", STOPPED, after=run["id"])
@@ -815,6 +818,19 @@ class Supervisor:
             return
         self._end(thread, "failed", f"Not finished: {error or run['status']}" + (
             f"\n\n{report}" if report and self._reported(run["id"]) else ""), after=run["id"])
+
+    def _missing(self, thread, run, report: str) -> list[str]:
+        """Files the report says were written that do not exist where this run worked."""
+        inputs = self.runtime.ledger.inputs(run["id"])
+        if not inputs or not (claimed := claimed_files(report, self.leads.task_of(run["id"]))):
+            return []
+        workspace = Path(self.runtime.toolbox.workspace)
+        folder = inputs["config"].get("worker_folder", workspace)
+        if task_id := inputs["task_id"] or thread["task_id"]:  # A goal in a thread can have a copy of a repository of its own.
+            if not (task := self.runtime.workspaces.task(task_id)):
+                return []
+            folder = task["path"]
+        return missing_files(claimed, Path(folder), workspace)
 
     def _reported(self, run_id: str) -> bool:
         return any(event["data"].get("role") == "assistant" for event in self.store.events(run_id, kind="message"))
