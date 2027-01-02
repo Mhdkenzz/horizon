@@ -142,6 +142,13 @@ class Schedules:
             table = "goals" if job["kind"] == "goal" else "runs"
             row = conn.execute(f"SELECT status FROM {table} WHERE id=?", (job["last_id"],)).fetchone()
             status = row["status"] if row else None
+            if job["kind"] != "goal" and status in ("failed", "interrupted"):  # Horizon may have gone on with it since.
+                row = conn.execute(
+                    "WITH RECURSIVE later(id,goal) AS (SELECT run_id,goal FROM run_inputs WHERE run_id=? UNION "
+                    "SELECT i.run_id,i.goal FROM runs r JOIN run_inputs i ON i.run_id=r.id JOIN later ON i.parent_id=later.id "
+                    "AND i.goal=later.goal WHERE r.conversation_id=?) SELECT r.status FROM runs r JOIN later ON later.id=r.id "
+                    "ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1", (job["last_id"], job["conversation_id"])).fetchone()
+                status = row["status"] if row else status
         return {key: job[key] for key in ("id", "conversation_id", "kind", "content", "cadence", "hours", "revision", "note")} | {
             "timezone": job["zone"], "paused": bool(job["paused"]), "finished": job["due_at"] is None,
             "next_run_at": iso(max(job["due_at"], job["retry_at"])) if job["due_at"] is not None and not job["paused"] else None,

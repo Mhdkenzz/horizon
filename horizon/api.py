@@ -747,6 +747,8 @@ def create_app(db_path: str | Path | None = None, workspace: str | Path | None =
                         config["allow_writes"] = False
                 else:
                     config = ade_api.run_config({**body, "mode": mode}, store)
+                if scheduled:
+                    config["scheduled"] = True  # The owner is not there to send it again after an outage.
                 if leading:
                     turn = bind(leads.lead_turn(conversation_id, owner=not scheduled))
                     config = {**config, **turn.config}

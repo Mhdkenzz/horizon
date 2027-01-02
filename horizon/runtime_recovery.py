@@ -227,9 +227,9 @@ class Recovery:
                 exc, (ProviderUnavailable, ProviderAllowance)):
             return None
         try:
-            # Nothing was done yet, so nothing is lost by asking again. Nobody would ask again for a lead chat or its
-            # thread that Horizon itself gave this turn.
-            if not config.get("automatic") and not any(
+            # Nothing was done yet, so nothing is lost by asking again. Nobody would ask again for a scheduled message, or
+            # for a lead chat or its thread that Horizon itself gave this turn.
+            if not config.get("automatic") and not config.get("scheduled") and not any(
                     step["status"] == "succeeded" for step in self.ledger.steps(run_id)):
                 return None
             attempt = self._auto_resumes(run_id)

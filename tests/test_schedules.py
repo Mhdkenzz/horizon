@@ -11,9 +11,10 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from horizon import leads as lead_work, schedules
+from horizon import leads as lead_work, runtime_recovery, schedules
 from horizon.errors import RunBusyError
 from horizon.leads import HERMES, MAX_LEAD_TURNS
+from horizon.providers import ProviderUnavailable
 from test_ade import ScriptedProvider, application, finish, text
 from test_leads import CLAUDE_LEAD, add_program, lead_with, tell, words
 
@@ -389,7 +390,7 @@ def test_a_short_codex_outage_does_not_pause_a_schedule(tmp_path, monkeypatch, k
     provider = CodexStub(lambda *_: text('{"steps": ["Sample work"]}'))
     with client_for(application(tmp_path, provider)) as client:
         thread, dispatch = conversation(client), client.app.state.schedules.dispatch_due
-        create(client, thread, kind=kind, cadence="daily")
+        create(client, thread, kind=kind, cadence="daily", start_at=schedules.iso(clock + 600))
         clock += 601
         assert client.portal.call(dispatch)
         held = listed(client, thread)[0]
@@ -398,3 +399,63 @@ def test_a_short_codex_outage_does_not_pause_a_schedule(tmp_path, monkeypatch, k
         clock += 301
         assert client.portal.call(dispatch) is not paused
         assert bool(listed(client, thread)[0]["last_run_at"]) is not paused
+
+
+def down_for(monkeypatch, outages):
+    """A provider that is down for the first ``outages`` requests. Planned retries are due at once."""
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    monkeypatch.setattr(runtime_recovery, "CHAT_RETRY_WAITS", ())
+    monkeypatch.setattr(runtime_recovery, "OUTAGE_DELAYS", (0, 0, 0))
+
+    def respond(*_):
+        if len(provider.requests) <= outages:
+            raise ProviderUnavailable("Could not connect to provider")
+        return text("Sample summary")
+    provider = ScriptedProvider(respond)
+    return provider
+
+
+def test_a_scheduled_chat_is_sent_again_after_an_outage(tmp_path, monkeypatch):
+    provider = down_for(monkeypatch, 2)
+    app = application(tmp_path, provider)
+    with client_for(app) as client:
+        thread, runtime = conversation(client), app.state.runtime
+        job = create(client, thread)  # Once: nothing else would ever start it again.
+        first = action(client, job, "run-now").json()["schedule"]["last_run_id"]
+        assert "continue this by itself" in finish(client, first)["run"]["error"]
+        assert listed(client, thread)[0]["last_status"] == "failed"
+        for _ in range(2):
+            client.portal.call(runtime.resume_due)
+            last = app.state.store.latest_run(thread)["id"]
+            finish(client, last)
+        assert app.state.store.get_run(last)["status"] == "completed"
+        done = listed(client, thread)[0]
+        assert done["finished"] and done["last_status"] == "completed" and done["last_run_id"] == first
+        messages = [(item["role"], item["content"]) for item in app.state.store.messages(thread)]
+        assert [said for role, said in messages if role == "user"] == [job["content"]]
+        assert messages[-1] == ("assistant", "Sample summary")
+        client.portal.call(runtime.resume_due)
+        assert len(app.state.store.runs(thread)) == len(provider.requests) == 3
+
+
+def test_a_scheduled_chat_is_not_sent_again_for_ever(tmp_path, monkeypatch):
+    provider = down_for(monkeypatch, 100)
+    app = application(tmp_path, provider)
+    with client_for(app) as client:
+        thread = conversation(client)
+        finish(client, action(client, create(client, thread), "run-now").json()["schedule"]["last_run_id"])
+        for _ in range(runtime_recovery.MAX_AUTO_RESUMES + 2):
+            client.portal.call(app.state.runtime.resume_due)
+            last = finish(client, app.state.store.latest_run(thread)["id"])["run"]
+        assert len(app.state.store.runs(thread)) == 1 + runtime_recovery.MAX_AUTO_RESUMES
+        assert last["status"] == "failed" and "by itself" not in last["error"]
+        assert listed(client, thread)[0]["last_status"] == "failed"
+
+
+def test_a_message_of_the_owner_is_still_not_sent_again(tmp_path, monkeypatch):
+    app = application(tmp_path, down_for(monkeypatch, 100))
+    with client_for(app) as client:
+        thread = conversation(client)
+        assert tell(client, thread, "Hello there")["run"]["status"] == "failed"
+        client.portal.call(app.state.runtime.resume_due)
+        assert len(app.state.store.runs(thread)) == 1
