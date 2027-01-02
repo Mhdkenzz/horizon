@@ -97,6 +97,8 @@ A test uses the model you test with, so it spends Codex allowance or local GPU t
 
 Set provider configuration in the server's environment before launching. Provider secrets stay on the server. The browser receives model names and connection status.
 
+Open **Usage** at the bottom of the sidebar to see the 5-hour and 7-day subscription windows for Claude Code and Codex. The panel reads on open; use **Refresh** to check again. Codex uses its local app server. Claude Code usage comes from `hermes usage --provider anthropic --json` and reflects the Anthropic subscription Hermes is signed into on the Horizon server. Use the same Claude subscription if you want the numbers to match Claude Code. If Hermes is not on the server's PATH or in the user's usual bin directories, set `HORIZON_HERMES_BIN` to its absolute path. Missing windows and unreadable usage are shown as unavailable, not as zero.
+
 ### Codex with a ChatGPT subscription
 
 Run Horizon under the same OS account as a recent Codex CLI. Open **Providers** to see whether Horizon picked up the CLI's ChatGPT login. If you are signed out, use **Connect**, open the official ChatGPT link, and finish signing in. Running `codex login` on the same machine also works. Codex stores and refreshes the login. Horizon calls its local app server and surfaces the available usage windows.
