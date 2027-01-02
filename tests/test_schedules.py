@@ -11,7 +11,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from horizon import leads as lead_work, runtime_recovery, schedules
+from horizon import goals as goal_work, leads as lead_work, runtime_recovery, schedules
 from horizon.errors import RunBusyError
 from horizon.leads import HERMES, MAX_LEAD_TURNS
 from horizon.providers import ProviderAllowance, ProviderUnavailable
@@ -530,3 +530,46 @@ def test_a_planned_retry_holds_up_no_schedule_once_retries_are_switched_off(tmp_
         ran = action(client, daily, "run-now")
         assert ran.status_code == 200, ran.text
         assert finish(client, ran.json()["schedule"]["last_run_id"])["run"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("kind", ["goal", "chat"])
+def test_a_retry_that_a_newer_schedule_overtook_stays_dropped(tmp_path, monkeypatch, kind):
+    """Retries are switched off while one is planned, another schedule starts, and they are switched on again."""
+    monkeypatch.setenv("HORIZON_GOALS", "1")
+    monkeypatch.setattr(goal_work.GoalDriver, "run", hold)
+    provider = down_for(monkeypatch, 1)
+    app = application(tmp_path, provider)
+    with client_for(app) as client:
+        thread, store, ledger = conversation(client), app.state.store, app.state.ledger
+        older = ledger.start(thread, "ollama", "test-model", "chat", "Older work", {})["id"]
+        ledger.finish(older, "failed")
+        first = action(client, create(client, thread), "run-now").json()["schedule"]["last_run_id"]
+        finish(client, first)
+        assert ledger.resume_planned(first)
+        # Work in a repository goes on even when it is not the latest in its chat, so each plan counts.
+        store._transaction(lambda conn: conn.execute("INSERT INTO run_resumes VALUES (?,?,'test')", (older, time.time() + 3600)))
+        other = conversation(client)
+        elsewhere = ledger.start(other, "ollama", "test-model", "chat", "Other work", {})["id"]
+        ledger.finish(elsewhere, "failed", resume_at=time.time() + 3600)
+
+    def plans():
+        with store._connection() as conn:
+            return {row["run_id"]: row["resume_at"] for row in conn.execute("SELECT * FROM run_resumes")}
+
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "0")
+    with client_for(application(tmp_path, provider)) as client:
+        newer = create(client, thread, kind=kind)
+        kept = plans()[elsewhere]
+        ran = action(client, newer, "run-now")
+        assert ran.status_code == 200, ran.text
+        if kind == "chat":
+            finish(client, ran.json()["schedule"]["last_run_id"])
+        assert plans() == {older: 0, first: 0, elsewhere: kept}
+    count, asked = len(store.runs(thread)), len(provider.requests)
+    monkeypatch.setenv("HORIZON_AUTO_RESUME", "1")
+    again = application(tmp_path, provider)
+    with client_for(again) as client:
+        client.portal.call(again.state.runtime.resume_due)
+        assert len(store.runs(thread)) == count and len(provider.requests) == asked
+        assert plans() == {elsewhere: kept}
+        assert store.events(first, kind="auto_resume_skipped")

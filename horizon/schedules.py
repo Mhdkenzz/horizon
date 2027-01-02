@@ -223,7 +223,7 @@ class Schedules:
             if kind == "goal" and conn.execute(
                     "SELECT 1 FROM runs WHERE conversation_id=? AND status='running'", (conversation_id,)).fetchone():
                 raise HTTPException(409, "Waiting for the conversation to become free")
-            # A plan from before automatic resume was switched off is never carried out.
+            # A plan from before automatic resume was switched off holds nothing up. This start overtakes it, see ``attach``.
             if auto_resume_enabled() and conn.execute(
                     "SELECT 1 FROM run_resumes WHERE resume_at>? AND run_id=(SELECT id FROM runs "
                     "WHERE conversation_id=? AND id<>? ORDER BY created_at DESC,rowid DESC LIMIT 1)",
@@ -261,6 +261,9 @@ class Schedules:
         def attach(conn, run_id):
             if check(conn, run_id if kind != "goal" else "") != leader:
                 raise HTTPException(409, "The lead changed while the schedule was starting")
+            if not auto_resume_enabled():  # Switched on again, it must not go on behind newer work. At 0 it is only reported.
+                conn.execute("UPDATE run_resumes SET resume_at=0 WHERE run_id IN (SELECT id FROM runs WHERE conversation_id=? "
+                             "AND id<>?)", (conversation_id, run_id))
             record(conn, run_id)
 
         if kind == "goal":
