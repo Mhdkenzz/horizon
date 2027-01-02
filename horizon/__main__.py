@@ -31,7 +31,7 @@ def serve(port=8787):
     from .api import create_app, state_root
     database = Path(os.environ.get("HORIZON_DB", state_root() / "dev-v1.sqlite3"))
     with single_server(database):
-        uvicorn.run(create_app(db_path=database), host="127.0.0.1", port=port)
+        uvicorn.run(create_app(db_path=database, port=port), host="127.0.0.1", port=port)
 
 
 def main():
